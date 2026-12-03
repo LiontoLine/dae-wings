@@ -1,0 +1,398 @@
+/* Dots Personal Agent / Harness workbench styles.
+ * Inherits CSS design tokens directly from console.css; zero external CDN dependencies.
+ */
+
+.dots-shell {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr) 360px;
+  gap: var(--s4);
+  min-height: calc(100vh - 130px);
+  padding: var(--s4) var(--s5);
+  align-items: start;
+}
+
+.dots-rail,
+.dots-main,
+.dots-inspector {
+  background: var(--bg-panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - 155px);
+}
+
+.dots-rail-head,
+.dots-main-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding: var(--s4);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.dots-rail-head h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.small-copy {
+  font-size: .78rem;
+  margin: 2px 0 0;
+}
+
+.dots-new-form,
+.dots-mem-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.dots-new-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: .78rem;
+  color: var(--ink-dim);
+}
+
+.dots-shell input[type="text"],
+.dots-shell textarea,
+.dots-shell select {
+  width: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  padding: 7px 10px;
+  font: inherit;
+}
+
+.dots-shell textarea {
+  resize: vertical;
+}
+
+.dots-form-actions,
+.dots-head-actions,
+.dots-toolbar-btns,
+.dots-card-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  flex-wrap: wrap;
+}
+
+.dots-mission-list {
+  padding: var(--s2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  overflow-y: auto;
+  flex: 1;
+}
+
+.dots-mission-item {
+  width: 100%;
+  text-align: left;
+  background: var(--bg-inset);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r1);
+  padding: var(--s3);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.dots-mission-item:hover {
+  border-color: var(--accent);
+}
+
+.dots-mission-item.active {
+  border-color: var(--accent);
+  background: var(--bg-raised);
+}
+
+.dots-mission-title {
+  font-weight: 600;
+  font-size: .9rem;
+  margin-bottom: 4px;
+  display: flex;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+
+.dots-mission-sub {
+  font-size: .78rem;
+  color: var(--ink-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.dots-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.dots-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: .72rem;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--bg-inset);
+  color: var(--ink-dim);
+}
+
+.dots-pill.ok { color: var(--ok); border-color: rgba(74, 222, 154, .35); }
+.dots-pill.warn { color: var(--warn); border-color: rgba(240, 187, 88, .4); }
+.dots-pill.bad { color: var(--bad); border-color: rgba(240, 120, 127, .45); }
+.dots-pill.human { color: var(--human); border-color: rgba(180, 140, 255, .45); }
+.dots-pill.accent { color: var(--accent); border-color: rgba(124, 156, 255, .4); }
+.dots-pill.hot { color: #ff8a65; border-color: rgba(255, 138, 101, .45); }
+.dots-pill.warm { color: var(--warn); border-color: rgba(240, 187, 88, .4); }
+.dots-pill.cold { color: #7dd3fc; border-color: rgba(125, 211, 252, .35); }
+
+.dots-coding-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  padding: var(--s2) var(--s4);
+  background: rgba(124, 156, 255, .08);
+  border-bottom: 1px solid var(--line-soft);
+  font-size: .8rem;
+}
+
+.dots-stream {
+  flex: 1;
+  padding: var(--s4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  overflow-y: auto;
+  max-height: calc(100vh - 335px);
+}
+
+.dots-event {
+  background: var(--bg-inset);
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--line);
+  border-radius: var(--r1);
+  padding: var(--s3);
+}
+
+.dots-event.user { border-left-color: var(--accent); }
+.dots-event.tool { border-left-color: var(--ok); }
+.dots-event.steering { border-left-color: var(--human); }
+.dots-event.approval { border-left-color: var(--warn); }
+.dots-event.tainted { border-left-color: var(--bad); }
+
+.dots-event-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--s2);
+  font-size: .76rem;
+  color: var(--ink-dim);
+  margin-bottom: 6px;
+}
+
+.dots-event-body {
+  font-size: .86rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.dots-composer {
+  border-top: 1px solid var(--line-soft);
+  padding: var(--s3) var(--s4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  background: var(--bg-inset);
+  border-radius: 0 0 var(--r2) var(--r2);
+}
+
+.dots-composer-mode {
+  display: flex;
+  align-items: center;
+  gap: var(--s4);
+  font-size: .78rem;
+}
+
+.dots-mode-opt,
+.dots-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.dots-composer-row {
+  display: flex;
+  gap: var(--s2);
+  align-items: flex-end;
+}
+
+.dots-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.dots-tab {
+  background: transparent;
+  color: var(--ink-dim);
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: var(--s3) var(--s2);
+  font: inherit;
+  font-size: .82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dots-tab.active {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+}
+
+.dots-mini-badge {
+  display: inline-block;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  font-size: .7rem;
+  margin-left: 4px;
+}
+
+.dots-tab-panel {
+  display: none;
+  flex-direction: column;
+  flex: 1;
+  overflow-y: auto;
+  max-height: calc(100vh - 205px);
+}
+
+.dots-tab-panel.active {
+  display: flex;
+}
+
+.dots-panel-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.dots-card-stack {
+  padding: var(--s3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+.dots-card {
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  padding: var(--s3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.dots-card.tainted-card {
+  border-color: rgba(240, 120, 127, .55);
+}
+
+.dots-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.dots-kv {
+  font-size: .76rem;
+  color: var(--ink-dim);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dots-pre {
+  background: var(--bg);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r1);
+  padding: 6px 8px;
+  margin: 0;
+  font-size: .74rem;
+  overflow-x: auto;
+  max-height: 140px;
+}
+
+.dots-temp-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  overflow: hidden;
+  border: 1px solid var(--line-soft);
+}
+
+.dots-temp-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+
+.dots-temp-fill.hot { background: linear-gradient(90deg, #f59e0b, #ff6b4a); }
+.dots-temp-fill.warm { background: linear-gradient(90deg, #60a5fa, #f0bb58); }
+.dots-temp-fill.cold { background: linear-gradient(90deg, #38bdf8, #64748b); }
+
+.dots-mem-form-row,
+.dots-mem-form-foot {
+  display: flex;
+  gap: var(--s2);
+  align-items: center;
+  justify-content: space-between;
+}
+
+.dots-banner {
+  margin: var(--s2) var(--s3) 0;
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r1);
+  background: rgba(240, 187, 88, .12);
+  border: 1px solid rgba(240, 187, 88, .4);
+  font-size: .78rem;
+}
+
+.dots-empty {
+  padding: var(--s4);
+  text-align: center;
+  font-size: .84rem;
+}
+
+@media (max-width: 1180px) {
+  .dots-shell {
+    grid-template-columns: 1fr;
+  }
+  .dots-rail,
+  .dots-main,
+  .dots-inspector {
+    min-height: auto;
+  }
+}

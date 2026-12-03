@@ -813,7 +813,14 @@ class AgentLoop:
                             mission_id=mission_id,
                             session_id=session.session_id,
                             outbox_id=outbox_id,
+                            call_id=call.call_id,
                             tool_name=call.tool_name,
+                            idempotency_key=call.idempotency_key,
+                            args_digest=call.args_digest(),
+                            call_arguments=dict(call.arguments),
+                            risk_level=str(
+                                (res.extra.get("policy") or {}).get("risk_level", "")
+                            ),
                             tainted=session_tainted,
                         )
                         break

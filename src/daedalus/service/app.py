@@ -202,6 +202,20 @@ class ServiceState:
         self.model_overrides.update({role: value for role, value in restored.items() if role})
         from daedalus.application.service_lifecycle import ServiceLifecycle
         self.lifecycle = ServiceLifecycle(self.store, settings.workspace.root_path)
+        from daedalus.harness.runtime import DotsRuntime
+        self.dots = DotsRuntime(
+            store=self.store,
+            workspace_root=settings.workspace.root_path,
+            identity=self.identity,
+            model_factory=lambda: self.build_model_client("coder"),
+            coding_worker_factory=lambda repo, _goal: build_model_worker(
+                self.build_task_client("coder", "structured_edit"),
+                budget=TokenBudget(max_tokens_per_run=settings.quota.max_tokens_per_run),
+                repo_path=repo,
+                rag=self.rag,
+            ),
+            console_base_url=f"http://{settings.service.host}:{settings.service.port}",
+        )
         self._closed = False
 
     def close(self, *, drain: bool = True) -> None:
@@ -220,6 +234,7 @@ class ServiceState:
         )
         self.lifecycle.stopping(pending_note(self.settings) or "服务退出，保留断点；下次启动等待人工审查")
         self.dispatcher.shutdown(wait=drain)
+        self.dots.close()
         if drain:
             self.lifecycle.stopped()
             self.store.close()
@@ -398,6 +413,8 @@ def create_app(
             return JSONResponse(status_code=422, content={"detail": "项目资料字段无效，请检查类型与长度；输入原文不会回显"})
         if request.url.path.startswith("/api/comparisons"):
             return JSONResponse(status_code=422, content={"detail": "对照参数无效，请检查任务与预算；输入原文不会回显"})
+        if request.url.path.startswith("/api/dots"):
+            return JSONResponse(status_code=422, content={"detail": "Dots 请求字段无效，请检查参数类型与必填项；输入原文不会回显"})
         from fastapi.exception_handlers import request_validation_exception_handler
         return await request_validation_exception_handler(request,error)
 

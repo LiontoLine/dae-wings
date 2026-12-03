@@ -1,0 +1,844 @@
+# ruff: noqa: RUF001
+"""Dots personal agent runtime facade: mission orchestration, SSE bus, and signed approvals.
+
+Keeps HTTP routing (`service/dots_routes.py`) strictly thin by concentrating all
+mission lifecycle orchestration, non-Git workspace allocation, tool registration,
+per-mission replayable SSE streaming, owner-signed outbox approvals, thermodynamic
+memory operations, and async channel notifications inside `src/daedalus/harness/`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from daedalus.application.identity import ApprovalOutcome, OwnerRegistry
+from daedalus.application.worker import CodingWorker
+from daedalus.domain.fsm import RUN_TERMINAL
+from daedalus.domain.ids import new_id, utc_now
+from daedalus.domain.spec import RiskLevel
+from daedalus.errors import DaedalusError
+from daedalus.harness.channels import (
+    ChannelDispatcher,
+    MacOSNotifyChannel,
+    NotificationMessage,
+    NotificationSeverity,
+    WebhookChannel,
+)
+from daedalus.harness.contracts import (
+    ActionRiskLevel,
+    MemoryLayer,
+    MissionConstraints,
+    OutboxStatus,
+    ToolCall,
+    WorkspaceKind,
+)
+from daedalus.harness.handoff import MissionManager, MissionRecord
+from daedalus.harness.loop import AgentLoop, LoopConfig, LoopResult
+from daedalus.harness.memory import PersonalMemoryStore, register_memory_tools
+from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
+from daedalus.harness.policy import ActionPolicyEngine
+from daedalus.harness.tools.coding_repo import register_coding_repo_tool
+from daedalus.harness.tools.filesystem import register_filesystem_tools
+from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
+from daedalus.harness.tools.shell import register_shell_tool
+from daedalus.harness.tools.web import register_web_fetch_tool
+from daedalus.harness.workspace import LocalDirWorkspace
+from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
+from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.infrastructure.redact import redact, redact_text
+from daedalus.infrastructure.store.event_store import EventStore
+from daedalus.model.base import ModelClient
+
+ModelFactory = Callable[[], ModelClient]
+ToolPluginRegistrar = Callable[[ToolRegistry, MissionRecord], None]
+CodingWorkerFactory = Callable[[Path, str], CodingWorker]
+
+_RISK_MAP: dict[str, RiskLevel] = {
+    ActionRiskLevel.READ_ONLY.value: RiskLevel.LOW,
+    ActionRiskLevel.REVERSIBLE_LOCAL.value: RiskLevel.NORMAL,
+    ActionRiskLevel.EXTERNAL_MUTATING.value: RiskLevel.HIGH,
+    ActionRiskLevel.PRIVILEGED_IRREVERSIBLE.value: RiskLevel.CRITICAL,
+}
+
+
+class DotsRuntimeError(DaedalusError):
+    code = "dots_runtime_error"
+
+
+class DotsMissionNotFound(DotsRuntimeError):
+    code = "dots_mission_not_found"
+
+
+class DotsApprovalNotFound(DotsRuntimeError):
+    code = "dots_approval_not_found"
+
+
+@dataclass(frozen=True, slots=True)
+class StreamEvent:
+    seq: int
+    mission_id: str
+    event_type: str
+    payload: dict[str, Any]
+    created_at: str = field(default_factory=utc_now)
+
+    def to_sse(self) -> str:
+        body = json.dumps(
+            {
+                "seq": self.seq,
+                "mission_id": self.mission_id,
+                "type": self.event_type,
+                "created_at": self.created_at,
+                **self.payload,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return f"id: {self.seq}\nevent: {self.event_type}\ndata: {body}\n\n"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seq": self.seq,
+            "mission_id": self.mission_id,
+            "type": self.event_type,
+            "created_at": self.created_at,
+            "payload": dict(self.payload),
+        }
+
+
+class MissionEventBus:
+    """Per-mission monotonic event buffer supporting zero-drop SSE reconnects."""
+
+    def __init__(self, *, max_events_per_mission: int = 500) -> None:
+        self._max_events = max(20, int(max_events_per_mission))
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._seqs: dict[str, int] = {}
+        self._buffers: dict[str, list[StreamEvent]] = {}
+
+    def publish(self, mission_id: str, event_type: str, payload: dict[str, Any]) -> StreamEvent:
+        safe_payload = redact(payload)
+        if not isinstance(safe_payload, dict):
+            safe_payload = {"value": str(safe_payload)}
+        with self._cond:
+            seq = self._seqs.get(mission_id, 0) + 1
+            self._seqs[mission_id] = seq
+            event = StreamEvent(
+                seq=seq,
+                mission_id=mission_id,
+                event_type=event_type,
+                payload=safe_payload,
+            )
+            buf = self._buffers.setdefault(mission_id, [])
+            buf.append(event)
+            if len(buf) > self._max_events:
+                del buf[: len(buf) - self._max_events]
+            self._cond.notify_all()
+            return event
+
+    def events_after(self, mission_id: str, after_seq: int = 0) -> list[StreamEvent]:
+        with self._lock:
+            return [e for e in self._buffers.get(mission_id, ()) if e.seq > after_seq]
+
+    def wait_for_events(
+        self,
+        mission_id: str,
+        *,
+        after_seq: int = 0,
+        timeout_sec: float = 15.0,
+    ) -> list[StreamEvent]:
+        with self._cond:
+            pending = [e for e in self._buffers.get(mission_id, ()) if e.seq > after_seq]
+            if pending:
+                return pending
+            self._cond.wait(timeout=max(0.05, float(timeout_sec)))
+            return [e for e in self._buffers.get(mission_id, ()) if e.seq > after_seq]
+
+
+def approval_sign_subject(outbox_id: str, args_digest: str) -> str:
+    """Canonical subject signed by `OwnerRegistry` for an outbox approval."""
+    return f"outbox:{outbox_id}:{args_digest}"
+
+
+def _build_default_channels() -> ChannelDispatcher:
+    macos_enabled = os.environ.get("DAEDALUS_DOTS_MACOS_NOTIFY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    webhook_url = os.environ.get("DAEDALUS_DOTS_WEBHOOK_URL", "").strip()
+    webhook_secret_env = os.environ.get("DAEDALUS_DOTS_WEBHOOK_SECRET_ENV", "").strip()
+    webhook_domains = tuple(
+        d.strip()
+        for d in os.environ.get("DAEDALUS_DOTS_WEBHOOK_DOMAINS", "").split(",")
+        if d.strip()
+    )
+    loopback_env = os.environ.get("DAEDALUS_DOTS_WEBHOOK_ALLOW_LOOPBACK", "").strip().lower()
+    webhook_loopback = loopback_env in {
+        "1",
+        "true",
+        "yes",
+    }
+    return ChannelDispatcher(
+        channels=(
+            MacOSNotifyChannel(enabled=macos_enabled),
+            WebhookChannel(
+                url=webhook_url,
+                allowed_domains=webhook_domains,
+                allow_loopback=webhook_loopback,
+                secret_env=webhook_secret_env,
+            ),
+        )
+    )
+
+
+class DotsRuntime:
+    """Thread-safe service runtime connecting Dots harness engines to HTTP/SSE & channels."""
+
+    def __init__(
+        self,
+        *,
+        store: EventStore,
+        workspace_root: Path,
+        identity: OwnerRegistry,
+        model_factory: ModelFactory,
+        coding_worker_factory: CodingWorkerFactory | None = None,
+        channels: ChannelDispatcher | None = None,
+        allow_loopback_egress: bool | None = None,
+        dns_resolver: Callable[[str], list[str]] | None = None,
+        console_base_url: str = "",
+        max_workers: int = 2,
+    ) -> None:
+        self.store = store
+        self.workspace_root = Path(workspace_root).resolve()
+        self.identity = identity
+        self._model_factory = model_factory
+        self._coding_worker_factory = coding_worker_factory
+        self.blob_store = ContentAddressedBlobStore(self.workspace_root / "blobs")
+        self.outbox = ToolOutbox(store, self.blob_store)
+        self.missions = MissionManager(store, self.blob_store, outbox=self.outbox)
+        self.memory = PersonalMemoryStore(store)
+        self.channels = channels or _build_default_channels()
+        self.events = MissionEventBus()
+        self.console_base_url = console_base_url.rstrip("/")
+        if allow_loopback_egress is None:
+            env_flag = os.environ.get("DAEDALUS_DOTS_ALLOW_LOOPBACK_EGRESS", "").strip().lower()
+            self.allow_loopback_egress = env_flag in {"1", "true", "yes"}
+        else:
+            self.allow_loopback_egress = bool(allow_loopback_egress)
+        self._dns_resolver = dns_resolver
+        self._pending_calls_dir = self.workspace_root / ".dots_pending"
+        self._missions_ws_root = self.workspace_root / "dots_missions"
+        self._tool_plugins: list[ToolPluginRegistrar] = []
+        self._linked_runs: dict[str, list[str]] = {}
+        self._active_futures: dict[str, Future[LoopResult]] = {}
+        self._lock = threading.RLock()
+        self._pool = ThreadPoolExecutor(
+            max_workers=max(1, int(max_workers)),
+            thread_name_prefix="dots-worker",
+        )
+
+    def register_tool_plugin(self, registrar: ToolPluginRegistrar) -> None:
+        with self._lock:
+            self._tool_plugins.append(registrar)
+
+    def set_model_factory(self, factory: ModelFactory) -> None:
+        with self._lock:
+            self._model_factory = factory
+
+    def set_coding_worker_factory(self, factory: CodingWorkerFactory | None) -> None:
+        with self._lock:
+            self._coding_worker_factory = factory
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True)
+
+    # ----------------------------------------------------- pending approval call persistence
+    def _pending_call_path(self, outbox_id: str) -> Path:
+        safe_id = "".join(ch for ch in outbox_id if ch.isalnum() or ch in "_-")
+        return self._pending_calls_dir / f"{safe_id}.json"
+
+    def _save_pending_call(self, outbox_id: str, call: ToolCall) -> None:
+        atomic_json(
+            self._pending_call_path(outbox_id),
+            {
+                "outbox_id": outbox_id,
+                "call_id": call.call_id,
+                "tool_name": call.tool_name,
+                "arguments": dict(call.arguments),
+                "idempotency_key": call.idempotency_key,
+                "args_digest": call.args_digest(),
+            },
+        )
+
+    def _load_pending_call(self, outbox_id: str) -> ToolCall | None:
+        path = self._pending_call_path(outbox_id)
+        if not path.exists():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return ToolCall(
+            call_id=str(raw.get("call_id") or new_id("call")),
+            tool_name=str(raw["tool_name"]),
+            arguments=dict(raw.get("arguments") or {}),
+            idempotency_key=str(raw.get("idempotency_key") or ""),
+        )
+
+    def _delete_pending_call(self, outbox_id: str) -> None:
+        self._pending_call_path(outbox_id).unlink(missing_ok=True)
+
+    # ------------------------------------------------------------------ mission CRUD & read
+    def list_missions(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.store.connection.execute(
+            "SELECT * FROM missions ORDER BY updated_at DESC, mission_id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            mission = MissionRecord.from_row(row)
+            pending_count = self.store.connection.execute(
+                "SELECT COUNT(*) FROM tool_outbox WHERE mission_id = ? AND status = ?",
+                (mission.mission_id, OutboxStatus.AWAITING_APPROVAL.value),
+            ).fetchone()[0]
+            sessions = self.missions.list_sessions(mission.mission_id)
+            latest_session = sessions[-1] if sessions else None
+            items.append(
+                {
+                    **mission.to_dict(),
+                    "session_count": len(sessions),
+                    "tainted": bool(latest_session.tainted) if latest_session else False,
+                    "pending_approvals": int(pending_count),
+                    "running_in_background": self.is_mission_busy(mission.mission_id),
+                }
+            )
+        return items
+
+    def is_mission_busy(self, mission_id: str) -> bool:
+        with self._lock:
+            fut = self._active_futures.get(mission_id)
+            return fut is not None and not fut.done()
+
+    def create_mission(
+        self,
+        *,
+        objective: str,
+        title: str = "",
+        workspace_root: str = "",
+        workspace_kind: WorkspaceKind = WorkspaceKind.LOCAL_DIR,
+        constraints: MissionConstraints | None = None,
+        actor: str = "user",
+    ) -> MissionRecord:
+        mission_id = new_id("mission")
+        if workspace_root.strip():
+            resolved_ws = str(Path(workspace_root).expanduser().resolve())
+        elif workspace_kind is WorkspaceKind.EPHEMERAL:
+            resolved_ws = ""
+        else:
+            auto_dir = self._missions_ws_root / mission_id
+            auto_dir.mkdir(parents=True, exist_ok=True)
+            resolved_ws = str(auto_dir)
+
+        cfg = constraints or MissionConstraints(
+            allowed_tools=(
+                "fs_read",
+                "fs_list",
+                "fs_write",
+                "fs_delete",
+                "fs_rollback",
+                "safe_shell",
+                "web_fetch",
+                "memory_recall",
+                "memory_save",
+                "memory_propose_preference",
+                "coding_repo",
+            )
+        )
+        mission = self.missions.create_mission(
+            mission_id=mission_id,
+            title=title or objective.strip()[:60],
+            objective=objective,
+            workspace_root=resolved_ws,
+            workspace_kind=workspace_kind,
+            constraints=cfg,
+            actor=actor,
+        )
+        self.events.publish(
+            mission.mission_id,
+            "mission_created",
+            {
+                "title": mission.title,
+                "objective": mission.objective,
+                "status": mission.status.value,
+                "constraints_version": mission.constraints_version,
+            },
+        )
+        return mission
+
+    def describe_mission(self, mission_id: str) -> dict[str, Any]:
+        mission = self.missions.get_mission(mission_id)
+        if mission is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+        sessions = self.missions.list_sessions(mission_id)
+        latest_progress = None
+        for sess in reversed(sessions):
+            loaded = self.missions.load_progress(sess)
+            if loaded is not None:
+                latest_progress = loaded.to_dict()
+                break
+        approvals = self.list_approvals(mission_id=mission_id)
+        stream_events = [e.to_dict() for e in self.events.events_after(mission_id, 0)]
+        with self._lock:
+            coding_runs = list(self._linked_runs.get(mission_id, ()))
+        return {
+            "mission": mission.to_dict(),
+            "sessions": [s.to_dict() for s in sessions],
+            "tainted": bool(sessions[-1].tainted) if sessions else False,
+            "latest_progress": latest_progress,
+            "approvals": approvals,
+            "events": stream_events,
+            "linked_coding_runs": coding_runs,
+            "running_in_background": self.is_mission_busy(mission_id),
+        }
+
+    # ------------------------------------------------------------ tool & loop construction
+    def _build_loop_for_mission(
+        self,
+        mission: MissionRecord,
+        *,
+        config: LoopConfig | None = None,
+    ) -> AgentLoop:
+        ws_path = (
+            Path(mission.workspace_root)
+            if mission.workspace_root
+            else (self._missions_ws_root / mission.mission_id)
+        )
+        ws_path.mkdir(parents=True, exist_ok=True)
+        workspace = LocalDirWorkspace(ws_path, blob_store=self.blob_store)
+
+        registry = ToolRegistry()
+        register_filesystem_tools(registry, workspace)
+        register_shell_tool(registry, workspace)
+        register_web_fetch_tool(
+            registry,
+            allowed_domains=mission.constraints.allowed_egress_domains,
+            allowed_methods=mission.constraints.allowed_egress_methods,
+            allow_loopback=self.allow_loopback_egress,
+            dns_resolver=self._dns_resolver,
+        )
+        if self._coding_worker_factory is not None:
+            register_coding_repo_tool(
+                registry,
+                store=self.store,
+                blob_store=self.blob_store,
+                worker_provider=self._coding_worker_factory,
+                isolation="host-process",
+            )
+
+        with self._lock:
+            plugins = list(self._tool_plugins)
+        for registrar in plugins:
+            registrar(registry, mission)
+
+        policy = ActionPolicyEngine(
+            allow_loopback_egress=self.allow_loopback_egress,
+            dns_resolver=self._dns_resolver,
+        )
+        executor = ToolExecutor(
+            registry,
+            policy,
+            outbox=self.outbox,
+            blob_store=self.blob_store,
+        )
+
+        def _on_loop_event(evt: dict[str, Any]) -> None:
+            etype = str(evt.get("type") or "loop_event")
+            cleaned = {k: v for k, v in evt.items() if k != "type"}
+            if etype == "approval_parked":
+                raw_args = cleaned.pop("call_arguments", None)
+                outbox_id = str(cleaned.get("outbox_id") or "")
+                if outbox_id and isinstance(raw_args, dict):
+                    call = ToolCall(
+                        call_id=str(cleaned.get("call_id") or new_id("call")),
+                        tool_name=str(cleaned.get("tool_name") or ""),
+                        arguments=raw_args,
+                        idempotency_key=str(cleaned.get("idempotency_key") or ""),
+                    )
+                    self._save_pending_call(outbox_id, call)
+                    cleaned["arguments_preview"] = redact(raw_args)
+                self._notify_approval_required(
+                    mission=mission,
+                    outbox_id=outbox_id,
+                    tool_name=str(cleaned.get("tool_name") or ""),
+                    risk_level=str(cleaned.get("risk_level") or ""),
+                    tainted=bool(cleaned.get("tainted", False)),
+                )
+            elif etype == "tool_result" and cleaned.get("tool_name") == "coding_repo":
+                self._record_coding_runs_from_events(mission.mission_id)
+            self.events.publish(mission.mission_id, etype, cleaned)
+
+        loop = AgentLoop(
+            model=self._model_factory(),
+            executor=executor,
+            missions=self.missions,
+            memory=self.memory,
+            config=config or LoopConfig(),
+            on_event=_on_loop_event,
+        )
+        register_memory_tools(
+            registry,
+            self.memory,
+            default_scope="global",
+            taint_provider=lambda: loop.current_tainted,
+        )
+        return loop
+
+    def _record_coding_runs_from_events(self, mission_id: str) -> None:
+        rows = self.store.connection.execute(
+            "SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 5"
+        ).fetchall()
+        with self._lock:
+            linked = self._linked_runs.setdefault(mission_id, [])
+            for row in rows:
+                rid = str(row["run_id"])
+                if rid and rid not in linked:
+                    linked.append(rid)
+
+    def _notify_approval_required(
+        self,
+        *,
+        mission: MissionRecord,
+        outbox_id: str,
+        tool_name: str,
+        risk_level: str,
+        tainted: bool,
+    ) -> None:
+        action_url = (
+            f"{self.console_base_url}/dots?mission={mission.mission_id}&outbox={outbox_id}"
+            if self.console_base_url
+            else f"/dots?mission={mission.mission_id}&outbox={outbox_id}"
+        )
+        taint_label = " [TAINTED CONTEXT]" if tainted else ""
+        self.channels.notify(
+            NotificationMessage(
+                severity=NotificationSeverity.APPROVAL_REQUIRED,
+                title=f"Dots 审批待确认：{tool_name}",
+                summary=(
+                    f"任务 {mission.title or mission.mission_id} 触发 {risk_level or 'L2/L3'} "
+                    f"动作 {tool_name}{taint_label}，已冻结等待签批。"
+                ),
+                mission_id=mission.mission_id,
+                outbox_id=outbox_id,
+                risk_level=risk_level,
+                tainted=tainted,
+                action_url=action_url,
+            )
+        )
+
+    # ------------------------------------------------------------ chat / steer / lifecycle
+    def run_chat(
+        self,
+        mission_id: str,
+        *,
+        message: str = "",
+        approved_calls: list[tuple[str, ToolCall]] | None = None,
+        wait: bool = False,
+        actor: str = "user",
+        config: LoopConfig | None = None,
+    ) -> dict[str, Any]:
+        mission = self.missions.get_mission(mission_id)
+        if mission is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+        if mission.status in RUN_TERMINAL:
+            raise DotsRuntimeError(
+                f"mission {mission_id!r} is terminal ({mission.status.value})"
+            )
+        if self.is_mission_busy(mission_id):
+            raise DotsRuntimeError(f"mission {mission_id!r} already has a running session")
+
+        if message.strip():
+            self.events.publish(
+                mission_id,
+                "user_message",
+                {"actor": actor, "message": redact_text(message.strip())[:4000]},
+            )
+
+        def _execute() -> LoopResult:
+            latest = self.missions.get_mission(mission_id) or mission
+            loop = self._build_loop_for_mission(latest, config=config)
+            result = loop.run_mission_session(
+                mission_id,
+                user_message=message,
+                approved_calls=approved_calls or (),
+                actor=actor,
+            )
+            for trace in result.traces:
+                for tres in trace.tool_results:
+                    if tres.get("tool_name") == "coding_repo" and tres.get("ok"):
+                        try:
+                            parsed = json.loads(str(tres.get("output") or "{}"))
+                        except json.JSONDecodeError:
+                            parsed = {}
+                        rid = str(parsed.get("run_id") or "")
+                        if rid:
+                            with self._lock:
+                                bucket = self._linked_runs.setdefault(mission_id, [])
+                                if rid not in bucket:
+                                    bucket.append(rid)
+            return result
+
+        if wait:
+            result = _execute()
+            return {"accepted": True, "completed": True, "result": result.to_dict()}
+
+        future = self._pool.submit(_execute)
+        with self._lock:
+            self._active_futures[mission_id] = future
+        return {
+            "accepted": True,
+            "completed": False,
+            "mission_id": mission_id,
+            "message": "session started in background; subscribe to SSE stream for live updates",
+        }
+
+    def steer_mission(
+        self,
+        mission_id: str,
+        *,
+        actor: str,
+        instruction: str,
+        updated_constraints: MissionConstraints | None = None,
+    ) -> dict[str, Any]:
+        mission, directive = self.missions.steer_mission(
+            mission_id,
+            actor=actor,
+            instruction=instruction,
+            updated_constraints=updated_constraints,
+        )
+        self.events.publish(mission_id, "mission_steered", directive.to_dict())
+        return {"mission": mission.to_dict(), "directive": directive.to_dict()}
+
+    def pause_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        mission = self.missions.pause_mission(mission_id, actor=actor, reason=reason)
+        self.events.publish(
+            mission_id,
+            "mission_paused",
+            {"actor": actor, "reason": reason, "status": mission.status.value},
+        )
+        return mission.to_dict()
+
+    def cancel_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        mission = self.missions.cancel_mission(mission_id, actor=actor, reason=reason)
+        self.events.publish(
+            mission_id,
+            "mission_cancelled",
+            {"actor": actor, "reason": reason, "status": mission.status.value},
+        )
+        return mission.to_dict()
+
+    def recover_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        session, mission = self.missions.recover_crashed_session(
+            mission_id,
+            actor=actor,
+            reason=reason,
+        )
+        self.events.publish(
+            mission_id,
+            "mission_recovered",
+            {"session_id": session.session_id, "status": mission.status.value, "reason": reason},
+        )
+        return {"mission": mission.to_dict(), "session": session.to_dict()}
+
+    def clear_taint(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        mission = self.missions.clear_taint(mission_id, actor=actor, reason=reason)
+        self.events.publish(
+            mission_id,
+            "taint_cleared",
+            {"actor": actor, "reason": reason},
+        )
+        return mission.to_dict()
+
+    # -------------------------------------------------------- asynchronous signed approvals
+    def _describe_outbox_record(self, rec: OutboxRecord) -> dict[str, Any]:
+        pending_call = self._load_pending_call(rec.outbox_id)
+        preview = redact(pending_call.arguments) if pending_call is not None else {}
+        return {
+            "outbox_id": rec.outbox_id,
+            "idempotency_key": rec.idempotency_key,
+            "mission_id": rec.mission_id,
+            "session_id": rec.session_id,
+            "tool_name": rec.tool_name,
+            "risk_level": rec.risk_level,
+            "args_digest": rec.args_digest,
+            "sign_subject": approval_sign_subject(rec.outbox_id, rec.args_digest),
+            "tainted_context": rec.tainted_context,
+            "status": rec.status.value,
+            "approval_id": rec.approval_id,
+            "arguments_preview": preview,
+            "error": rec.error,
+            "created_at": rec.created_at,
+            "executed_at": rec.executed_at,
+            "updated_at": rec.updated_at,
+            "signature_required": self.identity.enforced,
+        }
+
+    def list_approvals(
+        self,
+        *,
+        mission_id: str = "",
+        status: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if mission_id:
+            clauses.append("mission_id = ?")
+            params.append(mission_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.store.connection.execute(
+            f"SELECT * FROM tool_outbox {where} ORDER BY created_at DESC LIMIT ?",
+            [*params, max(1, int(limit))],
+        ).fetchall()
+        return [self._describe_outbox_record(OutboxRecord.from_row(r)) for r in rows]
+
+    def approve_outbox(
+        self,
+        outbox_id: str,
+        *,
+        approved_by: str,
+        signature: str = "",
+        expected_args_digest: str = "",
+        auto_resume: bool = True,
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        record = self.outbox.get(outbox_id)
+        if record is None:
+            raise DotsApprovalNotFound(f"unknown outbox approval {outbox_id!r}")
+        if record.status is not OutboxStatus.AWAITING_APPROVAL:
+            raise OutboxError(
+                f"outbox {outbox_id!r} is {record.status.value}, not AWAITING_APPROVAL"
+            )
+        if expected_args_digest and expected_args_digest.strip() != record.args_digest:
+            raise OutboxError(
+                f"args_digest mismatch for {outbox_id!r}; refusing tampered approval"
+            )
+
+        risk = _RISK_MAP.get(record.risk_level, RiskLevel.CRITICAL)
+        subject = approval_sign_subject(outbox_id, record.args_digest)
+        outcome: ApprovalOutcome = self.identity.authorise(
+            approved_by=approved_by,
+            risk=risk,
+            spec_digest=subject,
+            signature=signature,
+        )
+        approval_id = new_id("appr")
+        claimed = self.outbox.approve_and_claim(
+            outbox_id,
+            approval_id=approval_id,
+            expected_args_digest=record.args_digest,
+            actor=outcome.owner_id,
+        )
+        frozen_call = self._load_pending_call(outbox_id)
+        self._delete_pending_call(outbox_id)
+
+        if claimed.mission_id:
+            self.events.publish(
+                claimed.mission_id,
+                "approval_approved",
+                {
+                    "outbox_id": outbox_id,
+                    "tool_name": claimed.tool_name,
+                    "approved_by": outcome.owner_id,
+                    "verified": outcome.verified,
+                    "approval_id": approval_id,
+                },
+            )
+
+        resume_payload: dict[str, Any] | None = None
+        if auto_resume and claimed.mission_id and frozen_call is not None:
+            resume_payload = self.run_chat(
+                claimed.mission_id,
+                message="",
+                approved_calls=[(outbox_id, frozen_call)],
+                wait=wait,
+                actor=outcome.owner_id,
+            )
+
+        return {
+            "approval": self._describe_outbox_record(claimed),
+            "verification": outcome.to_payload(),
+            "resumed": resume_payload,
+        }
+
+    def reject_outbox(
+        self,
+        outbox_id: str,
+        *,
+        rejected_by: str,
+        reason: str = "rejected_by_operator",
+    ) -> dict[str, Any]:
+        record = self.outbox.get(outbox_id)
+        if record is None:
+            raise DotsApprovalNotFound(f"unknown outbox approval {outbox_id!r}")
+        if self.identity.enforced:
+            owner = self.identity.get(rejected_by.strip())
+            if owner is None or owner.revoked:
+                raise DotsRuntimeError(
+                    f"owner {rejected_by!r} is not an active registered principal"
+                )
+        rejected = self.outbox.reject(
+            outbox_id,
+            reason=reason,
+            actor=rejected_by.strip() or "owner",
+        )
+        self._delete_pending_call(outbox_id)
+        if rejected.mission_id:
+            self.events.publish(
+                rejected.mission_id,
+                "approval_rejected",
+                {
+                    "outbox_id": outbox_id,
+                    "tool_name": rejected.tool_name,
+                    "rejected_by": rejected_by,
+                    "reason": redact_text(reason)[:240],
+                },
+            )
+        return {"approval": self._describe_outbox_record(rejected)}
+
+    # ------------------------------------------------------------ thermodynamic memory API
+    def memory_snapshot(
+        self,
+        *,
+        scopes: tuple[str, ...] = (),
+        layer: str = "",
+        include_tainted: bool = False,
+        include_superseded: bool = False,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        layers = (MemoryLayer(layer),) if layer else ()
+        records = self.memory.list_memories(
+            scopes=scopes,
+            layers=layers,
+            include_unverified=True,
+            include_tainted=include_tainted,
+            include_superseded=include_superseded,
+            limit=limit,
+        )
+        now = utc_now()
+        core = self.memory.core_memories(scopes=scopes or ("global",), now_iso=now)
+        promos = self.memory.promotion_candidates(scopes=scopes or ("global",), now_iso=now)
+        return {
+            "memories": [rec.to_dict(now_iso=now) for rec in records],
+            "core_count": len(core),
+            "promotion_candidates": [rec.to_dict(now_iso=now) for rec in promos],
+        }

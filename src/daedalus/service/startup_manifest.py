@@ -60,6 +60,10 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "harness/memory.py",
     "harness/handoff.py",
     "harness/loop.py",
+    "harness/runtime.py",
+    "harness/channels/base.py",
+    "harness/channels/macos_notify.py",
+    "harness/channels/webhook.py",
     "harness/tools/registry.py",
     "harness/tools/mcp_client.py",
     "harness/tools/filesystem.py",
@@ -68,6 +72,7 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "harness/tools/coding_repo.py",
     "service/app.py",
     "service/console_routes.py",
+    "service/dots_routes.py",
     "service/intake_routes.py",
     "service/model_routes.py",
     "service/run_read_routes.py",
@@ -80,8 +85,11 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "service/requirement_routes.py",
     "service/startup_manifest.py",
     "service/static/console.js",
+    "service/static/dots.js",
+    "service/static/dots.css",
     "service/static/access-handoff.js",
     "service/templates/workflow.html",
+    "service/templates/dots.html",
     "service/templates/base.html",
     "service/templates/_model_settings.html",
 )
@@ -92,6 +100,7 @@ OPTIONAL_COMPONENT_FILES: dict[str, tuple[str, ...]] = {}
 def register_service_routers(app: Any, state: Any, settings: Any) -> tuple[str, ...]:
     """Mount core routers; return enabled optional component names."""
     del settings
+    from daedalus.service.dots_routes import dots_router
     from daedalus.service.intake_routes import intake_router
     from daedalus.service.knowledge_routes import knowledge_router
     from daedalus.service.model_routes import model_router
@@ -103,6 +112,7 @@ def register_service_routers(app: Any, state: Any, settings: Any) -> tuple[str, 
     app.include_router(intake_router(state))
     app.include_router(knowledge_router(state))
     app.include_router(requirement_router(state))
+    app.include_router(dots_router(state))
 
     return ()
 

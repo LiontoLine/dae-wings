@@ -1,0 +1,179 @@
+{% extends "base.html" %}
+{% block title %}Dots Personal Agent · Daedalus{% endblock %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/dots.css?v=dots-mvp-1" />
+
+<section
+  id="dots-shell"
+  class="dots-shell"
+  data-initial-mission="{{ initial_mission_id or '' }}"
+  data-initial-outbox="{{ initial_outbox_id or '' }}"
+>
+  <!-- Left Rail: Missions + Quick Non-Git Mission Creation -->
+  <aside class="dots-rail" aria-label="任务列表">
+    <div class="dots-rail-head">
+      <div>
+        <h2>Dots 个人代理</h2>
+        <p class="muted small-copy">无需 Git 仓 · 跨会话不漂移 · 四级门禁</p>
+      </div>
+      <button type="button" id="dots-toggle-new" class="primary small">+ 新任务</button>
+    </div>
+
+    <form id="dots-new-mission-form" class="dots-new-form" hidden>
+      <label>
+        <span>任务标题</span>
+        <input id="dots-new-title" type="text" placeholder="如：整理周报 / 巡检待办" maxlength="120" />
+      </label>
+      <label>
+        <span>任务目标（支持自由本地任务或编码任务）</span>
+        <textarea id="dots-new-objective" rows="3" required placeholder="描述你想让 Dots 持续推进的目标..."></textarea>
+      </label>
+      <label>
+        <span>工作目录（可选，留空自动分配隔离目录）</span>
+        <input id="dots-new-workspace" type="text" placeholder="留空即免 Git 自动隔离" />
+      </label>
+      <label>
+        <span>允许外联域名（逗号分隔，默认禁止外联）</span>
+        <input id="dots-new-domains" type="text" placeholder="例如：api.github.com, docs.python.org" />
+      </label>
+      <div class="dots-form-actions">
+        <button type="submit" class="primary small">创建并进入</button>
+        <button type="button" id="dots-cancel-new" class="ghost small">取消</button>
+      </div>
+    </form>
+
+    <div id="dots-missions" class="dots-mission-list" role="list">
+      <div class="dots-empty muted">正在加载任务...</div>
+    </div>
+  </aside>
+
+  <!-- Center Column: Streaming Conversation & Tool Timeline -->
+  <section class="dots-main" aria-label="实时对话与执行流">
+    <header id="dots-mission-header" class="dots-main-head">
+      <div class="dots-head-title">
+        <strong id="dots-active-title">选择或新建一个 Dots 任务</strong>
+        <div id="dots-active-meta" class="dots-badges"></div>
+      </div>
+      <div class="dots-head-actions">
+        <span id="dots-sse-indicator" class="dots-pill neutral">未连接</span>
+        <button type="button" id="dots-btn-pause" class="ghost small" disabled>暂停</button>
+        <button type="button" id="dots-btn-recover" class="ghost small" disabled>崩溃恢复</button>
+        <button type="button" id="dots-btn-clear-taint" class="ghost small" hidden>人工解除污点</button>
+      </div>
+    </header>
+
+    <div id="dots-coding-links" class="dots-coding-links" hidden></div>
+
+    <div id="dots-stream" class="dots-stream" aria-live="polite">
+      <div class="dots-empty muted">
+        在左侧创建一个自由任务（无需选择 Git 仓库），即可通过 SSE 实时查看 Dots 的推理、工具轨迹、安全拦截与产物交付。
+      </div>
+    </div>
+
+    <form id="dots-composer" class="dots-composer">
+      <div class="dots-composer-mode">
+        <label class="dots-mode-opt">
+          <input type="radio" name="dots-mode" value="chat" checked />
+          <span>对话 / 推进会话</span>
+        </label>
+        <label class="dots-mode-opt">
+          <input type="radio" name="dots-mode" value="steer" />
+          <span>中途纠偏 (Live Steering)</span>
+        </label>
+        <span id="dots-composer-status" class="muted small-copy"></span>
+      </div>
+      <div class="dots-composer-row">
+        <textarea
+          id="dots-input"
+          rows="2"
+          placeholder="输入下一条指令、补充要求，或切换至 Live Steering 在不改写历史的前提下修正方向..."
+        ></textarea>
+        <button type="submit" id="dots-send" class="primary">发送</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- Right Column: Approvals, Thermodynamic Memory, Progress & Channels -->
+  <aside class="dots-inspector" aria-label="安全审批与记忆管理">
+    <div class="dots-tabs" role="tablist">
+      <button type="button" class="dots-tab active" data-tab="approvals" role="tab">
+        审批队列 <span id="dots-tab-approvals-count" class="dots-mini-badge">0</span>
+      </button>
+      <button type="button" class="dots-tab" data-tab="memories" role="tab">
+        温度记忆 <span id="dots-tab-memories-count" class="dots-mini-badge">0</span>
+      </button>
+      <button type="button" class="dots-tab" data-tab="progress" role="tab">
+        进度交接
+      </button>
+    </div>
+
+    <!-- Tab 1: Approvals -->
+    <div class="dots-tab-panel active" data-panel="approvals">
+      <div class="dots-panel-toolbar">
+        <span class="muted small-copy">L2/L3 与污点外写强制冻结，核对摘要后签批</span>
+        <button type="button" id="dots-refresh-approvals" class="ghost small">刷新</button>
+      </div>
+      <div id="dots-approvals" class="dots-card-stack">
+        <div class="dots-empty muted">暂无待审批动作。</div>
+      </div>
+    </div>
+
+    <!-- Tab 2: Thermodynamic Personal Memory -->
+    <div class="dots-tab-panel" data-panel="memories">
+      <div class="dots-panel-toolbar">
+        <select id="dots-mem-layer-filter" aria-label="记忆分层过滤">
+          <option value="">全部 4 层</option>
+          <option value="procedural">Procedural · 底层规则</option>
+          <option value="semantic">Semantic · 习得知识</option>
+          <option value="episodic">Episodic · 任务情景</option>
+          <option value="working">Working · 临时记忆</option>
+        </select>
+        <div class="dots-toolbar-btns">
+          <button type="button" id="dots-mem-prune-dry" class="ghost small">预览遗忘</button>
+          <button type="button" id="dots-mem-prune-run" class="ghost small">清理低温</button>
+        </div>
+      </div>
+
+      <form id="dots-mem-add-form" class="dots-mem-form">
+        <div class="dots-mem-form-row">
+          <select id="dots-mem-layer">
+            <option value="procedural">底层原则 (Procedural)</option>
+            <option value="semantic" selected>习得事实 (Semantic)</option>
+            <option value="episodic">情景记录 (Episodic)</option>
+          </select>
+          <input id="dots-mem-key" type="text" placeholder="键名，如 pref.style" />
+        </div>
+        <textarea id="dots-mem-content" rows="2" required placeholder="输入要记住的规则或事实（自动拒绝明文密钥）..."></textarea>
+        <div class="dots-mem-form-foot">
+          <label class="dots-check">
+            <input id="dots-mem-pin" type="checkbox" />
+            <span>钉选为高温记忆底色</span>
+          </label>
+          <button type="submit" class="primary small">写入记忆</button>
+        </div>
+      </form>
+
+      <div id="dots-mem-prune-banner" class="dots-banner" hidden></div>
+      <div id="dots-memories" class="dots-card-stack">
+        <div class="dots-empty muted">暂无记忆条目。</div>
+      </div>
+    </div>
+
+    <!-- Tab 3: Progress Artifact & Channels -->
+    <div class="dots-tab-panel" data-panel="progress">
+      <div id="dots-progress" class="dots-card-stack">
+        <div class="dots-empty muted">选择任务后展示经 SHA-256 校验的跨会话交接产物。</div>
+      </div>
+      <h3 class="section-title">异步通知通道</h3>
+      <div id="dots-channels" class="dots-card-stack">
+        <div class="dots-empty muted">加载通道状态...</div>
+      </div>
+    </div>
+  </aside>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/dots.js?v=dots-mvp-1"></script>
+{% endblock %}

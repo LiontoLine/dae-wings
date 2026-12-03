@@ -34,6 +34,7 @@
       </div>
     </div>
     <nav aria-label="主导航">
+      <a href="/dots" class="{{ 'active' if page == 'dots' else '' }}">Dots 代理 <span id="dots-approval-badge" class="badge" hidden>0</span></a>
       <a href="/" class="{{ 'active' if page in ['intake', 'planning', 'execution', 'audit', 'workflow'] else '' }}">任务工作流 <span id="escalation-badge" class="badge" hidden>0</span></a>
       <a href="/runs" class="{{ 'active' if page == 'board' else '' }}">全部任务</a>
       <a href="/operations" class="{{ 'active' if page == 'operations' else '' }}">运行环境 <span id="alert-badge" class="badge" hidden>0</span></a>
