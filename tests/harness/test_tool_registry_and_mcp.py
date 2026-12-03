@@ -48,9 +48,10 @@ for line in sys.stdin:
     if method == "initialize":
         resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": "mock"}}}
     elif method == "tools/list":
-        # Emit a notification before the actual response to verify notification skipping.
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"pct": 50}}) + "\n")
-        sys.stdout.flush()
+        # Emit two notifications AND the response in a single write burst to prove
+        # StdioMcpTransport never deadlocks select() on buffered multi-line pipe reads.
+        n1 = json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"pct": 25}})
+        n2 = json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"pct": 50}})
         resp = {
             "jsonrpc": "2.0",
             "id": rid,
@@ -79,6 +80,9 @@ for line in sys.stdin:
                 ]
             },
         }
+        sys.stdout.write(n1 + "\n" + n2 + "\n" + json.dumps(resp) + "\n")
+        sys.stdout.flush()
+        continue
     elif method == "tools/call":
         params = req.get("params") or {}
         name = params.get("name")

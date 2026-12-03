@@ -1,272 +1,152 @@
 <div align="center">
 
+<img src="src/daedalus/service/static/wings-icon.svg" width="96" height="96" alt="Dae-Wings Logo" />
+
 # Dae-Wings
 
-**基于 Daedalus 确定性控制平面的本地主权个人代理与日常协作引擎（Personal Agent / Harness）**  
-*A local-sovereign personal agent harness built atop the Daedalus deterministic control plane — bringing verifiable safety, thermodynamic memory, and cross-session consistency to everyday collaboration, productivity, work summaries, and supervised code delivery.*
+**你的本地主权个人 AI 协作搭子（Personal Agent / Dots）**  
+*A local-first, verifiable Personal Agent (Dots) for everyday collaboration, productivity, work summaries, and reporting — with transparent thermodynamic memory and deterministic safety guardrails.*
 
 [![CI](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml/badge.svg)](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml)
-![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
-![Version v0.4.0](https://img.shields.io/badge/version-v0.4.0-0969DA)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2EA043)](LICENSE)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-4C66FF?logo=python&logoColor=white)
+![Local-First](https://img.shields.io/badge/local--first-zero--CDN-17B897)
+![Version v0.5.0-p5.1](https://img.shields.io/badge/version-v0.5.0--p5.1-5364FF)
+[![License: MIT](https://img.shields.io/badge/license-MIT-E69B38)](LICENSE)
 
-[为什么是 Dae-Wings](#为什么是-dae-wings) · [核心能力](#核心能力) · [最新更新](#最新更新) · [快速开始](#快速开始) · [架构设计](#架构设计) · [安全边界](#安全边界) · [文档地图](#文档地图)
+[✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
 
 </div>
 
 ---
 
-大模型能力充满不确定性，但**日常协作边界、任务状态迁移、高危动作审批、记忆演化与崩溃恢复**不应依赖模型临场发挥。
-
-**Dae-Wings** 衍生自确定性代码交付控制平面 **Daedalus（`v0.2.0`）**，保留了底层的全部工程护栏（并在 Python 包层面保持 `daedalus` 命名以确保完全兼容），同时向上构建了完整的个人代理运行时（`src/daedalus/harness/`）：面向**日常协作、效率提升、工作总结汇报与受监督代码交付**，默认避免高风险金融交易自动化，将不可信的模型面严格约束在可验证、可恢复、防注入、跨会话一致的本地工程边界之内。
+> **专注日常工作提效，把“不乱来”写进确定性代码。**  
+> **Dae-Wings** 是一款运行在你自己电脑上的个人常驻代理（Personal Agent / Dots），专为**日常协作、信息整理、会议纪要、日报/周报/复盘生成与受控代码辅助**打造（默认不做高风险金融交易自动化）。不绑定昂贵云端订阅、不把隐私锁进黑盒，自由接入任意 OpenAI 兼容 / DeepSeek / Claude / Gemini / Ollama 模型，开箱即用。
 
 ---
 
-## 为什么是 Dae-Wings
+## ✨ 为什么是 Dae-Wings
 
-| 维度 | 常见自主编程代理（Model-Driven） | Daedalus（Control-Plane-Driven） |
+市面上的云端 Dots / Personal Agent 很酷，但在真实日常办公中往往有三个痛点：**记忆像黑盒（不能单条看/改/遗忘）、监工税太重（容易虚报进度或跑偏）、数据与账号完全受制于云端订阅**。Dae-Wings 正面解决这三个问题：
+
+| 对比维度 | 常见云端 Dots / 聊天机器人 | **Dae-Wings（本地主权 Personal Agent）** |
 | --- | --- | --- |
-| **状态权威** | 依赖模型上下文与自由工具调用判断任务是否完成 | 领域有限状态机（FSM）+ SQLite 仅追加事件日志，所有状态可从日志重放重建 |
-| **写入与命令边界** | 往往在主工作区直接改文件、跑任意 Shell | 冻结 SPEC-03 白名单、Meta-Spec 不可自改保护、写入前拦截、命令规则与扩散半径门禁 |
-| **验收裁决** | 模型自己读测试、改测试或口头宣布“已修复” | Tier-1 确定性门禁必跑；可选 Tier-2 语义审查只能更严格，绝不能推翻 Tier-1 失败 |
-| **隐蔽回归防护** | 修好新问题时常悄悄破坏旧功能 | 完整用户路径 READY 收据（测试源码由控制面私持）+ 同树可证伪假设核验 + 隔离分支修复 |
-| **预算与失控止损** | 失败死循环持续消耗 token，难以界定何时停止 | 四层动态步数/预算策略 + 重复候选树剪枝 + 无新源码证据提前止损 |
-| **交付与中断恢复** | 缺少统一交付凭据，中断后状态易漂移 | 仅 fast-forward 晋升目标分支，区分审核通过与真实发布收据；断点需人工审查后显式恢复 |
+| **数据与模型主权** | 强绑定单一厂商高价订阅，工作文档全上云 | **100% 本地运行**，SQLite 私有存储，自由切换 DeepSeek / OpenAI / Claude / Gemini / 本地 Ollama |
+| **个人记忆体验** | 黑盒记忆，记错了只能整库清空重来 | **透明四层热力学温度记忆**：高温核心底色永久保底、习得偏好随用升温演化、低温临时记录按需遗忘 |
+| **任务防漂移与防失控** | 跨轮次常失忆、重做或口头宣称“已完成” | **防漂移进度交接 + 独立真实性核验**，敏感操作先签批后执行、幂等防重发、一键全局暂停 |
+| **界面与上手门槛** | 聊天窗堆满长文或偏硬核开发后台 | **零外链离线四板块轻盈工作台**（对话 / 简报 / 跟进 / 关于你），浅/深双主题，点卡片开箱即聊 |
+| **存储整洁度** | 长周期运行易产生重复大日志与冗余快照 | **内容寻址去重存储（SHA-256 + 自动压缩）**，自动清理无引用快照，杜绝磁盘膨胀 |
 
 ---
 
-## 核心能力
+## 🪶 核心特性
 
-- **对话式本地工作台 & 可交互 DAG**：单后端同源提供 Web UI 与 HTTP API，无需独立前端构建。首页输入目标、回答澄清问题、预览冻结规格并显式确认后才执行；支持交互式 DAG 画布、节点检查器、差异对比与审计导出。
-- **冻结规格与硬边界保护**：运行前冻结目标、可写白名单、网络策略与隔离驱动摘要；支持 `auto-strict` 强隔离模式（缺少内核/容器隔离时 fail-closed 拒绝回退到宿主机进程）与可选扩散半径门禁（最大改文件数 / 删除行数 / 总差异行数）。
-- **完整用户路径验收（保密测试契约）**：通过本机 `POST /api/requirement-checks` 生成 READY 收据，绑定目标变化路径与必须保留的旧行为不变式。原生测试在受控沙箱执行，模型只收到公开路径结果与收据编号，无法偷看测试源码或断言细节。
-- **可证伪修复假设与隔离修复分支**：同一冻结行为反复失败时，编码内环显式声明 `change_path` / `preserve_path` 假设，并以同树原生收据核验。隔离分支局部验收通过才晋升候选主干，失败则保留原主干与反例证据。
-- **可配置多协议模型面与只读项目记忆**：规划、编码、审查角色独立配置；基于标准库 `urllib` 支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini 文本协议（不向可信路径引入重型第三方 SDK）；支持按项目维护只读知识库与按需检索。
-- **轻量默认运行态与严格启动指纹**：默认对话工作台按需懒加载评测面板；依赖本地私有研究数据的 `realwork` 执行器默认不挂载（显式开启 `DAEDALUS_ENABLE_REALWORK_RESEARCH=1` 才启用），历史收据仍可只读查看；启动时严格校验所有核心及已启用组件的源码 SHA-256。
+### 1. 开箱即用的四板块轻盈工作台
+融合 **小豆、Grok Bot、Codex Bot、Meta Muse** 等新一代 Personal Agent 的交互精华，采用零 CDN、零构建的纯原生前端，单进程即开即用：
 
----
+- **💬 对话**：无复杂表单，点击 **「+ 新对话」** 或欢迎区场景卡直接开聊；顶部一键切换 **🪶 主助理 / 📊 汇报官 / 📝 纪要官 / 💻 工程官**；底部集成 **📎 添加本地文件**、**思考强度（⚡ 快速 / ⚖️ 均衡 / 🧠 深度）** 与 **常用能力开关（📁 写报告 / 🧠 记习惯 / 🌐 联网）**；AI 回复以防 XSS 的原生 Markdown 漂亮排版，支持一键复制与导出 `.md`。
+- **✨ 简报**：自动汇总当日任务进展、待你确认事项、Token 消耗与记忆温度分布，一键推送通知或导出日报 `.md`。
+- **📌 跟进**：支持工作日晨报、周五周报、每小时巡检、文件夹变动监听与 Webhook；提供傻瓜式频率预设、真实进度核对与**一键暂停全部后台任务**护栏。
+- **🪪 关于你**：可视化管理 AI 对你的每一条记忆与偏好，随时搜索、钉选底色、升温、演化更新或清理遗忘。
+- **📂 可折叠右侧抽屉**：按需滑出查看生成文件树、实时 Markdown 预览、敏感动作签批卡与跨会话进度备忘。
 
-## 最新更新
+### 2. 🔥 四层热力学个人记忆
 
-### v0.4.0 · Dae-Wings（Personal Agent / Harness 独立仓库首发）
+Dae-Wings 引入了可数学解释的**四层热力学记忆模型**（`长期原则` / `工作偏好` / `历史经历` / `临时备忘`），每条记忆都有实时温度 $T \in [0, 1]$：
 
-> 以 Daedalus `v0.2.0` 确定性控制平面为内核，完整保留原有 Git + Tier-1/Tier-2 代码交付闭环作为 `coding_repo` 专家工具，并构建独立的 `src/daedalus/harness/` 个人代理运行时，正式以 **Dae-Wings** 独立开源发布。详细版本演进见 [CHANGELOG.md](CHANGELOG.md)。
+- **🔥 核心底色（HOT, $T \ge 0.70$）**：你钉选的原则与核心汇报口径享有保底温度，**永久不会被自动遗忘**，每次对话自动轻装上阵。
+- **🌤️ 习得偏好（WARM, $0.30 \le T < 0.70$）**：随着你在日常协作中反复命中，遵循间隔强化自然升温；当你修改习惯时，通过 `evolve` 生成新记忆并将旧版本自动降温归档。
+- **❄️ 低温遗忘（COLD, $T < 0.15$）**：过时的临时信息自然降温，支持先预览再一键清理，让代理越用越清爽而不是越来越臃肿。
+- **🛡️ 防投毒隔离**：来自外部网页或不可信来源的内容严禁自动写入高权限核心原则。
 
-| 能力域 | `v0.4.0`（Dae-Wings）核心特性 |
-| --- | --- |
-| **防冗余存储与 Schema v8** | 剥离 23 个历史研究评测文件；新增内容寻址去重存储 `ContentAddressedBlobStore`（SHA-256 去重、>1KB 自动 gzip、默认秘钥脱敏、无引用回收）与无变化跳过/轮转备份；SQLite Schema v7 → v8 无损增量迁移。 |
-| **通用工具 / MCP 与事前安全门禁** | `ToolRegistry` / `ToolExecutor` + 零 SDK MCP 客户端（`stdio` / `HTTP`）；内置 `filesystem`（写前去重快照与回滚）、`safe_shell`、`web_fetch`、`browser_browse`/`browser_interact` 与 `coding_repo`；四级风险分类（L0–L3）、外联白名单与 SSRF/DNS Rebinding/302 重定向弹跳防护、污点追踪（Taint Tracking）防间接提示词注入、以及事务性幂等 `ToolOutbox`（崩溃重放严防二次副作用、防审批 TOCTOU）。 |
-| **有界长任务循环与跨会话防漂移** | `AgentLoop` 强制限制步数、Token、墙钟、滑动窗口与连续失败早停；`MissionManager` 通过 SHA-256 校验的 `ProgressArtifact` 实现跨重启防漂移冷启动、崩溃恢复、跨会话污点继承与不改写历史的 Live Steering 中途纠偏。 |
-| **四层热力学温度个人记忆** | `PersonalMemoryStore` 支持 `working` / `episodic` / `semantic` / `procedural` 四层记忆与确定性温度模型 $T \in [0, 1]$：高温记忆底色（`pinned` / 已确认 `procedural`）永久保底防遗忘，习得记忆随间隔重复升温进化与覆写降温，低温临时/过时记忆支持按阈值遗忘清理；严格拦截带毒输入投毒高权限记忆。 |
-| **流式个人工作台与异步通道** | 新增免 Git 仓库的 `/dots` 零外链三栏工作台与 `/api/dots/*` REST/SSE API（支持 `Last-Event-ID` 断线零丢包续传、HMAC 签批队列、温度记忆面板、关联 `/audit/<run_id>` 跳转）；内置 macOS 本机通知与带 HMAC 签名的 Egress 校验 Webhook 通道。 |
-| **常驻触发守护、独立校验与凭据隔离** | `TriggerDaemon` 支持 Cron / Interval / Webhook / FileWatch，内置重复事件去重、指数退避、日/周 Token 预算熔断与持久化全局 Kill Switch 急停开关；`PeriodicVerifier` 独立核对磁盘文件与 Outbox 实态识别假报进度（`DRIFT_DETECTED`）并推送每日摘要；`ConnectorVault` 实现 Per-Connector 工具/域名双作用域凭据隔离与 100% 输出脱敏。 |
-
-### v0.2.0 重点变更（相对 `v0.1.0` / `ab5db1e`）
-
-> 完整细节见 [CHANGELOG.md](CHANGELOG.md) · 早期版本对照见 [docs/release-notes-2026-11.md](docs/release-notes-2026-11.md)
-
-| 模块 | v0.2.0 关键升级 |
-| --- | --- |
-| **可证伪修复假设闭环** | 重复失败的冻结行为要求编码器指明公开调用路径的预期变化与保留条件，并用同树原生收据核验，严格区分「只修新路径」「新旧均通过」「验收未执行」；普通单步成功路径零额外调用。 |
-| **动态预算与上下文复用** | 引入四层动态复杂度/步数预算策略（`budget_policy.py`）；隔离修复分支与整轮修订尝试启用 `SCOPED CONTEXT REUSE`，延迟冗余初始检索，降低重复失败开销。 |
-| **安全与隔离硬化** | 新增 `auto-strict` 隔离策略（fail-closed）；加固命令边界模式并新增 Tier-1 扩散半径门禁；macOS Seatbelt 优先解析真实 Python 路径，规避 `xcrun` shim 干扰；保留 Ubuntu 容器验收 `python3` 修复。 |
-| **工作台与架构瘦身** | 移除死代码、冗余 CSS 与 4 个空壳模板；评测面板改为展开时按需请求；私有研究执行器解耦为可选组件（`enable_realwork_research` 默认关闭）；拆解 `service/app.py` 与 `coding_worker.py`，迁移至 FastAPI `lifespan`。 |
-
-#### 候选主干与隔离修复闭环
+### 3. 🛡️ 面向日常协作的确定性安全护栏
 
 ```mermaid
-flowchart TD
-    S["按冻结计划执行节点"] -->|可修复失败| A["当前候选主干快照"]
-    S -->|节点全部提交| G["整轮目标验收"]
-    A --> B["按失败预期与依赖证据定位修复点"]
-    B --> C["隔离分支：绑定可证伪假设并执行编辑"]
-    C --> D["同树验收：新行为 + 保留不变式 + 门禁"]
-    D -->|未通过| E["保留原主干与失败收据"]
-    E -->|有新证据且预算允许| B
-    E -->|否则| I["有界停止并保留完整证据"]
-    D -->|满足晋升条件| F["晋升为新候选主干"]
-    F --> S
-    G -->|可修复失败| A
-    G -->|全部通过| H["必需审批与独立复核"]
-    H --> J["Fast-Forward 推进目标分支并写交付收据"]
-    G -->|证据不足或不可重试| I
-    S -->|不可重试或预算耗尽| I
+flowchart LR
+    UI["🪶 Dae-Wings 工作台<br/>对话 · 简报 · 跟进 · 关于你"] --> LOOP["有界 AgentLoop<br/>思考强度 · 能力白名单 · 防漂移交接"]
+    LOOP <--> MEM[("🔥 热力学个人记忆<br/>HOT 底色 · WARM 习得 · COLD 遗忘")]
+    LOOP --> GATE["🛡️ 非旁路安全门禁<br/>L0–L3 分级 · 污点隔离 · SSRF 防护"]
+    GATE --> OUTBOX["事务性幂等 Outbox<br/>防重发 · 敏感动作先签批后执行"]
+    OUTBOX --> TOOLS["本地文件 · 受控终端 · 隔离浏览器 · MCP 生态"]
+    DAEMON["📌 常驻巡检 & 独立核验<br/>定时简报 · 假进度拦截 · 全局急停"] --> LOOP
 ```
 
-> **边界提示**：普通编码或验收失败不会转为可人工放行的授权请求；HIGH/CRITICAL 规格审批、CRITICAL 提交前授权等强制控制不会放宽或后移。
+- **四级动作分级（L0–L3）**：只读整理直接流畅完成；涉及外部写操作、重要变更或特权动作自动暂停冻结，进入抽屉等待你核对摘要后一键放行。
+- **外部内容防注入（Taint Tracking）**：一旦读取外部网页或第三方工具返回，上下文自动标为温和隔离态，严防恶意网页中的隐藏提示词诱导 AI 偷偷外发文件或修改系统偏好。
+- **事务性幂等防重发**：即使中途断电或崩溃恢复，同一外部动作也严格最多执行一次，绝不重复发送通知或消息。
+- **凭据最小权限与 100% 脱敏**：模型密钥安全存入 macOS 系统钥匙串（绝不明文落盘），连接器按工具与域名双作用域隔离，日志、事件与输出自动脱敏。
 
 ---
 
-## 快速开始
+## ⚡ 30 秒本地上手
 
 ### 环境要求
+- **Python 3.12+** 与 **Git**（macOS / Linux 均可，零 Node 前端构建依赖）
 
-- **Python 3.12+** 与 **Git**
-- 允许创建 Git worktree 与本地 SQLite 文件的目录
-- 可选：**Docker / 容器运行时**（Linux 容器隔离）或 **macOS Seatbelt**（本机沙箱）与 **Node.js**（仅运行前端渲染联调检查 `scripts/live_check.py` 时需要）
-
-### 1. 源码安装
+### 1. 克隆并安装
 
 ```bash
 git clone https://github.com/LiontoLine/dae-wings.git
 cd dae-wings
 
 python3 -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
+source .venv/bin/activate
 python -m pip install -e '.[dev]'
-
-daedalus --version
 ```
 
-### 2. 30 秒离线闭环演示（无需 API Key）
-
-```bash
-daedalus demo
-```
-
-演示在临时目录内创建真实 Git 仓库、SQLite 事件库与门禁，使用**脚本化 Worker**完整跑通 9 个典型场景：合法修复、越界写拒绝、语法错误重试修复、Meta-Spec 保护路径拦截、失败测试回退、语义审查、并发集成、重放与人工审批。
-
-> 该演示不联网、不花钱，用于验证**控制平面的确定性约束**，不代表真实大模型的编码准确率。使用 `daedalus demo --help` 可筛选单个场景或保留临时工作区。
-
-### 启动本地 UI
-
-显式初始化独立工作区配置，执行环境预检后启动本地服务：
+### 2. 初始化工作区并启动
 
 ```bash
 daedalus init --path daedalus.toml --workspace ./.daedalus
-daedalus preflight --config daedalus.toml
 daedalus serve --config daedalus.toml --host 127.0.0.1 --port 13475
 ```
 
-在浏览器打开 <http://127.0.0.1:13475/dots> 即可进入 **Dae-Wings 个人代理工作台**（无需 Git 仓库即可创建协作/汇总任务、管理四层热力学温度记忆与审批队列），或访问 <http://127.0.0.1:13475> 使用受监督代码交付工作流：
+### 3. 打开浏览器即可使用
 
-1. 在首页「模型设置」配置规划、编码、审查模型连接并测试连通性；
-2. 选择一个受信任的本地 Git 仓库，用自然语言描述目标与需要保留的旧行为；
-3. 回答澄清问题、检查生成的 DAG 规划与边界摘要，点击**确认并开始执行**；
-4. 在「执行 / 审计」视图实时追踪节点检查器、门禁收据、差异对比与最终 Git 交付状态。
+访问 **<http://127.0.0.1:13475>**：
+1. 点击左下角 **「⚙️ 模型」**（或输入框右下角模型胶囊），选择常用服务商（DeepSeek / OpenAI / Claude / Gemini / Ollama 等），填入 API Key 测试连通并保存至系统钥匙串；
+2. 点击欢迎页任意场景卡（如 **「📊 写一份本周周报」** 或 **「📝 提炼会议纪要」**），或直接输入想法并选择思考强度，即可开始协作！
 
-> 需要托管启停与交互控制台时，可使用 `daedalus --config daedalus.toml --open`（详见 [终端与服务控制](docs/service-control.md)）。请勿将 `daedalus.toml`、运行数据库、日志、worktree 或备份提交到 Git，也不要随意把监听地址暴露到公网。
-
-### 用 CLI 执行实际任务
-
-将每项独立产物及对应验收命令清晰告知规划器（验收脚本应已提交至目标仓库）：
-
-```bash
-# 先通过环境变量在受信任启动环境中注入模型凭证，切勿写入命令行或配置文件
-daedalus run \
-  --repo /path/to/your/repo \
-  --goal '修复 parser.py 的字段解析（python3 check_parser.py）；report.py 依赖 parser.py 输出生成报告（python3 check_report.py）。' \
-  --path parser.py --path report.py \
-  --test-command 'python3 check_all.py' \
-  --model YOUR_MODEL \
-  --base-url YOUR_CHAT_API_BASE_URL \
-  --workspace ./.daedalus
-```
-
-常用增强选项：
-- `--plan-only`：仅生成并检查冻结计划，不启动执行；
-- `--requirement-check-id <id>`：绑定本机 `POST /api/requirement-checks` 生成的保密 READY 验收收据；
-- `--require-behavior-paths`：强制要求绑定完整用户路径契约（缺失 READY 收据直接拒绝）。
+> 💡 提示：`daedalus.toml` 与 `.daedalus/` 均已默认加入 `.gitignore`，所有本地对话、记忆与凭据均保存在本机，不会意外提交到 Git。
 
 ---
 
-## 配置模型
+## 🗺️ 演进路线图
 
-离线演示与离线测试不需要任何模型凭证。接入真实模型时，可在本地 Web UI 的「模型设置」配置，或在 `daedalus.toml` 中通过 `api_key_env` 引用环境变量（配置文件**绝不保存明文密钥**）：
+面向 **本地 Word / Excel / Markdown / Obsidian + Git + Notion + 飞书 / 企微 / 钉钉** 日常协作套装持续迭代：
 
-| 协议 (`api_format`) | 适用范围 |
-| --- | --- |
-| `openai_chat` | OpenAI Chat Completions 及兼容网关（如 DeepSeek、vLLM、Ollama 等） |
-| `openai_responses` | OpenAI Responses API |
-| `anthropic_messages` | Anthropic Messages API |
-| `gemini` | Google Gemini 文本生成 API |
-
-```toml
-[model.coder]
-provider = "openai"
-api_format = "openai_chat"
-base_url = "https://api.openai.com/v1"
-model = "填写账户可用的模型ID"
-api_key_env = "DAEDALUS_CODER_KEY"
-```
-
-- **凭据安全**：macOS 支持将凭据绑定保存至系统钥匙串；其他平台在安全存储不可用时会明确报错，绝不降级明文落盘。网页导出配置自动剔除密钥值。
-- **外发边界**：远程模型会收到任务所需的仓库上下文与检索摘录，接入前请确认目标代码允许外发。详见 [模型设置](docs/model-settings.md) 与 [凭证保存边界](docs/model-credential-storage.md)。
+- [x] **Phase 0–1**：防冗余内容寻址存储、Schema v8、通用 Tool / 零 SDK MCP 客户端、L0–L3 安全门禁、SSRF 与污点隔离、幂等 Outbox
+- [x] **Phase 2**：有界多轮 `AgentLoop`、SHA-256 跨会话防漂移交接、Live Steering 中途纠偏、四层热力学温度个人记忆与低温遗忘
+- [x] **Phase 3–4**：零丢失 SSE 实时推送、常驻触发守护（Cron / 间隔 / 文件夹监听 / Webhook）、独立真实性核验与每日摘要、全局急停、隔离浏览器与凭据隔离
+- [x] **Phase 5.1**：迷宫回纹飞翼 `D` 图标体系、彻底独立全屏 C 端四板块工作台、晨曦浅色/静谧深色双主题、防 XSS Markdown 引擎、思考强度与常用功能开关、真本地文件附件与内置模型弹窗
+- [ ] **Phase 5.2**：零 SDK Token 级流式打字机、原生 Function Calling 与隐式写作偏好蒸馏
+- [ ] **Phase 5.3**：零重型依赖办公解析套件（`.docx` / `.xlsx` / `.pptx` / Obsidian Vault / 多仓 Git 周报素材聚合）与 `daedalus.toml` 声明式接入 Notion / 飞书 / 企微 / 钉钉 MCP
+- [ ] **Phase 5.4**：`daedalus wings` 快捷 CLI、macOS `launchd` 开机常驻与唤醒补报、飞书 / 企微 / 钉钉验签卡片与回调审批
 
 ---
 
-## 架构设计
+## 🧪 开发与离线验证
 
-```mermaid
-flowchart TD
-    UI["CLI / 本地 Web UI"] --> C["控制平面：冻结规格 · FSM · DAG 调度 · 预算策略"]
-    C --> M["不可信模型面：规划 / 编码 / 审查候选"]
-    M --> W["SPEC-03 写入前边界检查 & Git Worktree"]
-    W --> G["Tier-1 确定性门禁（语法 · 边界 · 扩散半径 · 原生验收）"]
-    G --> R["可选 Tier-2 语义风险审查（只可收紧，不可放行）"]
-    R --> D["控制平面裁决：提交 / 隔离续修 / 人工签批"]
-    C --> E[("SQLite 仅追加事件日志 & 可重建投影")]
-    D --> E
-    D --> V["Fast-Forward Git 集成 & 加密交付收据"]
-```
-
-### 源码分层（严格单向依赖）
-
-| 目录 | 职责边界 |
-| --- | --- |
-| [`src/daedalus/harness/`](src/daedalus/harness/) | Dae-Wings 个人代理运行时：有界循环、跨会话防漂移交接、四层热力学记忆、四级风险策略、幂等 Outbox、工具/MCP、异步渠道、常驻触发与独立 Verifier |
-| [`src/daedalus/domain/`](src/daedalus/domain/) | 纯领域契约、FSM 状态机、规格、事件、摘要与制品定义；**零 I/O、零上层导入** |
-| [`src/daedalus/application/`](src/daedalus/application/) | 规划、调度、编码 Worker、预算策略、两层门禁、审批、分支修复、恢复与检索 |
-| [`src/daedalus/infrastructure/`](src/daedalus/infrastructure/) | SQLite 事件库、Git worktree、隔离驱动（Container / Seatbelt / Host）、脱敏与知识存储 |
-| [`src/daedalus/security/`](src/daedalus/security/) | SPEC-03 写入与命令边界检查、Meta-Spec 保护、凭证代理与出站防泄漏 |
-| [`src/daedalus/model/`](src/daedalus/model/) | 窄协议封装的不可信模型客户端（纯 `urllib` 传输、用量观测、多协议适配） |
-| [`src/daedalus/service/`](src/daedalus/service/) | 同源 FastAPI 路由模块、严格启动源码清单、服务端模板与静态前端资源 |
-
----
-
-## 安全边界
-
-Daedalus 追求**工程诚实**而非夸大宣传，部署与使用前请明确以下边界（详见 [SECURITY.md](SECURITY.md) 与 [路线图](docs/roadmap.md)）：
-
-- **受监督使用**：面向**可信仓库中的受监督工程任务**，不是无人值守交付保证。
-- **门禁 ≠ 形式化证明**：Tier-1 通过只表示已配置的确定性检查通过，不证明代码零缺陷或无漏洞；Tier-2 模型审查也不是独立事实源。
-- **Worktree ≠ 强安全沙箱**：Git worktree 只隔离代码树，不隔离进程与网络；实际进程隔离取决于宿主机驱动（容器 / macOS Seatbelt / `host-process`）。需要强制隔离时请使用 `auto-strict` 并先运行 `daedalus preflight`。
-- **回滚边界**：回滚仅覆盖受管仓库与任务状态，无法撤销已发送到第三方系统的外部副作用。
-- **预生产状态**：当前 `v0.2.0` 的 `release-gate --mode production` 仍按设计阻断，直至补齐部署绑定的运行时逃逸与依赖溯源证据。
-
----
-
-## 开发与验证
-
-在仓库根目录执行完整离线检查（无需网络与真实模型密钥）：
+无需联网、无需真实 API Key，即可在本地跑通全量行为、安全对抗与实机联调：
 
 ```bash
 python -m ruff check src tests --select E9,F63,F7,F82   # 阻塞级静态检查
-python -m pytest -q                                     # 全量离线行为与对抗测试
-python scripts/run_demo.py                              # 9 场景离线闭环演示
-python scripts/live_check.py                            # 真实本机服务 + HTTP + 前端渲染检查
-python scripts/dots_live_check.py                       # Dae-Wings 个人代理端到端联调检查
-python -m build --wheel                                 # 构建发行 Wheel
+python -m pytest tests/harness -v                       # Dae-Wings 核心与安全对抗测试
+python -m pytest -q                                     # 全仓行为与控制面回归
+python scripts/dots_live_check.py                       # Dae-Wings 端到端实机联调
+python scripts/check_installed_console.py               # 全路由与静态资源体检
 ```
 
-> 默认测试绝不访问外部模型网关；部分测试会启动本机回环假网关，需要本机监听权限。真实模型评测须显式启用，详见 [AGENTS.md](AGENTS.md) 与 [贡献指南](CONTRIBUTING.md)。
+---
+
+## 🛡️ 安全与使用边界
+
+- **日常办公定位**：专注于个人协作、信息整理、汇报写作与受监督代码交付；**不推荐也不内置**任何无人值守的资金转账、金融交易自动化能力。
+- **默认本地隔离**：默认不开放任意外联域名；启用「🌐 联网」时仍受域名白名单、私网/元数据 SSRF 防护与外部污点隔离保护。
+- **门禁不替代人类最终判断**：涉及对外发送消息、发布文档或不可逆变更的动作，请务必在右侧「🛡️ 待确认」抽屉核对摘要后再批准。详见 [SECURITY.md](SECURITY.md)。
 
 ---
 
-## 文档地图
+## 🏛️ 致谢与底层内核
 
-| 主题 | 文档入口 |
-| --- | --- |
-| **架构与契约** | [系统架构](docs/architecture.md) · [系统实施规格 v2.1](Daedalus_System_Implementation_Spec_v2.1.md) · [设计取舍与限制](docs/design-decisions.md) · [项目导航](PROJECT_INDEX.md) |
-| **使用与运维** | [本地工作台指南](docs/ui-workspace.md) · [终端与服务控制](docs/service-control.md) · [运维手册](docs/runbook.md) |
-| **模型与检索** | [模型设置](docs/model-settings.md) · [凭证保存边界](docs/model-credential-storage.md) · [项目记忆与 Agentic RAG](docs/agentic-rag.md) · [检索策略](docs/retrieval-strategy.md) |
-| **安全与发布** | [安全策略](SECURITY.md) · [依赖完整性](docs/dependency-integrity.md) · [GitHub 发布指南](docs/publishing.md) · [演进路线图](docs/roadmap.md) |
-| **变更与贡献** | [更新记录](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [编码代理约定](AGENTS.md) · [文档总索引](docs/README.md) |
-
----
-
-## 许可与致谢
-
-- 本项目基于 [MIT License](LICENSE) 开源，软件按“原样”提供，不作任何担保。
-- Daedalus 的设计思路及部分选择性移植参考了同为 MIT 许可的 [AgentPanelX](https://github.com/aowo-1345/AgentPanelX)；具体继承、改写与未复用范围详见 [来源与差异记录](docs/agentpanelx-reuse.md)。
-- 静态目录内置的第三方前端资源均保留各自原始许可声明（见 `src/daedalus/service/static/vendor/`）。
+- **Dae-Wings** 基于开源项目 **Daedalus** 的确定性控制平面二次开发（为确保底层包导入与测试 100% 兼容，内部 Python 包名与命令行入口保留为 `daedalus`），并借鉴了同为 MIT 许可的 [AgentPanelX](https://github.com/aowo-1345/AgentPanelX) 的部分工程思路。
+- 本项目基于 [MIT License](LICENSE) 开源；内置离线字体 `Inter` 保留原始 OFL-1.1 许可声明（见 `src/daedalus/service/static/vendor/`）。

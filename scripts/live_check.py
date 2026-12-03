@@ -87,7 +87,6 @@ from daedalus.demo import (  # noqa: E402
 )
 
 FAKE_KEY = "live-check-key"
-CONSOLE_JS = REPO_ROOT / "src" / "daedalus" / "service" / "static" / "console.js"
 
 CONFIG_TEMPLATE = """\
 [workspace]
@@ -205,33 +204,6 @@ def responder(payload: dict) -> Reply:
     if "spec_01_goal" in prompt:
         return planner_reply(node_ids=["N1"], tree=TARGET)
     return coder_reply(path=TARGET, content=CORRECT_IMPLEMENTATION)
-
-
-def render_payloads(**payloads: dict) -> dict:
-    """Run the console's render functions over real payloads, in Node, with a DOM stub."""
-    node = shutil.which("node")
-    if node is None:
-        return {"failures": [], "steps": 0, "step_boxes": 0, "checks": 0, "skipped": "no node"}
-    captured = Path(tempfile.gettempdir()) / "daedalus-render-payload.json"
-    captured.write_text(json.dumps(payloads, indent=2))
-    result = subprocess.run(
-        [node, str(REPO_ROOT / "scripts" / "console_render_check.js"), str(CONSOLE_JS)],
-        input=json.dumps(payloads),
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if result.returncode not in (0, 1):
-        raise CheckFailure(
-            f"the render check crashed:\n{result.stderr.strip()[:1500]}"
-            f"\npayload kept at {captured}"
-        )
-    try:
-        return json.loads(result.stdout)
-    except ValueError:
-        raise CheckFailure(
-            f"unreadable render report: {result.stdout[:300]} / {result.stderr[:800]}"
-        ) from None
 
 
 def main() -> int:

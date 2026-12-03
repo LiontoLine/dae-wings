@@ -13,6 +13,7 @@ import json
 import os
 import select
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
@@ -60,6 +61,7 @@ class StdioMcpTransport:
         }
         if env:
             safe_env.update(env)
+        self._rx_buf = bytearray()
         self._proc = subprocess.Popen(
             self.command,
             stdin=subprocess.PIPE,
@@ -67,19 +69,33 @@ class StdioMcpTransport:
             stderr=subprocess.PIPE,
             cwd=self.cwd,
             env=safe_env,
-            text=True,
-            bufsize=1,
+            bufsize=0,
         )
 
     def _read_line_with_timeout(self) -> str:
         assert self._proc.stdout is not None
-        ready, _, _ = select.select([self._proc.stdout], [], [], self.timeout_sec)
-        if not ready:
-            raise McpError(f"stdio MCP request timed out after {self.timeout_sec}s")
-        line = self._proc.stdout.readline()
-        if not line:
-            raise McpError("stdio MCP server closed stdout unexpectedly")
-        return line
+        deadline = time.monotonic() + self.timeout_sec
+        fd = self._proc.stdout.fileno()
+        while True:
+            nl = self._rx_buf.find(b"\n")
+            if nl != -1:
+                line_bytes = bytes(self._rx_buf[: nl + 1])
+                del self._rx_buf[: nl + 1]
+                return line_bytes.decode("utf-8", errors="replace")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise McpError(f"stdio MCP request timed out after {self.timeout_sec}s")
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                raise McpError(f"stdio MCP request timed out after {self.timeout_sec}s")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                if self._rx_buf:
+                    tail = bytes(self._rx_buf).decode("utf-8", errors="replace")
+                    self._rx_buf.clear()
+                    return tail
+                raise McpError("stdio MCP server closed stdout unexpectedly")
+            self._rx_buf.extend(chunk)
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if self._proc.poll() is not None:
@@ -90,7 +106,8 @@ class StdioMcpTransport:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             payload["params"] = params
-        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        wire = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        self._proc.stdin.write(wire)
         self._proc.stdin.flush()
 
         # Skip server notifications until we receive the matching response id.

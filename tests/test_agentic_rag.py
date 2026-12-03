@@ -263,7 +263,8 @@ def test_http_management_and_trial_search_are_available_without_model_config(git
             ).status_code
             == 200
         )
-        assert 'id="knowledge-panel"' in client.get("/").text
+        home = client.get("/")
+        assert home.status_code == 200 and 'id="dots-shell"' in home.text
 
 
 def test_planner_repair_cannot_spend_past_budget(git_repo):

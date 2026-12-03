@@ -340,10 +340,10 @@ def test_catalog_and_global_dialog_are_available_from_every_page(tmp_path):
         data = client.get("/api/model/catalog").json()
         assert len(data["providers"]) == 20
         assert client.get("/static/model-providers.json").json() == data
-        for route in ("/", "/execution", "/audit", "/runs", "/operations"):
+        for route in ("/", "/wings", "/dots"):
             page = client.get(route).text
-            assert page.count('id="model-settings-dialog"') == 1
-            assert "data-model-open" in page and 'id="model-import-file"' in page
+            assert page.count('id="wings-model-dialog"') == 1
+            assert 'id="wings-model-open"' in page and 'id="wings-model-test"' in page
 
 
 def test_bad_request_validation_does_not_echo_imported_secrets(tmp_path):

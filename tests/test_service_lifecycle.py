@@ -171,7 +171,8 @@ def test_review_api_is_a_separate_manual_action_and_cannot_skip_review(git_repo,
     store.close()
     app = create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws"))))
     with TestClient(app) as client:
-        assert "上次会话提醒" in client.get("/").text
+        service = client.get("/api/service").json()
+        assert any(item["run_id"] == result.run_id for item in service["reminders"])
         assert not app.state.daedalus.dispatcher.busy_runs()
         refused = client.post(f"/api/runs/{result.run_id}/resume")
         assert refused.status_code == 409 and refused.json()["detail"]["recovery_required"]
