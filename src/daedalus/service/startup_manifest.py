@@ -91,6 +91,8 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "service/static/console.js",
     "service/static/dots.js",
     "service/static/dots.css",
+    "service/static/wings-md.js",
+    "service/static/wings-icon.svg",
     "service/static/access-handoff.js",
     "service/templates/workflow.html",
     "service/templates/dots.html",

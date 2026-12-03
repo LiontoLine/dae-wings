@@ -97,8 +97,9 @@ def console_router(state: Any, templates: Any) -> APIRouter:
         return _render(request, "operations.html", page="operations")
 
     @router.get("/dots", response_class=HTMLResponse)
+    @router.get("/wings", response_class=HTMLResponse)
     def console_dots(request: Request, mission: str = "", outbox: str = "") -> HTMLResponse:
-        """Dots personal agent workbench: streaming missions, approvals, and thermodynamic memory."""
+        """Dae-Wings personal agent workbench: streaming missions, approvals, & memory."""
         with log_context(component="console"):
             return _render(
                 request,

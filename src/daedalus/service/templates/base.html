@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{% block title %}Dae-Wings · Daedalus{% endblock %}</title>
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-1" />
   {# Everything is served from this process: no CDN, so the console works on a machine that is
      deliberately offline, and `pip install` remains the only install step. The vendored files
      are pinned by digest in static/vendor/MANIFEST.json. #}
@@ -14,18 +15,20 @@
   <header class="topbar">
     <div class="brand">
       <span class="mark" aria-hidden="true">
-        <svg class="brand-glyph" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <svg class="brand-glyph" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
           <defs>
-            <linearGradient id="daedalus-mark-grad" x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#8cb0ff" />
-              <stop offset="55%" stop-color="#6ee7c8" />
-              <stop offset="100%" stop-color="#f0bb58" />
+            <linearGradient id="daedalus-mark-grad" x1="14" y1="50" x2="54" y2="12" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#6979ff" />
+              <stop offset="55%" stop-color="#53a8ff" />
+              <stop offset="100%" stop-color="#5ce1e6" />
             </linearGradient>
           </defs>
-          <path d="M10.5 3.5H21.5L28.5 10.5V21.5L21.5 28.5H10.5L3.5 21.5V10.5L10.5 3.5Z" stroke="url(#daedalus-mark-grad)" stroke-width="1.6" stroke-linejoin="round"/>
-          <path d="M9.5 12L16 8.5L22.5 12V20L16 23.5L9.5 20V12Z" stroke="#9ec0ff" stroke-opacity="0.7" stroke-width="1.25" stroke-linejoin="round"/>
-          <path d="M16 8.5V15.5M16 15.5L22.5 12M16 15.5L9.5 12" stroke="#6ee7c8" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
-          <circle cx="16" cy="15.5" r="2.2" fill="#f0bb58"/>
+          <path d="M17.5 47.5V29.5C17.5 21.5 23.6 16 31.2 16C34.4 16 37.3 17 39.6 18.8C44.8 17.8 49.5 14.8 53 10.5C50.7 17.8 45.8 22.4 39.6 24.4" stroke="url(#daedalus-mark-grad)" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M17.5 47.5H28.8C36.8 47.5 42.6 41.9 42.6 34.4C42.6 32.5 42.2 30.7 41.4 29.1C45.9 28.2 49.8 25.5 52.8 21.2C48.8 23.4 44.3 24.4 39.2 24.4" stroke="url(#daedalus-mark-grad)" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M23.5 41.5V31.5C23.5 26.8 26.9 23.5 31.6 23.5C34.8 23.5 37.2 25.4 37.2 28.2" stroke="#7dd8ff" stroke-opacity="0.88" stroke-width="3.4" stroke-linecap="round"/>
+          <path d="M23.5 41.5H29.6C33.4 41.5 36.2 39.2 37.2 35.8C41.8 34.8 46.2 32.7 49.5 29.2" stroke="#7dd8ff" stroke-opacity="0.88" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="30.2" cy="33.2" r="5" fill="#f7b84e"/>
+          <circle cx="28.8" cy="31.7" r="1.4" fill="#fff7df"/>
         </svg>
       </span>
       <div class="brand-text">

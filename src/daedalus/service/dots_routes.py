@@ -31,6 +31,7 @@ from daedalus.harness.memory import MemoryPoisoningBlocked
 from daedalus.harness.outbox import OutboxError
 from daedalus.harness.runtime import (
     DotsApprovalNotFound,
+    DotsFileNotFound,
     DotsMissionNotFound,
     DotsRuntime,
     DotsRuntimeError,
@@ -156,6 +157,10 @@ class KillSwitchRequest(BaseModel):
     reason: str = Field(default="operator_requested", max_length=240)
 
 
+class ToggleTriggerRequest(BaseModel):
+    enabled: bool
+
+
 class VerifyMissionRequest(BaseModel):
     expected_files: list[str] = Field(default_factory=list)
     auto_pause_on_drift: bool = True
@@ -163,7 +168,7 @@ class VerifyMissionRequest(BaseModel):
 
 
 def _raise_http(error: Exception) -> None:
-    if isinstance(error, (DotsMissionNotFound, DotsApprovalNotFound)):
+    if isinstance(error, (DotsMissionNotFound, DotsApprovalNotFound, DotsFileNotFound)):
         raise HTTPException(status_code=404, detail=str(error)) from error
     if isinstance(
         error,
@@ -222,6 +227,28 @@ def dots_router(state: Any) -> APIRouter:
     def get_mission(mission_id: str) -> dict[str, Any]:
         try:
             return _dots().describe_mission(mission_id)
+        except Exception as error:
+            _raise_http(error)
+            raise
+
+    @router.get("/missions/{mission_id}/files")
+    def list_mission_files(
+        mission_id: str,
+        max_files: int = Query(default=120, ge=1, le=500),
+    ) -> dict[str, Any]:
+        try:
+            return _dots().list_workspace_files(mission_id, max_files=max_files)
+        except Exception as error:
+            _raise_http(error)
+            raise
+
+    @router.get("/missions/{mission_id}/file")
+    def read_mission_file(
+        mission_id: str,
+        path: str = Query(min_length=1, max_length=512),
+    ) -> dict[str, Any]:
+        try:
+            return _dots().read_workspace_file(mission_id, path)
         except Exception as error:
             _raise_http(error)
             raise
@@ -563,6 +590,15 @@ def dots_router(state: Any) -> APIRouter:
     def tick_triggers() -> dict[str, Any]:
         decisions = _dots().triggers.tick()
         return {"decisions": [d.to_dict() for d in decisions]}
+
+    @router.post("/triggers/{trigger_id}/toggle")
+    def toggle_trigger(trigger_id: str, body: ToggleTriggerRequest) -> dict[str, Any]:
+        try:
+            trg = _dots().triggers.set_enabled(trigger_id, body.enabled)
+            return {"trigger": trg.to_dict()}
+        except Exception as error:
+            _raise_http(error)
+            raise
 
     @router.post("/triggers/{trigger_id}/webhook")
     def fire_webhook_trigger(trigger_id: str, body: WebhookFireRequest) -> dict[str, Any]:

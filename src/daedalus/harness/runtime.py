@@ -15,6 +15,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +83,40 @@ class DotsMissionNotFound(DotsRuntimeError):
 
 class DotsApprovalNotFound(DotsRuntimeError):
     code = "dots_approval_not_found"
+
+
+class DotsFileNotFound(DotsRuntimeError):
+    code = "dots_file_not_found"
+
+
+_IGNORED_WORKSPACE_DIRS = frozenset(
+    {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"}
+)
+_PREVIEWABLE_SUFFIXES = frozenset(
+    {
+        ".md",
+        ".markdown",
+        ".txt",
+        ".json",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".csv",
+        ".tsv",
+        ".py",
+        ".js",
+        ".ts",
+        ".html",
+        ".css",
+        ".sql",
+        ".log",
+        ".rst",
+        ".xml",
+        ".sh",
+        ".ini",
+        ".cfg",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,6 +445,8 @@ class DotsRuntime:
                 "fs_rollback",
                 "safe_shell",
                 "web_fetch",
+                "browser_browse",
+                "browser_interact",
                 "memory_recall",
                 "memory_save",
                 "memory_propose_preference",
@@ -904,4 +941,109 @@ class DotsRuntime:
             "memories": [rec.to_dict(now_iso=now) for rec in records],
             "core_count": len(core),
             "promotion_candidates": [rec.to_dict(now_iso=now) for rec in promos],
+        }
+
+    # -------------------------------------------------------- read-only workspace artifacts
+    def _mission_workspace_dir(self, mission_id: str) -> Path:
+        mission = self.missions.get_mission(mission_id)
+        if mission is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+        if mission.workspace_root:
+            return Path(mission.workspace_root).expanduser().resolve()
+        return (self._missions_ws_root / mission.mission_id).resolve()
+
+    def list_workspace_files(
+        self,
+        mission_id: str,
+        *,
+        max_files: int = 120,
+    ) -> dict[str, Any]:
+        root = self._mission_workspace_dir(mission_id)
+        if not root.is_dir():
+            return {"mission_id": mission_id, "workspace_root": str(root), "files": []}
+        cap = max(1, min(int(max_files), 500))
+        entries: list[tuple[float, dict[str, Any]]] = []
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in _IGNORED_WORKSPACE_DIRS and not d.startswith(".")
+            )
+            cur = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                candidate = cur / fname
+                try:
+                    if candidate.is_symlink():
+                        continue
+                    resolved = candidate.resolve()
+                    if not resolved.is_relative_to(root) or not resolved.is_file():
+                        continue
+                    st = resolved.stat()
+                    rel = resolved.relative_to(root).as_posix()
+                except OSError:
+                    continue
+                suffix = resolved.suffix.lower()
+                entries.append(
+                    (
+                        st.st_mtime,
+                        {
+                            "path": rel,
+                            "name": fname,
+                            "size_bytes": int(st.st_size),
+                            "modified_at": datetime.fromtimestamp(
+                                st.st_mtime, tz=UTC
+                            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "is_markdown": suffix in {".md", ".markdown"},
+                            "previewable": suffix in _PREVIEWABLE_SUFFIXES or suffix == "",
+                        },
+                    )
+                )
+        entries.sort(key=lambda item: (-item[0], item[1]["path"]))
+        return {
+            "mission_id": mission_id,
+            "workspace_root": str(root),
+            "files": [item[1] for item in entries[:cap]],
+            "truncated": len(entries) > cap,
+        }
+
+    def read_workspace_file(
+        self,
+        mission_id: str,
+        rel_path: str,
+        *,
+        max_bytes: int = 200_000,
+    ) -> dict[str, Any]:
+        root = self._mission_workspace_dir(mission_id)
+        clean = rel_path.strip().replace("\\", "/")
+        if not clean or "\x00" in clean or clean.startswith("/"):
+            raise DotsRuntimeError(f"invalid workspace file path: {rel_path!r}")
+        parts = [p for p in clean.split("/") if p]
+        if not parts or any(p in {".", ".."} for p in parts):
+            raise DotsRuntimeError(f"workspace path traversal refused: {rel_path!r}")
+        candidate = root.joinpath(*parts)
+        if candidate.is_symlink():
+            raise DotsRuntimeError(f"symlink read refused: {rel_path!r}")
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root):
+            raise DotsRuntimeError(f"workspace path escape refused: {rel_path!r}")
+        if not resolved.exists() or not resolved.is_file():
+            raise DotsFileNotFound(f"workspace file not found: {clean!r}")
+        st = resolved.stat()
+        cap = max(1024, min(int(max_bytes), 500_000))
+        with resolved.open("rb") as fh:
+            raw = fh.read(cap + 1)
+        truncated = len(raw) > cap
+        if truncated:
+            raw = raw[:cap]
+        is_binary = b"\x00" in raw
+        text = "" if is_binary else redact_text(raw.decode("utf-8", errors="replace"))
+        suffix = resolved.suffix.lower()
+        return {
+            "mission_id": mission_id,
+            "path": resolved.relative_to(root).as_posix(),
+            "size_bytes": int(st.st_size),
+            "truncated": truncated,
+            "binary": is_binary,
+            "is_markdown": suffix in {".md", ".markdown"},
+            "content": text,
         }

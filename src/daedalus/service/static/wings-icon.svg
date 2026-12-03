@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Dae-Wings">
+  <defs>
+    <linearGradient id="dw-bg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFF" />
+      <stop offset="100%" stop-color="#EBF2FF" />
+    </linearGradient>
+    <linearGradient id="dw-wing" x1="14" y1="50" x2="54" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5364FF" />
+      <stop offset="52%" stop-color="#4A9FFF" />
+      <stop offset="100%" stop-color="#4CE0E2" />
+    </linearGradient>
+    <linearGradient id="dw-wing-soft" x1="18" y1="46" x2="50" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6B7BFF" />
+      <stop offset="100%" stop-color="#63E6D8" />
+    </linearGradient>
+    <radialGradient id="dw-core" cx="42%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#FFE39C" />
+      <stop offset="55%" stop-color="#F7B84E" />
+      <stop offset="100%" stop-color="#E58D25" />
+    </radialGradient>
+    <radialGradient id="dw-core-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#F7B84E" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#F7B84E" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#dw-bg)" stroke="#DCE6FA" stroke-width="1.5" />
+  <!-- Outer labyrinth D ribbon sweeping upward into top feather -->
+  <path
+    d="M17.5 47.5V29.5C17.5 21.5 23.6 16 31.2 16C34.4 16 37.3 17 39.6 18.8C44.8 17.8 49.5 14.8 53 10.5C50.7 17.8 45.8 22.4 39.6 24.4"
+    stroke="url(#dw-wing)"
+    stroke-width="4.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Lower labyrinth D loop enclosing the core and lifting into mid feather -->
+  <path
+    d="M17.5 47.5H28.8C36.8 47.5 42.6 41.9 42.6 34.4C42.6 32.5 42.2 30.7 41.4 29.1C45.9 28.2 49.8 25.5 52.8 21.2C48.8 23.4 44.3 24.4 39.2 24.4"
+    stroke="url(#dw-wing)"
+    stroke-width="4.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Inner labyrinth arc rising into lower aerodynamic feather -->
+  <path
+    d="M23.5 41.5V31.5C23.5 26.8 26.9 23.5 31.6 23.5C34.8 23.5 37.2 25.4 37.2 28.2"
+    stroke="url(#dw-wing-soft)"
+    stroke-width="3.2"
+    stroke-linecap="round"
+  />
+  <path
+    d="M23.5 41.5H29.6C33.4 41.5 36.2 39.2 37.2 35.8C41.8 34.8 46.2 32.7 49.5 29.2"
+    stroke="url(#dw-wing-soft)"
+    stroke-width="3.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Forged-gold engineering spark core -->
+  <circle cx="30.2" cy="33.2" r="8.2" fill="url(#dw-core-glow)" />
+  <circle cx="30.2" cy="33.2" r="4.6" fill="url(#dw-core)" />
+  <circle cx="28.9" cy="31.8" r="1.2" fill="#FFF7DF" fill-opacity="0.85" />
+</svg>
