@@ -1,0 +1,390 @@
+"""Transactional side-effect outbox for external and privileged Dots actions.
+
+Every L2/L3 tool call records an immutable intent row (`tool_outbox`) and an
+audit event in the same SQLite transaction *before* touching any external
+system. On replay, crash recovery, or lease retry:
+
+- An already-`EXECUTED` idempotency key returns the stored deduplicated blob
+  result without invoking the external tool a second time.
+- A `PENDING` intent (process died mid-flight) fails closed with
+  `in_flight_conflict=True` rather than blindly double-sending an email,
+  webhook, or payment.
+- `AWAITING_APPROVAL` intents freeze the exact `args_digest` until explicitly
+  approved (or rejected), preventing TOCTOU argument tampering.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from typing import Any
+
+from daedalus.domain.ids import new_id, utc_now
+from daedalus.errors import DaedalusError
+from daedalus.harness.contracts import OutboxStatus, ToolCall, ToolResult, ToolSpec
+from daedalus.infrastructure.blob_store import BlobRef, ContentAddressedBlobStore
+from daedalus.infrastructure.redact import redact_text
+from daedalus.infrastructure.store.event_store import EventStore
+
+
+class OutboxError(DaedalusError):
+    code = "outbox_error"
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxRecord:
+    outbox_id: str
+    idempotency_key: str
+    mission_id: str
+    session_id: str
+    tool_name: str
+    risk_level: str
+    args_digest: str
+    tainted_context: bool
+    status: OutboxStatus
+    approval_id: str = ""
+    result_blob_sha256: str = ""
+    error: str = ""
+    created_at: str = ""
+    executed_at: str = ""
+    updated_at: str = ""
+
+    @staticmethod
+    def from_row(row: Any) -> OutboxRecord:
+        data = dict(row)
+        return OutboxRecord(
+            outbox_id=str(data["outbox_id"]),
+            idempotency_key=str(data["idempotency_key"]),
+            mission_id=str(data["mission_id"]),
+            session_id=str(data["session_id"]),
+            tool_name=str(data["tool_name"]),
+            risk_level=str(data["risk_level"]),
+            args_digest=str(data["args_digest"]),
+            tainted_context=bool(data["tainted_context"]),
+            status=OutboxStatus(str(data["status"])),
+            approval_id=str(data["approval_id"] or ""),
+            result_blob_sha256=str(data["result_blob_sha256"] or ""),
+            error=str(data["error"] or ""),
+            created_at=str(data["created_at"] or ""),
+            executed_at=str(data["executed_at"] or ""),
+            updated_at=str(data["updated_at"] or ""),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PrepareOutcome:
+    record: OutboxRecord
+    can_execute: bool
+    replayed: bool = False
+    in_flight_conflict: bool = False
+    cached_result: ToolResult | None = None
+
+
+class ToolOutbox:
+    """SQLite-backed transactional outbox paired with deduplicated blob storage."""
+
+    def __init__(self, store: EventStore, blob_store: ContentAddressedBlobStore) -> None:
+        self.store = store
+        self.blob_store = blob_store
+
+    def _record_blob_row(self, connection: sqlite3.Connection, ref: BlobRef, now: str) -> None:
+        connection.execute(
+            """
+            INSERT INTO blobs (
+                blob_sha256, media_type, raw_bytes, stored_bytes, compressed,
+                created_at, last_accessed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(blob_sha256) DO UPDATE SET last_accessed_at = excluded.last_accessed_at
+            """,
+            (
+                ref.sha256,
+                ref.media_type,
+                ref.raw_bytes,
+                ref.stored_bytes,
+                1 if ref.compressed else 0,
+                now,
+                now,
+            ),
+        )
+
+    def _append_outbox_event(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        outbox_id: str,
+        session_id: str,
+        event_type: str,
+        actor: str,
+        payload: dict[str, Any],
+    ) -> None:
+        del connection
+        self.store.append_in_transaction(
+            aggregate_id=f"outbox:{outbox_id}",
+            execution_id=session_id or outbox_id,
+            event_type=event_type,
+            actor=actor,
+            payload=payload,
+        )
+
+    def _load_cached_result(self, record: OutboxRecord) -> ToolResult | None:
+        if not record.result_blob_sha256:
+            return None
+        payload = self.blob_store.get_json(record.result_blob_sha256)
+        return ToolResult(
+            call_id=str(payload.get("call_id", "")),
+            tool_name=str(payload.get("tool_name", record.tool_name)),
+            ok=bool(payload.get("ok", True)),
+            output=str(payload.get("output", "")),
+            error=str(payload.get("error", "")),
+            tainted=bool(payload.get("tainted", False)),
+            blob_sha256=record.result_blob_sha256,
+            snapshot_id=str(payload.get("snapshot_id", "")),
+            truncated=bool(payload.get("truncated", False)),
+            extra={
+                **dict(payload.get("extra") or {}),
+                "replayed_from_outbox": True,
+                "outbox_id": record.outbox_id,
+            },
+        )
+
+    def get(self, outbox_id: str) -> OutboxRecord | None:
+        row = self.store.connection.execute(
+            "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+        ).fetchone()
+        return OutboxRecord.from_row(row) if row else None
+
+    def get_by_idempotency_key(self, idempotency_key: str) -> OutboxRecord | None:
+        row = self.store.connection.execute(
+            "SELECT * FROM tool_outbox WHERE idempotency_key = ?", (idempotency_key,)
+        ).fetchone()
+        return OutboxRecord.from_row(row) if row else None
+
+    def prepare(
+        self,
+        call: ToolCall,
+        spec: ToolSpec,
+        *,
+        mission_id: str,
+        session_id: str,
+        turn: int,
+        tainted_context: bool,
+        require_approval: bool,
+    ) -> PrepareOutcome:
+        """Atomically record a new intent or reconcile an existing idempotency key."""
+        idem_key = call.resolved_idempotency_key(session_id=session_id, turn=turn)
+        args_digest = call.args_digest()
+        now = utc_now()
+
+        with self.store.transaction() as connection:
+            existing_row = connection.execute(
+                "SELECT * FROM tool_outbox WHERE idempotency_key = ?", (idem_key,)
+            ).fetchone()
+            if existing_row is not None:
+                record = OutboxRecord.from_row(existing_row)
+                if record.tool_name != spec.name or record.args_digest != args_digest:
+                    raise OutboxError(
+                        f"idempotency key {idem_key!r} reused with different tool or arguments"
+                    )
+                if record.status is OutboxStatus.EXECUTED:
+                    return PrepareOutcome(
+                        record=record,
+                        can_execute=False,
+                        replayed=True,
+                        cached_result=self._load_cached_result(record),
+                    )
+                if record.status is OutboxStatus.PENDING:
+                    return PrepareOutcome(
+                        record=record,
+                        can_execute=False,
+                        in_flight_conflict=True,
+                    )
+                return PrepareOutcome(record=record, can_execute=False)
+
+            outbox_id = new_id("outbox")
+            initial_status = (
+                OutboxStatus.AWAITING_APPROVAL if require_approval else OutboxStatus.PENDING
+            )
+            connection.execute(
+                """
+                INSERT INTO tool_outbox (
+                    outbox_id, idempotency_key, mission_id, session_id, tool_name,
+                    risk_level, args_digest, tainted_context, status, approval_id,
+                    result_blob_sha256, error, created_at, executed_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, '', ?)
+                """,
+                (
+                    outbox_id,
+                    idem_key,
+                    mission_id,
+                    session_id,
+                    spec.name,
+                    spec.risk_level.value,
+                    args_digest,
+                    1 if tainted_context else 0,
+                    initial_status.value,
+                    now,
+                    now,
+                ),
+            )
+            self._append_outbox_event(
+                connection,
+                outbox_id=outbox_id,
+                session_id=session_id,
+                event_type=(
+                    "ToolActionApprovalRequested"
+                    if require_approval
+                    else "ToolActionIntentRecorded"
+                ),
+                actor="harness.outbox",
+                payload={
+                    "outbox_id": outbox_id,
+                    "idempotency_key": idem_key,
+                    "mission_id": mission_id,
+                    "session_id": session_id,
+                    "tool_name": spec.name,
+                    "risk_level": spec.risk_level.value,
+                    "args_digest": args_digest,
+                    "tainted_context": tainted_context,
+                    "status": initial_status.value,
+                },
+            )
+            inserted = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            record = OutboxRecord.from_row(inserted)
+            return PrepareOutcome(record=record, can_execute=not require_approval)
+
+    def approve_and_claim(
+        self,
+        outbox_id: str,
+        *,
+        approval_id: str,
+        expected_args_digest: str = "",
+        actor: str = "owner",
+    ) -> OutboxRecord:
+        """Transition an AWAITING_APPROVAL intent to PENDING for single-shot execution."""
+        if not approval_id.strip():
+            raise OutboxError("approval_id is required to approve an outbox intent")
+        now = utc_now()
+        with self.store.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            if row is None:
+                raise OutboxError(f"unknown outbox intent: {outbox_id}")
+            record = OutboxRecord.from_row(row)
+            if record.status is not OutboxStatus.AWAITING_APPROVAL:
+                raise OutboxError(
+                    f"outbox intent {outbox_id} is {record.status.value}, not AWAITING_APPROVAL"
+                )
+            if expected_args_digest and record.args_digest != expected_args_digest:
+                raise OutboxError(
+                    f"outbox intent {outbox_id} args_digest mismatch; refusing tampered approval"
+                )
+            connection.execute(
+                """
+                UPDATE tool_outbox
+                SET status = ?, approval_id = ?, updated_at = ?
+                WHERE outbox_id = ?
+                """,
+                (OutboxStatus.PENDING.value, approval_id, now, outbox_id),
+            )
+            self._append_outbox_event(
+                connection,
+                outbox_id=outbox_id,
+                session_id=record.session_id,
+                event_type="ToolActionApproved",
+                actor=actor,
+                payload={
+                    "outbox_id": outbox_id,
+                    "approval_id": approval_id,
+                    "args_digest": record.args_digest,
+                },
+            )
+            updated = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            return OutboxRecord.from_row(updated)
+
+    def reject(self, outbox_id: str, *, reason: str, actor: str = "owner") -> OutboxRecord:
+        """Permanently reject an AWAITING_APPROVAL intent."""
+        now = utc_now()
+        safe_reason = redact_text(reason)[:500]
+        with self.store.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            if row is None:
+                raise OutboxError(f"unknown outbox intent: {outbox_id}")
+            record = OutboxRecord.from_row(row)
+            if record.status is not OutboxStatus.AWAITING_APPROVAL:
+                raise OutboxError(
+                    f"outbox intent {outbox_id} is {record.status.value}, cannot reject"
+                )
+            connection.execute(
+                """
+                UPDATE tool_outbox
+                SET status = ?, error = ?, updated_at = ?
+                WHERE outbox_id = ?
+                """,
+                (OutboxStatus.REJECTED.value, safe_reason, now, outbox_id),
+            )
+            self._append_outbox_event(
+                connection,
+                outbox_id=outbox_id,
+                session_id=record.session_id,
+                event_type="ToolActionRejected",
+                actor=actor,
+                payload={"outbox_id": outbox_id, "reason": safe_reason},
+            )
+            updated = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            return OutboxRecord.from_row(updated)
+
+    def record_outcome(self, outbox_id: str, result: ToolResult) -> OutboxRecord:
+        """Persist the deduplicated redacted result and finalize the outbox row."""
+        now = utc_now()
+        blob_ref = self.blob_store.put_json(result.to_dict(), redact_secrets=True)
+        final_status = OutboxStatus.EXECUTED if result.ok else OutboxStatus.FAILED
+        safe_error = redact_text(result.error)[:1000] if result.error else ""
+        with self.store.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            if row is None:
+                raise OutboxError(f"unknown outbox intent: {outbox_id}")
+            record = OutboxRecord.from_row(row)
+            if record.status is not OutboxStatus.PENDING:
+                raise OutboxError(
+                    f"outbox intent {outbox_id} is {record.status.value}, cannot finalize"
+                )
+            self._record_blob_row(connection, blob_ref, now)
+            connection.execute(
+                """
+                UPDATE tool_outbox
+                SET status = ?, result_blob_sha256 = ?, error = ?,
+                    executed_at = ?, updated_at = ?
+                WHERE outbox_id = ?
+                """,
+                (final_status.value, blob_ref.sha256, safe_error, now, now, outbox_id),
+            )
+            self._append_outbox_event(
+                connection,
+                outbox_id=outbox_id,
+                session_id=record.session_id,
+                event_type="ToolActionExecuted" if result.ok else "ToolActionFailed",
+                actor="harness.outbox",
+                payload={
+                    "outbox_id": outbox_id,
+                    "tool_name": record.tool_name,
+                    "status": final_status.value,
+                    "result_blob_sha256": blob_ref.sha256,
+                    "deduplicated": blob_ref.deduplicated,
+                    "error": safe_error,
+                },
+            )
+            updated = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            return OutboxRecord.from_row(updated)

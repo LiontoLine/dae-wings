@@ -8,14 +8,16 @@ when above the compression threshold) with 0600 permissions and atomic rename.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import json
 import os
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from daedalus.infrastructure.redact import redact, redact_text
 
@@ -57,10 +59,8 @@ class ContentAddressedBlobStore:
         self.root = Path(root).resolve()
         self.compress_threshold = max(0, int(compress_threshold))
         self.root.mkdir(parents=True, exist_ok=True)
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(self.root, 0o700)
-        except OSError:
-            pass
 
     def _blob_paths(self, digest: str) -> tuple[Path, Path]:
         if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):

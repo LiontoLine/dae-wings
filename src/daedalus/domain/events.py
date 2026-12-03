@@ -30,6 +30,15 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "RunRolledBack",
         "RunEscalated",
         "RunResumed",
+        "RunPaused",
+        "RunWaitingEvent",
+        # Dots personal harness outbox & mission lifecycle
+        "ToolActionIntentRecorded",
+        "ToolActionApprovalRequested",
+        "ToolActionApproved",
+        "ToolActionRejected",
+        "ToolActionExecuted",
+        "ToolActionFailed",
         # spec lifecycle
         "SpecRegistered",
         "SpecSuperseded",

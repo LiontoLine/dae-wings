@@ -1,0 +1,288 @@
+"""Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 client.
+
+Supports stdio subprocess servers and egress-checked HTTP JSON-RPC endpoints
+without adding third-party SDKs to Daedalus's trusted path. Every discovered
+MCP tool registers into `ToolRegistry` with conservative defaults
+(`EXTERNAL_MUTATING` risk, `produces_tainted_output=True`) so it passes through
+the exact same policy, taint, and outbox pipeline as built-in tools.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import select
+import subprocess
+import urllib.error
+import urllib.request
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from daedalus.errors import DaedalusError
+from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
+from daedalus.harness.tools.registry import ToolRegistry
+from daedalus.security.egress import check_egress
+
+
+class McpError(DaedalusError):
+    code = "mcp_error"
+
+
+class McpTransport(Protocol):
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]: ...
+
+    def close(self) -> None: ...
+
+
+class StdioMcpTransport:
+    """Newline-delimited JSON-RPC 2.0 client over a bounded child subprocess."""
+
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout_sec: float = 15.0,
+    ) -> None:
+        if not command:
+            raise McpError("stdio MCP server requires a non-empty command")
+        self.command = list(command)
+        self.cwd = cwd
+        self.timeout_sec = max(0.5, float(timeout_sec))
+        self._next_id = 0
+        # Pass only a minimal clean environment unless explicitly supplemented.
+        safe_env = {
+            k: os.environ[k]
+            for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+            if k in os.environ
+        }
+        if env:
+            safe_env.update(env)
+        self._proc = subprocess.Popen(
+            self.command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=self.cwd,
+            env=safe_env,
+            text=True,
+            bufsize=1,
+        )
+
+    def _read_line_with_timeout(self) -> str:
+        assert self._proc.stdout is not None
+        ready, _, _ = select.select([self._proc.stdout], [], [], self.timeout_sec)
+        if not ready:
+            raise McpError(f"stdio MCP request timed out after {self.timeout_sec}s")
+        line = self._proc.stdout.readline()
+        if not line:
+            raise McpError("stdio MCP server closed stdout unexpectedly")
+        return line
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self._proc.poll() is not None:
+            raise McpError(f"stdio MCP server already exited with code {self._proc.returncode}")
+        assert self._proc.stdin is not None
+        self._next_id += 1
+        req_id = self._next_id
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self._proc.stdin.flush()
+
+        # Skip server notifications until we receive the matching response id.
+        while True:
+            raw = self._read_line_with_timeout()
+            try:
+                message = json.loads(raw)
+            except json.JSONDecodeError as error:
+                raise McpError(f"invalid JSON from stdio MCP server: {error}") from error
+            if not isinstance(message, dict) or message.get("id") != req_id:
+                continue
+            if "error" in message and message["error"] is not None:
+                raise McpError(f"MCP error on {method}: {message['error']}")
+            result = message.get("result")
+            return result if isinstance(result, dict) else {"value": result}
+
+    def close(self) -> None:
+        if self._proc.poll() is None:
+            try:
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:  # noqa: BLE001 - best-effort child teardown
+                self._proc.kill()
+                self._proc.wait(timeout=2)
+
+
+class HttpMcpTransport:
+    """Egress-checked JSON-RPC 2.0 client over HTTP POST using stdlib urllib."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        allowed_domains: Sequence[str],
+        allow_loopback: bool = False,
+        headers: Mapping[str, str] | None = None,
+        timeout_sec: float = 15.0,
+        max_response_bytes: int = 1_000_000,
+    ) -> None:
+        decision = check_egress(
+            url,
+            method="POST",
+            allowed_domains=allowed_domains,
+            allowed_methods=("POST",),
+            allow_loopback=allow_loopback,
+        )
+        if not decision.allowed:
+            raise McpError(f"HTTP MCP endpoint refused by egress policy: {decision.reason}")
+        self.url = url
+        self.headers = dict(headers or {})
+        self.timeout_sec = max(0.5, float(timeout_sec))
+        self.max_response_bytes = max(1024, int(max_response_bytes))
+        self._next_id = 0
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._next_id += 1
+        req_id = self._next_id
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req_headers = {"Content-Type": "application/json", **self.headers}
+        req = urllib.request.Request(self.url, data=body, headers=req_headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                raw = resp.read(self.max_response_bytes + 1)
+        except (urllib.error.URLError, OSError) as error:
+            raise McpError(f"HTTP MCP transport failed on {method}: {error}") from error
+        if len(raw) > self.max_response_bytes:
+            raise McpError(f"HTTP MCP response exceeded limit ({self.max_response_bytes} bytes)")
+        try:
+            message = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise McpError(f"invalid JSON from HTTP MCP server: {error}") from error
+        if not isinstance(message, dict):
+            raise McpError("HTTP MCP response must be a JSON object")
+        if "error" in message and message["error"] is not None:
+            raise McpError(f"MCP error on {method}: {message['error']}")
+        result = message.get("result")
+        return result if isinstance(result, dict) else {"value": result}
+
+    def close(self) -> None:
+        return None
+
+
+@dataclass
+class McpClient:
+    """High-level MCP session wrapper (`initialize`, `tools/list`, `tools/call`)."""
+
+    transport: McpTransport
+    client_name: str = "daedalus-dots"
+    client_version: str = "0.3.0"
+    _initialized: bool = False
+
+    def initialize(self) -> dict[str, Any]:
+        result = self.transport.request(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": self.client_name, "version": self.client_version},
+            },
+        )
+        self._initialized = True
+        return result
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        if not self._initialized:
+            self.initialize()
+        result = self.transport.request("tools/list", {})
+        tools = result.get("tools", [])
+        return [t for t in tools if isinstance(t, dict) and t.get("name")]
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not self._initialized:
+            self.initialize()
+        return self.transport.request("tools/call", {"name": name, "arguments": arguments})
+
+    def close(self) -> None:
+        self.transport.close()
+
+    def __enter__(self) -> McpClient:
+        self.initialize()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def _format_mcp_content(result: dict[str, Any]) -> str:
+    content = result.get("content")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            else:
+                parts.append(json.dumps(item, ensure_ascii=False))
+        return "\n".join(parts)
+    if isinstance(content, str):
+        return content
+    return json.dumps(result, ensure_ascii=False, sort_keys=True)
+
+
+def register_mcp_tools(
+    registry: ToolRegistry,
+    client: McpClient,
+    *,
+    server_name: str,
+    default_risk: ActionRiskLevel = ActionRiskLevel.EXTERNAL_MUTATING,
+    risk_overrides: Mapping[str, ActionRiskLevel] | None = None,
+    tainted_output: bool = True,
+) -> list[str]:
+    """Discover tools from an MCP server and register them under `mcp.<server>.<tool>`."""
+    overrides = dict(risk_overrides or {})
+    registered: list[str] = []
+    for raw_tool in client.list_tools():
+        remote_name = str(raw_tool["name"]).strip()
+        local_name = f"mcp.{server_name}.{remote_name}"
+        risk = overrides.get(remote_name, default_risk)
+        schema = raw_tool.get("inputSchema")
+        spec = ToolSpec(
+            name=local_name,
+            description=str(
+                raw_tool.get("description") or f"MCP tool {remote_name} on {server_name}"
+            ),
+            risk_level=risk,
+            input_schema=schema if isinstance(schema, dict) else {"type": "object"},
+            produces_tainted_output=tainted_output,
+            requires_network=False,
+        )
+
+        def _handler(
+            arguments: dict[str, Any],
+            *,
+            _remote: str = remote_name,
+            _local: str = local_name,
+        ) -> ToolResult:
+            resp = client.call_tool(_remote, arguments)
+            is_error = bool(resp.get("isError", False))
+            text = _format_mcp_content(resp)
+            return ToolResult(
+                call_id="",
+                tool_name=_local,
+                ok=not is_error,
+                output="" if is_error else text,
+                error=text if is_error else "",
+                tainted=tainted_output,
+            )
+
+        registry.register(spec, _handler, replace_existing=True)
+        registered.append(local_name)
+    return registered

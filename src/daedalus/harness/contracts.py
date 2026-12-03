@@ -8,14 +8,14 @@ deterministic and auditable.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from daedalus.domain.canonical import digest_of
 from daedalus.domain.ids import utc_now
 
 
-class WorkspaceKind(str, Enum):
+class WorkspaceKind(StrEnum):
     """Execution environment kind for a personal agent mission."""
 
     LOCAL_DIR = "local_dir"
@@ -23,7 +23,7 @@ class WorkspaceKind(str, Enum):
     EPHEMERAL = "ephemeral"
 
 
-class ActionRiskLevel(str, Enum):
+class ActionRiskLevel(StrEnum):
     """Four-tier action risk classification governing pre-action admission.
 
     - L0 READ_ONLY: autonomous read/query with zero state mutation.
@@ -58,7 +58,7 @@ _RISK_ORDER: dict[ActionRiskLevel, int] = {
 }
 
 
-class OutboxStatus(str, Enum):
+class OutboxStatus(StrEnum):
     PENDING = "PENDING"
     AWAITING_APPROVAL = "AWAITING_APPROVAL"
     EXECUTED = "EXECUTED"
@@ -66,14 +66,14 @@ class OutboxStatus(str, Enum):
     FAILED = "FAILED"
 
 
-class MemoryLayer(str, Enum):
+class MemoryLayer(StrEnum):
     WORKING = "working"
     EPISODIC = "episodic"
     SEMANTIC = "semantic"
     PROCEDURAL = "procedural"
 
 
-class TriggerKind(str, Enum):
+class TriggerKind(StrEnum):
     CRON = "cron"
     INTERVAL = "interval"
     WEBHOOK = "webhook"
