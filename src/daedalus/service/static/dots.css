@@ -489,14 +489,40 @@ pre,
   background: var(--w-bg);
 }
 
-.wings-roles-bar {
+.wings-chat-topbar {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 10px 20px;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 22px;
   background: var(--w-surface);
   border-bottom: 1px solid var(--w-border);
   flex-wrap: wrap;
+}
+
+.wings-roles-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wings-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.wings-active-crumb {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--w-ink);
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .wings-role-pill {
@@ -748,33 +774,101 @@ pre,
   flex-wrap: wrap;
 }
 
-/* ---------------------------------------------------------------- Flagship Chat Composer */
+/* ---------------------------------------------------------------- Consumer-Friendly Composer */
 .dots-composer {
-  margin: 0 24px 18px;
+  margin: 0 auto 18px;
+  width: min(860px, calc(100% - 40px));
   background: var(--w-surface);
   border: 1px solid var(--w-border-strong);
-  border-radius: 18px;
-  padding: 10px 14px 12px;
+  border-radius: 20px;
+  padding: 12px 15px 10px;
   box-shadow: var(--w-shadow);
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
 
-.wings-composer-controls {
+.wings-attach-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wings-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--w-accent-soft);
+  color: var(--w-accent-ink);
+  font-size: 0.76rem;
+  font-weight: 600;
+}
+
+.wings-attach-chip button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 0.78rem;
+  opacity: 0.75;
+}
+
+.wings-attach-chip button:hover {
+  opacity: 1;
+}
+
+.wings-more-popover {
+  background: var(--w-surface-soft);
+  border: 1px solid var(--w-border);
+  border-radius: 13px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wings-more-row {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--w-border);
 }
 
-.wings-ctrl-label {
-  font-size: 0.72rem;
+.wings-more-label {
+  font-size: 0.75rem;
   font-weight: 600;
-  color: var(--w-ink-faint);
-  padding: 0 4px 0 6px;
+  color: var(--w-ink-dim);
+}
+
+.wings-steer-toggle {
+  margin-left: auto;
+  font-size: 0.76rem;
+  color: var(--w-ink-dim);
+}
+
+.wings-more-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.wings-more-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.74rem;
+  color: var(--w-ink-dim);
+}
+
+.wings-preset-strip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
 }
 
 .wings-effort-seg {
@@ -792,9 +886,9 @@ pre,
   background: transparent;
   color: var(--w-ink-dim);
   border-radius: 999px;
-  padding: 4px 10px;
+  padding: 4px 9px;
   font: inherit;
-  font-size: 0.75rem;
+  font-size: 0.74rem;
   font-weight: 600;
   cursor: pointer;
   transition: all 140ms ease;
@@ -824,7 +918,7 @@ pre,
   border-radius: 999px;
   padding: 4px 10px;
   font: inherit;
-  font-size: 0.75rem;
+  font-size: 0.74rem;
   font-weight: 600;
   cursor: pointer;
   transition: all 130ms ease;
@@ -841,13 +935,28 @@ pre,
   border-color: rgba(76, 102, 255, 0.34);
 }
 
-.wings-mode-seg {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 0.76rem;
+.wings-tool-btn {
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--w-ink-dim);
+  border-radius: 9px;
+  padding: 5px 9px;
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wings-tool-btn:hover,
+.wings-tool-btn.active {
+  background: var(--w-surface-hover);
+  color: var(--w-ink);
+}
+
+.wings-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--w-border);
 }
 
 .dots-mode-opt {
@@ -857,62 +966,15 @@ pre,
   cursor: pointer;
 }
 
-.wings-popover {
-  background: var(--w-surface-soft);
-  border: 1px solid var(--w-border);
-  border-radius: 12px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.wings-popover-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 0.8rem;
-}
-
-.wings-tpl-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
-}
-
-.wings-tpl-item {
-  text-align: left;
-  border: 1px solid var(--w-border);
-  background: var(--w-surface);
-  color: var(--w-ink);
-  border-radius: 9px;
-  padding: 8px 10px;
-  font: inherit;
-  font-size: 0.8rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.wings-tpl-item:hover {
-  border-color: var(--w-accent);
-  background: var(--w-accent-soft);
-}
-
-.wings-context-chips {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
 .dots-composer textarea {
   border: none !important;
   background: transparent !important;
-  padding: 2px 2px !important;
+  padding: 4px 4px !important;
   box-shadow: none !important;
   resize: none;
-  min-height: 62px;
+  min-height: 52px;
   max-height: 180px;
-  font-size: 0.92rem !important;
+  font-size: 0.94rem !important;
   line-height: 1.55;
 }
 
@@ -920,15 +982,17 @@ pre,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--w-border);
 }
 
-.wings-composer-tools,
+.wings-composer-left,
 .wings-composer-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
@@ -960,7 +1024,7 @@ pre,
   border-radius: 999px;
   padding: 5px 11px;
   font: inherit;
-  font-size: 0.76rem;
+  font-size: 0.75rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -982,17 +1046,12 @@ pre,
 }
 
 .wings-send-btn {
-  border-radius: 11px;
-  padding: 7px 16px;
-}
-
-.wings-kbd {
-  font-size: 0.7rem;
-  opacity: 0.78;
+  border-radius: 999px;
+  padding: 6px 15px;
 }
 
 .wings-status-text {
-  font-size: 0.76rem;
+  font-size: 0.75rem;
   color: var(--w-accent-ink);
 }
 

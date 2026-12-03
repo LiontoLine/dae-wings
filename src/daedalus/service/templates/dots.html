@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Dae-Wings</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-2" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-2" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-3" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-3" />
 </head>
 <body data-page="wings">
   <section
@@ -19,9 +19,9 @@
     data-initial-outbox="{{ initial_outbox_id or '' }}"
     data-version="{{ version }}"
   >
-    <!-- 1. Left Minimal Icon Navigation Rail -->
+    <!-- 1. Left Minimal Navigation Rail -->
     <nav class="wings-nav" aria-label="Dae-Wings 主导航">
-      <div class="wings-nav-brand" title="Dae-Wings v{{ version }}">
+      <div class="wings-nav-brand" title="Dae-Wings">
         <svg class="wings-logo-svg" viewBox="0 0 64 64" fill="none" aria-hidden="true">
           <defs>
             <linearGradient id="wings-rail-grad" x1="14" y1="50" x2="54" y2="12" gradientUnits="userSpaceOnUse">
@@ -39,20 +39,20 @@
       </div>
 
       <div class="wings-nav-group" role="tablist" aria-label="功能视图">
-        <button type="button" class="wings-nav-btn active" data-view="chat" role="tab" aria-selected="true" title="对话协作">
+        <button type="button" class="wings-nav-btn active" data-view="chat" role="tab" aria-selected="true" title="聊天协作">
           <span class="wings-nav-ico" aria-hidden="true">💬</span>
           <span class="wings-nav-lbl">对话</span>
         </button>
-        <button type="button" class="wings-nav-btn" data-view="brief" role="tab" aria-selected="false" title="今日简报">
+        <button type="button" class="wings-nav-btn" data-view="brief" role="tab" aria-selected="false" title="今日工作简报">
           <span class="wings-nav-ico" aria-hidden="true">✨</span>
           <span class="wings-nav-lbl">简报</span>
         </button>
-        <button type="button" class="wings-nav-btn" data-view="followups" role="tab" aria-selected="false" title="帮你跟进与定时巡检">
+        <button type="button" class="wings-nav-btn" data-view="followups" role="tab" aria-selected="false" title="定时帮你跟进">
           <span class="wings-nav-ico" aria-hidden="true">📌</span>
           <span class="wings-nav-lbl">跟进</span>
           <span id="wings-nav-triggers-count" class="wings-nav-badge" hidden>0</span>
         </button>
-        <button type="button" class="wings-nav-btn" data-view="about" role="tab" aria-selected="false" title="关于你与热力学记忆">
+        <button type="button" class="wings-nav-btn" data-view="about" role="tab" aria-selected="false" title="关于你的偏好与记忆">
           <span class="wings-nav-ico" aria-hidden="true">🪪</span>
           <span class="wings-nav-lbl">关于你</span>
           <span id="dots-tab-memories-count" class="wings-nav-badge neutral" hidden>0</span>
@@ -60,215 +60,169 @@
       </div>
 
       <div class="wings-nav-foot">
-        <button type="button" id="wings-drawer-toggle" class="wings-nav-btn compact" title="成果物预览与安全签批">
-          <span class="wings-nav-ico" aria-hidden="true">🛡️</span>
-          <span class="wings-nav-lbl">抽屉</span>
+        <button type="button" id="wings-drawer-toggle" class="wings-nav-btn compact" title="查看生成文件与待确认事项">
+          <span class="wings-nav-ico" aria-hidden="true">📂</span>
+          <span class="wings-nav-lbl">文件</span>
           <span id="dots-tab-approvals-count" class="wings-nav-badge warn" hidden>0</span>
         </button>
-        <button type="button" id="wings-nav-kill-indicator" class="wings-nav-btn compact" title="全局急停状态">
+        <button type="button" id="wings-nav-kill-indicator" class="wings-nav-btn compact" title="后台自动任务状态">
           <span class="wings-kill-dot ok" id="wings-kill-dot"></span>
-          <span class="wings-nav-lbl">护栏</span>
+          <span class="wings-nav-lbl">守护</span>
         </button>
-        <button type="button" id="wings-model-open" class="wings-nav-btn compact" title="配置大模型连接">
+        <button type="button" id="wings-model-open" class="wings-nav-btn compact" title="连接你的大模型">
           <span class="wings-nav-ico" aria-hidden="true">⚙️</span>
           <span class="wings-nav-lbl">模型</span>
         </button>
-        <button type="button" id="wings-theme-toggle" class="wings-nav-btn compact" title="切换晨曦浅色 / 静谧深色">
+        <button type="button" id="wings-theme-toggle" class="wings-nav-btn compact" title="切换浅色 / 深色外观">
           <span class="wings-nav-ico" id="wings-theme-ico" aria-hidden="true">🌙</span>
           <span class="wings-nav-lbl" id="wings-theme-lbl">深色</span>
         </button>
       </div>
     </nav>
 
-    <!-- 2. Main Stage (Four Focused Views) -->
+    <!-- 2. Main Stage -->
     <div class="wings-stage">
       <!-- VIEW 1: 💬 对话 -->
       <section class="wings-view active" data-view-panel="chat" aria-label="对话协作主舞台">
-        <aside class="wings-sessions-rail" id="wings-sessions-rail" aria-label="会话列表">
+        <!-- Clean History Rail: Zero Form Friction -->
+        <aside class="wings-sessions-rail" id="wings-sessions-rail" aria-label="历史对话">
           <div class="wings-rail-head">
             <div>
               <h2>Dae-Wings</h2>
-              <p class="wings-sub">个人协作 · 汇报提效</p>
+              <p class="wings-sub">你的个人工作搭子</p>
             </div>
             <button type="button" id="dots-toggle-new" class="wings-btn primary small">+ 新对话</button>
           </div>
-
-          <form id="dots-new-mission-form" class="dots-new-form" hidden>
-            <label>
-              <span>这次想推进什么？</span>
-              <textarea id="dots-new-objective" rows="2" required placeholder="例如：整理本周笔记与进度，输出周报..."></textarea>
-            </label>
-            <label>
-              <span>标题（可选）</span>
-              <input id="dots-new-title" type="text" placeholder="留空自动生成" maxlength="120" />
-            </label>
-            <details class="wings-advanced-box">
-              <summary>⚙️ 绑定本地目录 / 允许外联域名</summary>
-              <label>
-                <span>工作目录（可选，留空自动隔离）</span>
-                <input id="dots-new-workspace" type="text" placeholder="例如：~/Documents/weekly" />
-              </label>
-              <label>
-                <span>允许外联域名（逗号分隔，默认仅本地）</span>
-                <input id="dots-new-domains" type="text" placeholder="例如：api.notion.com, docs.python.org" />
-              </label>
-            </details>
-            <div class="dots-form-actions">
-              <button type="submit" class="wings-btn primary small">创建</button>
-              <button type="button" id="dots-cancel-new" class="wings-btn ghost small">收起</button>
-            </div>
-          </form>
-
           <div id="dots-missions" class="dots-mission-list" role="list">
-            <div class="dots-empty">正在加载会话...</div>
+            <div class="dots-empty">正在加载对话...</div>
           </div>
         </aside>
 
         <div class="wings-chat-main">
-          <!-- Top Bar: Role Presets + Stream Status + Artifacts Trigger -->
-          <div class="wings-roles-bar" role="group" aria-label="专岗搭子切换">
-            <button type="button" class="wings-role-pill active" data-role="general">
-              <span class="wings-role-dot"></span><span>🪶 主助理</span>
-            </button>
-            <button type="button" class="wings-role-pill" data-role="report">
-              <span class="wings-role-dot"></span><span>📊 汇报官</span>
-            </button>
-            <button type="button" class="wings-role-pill" data-role="notes">
-              <span class="wings-role-dot"></span><span>📝 纪要官</span>
-            </button>
-            <button type="button" class="wings-role-pill" data-role="coder">
-              <span class="wings-role-dot"></span><span>💻 工程官</span>
-            </button>
-            <div class="wings-roles-spacer"></div>
-            <span id="dots-sse-indicator" class="dots-pill neutral">待连接</span>
-            <button type="button" id="wings-open-artifacts-btn" class="wings-btn ghost small">📄 成果物 & 签批</button>
-          </div>
-
-          <header id="dots-mission-header" class="dots-main-head">
-            <div class="dots-head-title">
-              <strong id="dots-active-title">开始一个新对话，或从左侧挑选会话</strong>
-              <div id="dots-active-meta" class="dots-badges"></div>
+          <!-- Single Clean Top Bar: Role Pills + Active Title + Essential Actions Only -->
+          <header id="dots-mission-header" class="wings-chat-topbar">
+            <div class="wings-roles-bar" role="group" aria-label="切换专岗搭子">
+              <button type="button" class="wings-role-pill active" data-role="general">
+                <span class="wings-role-dot"></span><span>🪶 主助理</span>
+              </button>
+              <button type="button" class="wings-role-pill" data-role="report">
+                <span class="wings-role-dot"></span><span>📊 汇报官</span>
+              </button>
+              <button type="button" class="wings-role-pill" data-role="notes">
+                <span class="wings-role-dot"></span><span>📝 纪要官</span>
+              </button>
+              <button type="button" class="wings-role-pill" data-role="coder">
+                <span class="wings-role-dot"></span><span>💻 工程官</span>
+              </button>
             </div>
-            <div class="dots-head-actions">
-              <button type="button" id="wings-btn-verify" class="wings-btn ghost small" disabled title="独立核验磁盘产物与执行实态">核验进度</button>
-              <button type="button" id="dots-btn-pause" class="wings-btn ghost small" disabled>暂停</button>
-              <button type="button" id="dots-btn-recover" class="wings-btn ghost small" disabled>恢复</button>
-              <button type="button" id="dots-btn-clear-taint" class="wings-btn soft-warn small" hidden>已阅并解除外部隔离</button>
+
+            <div class="wings-topbar-right">
+              <span id="dots-active-title" class="wings-active-crumb" hidden></span>
+              <span id="dots-active-meta" class="dots-badges"></span>
+              <button type="button" id="dots-btn-clear-taint" class="wings-btn soft-warn small" hidden>已确认外部内容安全</button>
+              <button type="button" id="dots-btn-pause" class="wings-btn ghost small" hidden>暂停</button>
+              <button type="button" id="wings-open-artifacts-btn" class="wings-btn ghost small">📂 文件与确认</button>
             </div>
           </header>
 
+          <!-- Spacious Conversation Stream / Welcome Cards -->
           <div id="dots-stream" class="dots-stream" aria-live="polite">
             <div class="wings-welcome" id="wings-welcome">
-              <img src="/static/wings-icon.svg?v=wings-p5-2" alt="Dae-Wings" class="wings-welcome-logo" width="64" height="64" />
-              <h3>今天想让 Dae-Wings 帮你推进什么？</h3>
-              <p class="wings-sub">本地主权 · 敏感动作需你签批 · 热力学记忆越用越懂你</p>
+              <img src="/static/wings-icon.svg?v=wings-p5-3" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
+              <h3>今天想一起搞定什么？</h3>
+              <p class="wings-sub">点下面一张卡片直接开始，或在底部输入框随口交代就好</p>
               <div class="wings-quick-grid">
-                <button type="button" class="wings-quick-card" data-quick-role="report" data-quick-effort="high" data-quick-caps="files,memory" data-quick-title="本周工作周报汇总" data-quick-prompt="请帮我梳理本周的核心进展、产出指标、关键风险与下周计划，按结论先行的 Markdown 周报输出并保存为 weekly-report.md。">
+                <button type="button" class="wings-quick-card" data-quick-role="report" data-quick-effort="high" data-quick-caps="files,memory" data-quick-title="本周工作周报" data-quick-prompt="请帮我整理一份本周工作周报：结论先行，列出本周核心产出（表格）、关键风险和下周计划，并顺手保存成 weekly-report.md。">
                   <strong>📊 写一份本周周报</strong>
-                  <span>深度思考 · 结论先行 · 自动沉淀 `.md`</span>
+                  <span>结论先行 · 表格量化 · 一键导出 Markdown</span>
                 </button>
-                <button type="button" class="wings-quick-card" data-quick-role="notes" data-quick-effort="medium" data-quick-caps="files,memory" data-quick-title="会议纪要与行动项整理" data-quick-prompt="我将提供一段会议记录或原始资料，请帮我提炼核心结论、已定决策、带负责人的待办行动项（Markdown 勾选清单）以及遗留风险。">
+                <button type="button" class="wings-quick-card" data-quick-role="notes" data-quick-effort="medium" data-quick-caps="files,memory" data-quick-title="会议纪要整理" data-quick-prompt="下面我会发给你一段会议记录，请帮我提炼核心结论、已定决策、带负责人的待办勾选清单，以及待确认事项。">
                   <strong>📝 提炼会议纪要</strong>
-                  <span>决策归类 · 勾选行动项 · 一键复制导出</span>
+                  <span>自动抓重点 · 生成可勾选待办清单</span>
                 </button>
-                <button type="button" class="wings-quick-card" data-quick-role="general" data-quick-effort="medium" data-quick-caps="files,memory" data-quick-title="今日工作拆解与跟进" data-quick-prompt="请帮我把今天要处理的工作按轻重缓急拆解，列出关键里程碑、防遗漏检查项，并持续维护进度交接卡。">
+                <button type="button" class="wings-quick-card" data-quick-role="general" data-quick-effort="medium" data-quick-caps="files,memory" data-quick-title="今日工作规划" data-quick-prompt="帮我把今天要做的事情排一下优先级，拆成清晰的步骤和检查清单，方便我逐项推进。">
                   <strong>📌 梳理今日待办</strong>
-                  <span>清晰拆解 · 跨会话不漂移 · 随时纠偏</span>
+                  <span>按轻重缓急拆解 · 随时插话调整</span>
                 </button>
-                <button type="button" class="wings-quick-card" data-quick-role="report" data-quick-effort="high" data-quick-caps="files,memory,web" data-quick-title="专题调研与资料综述" data-quick-prompt="请帮我整理一份结构化专题综述：先明确核心问题与对比维度，再形成可直接汇报的表格与执行建议。">
-                  <strong>🔍 专题调研综述</strong>
-                  <span>深度分析 · 表格对比 · 外部信息隔离防护</span>
+                <button type="button" class="wings-quick-card" data-quick-role="report" data-quick-effort="high" data-quick-caps="files,memory,web" data-quick-title="资料对比与调研汇总" data-quick-prompt="请帮我做一份专题资料汇总：先明确对比维度，再整理成直观的结论表格和行动建议。">
+                  <strong>🔍 整理调研综述</strong>
+                  <span>深度思考 · 结构对比 · 外部网页安全隔离</span>
                 </button>
               </div>
             </div>
           </div>
 
-          <!-- Upgraded Flagship Chat Composer: Thinking Effort + Capabilities + Templates + Context + Model Pill -->
+          <!-- Consumer-Friendly Flagship Composer: Rich, Clear, Zero Jargon -->
           <form id="dots-composer" class="dots-composer">
-            <!-- Control Strip: Effort + Capabilities + Chat/Steer Mode -->
-            <div class="wings-composer-controls">
-              <div class="wings-effort-seg" role="radiogroup" aria-label="思考强度">
-                <span class="wings-ctrl-label">思考</span>
-                <button type="button" class="wings-effort-btn" data-effort="low" aria-pressed="false" title="快速直接，低步数消耗">⚡ 快速</button>
-                <button type="button" class="wings-effort-btn active" data-effort="medium" aria-pressed="true" title="均衡推理与工具协作">⚖️ 均衡</button>
-                <button type="button" class="wings-effort-btn" data-effort="high" aria-pressed="false" title="深度拆解、交叉核验与详尽报告">🧠 深度</button>
-              </div>
+            <!-- Attachment Chips (populated when user picks local files) -->
+            <div id="wings-attach-chips" class="wings-attach-chips" hidden></div>
 
-              <div class="wings-caps-group" role="group" aria-label="启用功能">
-                <button type="button" class="wings-cap-btn active" data-cap="files" aria-pressed="true" title="读写隔离工作区文件并生成报告">📁 文件</button>
-                <button type="button" class="wings-cap-btn active" data-cap="memory" aria-pressed="true" title="自动召回并更新热力学个人记忆">🧠 记忆</button>
-                <button type="button" class="wings-cap-btn" data-cap="web" aria-pressed="false" title="启用网页检索与只读浏览（自动隔离污点）">🌐 联网</button>
-                <button type="button" class="wings-cap-btn" data-cap="shell" aria-pressed="false" title="允许受控终端命令执行">⌨️ 终端</button>
-                <button type="button" class="wings-cap-btn" data-cap="code" aria-pressed="false" title="允许受监督代码仓修改交付">🛠️ 代码</button>
-              </div>
+            <!-- Main Spacious Input -->
+            <textarea
+              id="dots-input"
+              rows="2"
+              placeholder="发消息给 Dae-Wings，或把会议纪要、待整理文本直接贴在这里..."
+            ></textarea>
 
-              <div class="wings-mode-seg" role="group" aria-label="交互模式">
-                <label class="dots-mode-opt">
-                  <input type="radio" name="dots-mode" value="chat" checked />
-                  <span>对话</span>
-                </label>
-                <label class="dots-mode-opt">
-                  <input type="radio" name="dots-mode" value="steer" />
-                  <span>🧭 纠偏</span>
+            <!-- Compact Advanced Popover (tucked quietly behind `⋯ 更多`) -->
+            <div id="wings-more-popover" class="wings-more-popover" hidden>
+              <div class="wings-more-row">
+                <span class="wings-more-label">进阶工具</span>
+                <div class="wings-caps-group">
+                  <button type="button" class="wings-cap-btn" data-cap="shell" aria-pressed="false" title="允许运行本机安全终端命令">⌨️ 本机终端</button>
+                  <button type="button" class="wings-cap-btn" data-cap="code" aria-pressed="false" title="允许受控修改本地代码仓库">🛠️ 代码交付</button>
+                </div>
+                <label class="dots-mode-opt wings-steer-toggle" title="正在执行的任务，在不打断前文的前提下调整方向">
+                  <input type="checkbox" id="wings-steer-check" />
+                  <span>🧭 中途调整方向</span>
                 </label>
               </div>
-            </div>
-
-            <!-- Optional Inline Popovers (Templates / Bind Workspace & Domains) -->
-            <div id="wings-tpl-menu" class="wings-popover" hidden>
-              <div class="wings-popover-head">
-                <strong>快捷工作模板</strong>
-                <button type="button" class="wings-icon-close" data-close-popover="wings-tpl-menu" aria-label="关闭">✕</button>
-              </div>
-              <div class="wings-tpl-grid">
-                <button type="button" class="wings-tpl-item" data-insert-tpl="请帮我整理本周工作周报，按「一、核心结论」「二、本周交付明细（表格）」「三、风险与阻塞」「四、下周计划」输出，并保存至 weekly-report.md：\n\n">📊 本周工作周报</button>
-                <button type="button" class="wings-tpl-item" data-insert-tpl="请提炼以下会议记录的：1）关键结论；2）已确认决策；3）行动项清单（- [ ] 事项 · 负责人 · 截止时间）；4）待澄清问题：\n\n">📝 会议纪要与行动项</button>
-                <button type="button" class="wings-tpl-item" data-insert-tpl="请读取工作区中的相关文档与笔记，对比异同并整理成一份面向团队同步的要点简报：\n\n">📂 文档对比汇总</button>
-                <button type="button" class="wings-tpl-item" data-insert-tpl="请基于近期进展撰写一份项目阶段复盘：目标达成度、做得好的做法、暴露的问题与下阶段改进动作：\n\n">🎯 阶段复盘报告</button>
-              </div>
-            </div>
-
-            <div id="wings-ctx-popover" class="wings-popover" hidden>
-              <div class="wings-popover-head">
-                <strong>新建会话上下文绑定（可选）</strong>
-                <button type="button" class="wings-icon-close" data-close-popover="wings-ctx-popover" aria-label="关闭">✕</button>
-              </div>
-              <div class="wings-form-grid">
+              <div class="wings-more-grid">
                 <label>
-                  <span>本地工作目录（留空则自动隔离）</span>
-                  <input id="wings-quick-workspace" type="text" placeholder="如：~/Documents/ObsidianVault" />
+                  <span>指定工作文件夹（可选）</span>
+                  <input id="wings-quick-workspace" type="text" placeholder="留空自动分配安全空间" />
                 </label>
                 <label>
-                  <span>允许联网域名（逗号分隔，启用🌐联网时生效）</span>
+                  <span>允许访问的网站（开启联网时生效）</span>
                   <input id="wings-quick-domains" type="text" placeholder="如：api.notion.com, docs.python.org" />
                 </label>
               </div>
             </div>
 
-            <div id="wings-context-chips" class="wings-context-chips" hidden></div>
-
-            <!-- Roomy Text Input -->
-            <textarea
-              id="dots-input"
-              rows="3"
-              placeholder="输入你的工作想法、直接粘贴会议记录或资料，按 ⌘/Ctrl + Enter 发送..."
-            ></textarea>
-
-            <!-- Bottom Action Footer -->
+            <!-- Single Clean Bottom Control Bar -->
             <div class="wings-composer-foot">
-              <div class="wings-composer-tools">
-                <button type="button" id="wings-tpl-btn" class="wings-chip-btn" title="插入常用汇报与协作模板">📑 模板</button>
-                <button type="button" id="wings-ctx-btn" class="wings-chip-btn" title="为新对话绑定本地目录或外联白名单">📁 绑定目录 / 域名</button>
-                <span id="dots-composer-status" class="wings-status-text"></span>
+              <div class="wings-composer-left">
+                <!-- Real File Picker -->
+                <input id="wings-file-input" type="file" accept=".md,.txt,.csv,.json,.yaml,.yml,.log,.html,.py,.js,.ts" multiple hidden />
+                <button type="button" id="wings-attach-btn" class="wings-tool-btn" title="添加本地文本或 Markdown 资料">📎 添文件</button>
+
+                <span class="wings-divider" aria-hidden="true"></span>
+
+                <!-- Thinking Effort Segmented Control -->
+                <div class="wings-effort-seg" role="radiogroup" aria-label="思考强度">
+                  <button type="button" class="wings-effort-btn" data-effort="low" aria-pressed="false" title="快速直接回复">⚡ 快速</button>
+                  <button type="button" class="wings-effort-btn active" data-effort="medium" aria-pressed="true" title="速度与质量均衡">⚖️ 均衡</button>
+                  <button type="button" class="wings-effort-btn" data-effort="high" aria-pressed="false" title="深度思考、严谨拆解与详尽汇总">🧠 深度</button>
+                </div>
+
+                <!-- Everyday C-End Capability Toggles -->
+                <div class="wings-caps-group" role="group" aria-label="常用能力">
+                  <button type="button" class="wings-cap-btn active" data-cap="files" aria-pressed="true" title="读写文档并生成可下载报告">📁 写报告</button>
+                  <button type="button" class="wings-cap-btn active" data-cap="memory" aria-pressed="true" title="自动记住你的风格与偏好">🧠 记习惯</button>
+                  <button type="button" class="wings-cap-btn" data-cap="web" aria-pressed="false" title="查阅外部网页资料（自动隔离风险）">🌐 联网</button>
+                </div>
+
+                <button type="button" id="wings-more-btn" class="wings-tool-btn" title="更多能力与文件夹设置">⋯ 更多</button>
               </div>
+
               <div class="wings-composer-right">
-                <button type="button" id="wings-model-pill" class="wings-model-pill" title="点击配置或切换模型">
+                <span id="dots-composer-status" class="wings-status-text"></span>
+                <button type="button" id="wings-model-pill" class="wings-model-pill" title="点击连接或切换大模型">
                   <span class="wings-model-dot" id="wings-model-dot"></span>
-                  <span id="wings-model-label">检查模型连接...</span>
+                  <span id="wings-model-label">连接模型</span>
                 </button>
-                <button type="submit" id="dots-send" class="wings-btn primary wings-send-btn">
-                  <span>发送</span>
-                  <span class="wings-kbd">⌘↵</span>
+                <button type="submit" id="dots-send" class="wings-btn primary wings-send-btn" title="发送（⌘/Ctrl + Enter）">
+                  <span>发送 ↑</span>
                 </button>
               </div>
             </div>
@@ -277,24 +231,24 @@
       </section>
 
       <!-- VIEW 2: ✨ 今日简报 -->
-      <section class="wings-view" data-view-panel="brief" aria-label="今日工作与安全简报">
+      <section class="wings-view" data-view-panel="brief" aria-label="今日工作简报">
         <div class="wings-page-head">
           <div>
             <h2>✨ 今日简报</h2>
-            <p class="wings-sub">汇总任务进展、安全拦截、费用消耗与热力学记忆分布，一屏掌握全天态势。</p>
+            <p class="wings-sub">一屏看完今天的对话进展、待确认事项与记忆沉淀，支持一键导出汇报。</p>
           </div>
           <div class="dots-head-actions">
-            <button type="button" id="wings-brief-refresh" class="wings-btn ghost small">刷新简报</button>
-            <button type="button" id="wings-brief-push" class="wings-btn ghost small">推送至通知通道</button>
+            <button type="button" id="wings-brief-refresh" class="wings-btn ghost small">刷新</button>
+            <button type="button" id="wings-brief-push" class="wings-btn ghost small">发到通知</button>
             <button type="button" id="wings-brief-export" class="wings-btn primary small">导出 .md</button>
           </div>
         </div>
         <div id="wings-brief-kpis" class="wings-kpi-grid">
-          <div class="dots-empty">正在汇总今日数据...</div>
+          <div class="dots-empty">正在汇总今日动态...</div>
         </div>
         <div class="wings-card-panel">
           <div class="wings-panel-head">
-            <strong>运行与安全摘要</strong>
+            <strong>今日工作与安全小结</strong>
             <span id="wings-brief-meta" class="wings-sub"></span>
           </div>
           <div id="wings-brief-body" class="wings-brief-body">
@@ -304,52 +258,58 @@
       </section>
 
       <!-- VIEW 3: 📌 帮你跟进 -->
-      <section class="wings-view" data-view-panel="followups" aria-label="常驻跟进与全局护栏">
+      <section class="wings-view" data-view-panel="followups" aria-label="帮你定时跟进">
         <div class="wings-page-head">
           <div>
             <h2>📌 帮你跟进</h2>
-            <p class="wings-sub">管理定时巡检、文件夹变动监听、Webhook 触发器，并随时执行独立真实性核验。</p>
+            <p class="wings-sub">设定好频率，让 Dae-Wings 按时帮你汇总晨报、周报或盯紧文件夹更新。</p>
           </div>
           <div class="dots-head-actions">
-            <button type="button" id="wings-trigger-tick-btn" class="wings-btn ghost small">⚡ 立即巡检一次</button>
-            <button type="button" id="wings-trigger-new-toggle" class="wings-btn primary small">+ 新增跟进计划</button>
+            <button type="button" id="wings-trigger-tick-btn" class="wings-btn ghost small">⚡ 立即检查一次</button>
+            <button type="button" id="wings-trigger-new-toggle" class="wings-btn primary small">+ 新建定时跟进</button>
           </div>
         </div>
 
         <div id="wings-kill-card" class="wings-kill-banner">
           <div class="wings-kill-info">
-            <strong id="wings-kill-title">🛡️ 全局常驻护栏正常守护中</strong>
-            <p id="wings-kill-desc" class="wings-sub">定时巡检与触发器按预算和去重策略正常运行；紧急情况下可一键冻结所有自动触发。</p>
+            <strong id="wings-kill-title">🛡️ 后台定时跟进守护中</strong>
+            <p id="wings-kill-desc" class="wings-sub">所有自动计划都在你的预算和安全护栏内运行，随时可以一键全部暂停。</p>
           </div>
-          <button type="button" id="wings-kill-toggle-btn" class="wings-btn danger-soft small">开启全局急停</button>
+          <button type="button" id="wings-kill-toggle-btn" class="wings-btn danger-soft small">一键暂停全部</button>
         </div>
 
         <form id="wings-trigger-form" class="wings-inline-form" hidden>
+          <div class="wings-preset-strip">
+            <span class="wings-more-label">一键选频率：</span>
+            <button type="button" class="wings-chip-btn" data-schedule-preset="cron|0 9 * * 1-5">☀️ 工作日早 9 点晨报</button>
+            <button type="button" class="wings-chip-btn" data-schedule-preset="cron|0 17 * * 5">📊 每周五 17 点周报</button>
+            <button type="button" class="wings-chip-btn" data-schedule-preset="interval|1h">⏱️ 每小时巡检一次</button>
+          </div>
           <div class="wings-form-grid">
             <label>
-              <span>关联会话</span>
+              <span>要跟进哪个对话</span>
               <select id="wings-trg-mission" required></select>
             </label>
             <label>
               <span>触发方式</span>
               <select id="wings-trg-kind">
-                <option value="cron">Cron 定时（如 0 9 * * 1-5）</option>
-                <option value="interval">固定间隔（如 30m / 2h）</option>
-                <option value="file_watch">本地目录监听（路径:*.md）</option>
-                <option value="webhook">Webhook 事件接入</option>
+                <option value="cron">按日历定时</option>
+                <option value="interval">按固定间隔</option>
+                <option value="file_watch">监听文件夹变化</option>
+                <option value="webhook">外部消息触发</option>
               </select>
             </label>
             <label>
-              <span>计划表达式 / 监听规则</span>
-              <input id="wings-trg-spec" type="text" required placeholder="例如：0 18 * * 5 或 1h" />
+              <span>时间或文件夹规则</span>
+              <input id="wings-trg-spec" type="text" required placeholder="点上方预设自动填好，如 0 17 * * 5" />
             </label>
             <label>
-              <span>每日最大触发次数</span>
+              <span>每天最多提醒次数</span>
               <input id="wings-trg-max" type="number" min="1" max="500" value="12" />
             </label>
           </div>
           <div class="dots-form-actions">
-            <button type="submit" class="wings-btn primary small">保存跟进计划</button>
+            <button type="submit" class="wings-btn primary small">保存计划</button>
             <button type="button" id="wings-trigger-cancel" class="wings-btn ghost small">取消</button>
           </div>
         </form>
@@ -359,136 +319,126 @@
         <div class="wings-two-col">
           <div class="wings-card-panel">
             <div class="wings-panel-head">
-              <strong>常驻触发计划</strong>
+              <strong>正在跟进的计划</strong>
               <span id="wings-triggers-summary" class="wings-sub">0 条</span>
             </div>
             <div id="wings-triggers-list" class="dots-card-stack">
-              <div class="dots-empty">暂无常驻跟进计划，点击右上角「+ 新增跟进计划」创建。</div>
+              <div class="dots-empty">还没有定时计划，点右上角「+ 新建定时跟进」设一个吧。</div>
             </div>
           </div>
 
           <div class="wings-card-panel">
             <div class="wings-panel-head">
-              <strong>独立 Verifier 核验回执</strong>
-              <button type="button" id="wings-verify-active-btn" class="wings-btn ghost small">核验当前会话</button>
+              <strong>真实进度核对</strong>
+              <button type="button" id="wings-verify-active-btn" class="wings-btn ghost small">核对当前对话</button>
             </div>
             <div id="wings-verify-result" class="dots-card-stack">
-              <div class="dots-empty">点击「核验当前会话」独立比对磁盘文件与执行实态，自动识别假报完成（DRIFT_DETECTED）。</div>
+              <div class="dots-empty">点「核对当前对话」，独立检查 AI 声称完成的文件是否真实落盘，防止虚报进度。</div>
             </div>
           </div>
         </div>
       </section>
 
       <!-- VIEW 4: 🪪 关于你 -->
-      <section class="wings-view" data-view-panel="about" aria-label="关于你与热力学记忆">
+      <section class="wings-view" data-view-panel="about" aria-label="关于你与偏好记忆">
         <div class="wings-page-head">
           <div>
-            <h2>🪪 关于你 · 热力学个人记忆</h2>
-            <p class="wings-sub">高温核心底色永久保底，习得习惯随复用升温或演化更新，低温临时记忆可按需遗忘——一切对你透明可控。</p>
+            <h2>🪪 关于你 · 记忆与偏好</h2>
+            <p class="wings-sub">你钉选的核心习惯会永久保留，常用偏好会越用越默契，过时的临时记录可以随时清理。</p>
           </div>
           <div class="dots-head-actions">
-            <button type="button" id="dots-mem-prune-dry" class="wings-btn ghost small">预览低温遗忘</button>
-            <button type="button" id="dots-mem-prune-run" class="wings-btn ghost small">清理低温记忆</button>
+            <button type="button" id="dots-mem-prune-dry" class="wings-btn ghost small">查看可清理项</button>
+            <button type="button" id="dots-mem-prune-run" class="wings-btn ghost small">清理旧记忆</button>
           </div>
         </div>
 
         <div class="wings-mem-controls">
-          <input id="wings-mem-search" type="search" placeholder="搜索记忆键名或内容..." aria-label="搜索记忆" />
-          <select id="dots-mem-layer-filter" aria-label="记忆分层过滤">
-            <option value="">全部 4 层</option>
-            <option value="procedural">Procedural · 底层原则</option>
-            <option value="semantic">Semantic · 习得知识</option>
-            <option value="episodic">Episodic · 任务情景</option>
-            <option value="working">Working · 临时记忆</option>
+          <input id="wings-mem-search" type="search" placeholder="搜索记住的内容..." aria-label="搜索记忆" />
+          <select id="dots-mem-layer-filter" aria-label="记忆分类">
+            <option value="">全部分类</option>
+            <option value="procedural">长期原则</option>
+            <option value="semantic">工作偏好与知识</option>
+            <option value="episodic">历史经历</option>
+            <option value="working">临时备忘</option>
           </select>
-          <div class="wings-band-pills" role="group" aria-label="温度带过滤">
-            <button type="button" class="wings-band-btn active" data-band="">全部温度</button>
-            <button type="button" class="wings-band-btn" data-band="hot">🔥 HOT 底色</button>
-            <button type="button" class="wings-band-btn" data-band="warm">🌤️ WARM 习得</button>
-            <button type="button" class="wings-band-btn" data-band="cold">❄️ COLD 低温</button>
+          <div class="wings-band-pills" role="group" aria-label="记忆温度筛选">
+            <button type="button" class="wings-band-btn active" data-band="">全部</button>
+            <button type="button" class="wings-band-btn" data-band="hot">🔥 核心底色</button>
+            <button type="button" class="wings-band-btn" data-band="warm">🌤️ 习得偏好</button>
+            <button type="button" class="wings-band-btn" data-band="cold">❄️ 即将遗忘</button>
           </div>
         </div>
 
         <form id="dots-mem-add-form" class="dots-mem-form wings-card-panel">
           <div class="dots-mem-form-row">
             <select id="dots-mem-layer">
-              <option value="procedural">底层原则 (Procedural)</option>
-              <option value="semantic" selected>习得事实 (Semantic)</option>
-              <option value="episodic">情景记录 (Episodic)</option>
+              <option value="procedural">长期原则（始终遵守）</option>
+              <option value="semantic" selected>工作偏好 / 常用事实</option>
+              <option value="episodic">项目背景经历</option>
             </select>
-            <input id="dots-mem-key" type="text" placeholder="键名，如 pref.report_style" />
+            <input id="dots-mem-key" type="text" placeholder="起个简短标签，如：周报风格" />
           </div>
-          <textarea id="dots-mem-content" rows="2" required placeholder="告诉 Dae-Wings 你的汇报口吻、常用目录或协作规则（自动拒绝明文密钥）..."></textarea>
+          <textarea id="dots-mem-content" rows="2" required placeholder="例如：写周报时先给 3 条核心结论，再用表格列出交付项与风险..."></textarea>
           <div class="dots-mem-form-foot">
             <label class="dots-check">
               <input id="dots-mem-pin" type="checkbox" />
-              <span>钉选为高温记忆底色（永久保底不遗忘）</span>
+              <span>钉选为核心底色（永久记住不遗忘）</span>
             </label>
-            <button type="submit" class="wings-btn primary small">记住这条</button>
+            <button type="submit" class="wings-btn primary small">记下来</button>
           </div>
         </form>
 
         <div id="dots-mem-prune-banner" class="dots-banner" hidden></div>
 
         <div id="dots-memories" class="wings-mem-grid">
-          <div class="dots-empty">暂无记忆条目。</div>
+          <div class="dots-empty">还没有记录偏好，先写一条你的汇报习惯吧。</div>
         </div>
 
         <div class="wings-two-col wings-infra-row">
           <div class="wings-card-panel">
             <div class="wings-panel-head">
-              <strong>🔐 连接器凭据与作用域隔离</strong>
+              <strong>🔐 已授权连接器</strong>
             </div>
             <div id="wings-connectors" class="dots-card-stack">
-              <div class="dots-empty">加载连接器状态...</div>
+              <div class="dots-empty">加载中...</div>
             </div>
           </div>
           <div class="wings-card-panel">
             <div class="wings-panel-head">
-              <strong>🔔 异步通知通道</strong>
+              <strong>🔔 消息提醒方式</strong>
             </div>
             <div id="dots-channels" class="dots-card-stack">
-              <div class="dots-empty">加载通道状态...</div>
+              <div class="dots-empty">加载中...</div>
             </div>
           </div>
         </div>
       </section>
     </div>
 
-    <!-- 3. Collapsible Right Drawer -->
-    <aside id="wings-drawer" class="dots-inspector wings-drawer" aria-label="成果物预览与安全签批抽屉">
+    <!-- 3. Collapsible Right Drawer: Artifacts & Pending Confirmations -->
+    <aside id="wings-drawer" class="dots-inspector wings-drawer" aria-label="生成文件与待你确认">
       <div class="wings-drawer-top">
         <div class="dots-tabs" role="tablist">
-          <button type="button" class="dots-tab active" data-tab="approvals" role="tab">
-            🛡️ 签批 <span id="wings-drawer-approvals-badge" class="dots-mini-badge">0</span>
+          <button type="button" class="dots-tab active" data-tab="artifacts" role="tab">
+            📄 生成文件
           </button>
-          <button type="button" class="dots-tab" data-tab="artifacts" role="tab">
-            📄 成果物
+          <button type="button" class="dots-tab" data-tab="approvals" role="tab">
+            🛡️ 待确认 <span id="wings-drawer-approvals-badge" class="dots-mini-badge">0</span>
           </button>
           <button type="button" class="dots-tab" data-tab="progress" role="tab">
-            🧭 交接
+            🧭 进度备忘
           </button>
         </div>
-        <button type="button" id="wings-drawer-close" class="wings-icon-close" title="收起抽屉" aria-label="收起抽屉">✕</button>
+        <button type="button" id="wings-drawer-close" class="wings-icon-close" title="收起" aria-label="收起">✕</button>
       </div>
 
-      <div class="dots-tab-panel active" data-panel="approvals">
+      <div class="dots-tab-panel active" data-panel="artifacts">
         <div class="dots-panel-toolbar">
-          <span class="wings-sub">L2/L3 与外部隔离后的外写自动冻结，核对摘要后放行</span>
-          <button type="button" id="dots-refresh-approvals" class="wings-btn ghost small">刷新</button>
-        </div>
-        <div id="dots-approvals" class="dots-card-stack">
-          <div class="dots-empty">暂无待签批动作，安心协作中。</div>
-        </div>
-      </div>
-
-      <div class="dots-tab-panel" data-panel="artifacts">
-        <div class="dots-panel-toolbar">
-          <span class="wings-sub">点击文件即时预览或导出</span>
-          <button type="button" id="wings-refresh-files" class="wings-btn ghost small">刷新文件</button>
+          <span class="wings-sub">点任意文件直接预览、复制或下载</span>
+          <button type="button" id="wings-refresh-files" class="wings-btn ghost small">刷新</button>
         </div>
         <div id="wings-files-list" class="wings-files-list">
-          <div class="dots-empty">选择会话后展示隔离工作区产出文件。</div>
+          <div class="dots-empty">本次对话还没有生成文件。</div>
         </div>
         <div id="wings-file-preview-wrap" class="wings-file-preview-wrap" hidden>
           <div class="wings-preview-head">
@@ -502,20 +452,30 @@
         </div>
       </div>
 
+      <div class="dots-tab-panel" data-panel="approvals">
+        <div class="dots-panel-toolbar">
+          <span class="wings-sub">涉及外部发送或重要变更时，会先在这里等你点头</span>
+          <button type="button" id="dots-refresh-approvals" class="wings-btn ghost small">刷新</button>
+        </div>
+        <div id="dots-approvals" class="dots-card-stack">
+          <div class="dots-empty">暂无需要你确认的敏感操作。</div>
+        </div>
+      </div>
+
       <div class="dots-tab-panel" data-panel="progress">
         <div id="dots-progress" class="dots-card-stack">
-          <div class="dots-empty">选择会话后展示经 SHA-256 校验的跨会话交接产物。</div>
+          <div class="dots-empty">开始对话后，这里会自动记录已完成和待办项。</div>
         </div>
       </div>
     </aside>
 
-    <!-- 4. Built-in Native Dae-Wings Model Settings Modal -->
+    <!-- 4. Built-in Native Model Settings Modal -->
     <dialog id="wings-model-dialog" class="wings-modal" aria-labelledby="wings-model-title">
       <div class="wings-modal-card">
         <header class="wings-modal-head">
           <div>
-            <h3 id="wings-model-title">⚙️ 模型连接设置</h3>
-            <p class="wings-sub">支持 OpenAI 兼容、DeepSeek、Anthropic、Gemini 与本地 Ollama；密钥安全存入系统钥匙串。</p>
+            <h3 id="wings-model-title">⚙️ 连接大模型</h3>
+            <p class="wings-sub">选择你常用的模型服务商填入 API Key，密钥安全存入系统钥匙串。</p>
           </div>
           <button type="button" id="wings-model-close" class="wings-icon-close" aria-label="关闭">✕</button>
         </header>
@@ -525,13 +485,13 @@
         <form id="wings-model-form" class="wings-modal-form">
           <div class="wings-form-grid">
             <label>
-              <span>服务商预设</span>
+              <span>服务商</span>
               <select id="wings-m-provider">
                 <option value="custom">自定义 OpenAI 兼容</option>
               </select>
             </label>
             <label>
-              <span>协议格式</span>
+              <span>接口协议</span>
               <select id="wings-m-format">
                 <option value="openai_chat">OpenAI Chat Completions</option>
                 <option value="openai_responses">OpenAI Responses</option>
@@ -540,11 +500,11 @@
               </select>
             </label>
             <label class="wings-span-2">
-              <span>API 根地址 (Base URL)</span>
+              <span>API 地址</span>
               <input id="wings-m-base-url" type="text" required placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false" />
             </label>
             <label class="wings-span-2">
-              <span>模型 ID</span>
+              <span>模型名称</span>
               <input id="wings-m-model" type="text" required placeholder="例如：gpt-4o / deepseek-chat / claude-sonnet-4" autocomplete="off" spellcheck="false" />
             </label>
             <label>
@@ -552,18 +512,18 @@
               <input id="wings-m-key" type="password" placeholder="sk-..." autocomplete="new-password" />
             </label>
             <label>
-              <span>超时时间（秒）</span>
+              <span>超时（秒）</span>
               <input id="wings-m-timeout" type="number" min="10" max="600" value="120" />
             </label>
           </div>
 
           <label class="dots-check">
             <input id="wings-m-persist" type="checkbox" checked />
-            <span>安全保存到系统钥匙串（下次启动自动恢复，绝不明文落盘）</span>
+            <span>安全保存到系统钥匙串（下次打开自动连上）</span>
           </label>
           <label class="dots-check">
             <input id="wings-m-ack" type="checkbox" checked />
-            <span>允许将本次对话上下文发送到所选模型接口</span>
+            <span>确认将本次对话发送到所选模型服务</span>
           </label>
 
           <div id="wings-model-feedback" class="dots-banner" hidden></div>
@@ -579,7 +539,7 @@
     </dialog>
   </section>
 
-  <script src="/static/wings-md.js?v=wings-p5-2"></script>
-  <script src="/static/dots.js?v=wings-p5-2"></script>
+  <script src="/static/wings-md.js?v=wings-p5-3"></script>
+  <script src="/static/dots.js?v=wings-p5-3"></script>
 </body>
 </html>

@@ -69,13 +69,23 @@
 
   function capabilityLabel(cap) {
     var map = {
-      files: "📁 文件",
-      memory: "🧠 记忆",
+      files: "📁 写报告",
+      memory: "🧠 记习惯",
       web: "🌐 联网",
       shell: "⌨️ 终端",
       code: "🛠️ 代码",
     };
     return map[String(cap || "").toLowerCase()] || String(cap || "");
+  }
+
+  function layerLabel(layer) {
+    var map = {
+      procedural: "长期原则",
+      semantic: "工作偏好",
+      episodic: "历史经历",
+      working: "临时备忘",
+    };
+    return map[String(layer || "").toLowerCase()] || String(layer || "");
   }
 
   function riskBadge(riskLevel) {
@@ -419,7 +429,7 @@
           '%"></div></div>' +
           '<div class="dots-badges">' +
           '<span class="dots-pill">' +
-          esc(mem.layer) +
+          esc(layerLabel(mem.layer)) +
           "</span>" +
           '<span class="dots-pill">命中 ' +
           esc(mem.access_count || 0) +
@@ -751,6 +761,7 @@
       activeRole: "general",
       thinkingEffort: "medium",
       capabilities: { files: true, memory: true, web: false, shell: false, code: false },
+      attachments: [],
       activeFilePath: "",
       activeFileContent: "",
       lastDigest: null,
@@ -766,9 +777,9 @@
 
     var elMissions = document.getElementById("dots-missions");
     var elStream = document.getElementById("dots-stream");
+    var initialWelcomeHtml = elStream.innerHTML;
     var elTitle = document.getElementById("dots-active-title");
     var elMeta = document.getElementById("dots-active-meta");
-    var elSse = document.getElementById("dots-sse-indicator");
     var elApprovals = document.getElementById("dots-approvals");
     var elMemories = document.getElementById("dots-memories");
     var elProgress = document.getElementById("dots-progress");
@@ -787,13 +798,14 @@
     var elBriefKpis = document.getElementById("wings-brief-kpis");
     var elBriefBody = document.getElementById("wings-brief-body");
     var elBriefMeta = document.getElementById("wings-brief-meta");
-    var elContextChips = document.getElementById("wings-context-chips");
+    var elAttachChips = document.getElementById("wings-attach-chips");
     var btnPause = document.getElementById("dots-btn-pause");
-    var btnRecover = document.getElementById("dots-btn-recover");
-    var btnVerify = document.getElementById("wings-btn-verify");
     var btnClearTaint = document.getElementById("dots-btn-clear-taint");
     var inputBox = document.getElementById("dots-input");
     var modelDialog = document.getElementById("wings-model-dialog");
+    var morePopover = document.getElementById("wings-more-popover");
+    var moreBtn = document.getElementById("wings-more-btn");
+    var fileInput = document.getElementById("wings-file-input");
 
     function api(path, options) {
       var opts = Object.assign({ headers: { "Content-Type": "application/json" } }, options || {});
@@ -943,40 +955,74 @@
       });
     });
 
-    function refreshContextChips() {
-      var ws = (document.getElementById("wings-quick-workspace").value || "").trim();
-      var doms = (document.getElementById("wings-quick-domains").value || "").trim();
-      var chips = [];
-      if (ws) chips.push('<span class="dots-pill accent">📁 目录：' + esc(ws) + "</span>");
-      if (doms) chips.push('<span class="dots-pill accent">🌐 允许域名：' + esc(doms) + "</span>");
-      elContextChips.innerHTML = chips.join("");
-      elContextChips.hidden = chips.length === 0;
+    function renderAttachmentChips() {
+      if (!state.attachments.length) {
+        elAttachChips.innerHTML = "";
+        elAttachChips.hidden = true;
+        return;
+      }
+      elAttachChips.hidden = false;
+      elAttachChips.innerHTML = state.attachments
+        .map(function (att, idx) {
+          return (
+            '<span class="wings-attach-chip">📎 ' +
+            esc(att.name) +
+            " (" +
+            esc(formatBytes(att.size)) +
+            ') <button type="button" data-remove-attach="' +
+            idx +
+            '" aria-label="移除">✕</button></span>'
+          );
+        })
+        .join("");
     }
-    document.getElementById("wings-quick-workspace").addEventListener("input", refreshContextChips);
-    document.getElementById("wings-quick-domains").addEventListener("input", refreshContextChips);
 
-    var tplMenu = document.getElementById("wings-tpl-menu");
-    var ctxPop = document.getElementById("wings-ctx-popover");
-    document.getElementById("wings-tpl-btn").addEventListener("click", function () {
-      ctxPop.hidden = true;
-      tplMenu.hidden = !tplMenu.hidden;
+    document.getElementById("wings-attach-btn").addEventListener("click", function () {
+      if (fileInput) fileInput.click();
     });
-    document.getElementById("wings-ctx-btn").addEventListener("click", function () {
-      tplMenu.hidden = true;
-      ctxPop.hidden = !ctxPop.hidden;
-    });
-    document.querySelectorAll("[data-close-popover]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        var el = document.getElementById(btn.dataset.closePopover);
-        if (el) el.hidden = true;
+    if (fileInput) {
+      fileInput.addEventListener("change", function () {
+        var files = Array.prototype.slice.call(fileInput.files || []).slice(0, 5);
+        files.forEach(function (file) {
+          if (file.size > 120000) {
+            elComposerStatus.textContent = file.name + " 超过 120KB，已跳过";
+            return;
+          }
+          var reader = new FileReader();
+          reader.onload = function () {
+            state.attachments.push({
+              name: file.name,
+              size: file.size,
+              content: String(reader.result || "").slice(0, 30000),
+            });
+            renderAttachmentChips();
+          };
+          reader.readAsText(file);
+        });
+        fileInput.value = "";
       });
+    }
+    elAttachChips.addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-remove-attach]");
+      if (!btn) return;
+      state.attachments.splice(Number(btn.dataset.removeAttach), 1);
+      renderAttachmentChips();
     });
-    tplMenu.addEventListener("click", function (ev) {
-      var item = ev.target.closest("[data-insert-tpl]");
-      if (!item) return;
-      inputBox.value = (item.dataset.insertTpl || "").replace(/\\n/g, "\n");
-      tplMenu.hidden = true;
-      inputBox.focus();
+
+    moreBtn.addEventListener("click", function () {
+      morePopover.hidden = !morePopover.hidden;
+      moreBtn.classList.toggle("active", !morePopover.hidden);
+    });
+
+    // Quick schedule preset buttons in Follow-ups
+    document.querySelectorAll("[data-schedule-preset]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var parts = (btn.dataset.schedulePreset || "").split("|");
+        if (parts.length === 2) {
+          document.getElementById("wings-trg-kind").value = parts[0];
+          document.getElementById("wings-trg-spec").value = parts[1];
+        }
+      });
     });
 
     // Built-in Model Settings Modal
@@ -1124,19 +1170,9 @@
         state.source = null;
       }
       if (!missionId || typeof EventSource === "undefined") return;
-      elSse.textContent = "连接中";
-      elSse.className = "dots-pill accent";
       var url = "/api/dots/missions/" + encodeURIComponent(missionId) + "/stream?after_seq=" + state.lastSeq;
       var es = new EventSource(url);
       state.source = es;
-      es.onopen = function () {
-        elSse.textContent = "实时已连";
-        elSse.className = "dots-pill ok";
-      };
-      es.onerror = function () {
-        elSse.textContent = "重连中";
-        elSse.className = "dots-pill warn";
-      };
       [
         "mission_created",
         "user_message",
@@ -1189,28 +1225,36 @@
       });
     }
 
+    function resetToNewChat() {
+      if (state.source) {
+        state.source.close();
+        state.source = null;
+      }
+      state.activeMissionId = "";
+      state.lastSeq = 0;
+      shell.dataset.busy = "false";
+      elTitle.hidden = true;
+      elTitle.textContent = "";
+      elMeta.innerHTML = "";
+      btnPause.hidden = true;
+      btnClearTaint.hidden = true;
+      elStream.innerHTML = initialWelcomeHtml;
+      elMissions.innerHTML = renderMissionList(state.missions, "");
+      if (inputBox) inputBox.focus();
+    }
+
     function loadMissionDetail(missionId, keepStream) {
       if (!missionId) return Promise.resolve();
       state.activeMissionId = missionId;
       return api("/api/dots/missions/" + encodeURIComponent(missionId)).then(function (detail) {
         var m = detail.mission;
         shell.dataset.busy = detail.running_in_background ? "true" : "false";
+        elTitle.hidden = false;
         elTitle.textContent = m.title || m.mission_id;
-        elMeta.innerHTML =
-          '<span class="dots-pill ' +
-          statusTone(m.status) +
-          '">' +
-          esc(statusLabel(m.status)) +
-          "</span>" +
-          '<span class="dots-pill">约束 v' +
-          esc(m.constraints_version) +
-          "</span>" +
-          (detail.tainted
-            ? '<span class="dots-pill warn" title="TAINTED CONTEXT">🛡️ 已隔离外部内容 · 外写需你确认</span>'
-            : '<span class="dots-pill ok">本地纯净上下文</span>');
-        btnPause.disabled = m.status !== "RUNNING" && m.status !== "WAITING_EVENT";
-        btnRecover.disabled = m.status !== "RUNNING";
-        btnVerify.disabled = false;
+        elMeta.innerHTML = detail.tainted
+          ? '<span class="dots-pill warn" title="已读取外部网页，敏感操作会先征求你确认">🛡️ 已隔离外部内容</span>'
+          : "";
+        btnPause.hidden = m.status !== "RUNNING" && m.status !== "WAITING_EVENT";
         btnClearTaint.hidden = !detail.tainted;
 
         elProgress.innerHTML = renderProgressCard(detail);
@@ -1494,44 +1538,9 @@
       }
     });
 
-    // New mission sidebar form
-    var newForm = document.getElementById("dots-new-mission-form");
+    // "+ 新对话" jumps cleanly to fresh welcome canvas (zero forms!)
     document.getElementById("dots-toggle-new").addEventListener("click", function () {
-      newForm.hidden = !newForm.hidden;
-    });
-    document.getElementById("dots-cancel-new").addEventListener("click", function () {
-      newForm.hidden = true;
-    });
-    newForm.addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      var domains = (document.getElementById("dots-new-domains").value || "")
-        .split(",")
-        .map(function (s) {
-          return s.trim();
-        })
-        .filter(Boolean);
-      var payload = {
-        title: document.getElementById("dots-new-title").value.trim(),
-        objective: document.getElementById("dots-new-objective").value.trim(),
-        workspace_root: document.getElementById("dots-new-workspace").value.trim(),
-      };
-      if (domains.length) {
-        payload.constraints = {
-          allowed_egress_domains: domains,
-          allowed_egress_methods: ["GET"],
-        };
-      }
-      api("/api/dots/missions", { method: "POST", body: JSON.stringify(payload) })
-        .then(function (res) {
-          newForm.reset();
-          newForm.hidden = true;
-          return refreshMissions().then(function () {
-            return loadMissionDetail(res.mission.mission_id, false);
-          });
-        })
-        .catch(function (err) {
-          elComposerStatus.textContent = "创建失败：" + err.message;
-        });
+      resetToNewChat();
     });
 
     elMissions.addEventListener("click", function (ev) {
@@ -1541,35 +1550,43 @@
 
     // Composer submit
     function submitComposer() {
-      var text = inputBox.value.trim();
-      if (!text) return;
-      var mode = document.querySelector('input[name="dots-mode"]:checked').value;
-      tplMenu.hidden = true;
-      ctxPop.hidden = true;
+      var baseText = inputBox.value.trim();
+      if (!baseText && !state.attachments.length) return;
+      var attachBlock = state.attachments.length
+        ? "\n\n" +
+          state.attachments
+            .map(function (a) {
+              return "[附件：" + a.name + "]\n" + a.content;
+            })
+            .join("\n\n")
+        : "";
+      var text = (baseText || "请帮我阅读并整理以下附件资料：") + attachBlock;
+      var steerEl = document.getElementById("wings-steer-check");
+      var isSteer = Boolean(steerEl && steerEl.checked && state.activeMissionId);
+      morePopover.hidden = true;
+      moreBtn.classList.remove("active");
 
       function dispatchToMission(mid) {
-        var path =
-          mode === "steer"
-            ? "/api/dots/missions/" + encodeURIComponent(mid) + "/steer"
-            : "/api/dots/missions/" + encodeURIComponent(mid) + "/chat";
-        var body =
-          mode === "steer"
-            ? { actor: "owner", instruction: text }
-            : {
-                actor: "user",
-                message: text,
-                wait: false,
-                thinking_effort: state.thinkingEffort,
-                role_preset: state.activeRole,
-                enabled_capabilities: enabledCapabilitiesList(),
-              };
-        elComposerStatus.textContent = mode === "steer" ? "正在写入新约束版本..." : "已提交会话...";
+        var path = isSteer
+          ? "/api/dots/missions/" + encodeURIComponent(mid) + "/steer"
+          : "/api/dots/missions/" + encodeURIComponent(mid) + "/chat";
+        var body = isSteer
+          ? { actor: "owner", instruction: text }
+          : {
+              actor: "user",
+              message: text,
+              wait: false,
+              thinking_effort: state.thinkingEffort,
+              role_preset: state.activeRole,
+              enabled_capabilities: enabledCapabilitiesList(),
+            };
+        elComposerStatus.textContent = isSteer ? "正在调整方向..." : "发送中...";
         return api(path, { method: "POST", body: JSON.stringify(body) }).then(function () {
           inputBox.value = "";
-          elComposerStatus.textContent =
-            mode === "steer"
-              ? "Live Steering 已生效"
-              : effortLabel(state.thinkingEffort) + " · Dae-Wings 推进中";
+          state.attachments = [];
+          renderAttachmentChips();
+          if (steerEl) steerEl.checked = false;
+          elComposerStatus.textContent = isSteer ? "方向已调整" : effortLabel(state.thinkingEffort) + " · 思考中";
           refreshMissions();
           loadMissionDetail(mid, true);
         });
@@ -1584,8 +1601,8 @@
           })
           .filter(Boolean);
         var createPayload = {
-          title: text.slice(0, 42),
-          objective: text,
+          title: (baseText || (state.attachments[0] && state.attachments[0].name) || "新对话").slice(0, 42),
+          objective: text.slice(0, 3800),
           workspace_root: quickWs,
         };
         if (quickDomains.length) {
@@ -1605,13 +1622,13 @@
               });
           })
           .catch(function (err) {
-            elComposerStatus.textContent = "操作失败：" + err.message;
+            elComposerStatus.textContent = "发送失败：" + err.message;
           });
         return;
       }
 
       dispatchToMission(state.activeMissionId).catch(function (err) {
-        elComposerStatus.textContent = "操作失败：" + err.message;
+        elComposerStatus.textContent = "发送失败：" + err.message;
       });
     }
 
@@ -1626,7 +1643,7 @@
       }
     });
 
-    // Mission lifecycle buttons
+    // Essential Mission Actions
     btnPause.addEventListener("click", function () {
       if (!state.activeMissionId) return;
       api("/api/dots/missions/" + encodeURIComponent(state.activeMissionId) + "/pause", {
@@ -1637,17 +1654,6 @@
         loadMissionDetail(state.activeMissionId, true);
       });
     });
-    btnRecover.addEventListener("click", function () {
-      if (!state.activeMissionId) return;
-      api("/api/dots/missions/" + encodeURIComponent(state.activeMissionId) + "/recover", {
-        method: "POST",
-        body: JSON.stringify({ actor: "owner", reason: "manual_recovery" }),
-      }).then(function () {
-        refreshMissions();
-        loadMissionDetail(state.activeMissionId, true);
-      });
-    });
-    btnVerify.addEventListener("click", verifyCurrentMission);
     document.getElementById("wings-verify-active-btn").addEventListener("click", verifyCurrentMission);
     btnClearTaint.addEventListener("click", function () {
       if (!state.activeMissionId) return;
