@@ -47,6 +47,8 @@ class BackupResult:
     sequence_ok: bool
     verified: bool
     manifest: str = ""
+    reused: bool = False
+    pruned_backups: int = 0
 
     def describe(self) -> dict[str, object]:
         return {
@@ -59,6 +61,8 @@ class BackupResult:
             "sequence_ok": self.sequence_ok,
             "verified": self.verified,
             "manifest": self.manifest,
+            "reused": self.reused,
+            "pruned_backups": self.pruned_backups,
         }
 
 
@@ -86,6 +90,7 @@ class RestoreResult:
 class _Verification:
     integrity: str = ""
     events: int = 0
+    last_event_id: str = ""
     schema_version: int = 0
     sequence_ok: bool = True
     broken_aggregates: list[str] = field(default_factory=list)
@@ -111,6 +116,10 @@ def _verify(path: Path) -> _Verification:
         integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         events = int(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+        last_row = connection.execute(
+            "SELECT event_id FROM events ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        last_event_id = str(last_row["event_id"]) if last_row else ""
         broken: list[str] = []
         for row in connection.execute(
             """
@@ -123,6 +132,7 @@ def _verify(path: Path) -> _Verification:
         return _Verification(
             integrity=integrity,
             events=events,
+            last_event_id=last_event_id,
             schema_version=version,
             sequence_ok=not broken,
             broken_aggregates=broken,
@@ -133,15 +143,76 @@ def _verify(path: Path) -> _Verification:
         connection.close()
 
 
+def _source_state(path: Path) -> tuple[int, str, int]:
+    """Return `(event_count, last_event_id, schema_version)` of the live database."""
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        events = int(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+        last_row = connection.execute(
+            "SELECT event_id FROM events ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        return events, (str(last_row["event_id"]) if last_row else ""), version
+    finally:
+        connection.close()
+
+
+def _prune_old_backups(root: Path, *, max_keep: int) -> int:
+    if max_keep <= 0 or not root.is_dir():
+        return 0
+    dirs = sorted((p for p in root.iterdir() if p.is_dir()), reverse=True)
+    removed = 0
+    for stale in dirs[max_keep:]:
+        shutil.rmtree(stale, ignore_errors=True)
+        removed += 1
+    return removed
+
+
 def create_backup(
     workspace: WorkspaceSettings,
     *,
     label: str = "",
+    skip_if_unchanged: bool = False,
+    max_keep: int = 0,
 ) -> BackupResult:
-    """Snapshot the event store with the SQLite backup API and verify the copy."""
+    """Snapshot the event store with the SQLite backup API and verify the copy.
+
+    When `skip_if_unchanged=True`, an existing verified backup with the exact same
+    `(events, last_event_id, schema_version)` is reused instead of duplicating the
+    SQLite database on disk. When `max_keep > 0`, older backup directories beyond
+    that retention limit are pruned automatically.
+    """
     source = workspace.database_path
     if not source.is_file():
         raise BackupError(f"no database to back up at {source}", path=str(source))
+
+    if skip_if_unchanged and workspace.backups_path.is_dir():
+        live_events, live_last, live_version = _source_state(source)
+        for existing in list_backups(workspace):
+            if (
+                existing.get("verified") is True
+                and existing.get("events") == live_events
+                and existing.get("last_event_id") == live_last
+                and existing.get("schema_version") == live_version
+            ):
+                db_path = Path(str(existing["path"])) / "daedalus.db"
+                if db_path.is_file():
+                    pruned = _prune_old_backups(workspace.backups_path, max_keep=max_keep)
+                    return BackupResult(
+                        path=str(existing["path"]),
+                        database=str(db_path),
+                        bytes=db_path.stat().st_size,
+                        events=live_events,
+                        schema_version=live_version,
+                        integrity=str(existing.get("integrity", "ok")),
+                        sequence_ok=bool(existing.get("sequence_ok", True)),
+                        verified=True,
+                        manifest=str(Path(str(existing["path"])) / "manifest.json"),
+                        reused=True,
+                        pruned_backups=pruned,
+                    )
+            break
 
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
     name = f"{stamp}{'-' + label if label else ''}"
@@ -169,6 +240,7 @@ def create_backup(
                 "label": label,
                 "source": str(source),
                 "events": verification.events,
+                "last_event_id": verification.last_event_id,
                 "schema_version": verification.schema_version,
                 "integrity": verification.integrity,
                 "sequence_ok": verification.sequence_ok,
@@ -197,6 +269,7 @@ def create_backup(
             path=str(target),
         )
 
+    pruned = _prune_old_backups(workspace.backups_path, max_keep=max_keep)
     logger.info("backup verified: %d events, integrity=%s", verification.events, verification.integrity)
     return BackupResult(
         path=str(target_dir),
@@ -208,6 +281,8 @@ def create_backup(
         sequence_ok=verification.sequence_ok,
         verified=verification.verified,
         manifest=str(manifest_path),
+        reused=False,
+        pruned_backups=pruned,
     )
 
 

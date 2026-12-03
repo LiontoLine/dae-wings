@@ -232,15 +232,10 @@ class ServiceSettings:
     port: int = 13475
     max_concurrent_runs: int = 2
     auth_required: bool = False
-    #: Explicit opt-in for private-data realwork research execution routes.
-    #: Historical realwork receipts remain readable when this is false.
-    enable_realwork_research: bool = False
 
     def validate(self) -> None:
         if type(self.auth_required) is not bool:
             raise ConfigError("service.auth_required must be a boolean")
-        if type(self.enable_realwork_research) is not bool:
-            raise ConfigError("service.enable_realwork_research must be a boolean")
         if not 1 <= self.port <= 65535:
             raise ConfigError("service.port must be within 1..65535")
         if self.max_concurrent_runs < 1:
@@ -343,7 +338,6 @@ class Settings:
             "independent_validation_levels": list(self.policy.independent_validation_levels),
             "identity_required": self.identity.required,
             "service": f"{self.service.host}:{self.service.port}",
-            "realwork_research_enabled": self.service.enable_realwork_research,
             "providers": {
                 role: {
                     "base_url": provider.base_url,
@@ -379,7 +373,6 @@ _ENV_FIELDS: dict[str, tuple[str, str, type]] = {
     "SERVICE_HOST": ("service", "host", str),
     "SERVICE_PORT": ("service", "port", int),
     "MAX_CONCURRENT_RUNS": ("service", "max_concurrent_runs", int),
-    "ENABLE_REALWORK_RESEARCH": ("service", "enable_realwork_research", bool),
     "MODEL_BASE_URL": ("provider", "base_url", str),
     "MODEL_NAME": ("provider", "model", str),
     "MODEL_API_KEY_ENV": ("provider", "api_key_env", str),
@@ -538,7 +531,6 @@ def _apply_overrides(settings: Settings, overrides: dict[str, Any]) -> Settings:
         "host": ("service", "host"),
         "port": ("service", "port"),
         "max_concurrent_runs": ("service", "max_concurrent_runs"),
-        "enable_realwork_research": ("service", "enable_realwork_research"),
     }
     patches: dict[str, dict[str, Any]] = {}
     for key, value in overrides.items():

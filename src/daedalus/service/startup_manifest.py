@@ -1,9 +1,9 @@
 """Component-scoped startup source manifests and service router registration.
 
-Core control-plane, requirement-evidence, and console files are always strictly
-hashed at startup. Optional study/research components contribute their own file
-manifests ONLY when explicitly registered; a missing file in any enabled
-component fails startup closed rather than silently skipping hashes.
+Core control-plane, harness, requirement-evidence, and console files are strictly
+hashed at startup. Optional components contribute their own file manifests only
+when explicitly registered; any missing file in an enabled component fails
+startup closed rather than silently skipping hashes.
 """
 
 from __future__ import annotations
@@ -12,12 +12,11 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from daedalus.config import ConfigError
-
 CORE_SOURCE_FILES: tuple[str, ...] = (
     "config.py",
     "cli.py",
     "domain/events.py",
+    "domain/fsm.py",
     "model/base.py",
     "model/observed.py",
     "model/multi_provider.py",
@@ -25,6 +24,7 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "infrastructure/keychain.py",
     "infrastructure/retrieval_tools.py",
     "infrastructure/behavior_runner.py",
+    "infrastructure/blob_store.py",
     "application/agentic_rag.py",
     "application/hybrid_retrieval.py",
     "application/saved_models.py",
@@ -49,9 +49,10 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "application/branch_repair.py",
     "application/commit_recovery.py",
     "application/source_context.py",
-    "application/upstream_contract.py",
     "application/native_verifier.py",
     "application/requirement_evidence.py",
+    "harness/contracts.py",
+    "harness/workspace.py",
     "service/app.py",
     "service/console_routes.py",
     "service/intake_routes.py",
@@ -64,8 +65,6 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "service/control.py",
     "service/terminal.py",
     "service/requirement_routes.py",
-    "service/job_dispatch.py",
-    "service/realwork_history_routes.py",
     "service/startup_manifest.py",
     "service/static/console.js",
     "service/static/access-handoff.js",
@@ -74,52 +73,17 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "service/templates/_model_settings.html",
 )
 
-OPTIONAL_COMPONENT_FILES: dict[str, tuple[str, ...]] = {
-    "benchmark": (
-        "application/benchmark.py",
-        "application/benchmark_cases.py",
-        "service/benchmark_routes.py",
-    ),
-    "engineering": (
-        "application/engineering_cases.py",
-        "service/engineering_routes.py",
-        "service/static/engineering.js",
-        "service/static/engineering.css",
-        "service/templates/_engineering_evaluation.html",
-    ),
-    "review": (
-        "application/review_probes.py",
-        "service/review_routes.py",
-        "service/static/review-evaluation.js",
-        "service/templates/_review_evaluation.html",
-    ),
-    "verification": (
-        "application/verification_probes.py",
-        "service/verification_routes.py",
-    ),
-    "realwork_research": (
-        "application/realwork.py",
-        "application/realwork_workers.py",
-        "service/realwork_routes.py",
-        "service/capability_budget.py",
-        "service/replay_admission.py",
-        "service/validation_admission.py",
-    ),
-}
+OPTIONAL_COMPONENT_FILES: dict[str, tuple[str, ...]] = {}
 
 
 def register_service_routers(app: Any, state: Any, settings: Any) -> tuple[str, ...]:
-    """Mount core and enabled optional routers; return enabled optional component names."""
-    from daedalus.service.benchmark_routes import benchmark_router
-    from daedalus.service.engineering_routes import engineering_router
+    """Mount core routers; return enabled optional component names."""
+    del settings
     from daedalus.service.intake_routes import intake_router
     from daedalus.service.knowledge_routes import knowledge_router
     from daedalus.service.model_routes import model_router
-    from daedalus.service.realwork_history_routes import realwork_history_router
     from daedalus.service.requirement_routes import requirement_router
-    from daedalus.service.review_routes import review_router
     from daedalus.service.run_read_routes import run_read_router
-    from daedalus.service.verification_routes import verification_router
 
     app.include_router(run_read_router(state))
     app.include_router(model_router(state))
@@ -127,32 +91,7 @@ def register_service_routers(app: Any, state: Any, settings: Any) -> tuple[str, 
     app.include_router(knowledge_router(state))
     app.include_router(requirement_router(state))
 
-    enabled: list[str] = []
-    app.include_router(benchmark_router(state))
-    enabled.append("benchmark")
-    app.include_router(engineering_router(state))
-    enabled.append("engineering")
-    app.include_router(review_router(state))
-    enabled.append("review")
-    app.include_router(verification_router(state))
-    enabled.append("verification")
-
-    if settings.service.enable_realwork_research:
-        try:
-            from daedalus.service.realwork_routes import realwork_router
-        except ImportError as error:
-            raise ConfigError(
-                "service.enable_realwork_research is enabled, but the optional realwork "
-                "research component is not installed"
-            ) from error
-        app.include_router(realwork_router(state))
-        enabled.append("realwork_research")
-    else:
-        # Historical study receipts remain readable without importing or mounting the
-        # private-data realwork research executor.
-        app.include_router(realwork_history_router(state))
-
-    return tuple(enabled)
+    return ()
 
 
 def collect_startup_source_sha256(

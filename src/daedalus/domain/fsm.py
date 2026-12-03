@@ -115,13 +115,17 @@ def execution_counters(states) -> dict[str, int]:
 
 
 class RunState(str, Enum):
-    """Lifecycle of one DAG run (one execution id over one frozen spec digest)."""
+    """Lifecycle of one DAG run or long-running personal agent mission."""
 
     PENDING = "PENDING"
     RUNNING = "RUNNING"
     #: Spec §16: "Tier-2 ESCALATE -> freeze and wait for the Owner". A parked run keeps its
     #: worktrees and commits nothing further until a human answers.
     AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    #: Explicitly paused by the user or a drift/budget check; resumable with optional steering.
+    PAUSED = "PAUSED"
+    #: Suspended waiting for an external trigger, timer wakeup, or async callback.
+    WAITING_EVENT = "WAITING_EVENT"
     COMPLETED = "COMPLETED"
     PARTIAL_FAILURE = "PARTIAL_FAILURE"
     FAILED = "FAILED"
@@ -254,6 +258,18 @@ RUN_TRANSITIONS: dict[tuple[RunState, str], RunState] = {
     (RunState.AWAITING_APPROVAL, "RunCompleted"): RunState.COMPLETED,
     (RunState.AWAITING_APPROVAL, "RunPartiallyFailed"): RunState.PARTIAL_FAILURE,
     (RunState.AWAITING_APPROVAL, "RunFailed"): RunState.FAILED,
+    # explicit pause and event-wait states for long-running personal agent missions
+    (RunState.RUNNING, "RunPaused"): RunState.PAUSED,
+    (RunState.WAITING_EVENT, "RunPaused"): RunState.PAUSED,
+    (RunState.PAUSED, "RunResumed"): RunState.RUNNING,
+    (RunState.PAUSED, "RunCancelled"): RunState.CANCELLED,
+    (RunState.PAUSED, "RunRolledBack"): RunState.CANCELLED,
+    (RunState.PAUSED, "RunFailed"): RunState.FAILED,
+    (RunState.RUNNING, "RunWaitingEvent"): RunState.WAITING_EVENT,
+    (RunState.WAITING_EVENT, "RunResumed"): RunState.RUNNING,
+    (RunState.WAITING_EVENT, "RunCancelled"): RunState.CANCELLED,
+    (RunState.WAITING_EVENT, "RunRolledBack"): RunState.CANCELLED,
+    (RunState.WAITING_EVENT, "RunFailed"): RunState.FAILED,
     (RunState.RUNNING, "RunCompleted"): RunState.COMPLETED,
     (RunState.RUNNING, "RunPartiallyFailed"): RunState.PARTIAL_FAILURE,
     (RunState.RUNNING, "RunFailed"): RunState.FAILED,
@@ -273,8 +289,8 @@ RUN_TERMINAL = frozenset(
     {RunState.COMPLETED, RunState.PARTIAL_FAILURE, RunState.FAILED, RunState.CANCELLED}
 )
 
-#: A parked run is not terminal: it is waiting to be answered.
-RUN_PARKED = frozenset({RunState.AWAITING_APPROVAL})
+#: A parked run is not terminal: it is waiting for human action, resume, or an event.
+RUN_PARKED = frozenset({RunState.AWAITING_APPROVAL, RunState.PAUSED, RunState.WAITING_EVENT})
 
 # ---------------------------------------------------------------------------
 # Explicitly refused transitions (Spec §4.3)

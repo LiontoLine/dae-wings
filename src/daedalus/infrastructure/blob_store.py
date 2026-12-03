@@ -1,0 +1,202 @@
+"""Content-addressed deduplicated blob store.
+
+Prevents multi-gigabyte storage bloat caused by writing repeated JSON reports,
+identical experiment/tool transcripts, and duplicated workspace snapshots.
+Every unique payload is stored at most once under its SHA-256 digest (gzipped
+when above the compression threshold) with 0600 permissions and atomic rename.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+from daedalus.infrastructure.redact import redact, redact_text
+
+#: Payloads larger than this threshold are stored gzip-compressed.
+DEFAULT_COMPRESS_THRESHOLD_BYTES = 1024
+
+
+@dataclass(frozen=True, slots=True)
+class BlobRef:
+    """Immutable pointer to a single deduplicated payload in the blob store."""
+
+    sha256: str
+    media_type: str
+    raw_bytes: int
+    stored_bytes: int
+    compressed: bool
+    deduplicated: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sha256": self.sha256,
+            "media_type": self.media_type,
+            "raw_bytes": self.raw_bytes,
+            "stored_bytes": self.stored_bytes,
+            "compressed": self.compressed,
+            "deduplicated": self.deduplicated,
+        }
+
+
+class ContentAddressedBlobStore:
+    """Deduplicated on-disk store keyed strictly by SHA-256 content digest."""
+
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        compress_threshold: int = DEFAULT_COMPRESS_THRESHOLD_BYTES,
+    ) -> None:
+        self.root = Path(root).resolve()
+        self.compress_threshold = max(0, int(compress_threshold))
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.root, 0o700)
+        except OSError:
+            pass
+
+    def _blob_paths(self, digest: str) -> tuple[Path, Path]:
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError(f"invalid sha256 blob digest: {digest!r}")
+        shard = self.root / digest[:2]
+        return shard / f"{digest}.raw", shard / f"{digest}.gz"
+
+    def _existing_path(self, digest: str) -> tuple[Path | None, bool]:
+        raw_path, gz_path = self._blob_paths(digest)
+        if gz_path.is_file():
+            return gz_path, True
+        if raw_path.is_file():
+            return raw_path, False
+        return None, False
+
+    def put_bytes(self, data: bytes, *, media_type: str = "application/octet-stream") -> BlobRef:
+        digest = hashlib.sha256(data).hexdigest()
+        existing, is_gz = self._existing_path(digest)
+        if existing is not None:
+            return BlobRef(
+                sha256=digest,
+                media_type=media_type,
+                raw_bytes=len(data),
+                stored_bytes=existing.stat().st_size,
+                compressed=is_gz,
+                deduplicated=True,
+            )
+
+        raw_path, gz_path = self._blob_paths(digest)
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
+
+        compressed = False
+        payload = data
+        target = raw_path
+        if len(data) >= self.compress_threshold:
+            candidate = gzip.compress(data, compresslevel=6, mtime=0)
+            if len(candidate) < len(data):
+                payload = candidate
+                compressed = True
+                target = gz_path
+
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".blob-", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        return BlobRef(
+            sha256=digest,
+            media_type=media_type,
+            raw_bytes=len(data),
+            stored_bytes=len(payload),
+            compressed=compressed,
+            deduplicated=False,
+        )
+
+    def put_text(
+        self,
+        text: str,
+        *,
+        media_type: str = "text/plain; charset=utf-8",
+        redact_secrets: bool = True,
+    ) -> BlobRef:
+        clean = redact_text(text) if redact_secrets else text
+        return self.put_bytes(clean.encode("utf-8"), media_type=media_type)
+
+    def put_json(
+        self,
+        payload: Any,
+        *,
+        redact_secrets: bool = True,
+    ) -> BlobRef:
+        clean = redact(payload) if redact_secrets else payload
+        encoded = json.dumps(
+            clean, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return self.put_bytes(encoded, media_type="application/json")
+
+    def get_bytes(self, digest: str) -> bytes:
+        path, is_gz = self._existing_path(digest)
+        if path is None:
+            raise FileNotFoundError(f"blob not found: {digest}")
+        raw = path.read_bytes()
+        data = gzip.decompress(raw) if is_gz else raw
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != digest:
+            raise ValueError(f"blob digest mismatch: expected {digest}, got {actual}")
+        return data
+
+    def get_text(self, digest: str) -> str:
+        return self.get_bytes(digest).decode("utf-8")
+
+    def get_json(self, digest: str) -> Any:
+        return json.loads(self.get_text(digest))
+
+    def exists(self, digest: str) -> bool:
+        path, _ = self._existing_path(digest)
+        return path is not None
+
+    def list_digests(self) -> list[str]:
+        digests: set[str] = set()
+        for path in self.root.rglob("*"):
+            if not path.is_file():
+                continue
+            if path.suffix in {".raw", ".gz"} and len(path.stem) == 64:
+                digests.add(path.stem)
+        return sorted(digests)
+
+    def total_stored_bytes(self) -> int:
+        total = 0
+        for path in self.root.rglob("*"):
+            if path.is_file() and path.suffix in {".raw", ".gz"}:
+                total += path.stat().st_size
+        return total
+
+    def prune_unreferenced(self, referenced_digests: Iterable[str]) -> dict[str, int]:
+        """Remove blobs no longer referenced by any live session, outbox, or memory row."""
+        keep = set(referenced_digests)
+        removed_files = 0
+        reclaimed_bytes = 0
+        for path in list(self.root.rglob("*")):
+            if not path.is_file() or path.suffix not in {".raw", ".gz"}:
+                continue
+            if path.stem not in keep:
+                size = path.stat().st_size
+                path.unlink(missing_ok=True)
+                removed_files += 1
+                reclaimed_bytes += size
+        for shard in list(self.root.iterdir()):
+            if shard.is_dir() and not any(shard.iterdir()):
+                shard.rmdir()
+        return {"removed_files": removed_files, "reclaimed_bytes": reclaimed_bytes}

@@ -40,7 +40,156 @@ _INTAKES_TABLE = """
 
 _INTAKES_INDEX = "CREATE INDEX IF NOT EXISTS intakes_created_idx ON intakes (created_at)"
 
-SCHEMA_VERSION = 7
+# --------------------------------------------------------------------------- v8 tables (Dots)
+# Purely additive tables powering the Personal Agent / Harness runtime:
+# content-addressed deduplicated blobs, standing missions, multi-session handoffs,
+# transactional side-effect outbox, 4-layer personal memory, and standing triggers.
+_V8_BLOBS_TABLE = """
+    CREATE TABLE IF NOT EXISTS blobs (
+        blob_sha256 TEXT PRIMARY KEY,
+        media_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        raw_bytes INTEGER NOT NULL DEFAULT 0,
+        stored_bytes INTEGER NOT NULL DEFAULT 0,
+        compressed INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        last_accessed_at TEXT NOT NULL
+    )
+    """
+
+_V8_MISSIONS_TABLE = """
+    CREATE TABLE IF NOT EXISTS missions (
+        mission_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        objective TEXT NOT NULL,
+        workspace_root TEXT NOT NULL DEFAULT '',
+        workspace_kind TEXT NOT NULL DEFAULT 'local_dir'
+            CHECK (workspace_kind IN ('local_dir', 'git_repo', 'ephemeral')),
+        status TEXT NOT NULL DEFAULT 'PENDING'
+            CHECK (status IN (
+                'PENDING', 'RUNNING', 'PAUSED', 'WAITING_EVENT',
+                'AWAITING_APPROVAL', 'COMPLETED', 'FAILED', 'CANCELLED'
+            )),
+        constraints_json TEXT NOT NULL DEFAULT '{}',
+        active_session_id TEXT NOT NULL DEFAULT '',
+        daily_token_limit INTEGER NOT NULL DEFAULT 0,
+        tokens_used_today INTEGER NOT NULL DEFAULT 0,
+        budget_day TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """
+
+_V8_MISSIONS_INDEX = "CREATE INDEX IF NOT EXISTS missions_status_idx ON missions (status, updated_at)"
+
+_V8_SESSIONS_TABLE = """
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY,
+        mission_id TEXT NOT NULL,
+        parent_session_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'PENDING'
+            CHECK (status IN (
+                'PENDING', 'RUNNING', 'PAUSED', 'WAITING_EVENT',
+                'AWAITING_APPROVAL', 'COMPLETED', 'FAILED', 'CANCELLED'
+            )),
+        spec_digest TEXT NOT NULL DEFAULT '',
+        progress_blob_sha256 TEXT NOT NULL DEFAULT '',
+        tainted INTEGER NOT NULL DEFAULT 0,
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT NOT NULL DEFAULT '',
+        finished_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    )
+    """
+
+_V8_SESSIONS_INDEX = "CREATE INDEX IF NOT EXISTS sessions_mission_idx ON sessions (mission_id, updated_at)"
+
+_V8_TOOL_OUTBOX_TABLE = """
+    CREATE TABLE IF NOT EXISTS tool_outbox (
+        outbox_id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        mission_id TEXT NOT NULL DEFAULT '',
+        session_id TEXT NOT NULL DEFAULT '',
+        tool_name TEXT NOT NULL,
+        risk_level TEXT NOT NULL
+            CHECK (risk_level IN (
+                'read_only', 'reversible_local',
+                'external_mutating', 'privileged_irreversible'
+            )),
+        args_digest TEXT NOT NULL,
+        tainted_context INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'PENDING'
+            CHECK (status IN ('PENDING', 'AWAITING_APPROVAL', 'EXECUTED', 'REJECTED', 'FAILED')),
+        approval_id TEXT NOT NULL DEFAULT '',
+        result_blob_sha256 TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        executed_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    )
+    """
+
+_V8_TOOL_OUTBOX_INDEX = (
+    "CREATE INDEX IF NOT EXISTS tool_outbox_session_idx ON tool_outbox (session_id, status)"
+)
+
+_V8_MEMORIES_TABLE = """
+    CREATE TABLE IF NOT EXISTS memories (
+        memory_id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL DEFAULT 'global',
+        layer TEXT NOT NULL
+            CHECK (layer IN ('working', 'episodic', 'semantic', 'procedural')),
+        memory_key TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        source_ref TEXT NOT NULL DEFAULT '',
+        confidence REAL NOT NULL DEFAULT 1.0,
+        verified INTEGER NOT NULL DEFAULT 0,
+        tainted INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (scope, layer, content_sha256)
+    )
+    """
+
+_V8_MEMORIES_INDEX = "CREATE INDEX IF NOT EXISTS memories_scope_layer_idx ON memories (scope, layer, updated_at)"
+
+_V8_TRIGGERS_TABLE = """
+    CREATE TABLE IF NOT EXISTS triggers (
+        trigger_id TEXT PRIMARY KEY,
+        mission_id TEXT NOT NULL,
+        kind TEXT NOT NULL
+            CHECK (kind IN ('cron', 'interval', 'webhook', 'file_watch')),
+        schedule_or_pattern TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        min_interval_sec INTEGER NOT NULL DEFAULT 60,
+        max_fires_per_day INTEGER NOT NULL DEFAULT 24,
+        fires_today INTEGER NOT NULL DEFAULT 0,
+        budget_day TEXT NOT NULL DEFAULT '',
+        last_fired_at TEXT NOT NULL DEFAULT '',
+        last_dedup_key TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """
+
+_V8_TRIGGERS_INDEX = "CREATE INDEX IF NOT EXISTS triggers_mission_idx ON triggers (mission_id, enabled)"
+
+_V8_STATEMENTS: tuple[str, ...] = (
+    _V8_BLOBS_TABLE,
+    _V8_MISSIONS_TABLE,
+    _V8_MISSIONS_INDEX,
+    _V8_SESSIONS_TABLE,
+    _V8_SESSIONS_INDEX,
+    _V8_TOOL_OUTBOX_TABLE,
+    _V8_TOOL_OUTBOX_INDEX,
+    _V8_MEMORIES_TABLE,
+    _V8_MEMORIES_INDEX,
+    _V8_TRIGGERS_TABLE,
+    _V8_TRIGGERS_INDEX,
+)
+
+SCHEMA_VERSION = 8
 
 # --------------------------------------------------------------------------- v4 tables
 # These live at module level and are referenced by *both* the initial schema and the
@@ -91,6 +240,7 @@ _EXECUTIONS_TABLE = """
 _INITIAL_SCHEMA: tuple[str, ...] = (
     _INTAKES_TABLE,
     _INTAKES_INDEX,
+    *_V8_STATEMENTS,
     # ------------------------------------------------------------------ runs
     """
     CREATE TABLE runs (
@@ -440,6 +590,7 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
         _INTAKES_TABLE,
         _INTAKES_INDEX,
     ),
+    7: _V8_STATEMENTS,
 }
 
 #: Tables each migration step assumes exist. Declared rather than discovered, because the

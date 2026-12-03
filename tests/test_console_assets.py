@@ -1010,99 +1010,19 @@ def test_approve_endpoint_enforces_signature_when_required_and_allows_unsigned_w
         assert resumed.status_code == 202, resumed.text
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="no JavaScript engine available")
-def test_evaluation_panels_lazy_load_only_when_opened_or_hashed() -> None:
-    """Ordinary chat workbench loads must send zero experiment or review-evaluation requests."""
-    engineering_js = SERVICE / "static" / "engineering.js"
-    review_js = SERVICE / "static" / "review-evaluation.js"
-    script = r"""
-const fs = require('fs');
-const vm = require('vm');
-const assert = require('assert');
-
-function makeNode(id) {
-  const listeners = {};
-  return {
-    id, open: false, hidden: false, disabled: false, value: '', innerHTML: '', textContent: '',
-    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
-    dispatch(type) { for (const fn of (listeners[type] || [])) fn(); },
-    scrollIntoView() {},
-    querySelectorAll() { return []; },
-  };
-}
-
-async function runPanel(scriptPath, rootId, hashTarget, responses) {
-  const source = fs.readFileSync(scriptPath, 'utf8');
-  const runCase = async (initialHash) => {
-    const nodes = new Map();
-    const getNode = (id) => { if (!nodes.has(id)) nodes.set(id, makeNode(id)); return nodes.get(id); };
-    const docHandlers = {};
-    const winHandlers = {};
-    const requests = [];
-    const windowObj = {
-      location: { hash: initialHash },
-      addEventListener(type, fn) { (winHandlers[type] ||= []).push(fn); },
-      confirm: () => true,
-    };
-    const sandbox = {
-      console, encodeURIComponent, setTimeout: () => 1, clearTimeout: () => {},
-      localStorage: { getItem: () => null, setItem: () => {} },
-      window: windowObj,
-      document: {
-        addEventListener(type, fn) { (docHandlers[type] ||= []).push(fn); },
-        getElementById: getNode,
-      },
-      fetch: async (url) => {
-        requests.push(String(url));
-        const body = responses(String(url));
-        return { ok: true, status: 200, json: async () => body };
-      },
-    };
-    sandbox.globalThis = sandbox;
-    vm.createContext(sandbox);
-    vm.runInContext(source, sandbox, { filename: scriptPath });
-    for (const fn of (docHandlers['DOMContentLoaded'] || [])) await fn();
-    await new Promise((r) => setTimeout(r, 0));
-    return { root: getNode(rootId), requests };
-  };
-
-  // 1. Ordinary chat page load: panel collapsed, no hash -> ZERO requests.
-  const ordinary = await runCase('');
-  assert.strictEqual(ordinary.requests.length, 0, `${scriptPath} fired eager requests on ordinary load: ${ordinary.requests}`);
-
-  // 2. Expanding <details> triggers lazy load on demand.
-  ordinary.root.open = true;
-  ordinary.root.dispatch('toggle');
-  await new Promise((r) => setTimeout(r, 0));
-  assert(ordinary.requests.length >= 1, `${scriptPath} must fetch once opened`);
-  const afterOpen = ordinary.requests.length;
-
-  // 3. Collapsing and re-opening an idle loaded panel does not re-fetch catalog needlessly.
-  ordinary.root.open = false;
-  ordinary.root.dispatch('toggle');
-  await new Promise((r) => setTimeout(r, 0));
-  assert.strictEqual(ordinary.requests.length, afterOpen);
-
-  // 4. Direct URL hash opens panel and loads immediately.
-  const hashed = await runCase(hashTarget);
-  assert.strictEqual(hashed.root.open, true, `${scriptPath} must open for ${hashTarget}`);
-  assert(hashed.requests.length >= 1, `${scriptPath} must load for ${hashTarget}`);
-}
-
-(async () => {
-  await runPanel(process.argv[1], 'engineering-eval', '#engineering-eval', (url) => {
-    if (url === '/api/engineering-evaluations') return { cases: [{ key: 'api_pagination', category: 'api' }], jobs: [] };
-    return { job_id: 'j1', status: 'COMPLETE' };
-  });
-  await runPanel(process.argv[2], 'review-evaluation-panel', '#review-evaluation-panel', (url) => {
-    if (url === '/api/review-evaluations') return { jobs: [] };
-    return { job_id: 'r1', status: 'COMPLETE' };
-  });
-})().catch((err) => { console.error(err); process.exit(1); });
-"""
-    result = subprocess.run(
-        ["node", "-e", script, str(engineering_js), str(review_js)],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, f"lazy-load check failed:\n{result.stderr}\n{result.stdout}"
+def test_research_evaluation_panels_and_assets_are_removed_from_dots_workbench() -> None:
+    """Dots branch removes legacy research evaluation assets and panels from the default workbench."""
+    for removed in (
+        SERVICE / "static" / "engineering.js",
+        SERVICE / "static" / "engineering.css",
+        SERVICE / "static" / "review-evaluation.js",
+        SERVICE / "templates" / "_engineering_evaluation.html",
+        SERVICE / "templates" / "_review_evaluation.html",
+    ):
+        assert not removed.exists(), f"legacy research asset should be removed: {removed}"
+    base_html = (SERVICE / "templates" / "base.html").read_text(encoding="utf-8")
+    workflow_html = (SERVICE / "templates" / "workflow.html").read_text(encoding="utf-8")
+    assert "engineering.js" not in base_html
+    assert "engineering.css" not in base_html
+    assert "_engineering_evaluation.html" not in workflow_html
+    assert "_review_evaluation.html" not in workflow_html

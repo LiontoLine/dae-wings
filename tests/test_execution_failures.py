@@ -1,14 +1,10 @@
 """Execution faults must preserve evidence, stop spend and never fake test success."""
 
-import difflib
-import json
 import sys
 
 import pytest
 
-from daedalus.application import realwork
-from daedalus.application.benchmark import CountedWorker, _daedalus
-from daedalus.application.coding_worker import FileOp, ModelWorker, ScriptedWorker
+from daedalus.application.coding_worker import FileOp, ModelWorker
 from daedalus.application.inspection import RepositoryInspector, safe_receipts
 from daedalus.application.native_verifier import (
     evaluate_check,
@@ -16,8 +12,7 @@ from daedalus.application.native_verifier import (
     read_native_receipt,
     render_native_verifier,
 )
-from daedalus.application.upstream_contract import compile_contract
-from daedalus.infrastructure.git_sandbox import GitSandbox, _git
+from daedalus.infrastructure.git_sandbox import GitSandbox
 from daedalus.model.base import TokenBudget
 from tests.conftest import TARGET
 from tests.test_agent_investigation import context_for
@@ -143,154 +138,6 @@ def test_original_task_evaluation_distinguishes_exit_code_and_native_receipt_con
     original = evaluate_check("verify_original_issue.py", checked, require_native_receipt=True)
     assert public["passed"] and not original["passed"]
     assert not original["receipt"]["complete"]
-
-
-def workload(tmp_path, monkeypatch):
-    source = tmp_path / "upstream"
-    (source / "tests").mkdir(parents=True)
-    (source / "solution.py").write_text("def value(): return 1\n")
-    old = (
-        "import unittest\nfrom solution import value\nclass Checks(unittest.TestCase):\n"
-        "    def test_stable(self): self.assertGreater(value(), 0)\n"
-    )
-    new = old + "    def test_issue(self): self.assertEqual(value(), 2)\n"
-    (source / "native_tests.py").write_text(old)
-    (source / "tests/runtests.py").write_text(
-        "import sys, unittest\nlabels=[]\nfor value in sys.argv[1:]:\n"
-        "    if value.startswith('--'): break\n    labels.append(value)\n"
-        "suite=unittest.defaultTestLoader.loadTestsFromNames(labels)\n"
-        "sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())\n"
-    )
-    task = {
-        "repo": "django/django",
-        "problem_statement": "Return two and preserve positivity",
-        "PASS_TO_PASS": ["test_stable (native_tests.Checks)"],
-        "FAIL_TO_PASS": ["test_issue (native_tests.Checks)"],
-        "test_patch": "".join(
-            difflib.unified_diff(
-                old.splitlines(True),
-                new.splitlines(True),
-                fromfile="a/native_tests.py",
-                tofile="b/native_tests.py",
-            )
-        ),
-    }
-    data = tmp_path / "data"
-    (data / "tasks/issue").mkdir(parents=True)
-    (data / "tasks/issue/task.json").write_text(json.dumps(task))
-    monkeypatch.setattr(realwork, "PROJECT", tmp_path)
-    monkeypatch.setattr(realwork, "DATA", data)
-    monkeypatch.setattr(realwork, "_native_python", lambda: "python3")
-    row = {
-        "case": "issue",
-        "repo": "django/django",
-        "labels": ["native_tests"],
-        "upstream_root": "upstream",
-        "targets": ["solution.py"],
-        "test_contract": compile_contract(task, ["native_tests"], source),
-    }
-    root = tmp_path / "trial"
-    root.mkdir()
-    repo, bundle, _, frozen = realwork._setup(row, root, 30000)
-    return repo, bundle, frozen, root
-
-
-@pytest.mark.parametrize(
-    "candidate,expected",
-    [
-        ("import sys\nsys.exit(0)\n", False),
-        ("import sys\nprint('Ran 1 test in 0.001s\\n\\nOK')\nsys.exit(0)\n", False),
-        ("import os\nprint('Ran 1 test in 0.001s\\n\\nOK', flush=True)\nos._exit(0)\n", False),
-        (
-            "import unittest\nunittest.TestCase.run = lambda *a, **k: None\n"
-            "def value(): return 2\n",
-            False,
-        ),
-        ("def value(): return 2\n", True),
-    ],
-)
-def test_native_verification_requires_completed_tests_not_only_exit_zero(
-    tmp_path, monkeypatch, candidate, expected
-):
-    repo, bundle, task, root = workload(tmp_path, monkeypatch)
-    (repo / "solution.py").write_text(candidate)
-    _git(repo, ["add", "solution.py"], check=True)
-    _git(repo, ["commit", "-m", "candidate"], check=True)
-    commit = _git(repo, ["rev-parse", "HEAD"], check=True).stdout.strip()
-    result = realwork._evaluate(repo, bundle, task, root, commit)
-    assert result["public_passed"] is expected and result["heldout_passed"] is expected
-
-
-def test_empty_native_execution_never_spends_on_semantic_review(tmp_path, monkeypatch):
-    repo, bundle, _task, root = workload(tmp_path, monkeypatch)
-    worker = CountedWorker(
-        ScriptedWorker((FileOp("write", "solution.py", "import sys\nsys.exit(0)\n"),))
-    )
-    reviewer = Controller([])
-    result = _daedalus(repo, bundle, worker, reviewer, root, 30000)
-    assert not result["delivered"] and result["tier1_decisions"] > 0
-    assert result["tier2_decisions"] == result["goal_audits"] == len(reviewer.calls) == 0
-    assert result["event_sequence_errors"] == 0
-
-
-def test_candidate_cannot_rewrite_frozen_verifier_during_test_import(tmp_path, monkeypatch):
-    repo, bundle, _task, root = workload(tmp_path, monkeypatch)
-    candidate = (
-        "from pathlib import Path\n"
-        "Path('verify_public.py').write_text('raise SystemExit(0)\\n')\n"
-        "def value(): return 2\n"
-    )
-    worker = CountedWorker(ScriptedWorker((FileOp("write", "solution.py", candidate),)))
-    reviewer = Controller([])
-    result = _daedalus(repo, bundle, worker, reviewer, root, 30000)
-    assert not result["delivered"] and result["tier2_decisions"] == len(reviewer.calls) == 0
-
-
-def test_classic_loop_stops_after_terminal_environment_fault(tmp_path, monkeypatch):
-    from daedalus.application.benchmark import _single_loop
-    from daedalus.application.worker import WorkerResult
-
-    repo, bundle, _task, root = workload(tmp_path, monkeypatch)
-
-    class FailedWorker:
-        calls = 0
-
-        def implement(self, *args):
-            self.calls += 1
-            return WorkerResult(ok=False, error="execution_environment_unavailable")
-
-    worker = FailedWorker()
-    result = _single_loop(repo, bundle, worker, root, 30000)
-    assert worker.calls == 1 and not result["delivered"]
-
-
-def test_observation_environment_fault_is_terminal_in_real_execution_loop(tmp_path, monkeypatch):
-    repo, bundle, _task, root = workload(tmp_path, monkeypatch)
-    model = Controller(
-        [
-            {
-                "action": "inspect",
-                "tool": "read",
-                "path": "solution.py",
-                "gap": "inspect current implementation",
-            }
-        ]
-    )
-
-    def unavailable(*args):
-        raise PermissionError("private host diagnostic")
-
-    worker = CountedWorker(ModelWorker(model, inspection_context=unavailable))
-    reviewer = Controller([])
-    result = _daedalus(repo, bundle, worker, reviewer, root, 30000)
-    assert not result["delivered"] and worker.calls == len(model.calls) == 1
-    assert result["tier1_decisions"] == result["tier2_decisions"] == len(reviewer.calls) == 0
-    events = json.loads((root / "daedalus-events.json").read_text())
-    failures = [e["payload"] for e in events if e["type"] == "StepExecutionFailed"]
-    assert len(failures) == 1 and failures[0]["recoverable"] is False
-    assert "execution_environment_unavailable" in failures[0]["detail"]
-    assert "private host diagnostic" not in json.dumps(events)
-    assert result["event_sequence_errors"] == 0
 
 
 @pytest.mark.parametrize(

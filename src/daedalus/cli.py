@@ -293,18 +293,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="the attempt the decision is about; defaults to the step's current attempt",
     )
 
-    benchmark = sub.add_parser("benchmark", help="paired single-agent loop and Daedalus comparison")
-    benchmark.add_argument("--destination", required=True)
-    benchmark.add_argument("--mode", choices=["controlled", "model"], default="controlled")
-    benchmark.add_argument("--transport", choices=["openai", "codex"], default="openai")
-    benchmark.add_argument("--model", default="")
-    benchmark.add_argument("--base-url", default="")
-    benchmark.add_argument("--api-key-env", default="DAEDALUS_MODEL_API_KEY")
-    benchmark.add_argument("--repeats", type=int, default=3)
-    benchmark.add_argument("--max-calls", type=int, default=12)
-    benchmark.add_argument("--max-tokens", type=int, default=60000)
-    benchmark.add_argument("--timeout", type=int, default=90)
-
     dependencies = sub.add_parser("dependencies", help="operator-provisioned offline dependency cache")
     dep_actions = dependencies.add_subparsers(dest="action", required=True)
     cache_add = dep_actions.add_parser("cache-add", help="verify and import one pure Python wheel; no installation")
@@ -1072,26 +1060,6 @@ def cmd_approve_spec(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_benchmark(args: argparse.Namespace) -> int:
-    from daedalus.application.benchmark import run_comparison
-
-    destination = Path(args.destination).expanduser().resolve()
-    try:
-        result = run_comparison(
-            destination, mode=args.mode, repeats=args.repeats, transport=args.transport,
-            model=args.model, base_url=args.base_url, api_key_env=args.api_key_env,
-            max_calls=args.max_calls, max_tokens=args.max_tokens, timeout=args.timeout,
-        )
-    except ValueError as error:
-        raise DaedalusError(str(error)) from error
-    print(json.dumps({
-        "status": result["status"], "mode": result["mode"],
-        "summary": result.get("summary", {}), "report": str(destination / "report.html"),
-        "real_model_completions": result["real_model_completions"],
-    }, ensure_ascii=False, indent=2))
-    return 0 if result["status"] == "COMPLETE" else 2
-
-
 def cmd_dependencies(args: argparse.Namespace) -> int:
     from daedalus.application.dependencies import cache_wheel, verify_python, DependencyError
 
@@ -1799,7 +1767,6 @@ DISPATCH = {
     "escalations": cmd_escalations,
     "approve": cmd_approve,
     "approve-spec": cmd_approve_spec,
-    "benchmark": cmd_benchmark,
     "dependencies": cmd_dependencies,
     "validation": cmd_validation,
     "sign-spec": cmd_sign_spec,

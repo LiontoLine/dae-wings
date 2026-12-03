@@ -4,7 +4,6 @@ from dataclasses import replace
 
 import pytest
 
-from daedalus.application.benchmark import _single_loop
 from daedalus.application.coding_worker import ModelWorker
 from daedalus.application.inspection import InspectionRequest, RepositoryInspector, safe_receipts
 from daedalus.application.source_context import failure_excerpt, source_view
@@ -209,31 +208,6 @@ def test_model_noop_is_repairable_and_does_not_look_successful(git_repo, tmp_pat
         assert not result.ok and result.error == "worker_no_change" and not box.changed_files()
     finally:
         box.remove()
-
-
-def test_classic_loop_keeps_remaining_attempt_after_noop(git_repo, tmp_path):
-    root = tmp_path / "trial"
-    root.mkdir()
-    # A pass on existing public tests must not attempt an empty commit.
-    commit(git_repo, **{"verify_public.py": "raise SystemExit(0)\n"})
-    box = GitSandbox.create(repo_path=git_repo, run_root=tmp_path / "context", name="context")
-    try:
-        bundle = context_for(box).bundle
-    finally:
-        box.remove()
-
-    class Worker:
-        calls = 0
-
-        def implement(self, sandbox, context):
-            self.calls += 1
-            if self.calls == 2:
-                sandbox.write_file(TARGET, CORRECT_IMPLEMENTATION)
-            return WorkerResult(ok=True)
-
-    worker = Worker()
-    result = _single_loop(git_repo, bundle, worker, root, 30000)
-    assert result["delivered"] and worker.calls == 2
 
 
 def _memory_owner(git_repo, tmp_path, seed=None):

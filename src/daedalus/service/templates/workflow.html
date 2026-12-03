@@ -97,8 +97,6 @@
     <header class="flow-section-head"><div><h2 id="flow-audit-title">审计与交付</h2><p>核对目标、交付事实和支持结论的证据。</p></div><div class="controls"><span class="flow-section-state" data-flow-status="audit">等待执行结果</span><a class="button ghost small" id="export-jsonl" href="#" download>导出记录</a><a class="button ghost small" id="export-csv" href="#" download>CSV</a></div></header>
     <div id="workflow-audit-empty" class="workflow-placeholder"><span>◎</span><div><strong>执行证据与目标结论会汇集在这里</strong><p>审计不会只看合规；这里也会展示目标是否达成及改进轮次。</p></div></div>
     <div id="workflow-audit" hidden><div id="audit-error" class="alert" hidden></div><div id="audit-summary" class="summary-strip"></div><div id="workflow-loop" class="panel workflow-loop" aria-live="polite"></div>{% include "_workflow_audit.html" %}</div>
-    {% include "_engineering_evaluation.html" %}
-    {% include "_review_evaluation.html" %}
   </section>
   </div>
 </div>
