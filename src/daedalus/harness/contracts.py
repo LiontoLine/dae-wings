@@ -187,6 +187,21 @@ class MissionConstraints:
     def digest(self) -> str:
         return digest_of(self.to_dict())
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MissionConstraints:
+        return cls(
+            allowed_tools=tuple(str(x) for x in data.get("allowed_tools", ())),
+            allowed_egress_domains=tuple(str(x) for x in data.get("allowed_egress_domains", ())),
+            allowed_egress_methods=tuple(
+                str(x) for x in data.get("allowed_egress_methods", ("GET",))
+            ),
+            writable_paths=tuple(str(x) for x in data.get("writable_paths", ())),
+            auto_approve_external_writes=bool(data.get("auto_approve_external_writes", False)),
+            max_turns_per_session=max(1, int(data.get("max_turns_per_session", 24))),
+            max_tokens_per_session=max(1, int(data.get("max_tokens_per_session", 60_000))),
+            max_daily_tokens=max(0, int(data.get("max_daily_tokens", 200_000))),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ProgressArtifact:
@@ -215,3 +230,16 @@ class ProgressArtifact:
 
     def digest(self) -> str:
         return digest_of(self.to_dict())
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ProgressArtifact:
+        return cls(
+            mission_id=str(data["mission_id"]),
+            session_id=str(data["session_id"]),
+            completed_items=tuple(str(x) for x in data.get("completed_items", ())),
+            pending_items=tuple(str(x) for x in data.get("pending_items", ())),
+            verified_facts=tuple(str(x) for x in data.get("verified_facts", ())),
+            open_blockers=tuple(str(x) for x in data.get("open_blockers", ())),
+            constraints_digest=str(data.get("constraints_digest", "")),
+            created_at=str(data.get("created_at") or utc_now()),
+        )

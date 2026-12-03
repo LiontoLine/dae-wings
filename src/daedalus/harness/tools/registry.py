@@ -295,6 +295,9 @@ class ToolExecutor:
                             "outbox_id": outcome.record.outbox_id,
                             "idempotency_key": outcome.record.idempotency_key,
                             "outbox_status": outcome.record.status.value,
+                            "approval_required": (
+                                outcome.record.status is OutboxStatus.AWAITING_APPROVAL
+                            ),
                             "policy": decision.to_dict(),
                         },
                     )

@@ -1,0 +1,1309 @@
+"""Artifact-based cross-session handoff, crash recovery, and Live Steering for Dots.
+
+Long-running personal missions must survive hours or days across process restarts without
+relying on unbounded chat histories or lossy LLM-only summaries. Every session ends by
+persisting a canonical, SHA-256-verified `ProgressArtifact` into `ContentAddressedBlobStore`,
+and every subsequent session cold-starts from:
+
+1. Frozen `MissionConstraints` (with versioned Live Steering overrides),
+2. The verified `ProgressArtifact` from the prior session (preserving completed items),
+3. Persisted taint status (carried across restarts until explicitly cleared by a human),
+4. Any pending `tool_outbox` approval records for this mission.
+
+All mission state transitions pass through `daedalus.domain.fsm.resolve_run_transition`
+and commit atomically alongside immutable `EventStore` facts in SQLite Schema v8.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from typing import Any
+
+from daedalus.domain.fsm import RUN_TERMINAL, RunState, resolve_run_transition
+from daedalus.domain.ids import new_id, utc_now
+from daedalus.errors import DaedalusError
+from daedalus.harness.contracts import (
+    MissionConstraints,
+    OutboxStatus,
+    ProgressArtifact,
+    WorkspaceKind,
+)
+from daedalus.harness.outbox import OutboxRecord, ToolOutbox
+from daedalus.infrastructure.blob_store import BlobRef, ContentAddressedBlobStore
+from daedalus.infrastructure.store.event_store import EventStore
+
+#: Hard caps preventing megabyte chat dumps from masquerading as a ProgressArtifact.
+MAX_ARTIFACT_ITEMS = 64
+MAX_ARTIFACT_ITEM_CHARS = 500
+MAX_ARTIFACT_JSON_BYTES = 32_000
+
+
+class HandoffError(DaedalusError):
+    code = "handoff_error"
+
+
+class HandoffDriftError(HandoffError):
+    code = "handoff_drift_detected"
+
+
+class DailyBudgetExhausted(HandoffError):
+    code = "daily_budget_exhausted"
+
+
+_RUN_EVENT_BY_TARGET: dict[RunState, str] = {
+    RunState.PAUSED: "RunPaused",
+    RunState.WAITING_EVENT: "RunWaitingEvent",
+    RunState.AWAITING_APPROVAL: "RunEscalated",
+    RunState.COMPLETED: "RunCompleted",
+    RunState.FAILED: "RunFailed",
+    RunState.CANCELLED: "RunCancelled",
+}
+
+_MISSION_EVENT_BY_TARGET: dict[RunState, str] = {
+    RunState.PAUSED: "MissionPaused",
+    RunState.WAITING_EVENT: "MissionWaitingEvent",
+    RunState.AWAITING_APPROVAL: "MissionPaused",
+    RunState.COMPLETED: "MissionCompleted",
+    RunState.FAILED: "MissionFailed",
+    RunState.CANCELLED: "MissionCancelled",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SteeringDirective:
+    """Immutable human mid-flight correction bound to a constraints version."""
+
+    steering_id: str
+    mission_id: str
+    version: int
+    actor: str
+    instruction: str
+    previous_constraints_digest: str
+    new_constraints_digest: str
+    created_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "steering_id": self.steering_id,
+            "mission_id": self.mission_id,
+            "version": self.version,
+            "actor": self.actor,
+            "instruction": self.instruction,
+            "previous_constraints_digest": self.previous_constraints_digest,
+            "new_constraints_digest": self.new_constraints_digest,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], *, mission_id: str = "") -> SteeringDirective:
+        return cls(
+            steering_id=str(data["steering_id"]),
+            mission_id=str(data.get("mission_id") or mission_id),
+            version=int(data["version"]),
+            actor=str(data["actor"]),
+            instruction=str(data["instruction"]),
+            previous_constraints_digest=str(data.get("previous_constraints_digest", "")),
+            new_constraints_digest=str(data.get("new_constraints_digest", "")),
+            created_at=str(data.get("created_at", "")),
+        )
+
+
+def _encode_constraints_envelope(
+    *,
+    version: int,
+    constraints: MissionConstraints,
+    steering: tuple[SteeringDirective, ...],
+    taint_cleared_at_session: str = "",
+) -> str:
+    payload = {
+        "version": int(version),
+        "constraints": constraints.to_dict(),
+        "steering": [item.to_dict() for item in steering],
+        "taint_cleared_at_session": taint_cleared_at_session,
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _decode_constraints_envelope(
+    raw_json: str,
+    *,
+    mission_id: str,
+) -> tuple[int, MissionConstraints, tuple[SteeringDirective, ...], str]:
+    parsed = json.loads(raw_json or "{}")
+    if not isinstance(parsed, dict):
+        return 1, MissionConstraints(), (), ""
+    if "constraints" in parsed and isinstance(parsed["constraints"], dict):
+        version = max(1, int(parsed.get("version", 1)))
+        constraints = MissionConstraints.from_dict(parsed["constraints"])
+        raw_steering = parsed.get("steering") or []
+        steering = tuple(
+            SteeringDirective.from_dict(item, mission_id=mission_id)
+            for item in raw_steering
+            if isinstance(item, dict)
+        )
+        taint_cleared = str(parsed.get("taint_cleared_at_session", ""))
+        return version, constraints, steering, taint_cleared
+    return 1, MissionConstraints.from_dict(parsed), (), ""
+
+
+@dataclass(frozen=True, slots=True)
+class MissionRecord:
+    mission_id: str
+    title: str
+    objective: str
+    workspace_root: str
+    workspace_kind: WorkspaceKind
+    status: RunState
+    constraints: MissionConstraints
+    constraints_version: int
+    steering_history: tuple[SteeringDirective, ...]
+    taint_cleared_at_session: str
+    active_session_id: str
+    daily_token_limit: int
+    tokens_used_today: int
+    budget_day: str
+    created_at: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mission_id": self.mission_id,
+            "title": self.title,
+            "objective": self.objective,
+            "workspace_root": self.workspace_root,
+            "workspace_kind": self.workspace_kind.value,
+            "status": self.status.value,
+            "constraints": self.constraints.to_dict(),
+            "constraints_digest": self.constraints.digest(),
+            "constraints_version": self.constraints_version,
+            "steering_history": [item.to_dict() for item in self.steering_history],
+            "active_session_id": self.active_session_id,
+            "daily_token_limit": self.daily_token_limit,
+            "tokens_used_today": self.tokens_used_today,
+            "budget_day": self.budget_day,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    @staticmethod
+    def from_row(row: Any) -> MissionRecord:
+        data = dict(row)
+        mission_id = str(data["mission_id"])
+        version, constraints, steering, taint_cleared = _decode_constraints_envelope(
+            str(data["constraints_json"] or "{}"),
+            mission_id=mission_id,
+        )
+        return MissionRecord(
+            mission_id=mission_id,
+            title=str(data["title"] or ""),
+            objective=str(data["objective"]),
+            workspace_root=str(data["workspace_root"] or ""),
+            workspace_kind=WorkspaceKind(str(data["workspace_kind"])),
+            status=RunState(str(data["status"])),
+            constraints=constraints,
+            constraints_version=version,
+            steering_history=steering,
+            taint_cleared_at_session=taint_cleared,
+            active_session_id=str(data["active_session_id"] or ""),
+            daily_token_limit=int(data["daily_token_limit"]),
+            tokens_used_today=int(data["tokens_used_today"]),
+            budget_day=str(data["budget_day"] or ""),
+            created_at=str(data["created_at"] or ""),
+            updated_at=str(data["updated_at"] or ""),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SessionRecord:
+    session_id: str
+    mission_id: str
+    parent_session_id: str
+    status: RunState
+    spec_digest: str
+    progress_blob_sha256: str
+    tainted: bool
+    turn_count: int
+    tokens_used: int
+    started_at: str
+    finished_at: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "mission_id": self.mission_id,
+            "parent_session_id": self.parent_session_id,
+            "status": self.status.value,
+            "spec_digest": self.spec_digest,
+            "progress_blob_sha256": self.progress_blob_sha256,
+            "tainted": self.tainted,
+            "turn_count": self.turn_count,
+            "tokens_used": self.tokens_used,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "updated_at": self.updated_at,
+        }
+
+    @staticmethod
+    def from_row(row: Any) -> SessionRecord:
+        data = dict(row)
+        return SessionRecord(
+            session_id=str(data["session_id"]),
+            mission_id=str(data["mission_id"]),
+            parent_session_id=str(data["parent_session_id"] or ""),
+            status=RunState(str(data["status"])),
+            spec_digest=str(data["spec_digest"] or ""),
+            progress_blob_sha256=str(data["progress_blob_sha256"] or ""),
+            tainted=bool(data["tainted"]),
+            turn_count=int(data["turn_count"]),
+            tokens_used=int(data["tokens_used"]),
+            started_at=str(data["started_at"] or ""),
+            finished_at=str(data["finished_at"] or ""),
+            updated_at=str(data["updated_at"] or ""),
+        )
+
+
+def _clean_items(items: tuple[str, ...]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in items:
+        text = " ".join(str(raw).strip().split())
+        if not text:
+            continue
+        clipped = text[:MAX_ARTIFACT_ITEM_CHARS]
+        if clipped not in seen:
+            seen.add(clipped)
+            cleaned.append(clipped)
+        if len(cleaned) >= MAX_ARTIFACT_ITEMS:
+            break
+    return tuple(cleaned)
+
+
+def validate_progress_artifact(
+    artifact: ProgressArtifact,
+    *,
+    expected_mission_id: str,
+    expected_session_id: str,
+    expected_constraints_digest: str = "",
+    previous: ProgressArtifact | None = None,
+    allow_completed_reset: bool = False,
+) -> None:
+    """Validate structural bounds, identity binding, and anti-drift monotonicity."""
+    if artifact.mission_id != expected_mission_id:
+        raise HandoffDriftError(
+            f"progress artifact mission_id mismatch: {artifact.mission_id!r} != "
+            f"{expected_mission_id!r}"
+        )
+    if artifact.session_id != expected_session_id:
+        raise HandoffDriftError(
+            f"progress artifact session_id mismatch: {artifact.session_id!r} != "
+            f"{expected_session_id!r}"
+        )
+    if expected_constraints_digest and artifact.constraints_digest != expected_constraints_digest:
+        raise HandoffDriftError(
+            "progress artifact constraints_digest drifted from active mission constraints"
+        )
+
+    for label, values in (
+        ("completed_items", artifact.completed_items),
+        ("pending_items", artifact.pending_items),
+        ("verified_facts", artifact.verified_facts),
+        ("open_blockers", artifact.open_blockers),
+    ):
+        if len(values) > MAX_ARTIFACT_ITEMS:
+            raise HandoffDriftError(f"{label} exceeds {MAX_ARTIFACT_ITEMS} items")
+        for item in values:
+            if len(str(item)) > MAX_ARTIFACT_ITEM_CHARS:
+                raise HandoffDriftError(
+                    f"{label} item exceeds {MAX_ARTIFACT_ITEM_CHARS} characters"
+                )
+
+    encoded = json.dumps(artifact.to_dict(), ensure_ascii=False).encode("utf-8")
+    if len(encoded) > MAX_ARTIFACT_JSON_BYTES:
+        raise HandoffDriftError(
+            f"progress artifact serialized size {len(encoded)} exceeds {MAX_ARTIFACT_JSON_BYTES}"
+        )
+
+    completed_set = set(artifact.completed_items)
+    overlap = completed_set & set(artifact.pending_items)
+    if overlap:
+        raise HandoffDriftError(
+            f"completed items reappeared in pending_items: {sorted(overlap)[:3]}"
+        )
+
+    if previous is not None and not allow_completed_reset:
+        missing = [item for item in previous.completed_items if item not in completed_set]
+        if missing:
+            raise HandoffDriftError(
+                f"previously verified completed items dropped silently: {missing[:3]}"
+            )
+
+
+def merge_progress_artifact(
+    previous: ProgressArtifact | None,
+    *,
+    mission_id: str,
+    session_id: str,
+    constraints_digest: str,
+    completed_items: tuple[str, ...] = (),
+    pending_items: tuple[str, ...] = (),
+    verified_facts: tuple[str, ...] = (),
+    open_blockers: tuple[str, ...] = (),
+) -> ProgressArtifact:
+    """Build a bounded, monotonically merged `ProgressArtifact` preserving prior completed work."""
+    prior_completed = previous.completed_items if previous is not None else ()
+    prior_facts = previous.verified_facts if previous is not None else ()
+    merged_completed = _clean_items((*prior_completed, *completed_items))
+    completed_set = set(merged_completed)
+    filtered_pending = _clean_items(
+        tuple(
+            item
+            for item in pending_items
+            if " ".join(str(item).strip().split()) not in completed_set
+        )
+    )
+    merged_facts = _clean_items((*prior_facts, *verified_facts))
+    cleaned_blockers = _clean_items(open_blockers)
+    return ProgressArtifact(
+        mission_id=mission_id,
+        session_id=session_id,
+        completed_items=merged_completed,
+        pending_items=filtered_pending,
+        verified_facts=merged_facts,
+        open_blockers=cleaned_blockers,
+        constraints_digest=constraints_digest,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ColdStartBundle:
+    """Constant-bounded briefing injected when starting or resuming any session."""
+
+    mission: MissionRecord
+    session: SessionRecord
+    previous_progress: ProgressArtifact | None
+    inherited_taint: bool
+    pending_outbox: tuple[OutboxRecord, ...]
+    remaining_daily_tokens: int | None
+
+    def render_system_brief(self, *, max_chars: int = 8000) -> str:
+        """Render a compact deterministic briefing immune to multi-session context bloat."""
+        m = self.mission
+        c = m.constraints
+        lines: list[str] = [
+            f"MISSION_ID: {m.mission_id}",
+            f"SESSION_ID: {self.session.session_id}",
+            f"TITLE: {m.title or m.mission_id}",
+            f"OBJECTIVE: {m.objective}",
+            f"WORKSPACE: kind={m.workspace_kind.value} root={m.workspace_root or '(ephemeral)'}",
+            (
+                f"CONSTRAINTS: version={m.constraints_version} digest={c.digest()[:16]} "
+                f"max_turns={c.max_turns_per_session} max_tokens={c.max_tokens_per_session}"
+            ),
+            f"ALLOWED_TOOLS: {', '.join(c.allowed_tools) or '(any registered)'}",
+        ]
+        if c.allowed_egress_domains:
+            lines.append(
+                f"ALLOWED_EGRESS: domains={', '.join(c.allowed_egress_domains)} "
+                f"methods={', '.join(c.allowed_egress_methods)}"
+            )
+        if self.remaining_daily_tokens is not None:
+            lines.append(f"REMAINING_DAILY_TOKENS: {self.remaining_daily_tokens}")
+        if self.inherited_taint:
+            lines.append(
+                "SECURITY_TAINT: ACTIVE — prior untrusted external data entered this mission; "
+                "all L2/L3 external or privileged actions require human approval."
+            )
+
+        if self.previous_progress is not None:
+            p = self.previous_progress
+            lines.append("VERIFIED_PROGRESS_HANDOFF:")
+            if p.completed_items:
+                lines.append("  COMPLETED (DO NOT REDO):")
+                lines.extend(f"    - {item}" for item in p.completed_items[:20])
+            if p.pending_items:
+                lines.append("  PENDING:")
+                lines.extend(f"    - {item}" for item in p.pending_items[:20])
+            if p.verified_facts:
+                lines.append("  VERIFIED_FACTS:")
+                lines.extend(f"    - {item}" for item in p.verified_facts[:20])
+            if p.open_blockers:
+                lines.append("  OPEN_BLOCKERS:")
+                lines.extend(f"    - {item}" for item in p.open_blockers[:10])
+
+        if m.steering_history:
+            lines.append("HUMAN_STEERING_DIRECTIVES (AUTHORITATIVE):")
+            for directive in m.steering_history[-8:]:
+                lines.append(
+                    f"  - [v{directive.version} by {directive.actor}] {directive.instruction}"
+                )
+
+        if self.pending_outbox:
+            lines.append("PENDING_APPROVAL_OUTBOX:")
+            for rec in self.pending_outbox[:8]:
+                lines.append(
+                    f"  - outbox_id={rec.outbox_id} tool={rec.tool_name} "
+                    f"status={rec.status.value} args_digest={rec.args_digest[:12]}"
+                )
+
+        text = "\n".join(lines)
+        if len(text) > max_chars:
+            return text[: max_chars - 24] + "\n...[brief truncated]..."
+        return text
+
+
+class MissionManager:
+    """Event-sourced coordinator for standing personal missions and cross-session handoffs."""
+
+    def __init__(
+        self,
+        store: EventStore,
+        blob_store: ContentAddressedBlobStore,
+        *,
+        outbox: ToolOutbox | None = None,
+    ) -> None:
+        self.store = store
+        self.blob_store = blob_store
+        self.outbox = outbox
+
+    def _record_blob_row(self, conn: sqlite3.Connection, ref: BlobRef, now: str) -> None:
+        conn.execute(
+            """
+            INSERT INTO blobs (
+                blob_sha256, media_type, raw_bytes, stored_bytes, compressed,
+                created_at, last_accessed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(blob_sha256) DO UPDATE SET last_accessed_at = excluded.last_accessed_at
+            """,
+            (
+                ref.sha256,
+                ref.media_type,
+                ref.raw_bytes,
+                ref.stored_bytes,
+                1 if ref.compressed else 0,
+                now,
+                now,
+            ),
+        )
+
+    def _append_mission_event(
+        self,
+        *,
+        mission_id: str,
+        execution_id: str,
+        event_type: str,
+        actor: str,
+        payload: dict[str, Any],
+    ) -> None:
+        self.store.append_in_transaction(
+            aggregate_id=f"mission:{mission_id}",
+            execution_id=execution_id or mission_id,
+            event_type=event_type,
+            actor=actor,
+            payload=payload,
+        )
+
+    def _append_session_event(
+        self,
+        *,
+        session_id: str,
+        mission_id: str,
+        event_type: str,
+        actor: str,
+        payload: dict[str, Any],
+    ) -> None:
+        self.store.append_in_transaction(
+            aggregate_id=f"session:{session_id}",
+            execution_id=session_id,
+            event_type=event_type,
+            actor=actor,
+            payload={"mission_id": mission_id, **payload},
+        )
+
+    def get_mission(self, mission_id: str) -> MissionRecord | None:
+        row = self.store.connection.execute(
+            "SELECT * FROM missions WHERE mission_id = ?",
+            (mission_id,),
+        ).fetchone()
+        return MissionRecord.from_row(row) if row else None
+
+    def get_session(self, session_id: str) -> SessionRecord | None:
+        row = self.store.connection.execute(
+            "SELECT * FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return SessionRecord.from_row(row) if row else None
+
+    def list_sessions(self, mission_id: str) -> list[SessionRecord]:
+        rows = self.store.connection.execute(
+            "SELECT * FROM sessions WHERE mission_id = ? ORDER BY started_at ASC, session_id ASC",
+            (mission_id,),
+        ).fetchall()
+        return [SessionRecord.from_row(row) for row in rows]
+
+    def load_progress(self, session: SessionRecord) -> ProgressArtifact | None:
+        if not session.progress_blob_sha256:
+            return None
+        payload = self.blob_store.get_json(session.progress_blob_sha256)
+        return ProgressArtifact.from_dict(payload)
+
+    def create_mission(
+        self,
+        *,
+        objective: str,
+        title: str = "",
+        workspace_root: str = "",
+        workspace_kind: WorkspaceKind = WorkspaceKind.LOCAL_DIR,
+        constraints: MissionConstraints | None = None,
+        daily_token_limit: int | None = None,
+        actor: str = "user",
+        mission_id: str = "",
+    ) -> MissionRecord:
+        clean_obj = objective.strip()
+        if not clean_obj:
+            raise HandoffError("mission objective must be non-empty")
+        cfg = constraints or MissionConstraints()
+        mid = mission_id.strip() or new_id("mission")
+        now = utc_now()
+        today = now[:10]
+        effective_daily = (
+            cfg.max_daily_tokens if daily_token_limit is None else max(0, int(daily_token_limit))
+        )
+        envelope = _encode_constraints_envelope(version=1, constraints=cfg, steering=())
+
+        with self.store.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO missions (
+                    mission_id, title, objective, workspace_root, workspace_kind,
+                    status, constraints_json, active_session_id,
+                    daily_token_limit, tokens_used_today, budget_day,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, 0, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    title.strip()[:160],
+                    clean_obj,
+                    workspace_root,
+                    workspace_kind.value,
+                    RunState.PENDING.value,
+                    envelope,
+                    effective_daily,
+                    today,
+                    now,
+                    now,
+                ),
+            )
+            self._append_mission_event(
+                mission_id=mid,
+                execution_id=mid,
+                event_type="MissionCreated",
+                actor=actor,
+                payload={
+                    "title": title.strip()[:160],
+                    "objective": clean_obj,
+                    "workspace_kind": workspace_kind.value,
+                    "constraints_version": 1,
+                    "constraints_digest": cfg.digest(),
+                    "daily_token_limit": effective_daily,
+                },
+            )
+            row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (mid,),
+            ).fetchone()
+            return MissionRecord.from_row(row)
+
+    def start_session(
+        self,
+        mission_id: str,
+        *,
+        actor: str = "harness",
+        now_override: str = "",
+    ) -> tuple[SessionRecord, ColdStartBundle]:
+        """Start or resume a bounded session with verified cold-start handoff context."""
+        now = now_override or utc_now()
+        today = now[:10]
+
+        with self.store.transaction() as conn:
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if m_row is None:
+                raise HandoffError(f"unknown mission_id: {mission_id!r}")
+            mission = MissionRecord.from_row(m_row)
+            if mission.status in RUN_TERMINAL:
+                raise HandoffError(
+                    f"cannot start session on terminal mission {mission_id!r} "
+                    f"(status={mission.status.value})"
+                )
+            if mission.status is RunState.RUNNING and mission.active_session_id:
+                active_row = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?",
+                    (mission.active_session_id,),
+                ).fetchone()
+                if (
+                    active_row is not None
+                    and SessionRecord.from_row(active_row).status is RunState.RUNNING
+                ):
+                    raise HandoffError(
+                        f"mission {mission_id!r} already has active RUNNING session "
+                        f"{mission.active_session_id!r}; call recover_crashed_session() first"
+                    )
+
+            # Daily token rollover & enforcement.
+            tokens_today = mission.tokens_used_today if mission.budget_day == today else 0
+            if mission.daily_token_limit > 0 and tokens_today >= mission.daily_token_limit:
+                raise DailyBudgetExhausted(
+                    f"mission {mission_id!r} exhausted daily token limit "
+                    f"({tokens_today}/{mission.daily_token_limit} on {today})"
+                )
+
+            # Validate FSM transition to RUNNING.
+            if mission.status is RunState.PENDING:
+                next_state = resolve_run_transition(mission.status, "RunStarted")
+                mission_event = "RunStarted"
+            elif mission.status is RunState.RUNNING:
+                next_state = RunState.RUNNING
+                mission_event = ""
+            else:
+                next_state = resolve_run_transition(mission.status, "RunResumed")
+                mission_event = "MissionResumed"
+
+            # Load prior session, verified ProgressArtifact, and persistent taint state.
+            parent_session_id = mission.active_session_id
+            previous_progress: ProgressArtifact | None = None
+            inherited_taint = False
+            if parent_session_id:
+                prev_row = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?",
+                    (parent_session_id,),
+                ).fetchone()
+                if prev_row is not None:
+                    prev_session = SessionRecord.from_row(prev_row)
+                    if prev_session.progress_blob_sha256:
+                        previous_progress = self.load_progress(prev_session)
+                        if previous_progress is not None:
+                            validate_progress_artifact(
+                                previous_progress,
+                                expected_mission_id=mission_id,
+                                expected_session_id=prev_session.session_id,
+                            )
+                    if (
+                        prev_session.tainted
+                        and mission.taint_cleared_at_session != prev_session.session_id
+                    ):
+                        inherited_taint = True
+
+            session_id = new_id("sess")
+            spec_digest = mission.constraints.digest()
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, mission_id, parent_session_id, status,
+                    spec_digest, progress_blob_sha256, tainted,
+                    turn_count, tokens_used, started_at, finished_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?)
+                """,
+                (
+                    session_id,
+                    mission_id,
+                    parent_session_id,
+                    RunState.RUNNING.value,
+                    spec_digest,
+                    "",
+                    1 if inherited_taint else 0,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE missions
+                SET status = ?, active_session_id = ?, tokens_used_today = ?,
+                    budget_day = ?, updated_at = ?
+                WHERE mission_id = ?
+                """,
+                (next_state.value, session_id, tokens_today, today, now, mission_id),
+            )
+            if mission_event:
+                self._append_mission_event(
+                    mission_id=mission_id,
+                    execution_id=session_id,
+                    event_type=mission_event,
+                    actor=actor,
+                    payload={
+                        "session_id": session_id,
+                        "parent_session_id": parent_session_id,
+                        "constraints_version": mission.constraints_version,
+                        "constraints_digest": spec_digest,
+                        "inherited_taint": inherited_taint,
+                    },
+                )
+            self._append_session_event(
+                session_id=session_id,
+                mission_id=mission_id,
+                event_type="SessionStarted",
+                actor=actor,
+                payload={
+                    "parent_session_id": parent_session_id,
+                    "constraints_version": mission.constraints_version,
+                    "spec_digest": spec_digest,
+                    "inherited_taint": inherited_taint,
+                    "has_previous_progress": previous_progress is not None,
+                },
+            )
+            updated_mission = MissionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+            )
+            session = SessionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+            )
+
+        pending_outbox = self._pending_outbox_for_mission(mission_id)
+        remaining_daily = (
+            max(0, updated_mission.daily_token_limit - updated_mission.tokens_used_today)
+            if updated_mission.daily_token_limit > 0
+            else None
+        )
+        bundle = ColdStartBundle(
+            mission=updated_mission,
+            session=session,
+            previous_progress=previous_progress,
+            inherited_taint=inherited_taint,
+            pending_outbox=pending_outbox,
+            remaining_daily_tokens=remaining_daily,
+        )
+        return session, bundle
+
+    def _pending_outbox_for_mission(self, mission_id: str) -> tuple[OutboxRecord, ...]:
+        if self.outbox is None:
+            return ()
+        rows = self.store.connection.execute(
+            """
+            SELECT * FROM tool_outbox
+            WHERE mission_id = ? AND status IN (?, ?)
+            ORDER BY created_at ASC
+            """,
+            (mission_id, OutboxStatus.AWAITING_APPROVAL.value, OutboxStatus.PENDING.value),
+        ).fetchall()
+        return tuple(OutboxRecord.from_row(row) for row in rows)
+
+    def checkpoint_turn(
+        self,
+        session_id: str,
+        *,
+        turn_count: int,
+        tokens_delta: int,
+        tainted: bool,
+        progress: ProgressArtifact | None = None,
+        actor: str = "harness",
+        summary: str = "",
+    ) -> SessionRecord:
+        """Persist turn counters, taint flag, and optional progress artifact mid-session."""
+        now = utc_now()
+        today = now[:10]
+        blob_ref: BlobRef | None = None
+        if progress is not None:
+            blob_ref = self.blob_store.put_json(progress.to_dict())
+
+        with self.store.transaction() as conn:
+            s_row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if s_row is None:
+                raise HandoffError(f"unknown session_id: {session_id!r}")
+            session = SessionRecord.from_row(s_row)
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (session.mission_id,),
+            ).fetchone()
+            mission = MissionRecord.from_row(m_row)
+            if blob_ref is not None:
+                self._record_blob_row(conn, blob_ref, now)
+
+            new_tokens_session = session.tokens_used + max(0, int(tokens_delta))
+            base_today = mission.tokens_used_today if mission.budget_day == today else 0
+            new_tokens_today = base_today + max(0, int(tokens_delta))
+            merged_taint = session.tainted or bool(tainted)
+            progress_sha = blob_ref.sha256 if blob_ref is not None else session.progress_blob_sha256
+
+            conn.execute(
+                """
+                UPDATE sessions
+                SET turn_count = ?, tokens_used = ?, tainted = ?,
+                    progress_blob_sha256 = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (
+                    max(session.turn_count, int(turn_count)),
+                    new_tokens_session,
+                    1 if merged_taint else 0,
+                    progress_sha,
+                    now,
+                    session_id,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE missions
+                SET tokens_used_today = ?, budget_day = ?, updated_at = ?
+                WHERE mission_id = ?
+                """,
+                (new_tokens_today, today, now, session.mission_id),
+            )
+            self._append_session_event(
+                session_id=session_id,
+                mission_id=session.mission_id,
+                event_type="SessionTurnCompleted",
+                actor=actor,
+                payload={
+                    "turn": int(turn_count),
+                    "tokens_delta": max(0, int(tokens_delta)),
+                    "tokens_total": new_tokens_session,
+                    "tainted": merged_taint,
+                    "progress_blob_sha256": progress_sha,
+                    "summary": summary[:240],
+                },
+            )
+            updated = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return SessionRecord.from_row(updated)
+
+    def record_handoff(
+        self,
+        session_id: str,
+        artifact: ProgressArtifact,
+        *,
+        target_status: RunState,
+        turn_count: int,
+        tokens_used_total: int,
+        tainted: bool,
+        reason: str = "",
+        actor: str = "harness",
+        allow_completed_reset: bool = False,
+    ) -> tuple[SessionRecord, MissionRecord, str]:
+        """Validate and persist a session's `ProgressArtifact` and transition mission state."""
+        if target_status not in _RUN_EVENT_BY_TARGET:
+            raise HandoffError(f"unsupported handoff target_status: {target_status.value!r}")
+
+        now = utc_now()
+        today = now[:10]
+
+        with self.store.transaction() as conn:
+            s_row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if s_row is None:
+                raise HandoffError(f"unknown session_id: {session_id!r}")
+            session = SessionRecord.from_row(s_row)
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (session.mission_id,),
+            ).fetchone()
+            mission = MissionRecord.from_row(m_row)
+
+            previous_progress: ProgressArtifact | None = None
+            if session.parent_session_id:
+                parent_row = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?",
+                    (session.parent_session_id,),
+                ).fetchone()
+                if parent_row is not None:
+                    previous_progress = self.load_progress(SessionRecord.from_row(parent_row))
+
+            validate_progress_artifact(
+                artifact,
+                expected_mission_id=mission.mission_id,
+                expected_session_id=session.session_id,
+                expected_constraints_digest=mission.constraints.digest(),
+                previous=previous_progress,
+                allow_completed_reset=allow_completed_reset,
+            )
+
+            next_state = resolve_run_transition(mission.status, _RUN_EVENT_BY_TARGET[target_status])
+            ref = self.blob_store.put_json(artifact.to_dict())
+            self._record_blob_row(conn, ref, now)
+
+            merged_taint = session.tainted or bool(tainted)
+            extra_tokens = max(0, int(tokens_used_total) - session.tokens_used)
+            base_today = mission.tokens_used_today if mission.budget_day == today else 0
+            new_tokens_today = base_today + extra_tokens
+
+            conn.execute(
+                """
+                UPDATE sessions
+                SET status = ?, spec_digest = ?, progress_blob_sha256 = ?,
+                    tainted = ?, turn_count = ?, tokens_used = ?,
+                    finished_at = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (
+                    next_state.value,
+                    mission.constraints.digest(),
+                    ref.sha256,
+                    1 if merged_taint else 0,
+                    max(session.turn_count, int(turn_count)),
+                    max(session.tokens_used, int(tokens_used_total)),
+                    now,
+                    now,
+                    session_id,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE missions
+                SET status = ?, tokens_used_today = ?, budget_day = ?, updated_at = ?
+                WHERE mission_id = ?
+                """,
+                (next_state.value, new_tokens_today, today, now, mission.mission_id),
+            )
+            self._append_session_event(
+                session_id=session_id,
+                mission_id=mission.mission_id,
+                event_type="SessionHandoffRecorded",
+                actor=actor,
+                payload={
+                    "progress_blob_sha256": ref.sha256,
+                    "artifact_digest": artifact.digest(),
+                    "completed_count": len(artifact.completed_items),
+                    "pending_count": len(artifact.pending_items),
+                    "tainted": merged_taint,
+                    "target_status": next_state.value,
+                },
+            )
+            self._append_session_event(
+                session_id=session_id,
+                mission_id=mission.mission_id,
+                event_type="SessionEnded",
+                actor=actor,
+                payload={
+                    "status": next_state.value,
+                    "reason": reason[:240],
+                    "turn_count": max(session.turn_count, int(turn_count)),
+                    "tokens_used": max(session.tokens_used, int(tokens_used_total)),
+                },
+            )
+            self._append_mission_event(
+                mission_id=mission.mission_id,
+                execution_id=session_id,
+                event_type=_MISSION_EVENT_BY_TARGET[next_state],
+                actor=actor,
+                payload={
+                    "session_id": session_id,
+                    "status": next_state.value,
+                    "reason": reason[:240],
+                    "progress_blob_sha256": ref.sha256,
+                },
+            )
+            updated_session = SessionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+            )
+            updated_mission = MissionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM missions WHERE mission_id = ?",
+                    (mission.mission_id,),
+                ).fetchone()
+            )
+            return updated_session, updated_mission, ref.sha256
+
+    def recover_crashed_session(
+        self,
+        mission_id: str,
+        *,
+        actor: str = "recovery",
+        reason: str = "process_interrupted",
+    ) -> tuple[SessionRecord, MissionRecord]:
+        """Reconcile an abruptly crashed RUNNING session back to PAUSED for clean cold restart."""
+        now = utc_now()
+        with self.store.transaction() as conn:
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if m_row is None:
+                raise HandoffError(f"unknown mission_id: {mission_id!r}")
+            mission = MissionRecord.from_row(m_row)
+            if mission.status is not RunState.RUNNING or not mission.active_session_id:
+                raise HandoffError(
+                    f"mission {mission_id!r} is not RUNNING (status={mission.status.value})"
+                )
+            s_row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?",
+                (mission.active_session_id,),
+            ).fetchone()
+            session = SessionRecord.from_row(s_row)
+            next_state = resolve_run_transition(mission.status, "RunPaused")
+
+            # Carry forward parent's verified artifact if crashed session had no checkpoint.
+            progress_sha = session.progress_blob_sha256
+            if not progress_sha and session.parent_session_id:
+                parent_row = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?",
+                    (session.parent_session_id,),
+                ).fetchone()
+                if parent_row is not None:
+                    parent = SessionRecord.from_row(parent_row)
+                    parent_progress = self.load_progress(parent)
+                    if parent_progress is not None:
+                        carried = ProgressArtifact(
+                            mission_id=mission_id,
+                            session_id=session.session_id,
+                            completed_items=parent_progress.completed_items,
+                            pending_items=parent_progress.pending_items,
+                            verified_facts=parent_progress.verified_facts,
+                            open_blockers=(*parent_progress.open_blockers, f"recovered:{reason}"),
+                            constraints_digest=mission.constraints.digest(),
+                        )
+                        ref = self.blob_store.put_json(carried.to_dict())
+                        self._record_blob_row(conn, ref, now)
+                        progress_sha = ref.sha256
+
+            conn.execute(
+                """
+                UPDATE sessions
+                SET status = ?, progress_blob_sha256 = ?, finished_at = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (next_state.value, progress_sha, now, now, session.session_id),
+            )
+            conn.execute(
+                "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
+                (next_state.value, now, mission_id),
+            )
+            self._append_session_event(
+                session_id=session.session_id,
+                mission_id=mission_id,
+                event_type="SessionEnded",
+                actor=actor,
+                payload={"status": next_state.value, "reason": reason, "recovered": True},
+            )
+            self._append_mission_event(
+                mission_id=mission_id,
+                execution_id=session.session_id,
+                event_type="MissionPaused",
+                actor=actor,
+                payload={"session_id": session.session_id, "reason": reason, "recovered": True},
+            )
+            updated_session = SessionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?",
+                    (session.session_id,),
+                ).fetchone()
+            )
+            updated_mission = MissionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+            )
+            return updated_session, updated_mission
+
+    def pause_mission(
+        self,
+        mission_id: str,
+        *,
+        actor: str = "user",
+        reason: str = "paused_by_user",
+    ) -> MissionRecord:
+        now = utc_now()
+        with self.store.transaction() as conn:
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if m_row is None:
+                raise HandoffError(f"unknown mission_id: {mission_id!r}")
+            mission = MissionRecord.from_row(m_row)
+            next_state = resolve_run_transition(mission.status, "RunPaused")
+            conn.execute(
+                "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
+                (next_state.value, now, mission_id),
+            )
+            self._append_mission_event(
+                mission_id=mission_id,
+                execution_id=mission.active_session_id or mission_id,
+                event_type="MissionPaused",
+                actor=actor,
+                payload={"reason": reason[:240]},
+            )
+            return MissionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+            )
+
+    def cancel_mission(
+        self,
+        mission_id: str,
+        *,
+        actor: str = "user",
+        reason: str = "cancelled_by_user",
+    ) -> MissionRecord:
+        now = utc_now()
+        with self.store.transaction() as conn:
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if m_row is None:
+                raise HandoffError(f"unknown mission_id: {mission_id!r}")
+            mission = MissionRecord.from_row(m_row)
+            next_state = resolve_run_transition(mission.status, "RunCancelled")
+            conn.execute(
+                "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
+                (next_state.value, now, mission_id),
+            )
+            self._append_mission_event(
+                mission_id=mission_id,
+                execution_id=mission.active_session_id or mission_id,
+                event_type="MissionCancelled",
+                actor=actor,
+                payload={"reason": reason[:240]},
+            )
+            return MissionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+            )
+
+    def steer_mission(
+        self,
+        mission_id: str,
+        *,
+        actor: str,
+        instruction: str,
+        updated_constraints: MissionConstraints | None = None,
+    ) -> tuple[MissionRecord, SteeringDirective]:
+        """Apply Live Steering: append an immutable steering version without mutating old events."""
+        clean_actor = actor.strip()
+        clean_instruction = instruction.strip()
+        if not clean_actor:
+            raise HandoffError("steering actor must be non-empty")
+        if not clean_instruction:
+            raise HandoffError("steering instruction must be non-empty")
+
+        now = utc_now()
+        with self.store.transaction() as conn:
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if m_row is None:
+                raise HandoffError(f"unknown mission_id: {mission_id!r}")
+            mission = MissionRecord.from_row(m_row)
+            if mission.status in RUN_TERMINAL:
+                raise HandoffError(
+                    f"cannot steer terminal mission {mission_id!r} (status={mission.status.value})"
+                )
+
+            prev_digest = mission.constraints.digest()
+            next_constraints = updated_constraints or mission.constraints
+            new_digest = next_constraints.digest()
+            next_version = mission.constraints_version + 1
+            directive = SteeringDirective(
+                steering_id=new_id("steer"),
+                mission_id=mission_id,
+                version=next_version,
+                actor=clean_actor,
+                instruction=clean_instruction[:1000],
+                previous_constraints_digest=prev_digest,
+                new_constraints_digest=new_digest,
+                created_at=now,
+            )
+            new_history = (*mission.steering_history, directive)
+            envelope = _encode_constraints_envelope(
+                version=next_version,
+                constraints=next_constraints,
+                steering=new_history,
+                taint_cleared_at_session=mission.taint_cleared_at_session,
+            )
+            conn.execute(
+                """
+                UPDATE missions
+                SET constraints_json = ?, daily_token_limit = ?, updated_at = ?
+                WHERE mission_id = ?
+                """,
+                (envelope, next_constraints.max_daily_tokens, now, mission_id),
+            )
+            self._append_mission_event(
+                mission_id=mission_id,
+                execution_id=mission.active_session_id or mission_id,
+                event_type="MissionSteered",
+                actor=clean_actor,
+                payload=directive.to_dict(),
+            )
+            updated = MissionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+            )
+            return updated, directive
+
+    def clear_taint(
+        self,
+        mission_id: str,
+        *,
+        actor: str,
+        reason: str = "human_reviewed_tainted_context",
+    ) -> MissionRecord:
+        """Explicitly clear inherited taint on a mission after human security review."""
+        clean_actor = actor.strip()
+        if not clean_actor or clean_actor == "harness":
+            raise HandoffError("clear_taint requires an explicit non-harness human actor")
+        now = utc_now()
+        with self.store.transaction() as conn:
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if m_row is None:
+                raise HandoffError(f"unknown mission_id: {mission_id!r}")
+            mission = MissionRecord.from_row(m_row)
+            envelope = _encode_constraints_envelope(
+                version=mission.constraints_version,
+                constraints=mission.constraints,
+                steering=mission.steering_history,
+                taint_cleared_at_session=mission.active_session_id,
+            )
+            conn.execute(
+                "UPDATE missions SET constraints_json = ?, updated_at = ? WHERE mission_id = ?",
+                (envelope, now, mission_id),
+            )
+            self._append_mission_event(
+                mission_id=mission_id,
+                execution_id=mission.active_session_id or mission_id,
+                event_type="AuditNote",
+                actor=clean_actor,
+                payload={
+                    "kind": "taint_cleared",
+                    "cleared_session_id": mission.active_session_id,
+                    "reason": reason[:240],
+                },
+            )
+            return MissionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+            )
