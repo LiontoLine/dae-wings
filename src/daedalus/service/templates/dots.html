@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Dots Personal Agent · Daedalus{% endblock %}
+{% block title %}Dae-Wings 个人代理 · Daedalus{% endblock %}
 
 {% block content %}
 <link rel="stylesheet" href="/static/dots.css?v=dots-mvp-1" />
@@ -14,7 +14,7 @@
   <aside class="dots-rail" aria-label="任务列表">
     <div class="dots-rail-head">
       <div>
-        <h2>Dots 个人代理</h2>
+        <h2>Dae-Wings 个人代理</h2>
         <p class="muted small-copy">无需 Git 仓 · 跨会话不漂移 · 四级门禁</p>
       </div>
       <button type="button" id="dots-toggle-new" class="primary small">+ 新任务</button>
@@ -27,7 +27,7 @@
       </label>
       <label>
         <span>任务目标（支持自由本地任务或编码任务）</span>
-        <textarea id="dots-new-objective" rows="3" required placeholder="描述你想让 Dots 持续推进的目标..."></textarea>
+        <textarea id="dots-new-objective" rows="3" required placeholder="描述你想让 Dae-Wings 持续推进的目标..."></textarea>
       </label>
       <label>
         <span>工作目录（可选，留空自动分配隔离目录）</span>
@@ -52,7 +52,7 @@
   <section class="dots-main" aria-label="实时对话与执行流">
     <header id="dots-mission-header" class="dots-main-head">
       <div class="dots-head-title">
-        <strong id="dots-active-title">选择或新建一个 Dots 任务</strong>
+        <strong id="dots-active-title">选择或新建一个 Dae-Wings 任务</strong>
         <div id="dots-active-meta" class="dots-badges"></div>
       </div>
       <div class="dots-head-actions">
@@ -67,7 +67,7 @@
 
     <div id="dots-stream" class="dots-stream" aria-live="polite">
       <div class="dots-empty muted">
-        在左侧创建一个自由任务（无需选择 Git 仓库），即可通过 SSE 实时查看 Dots 的推理、工具轨迹、安全拦截与产物交付。
+        在左侧创建一个自由任务（无需选择 Git 仓库），即可通过 SSE 实时查看 Dae-Wings 的推理、工具轨迹、安全拦截与产物交付。
       </div>
     </div>
 

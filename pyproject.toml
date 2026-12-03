@@ -1,9 +1,14 @@
 [project]
 name = "daedalus"
 version = "0.4.0"
-description = "Daedalus & Dots — deterministic control plane and personal agent harness with verifiable safety, cross-session consistency, and thermodynamic memory."
+description = "Dae-Wings (powered by Daedalus) — local-sovereign personal agent harness and deterministic control plane with verifiable safety, cross-session consistency, and thermodynamic memory."
 readme = "README.md"
 requires-python = ">=3.12"
+
+[project.urls]
+Homepage = "https://github.com/LiontoLine/dae-wings"
+Repository = "https://github.com/LiontoLine/dae-wings"
+Issues = "https://github.com/LiontoLine/dae-wings/issues"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",

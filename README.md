@@ -1,28 +1,28 @@
 <div align="center">
 
-# Daedalus · Dots (`dots` 分支)
+# Dae-Wings
 
-**面向受监督代码交付与个人常驻代理（Personal Agent / Harness）的确定性控制平面**  
-*A deterministic control plane and personal agent harness that confines uncertain model capability inside verifiable, recoverable, anti-injection, and cross-session consistent engineering boundaries.*
+**基于 Daedalus 确定性控制平面的本地主权个人代理与日常协作引擎（Personal Agent / Harness）**  
+*A local-sovereign personal agent harness built atop the Daedalus deterministic control plane — bringing verifiable safety, thermodynamic memory, and cross-session consistency to everyday collaboration, productivity, work summaries, and supervised code delivery.*
 
-[![CI](https://github.com/LiontoLine/Daedalus/actions/workflows/ci.yml/badge.svg)](https://github.com/LiontoLine/Daedalus/actions/workflows/ci.yml)
+[![CI](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml/badge.svg)](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
-![Version v0.4.0-dots](https://img.shields.io/badge/version-v0.4.0--dots-0969DA)
+![Version v0.4.0](https://img.shields.io/badge/version-v0.4.0-0969DA)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2EA043)](LICENSE)
 
-[为什么是 Daedalus](#为什么是-daedalus) · [核心能力](#核心能力) · [最新更新](#最新更新) · [快速开始](#快速开始) · [架构设计](#架构设计) · [安全边界](#安全边界) · [文档地图](#文档地图)
+[为什么是 Dae-Wings](#为什么是-dae-wings) · [核心能力](#核心能力) · [最新更新](#最新更新) · [快速开始](#快速开始) · [架构设计](#架构设计) · [安全边界](#安全边界) · [文档地图](#文档地图)
 
 </div>
 
 ---
 
-代码生成具有不确定性，但**任务边界、状态迁移、验收门禁、权限审批与崩溃恢复**不应依赖模型临场发挥。
+大模型能力充满不确定性，但**日常协作边界、任务状态迁移、高危动作审批、记忆演化与崩溃恢复**不应依赖模型临场发挥。
 
-**Daedalus** 将「不可信的智能面（模型）」与「确定性的控制平面（状态机、边界、门禁、事件日志、Git 集成）」彻底分离：模型只负责提出规划与代码候选；控制平面负责冻结规格、隔离执行、运行确定性验收、留存加密收据，并在满足所有门禁与审批条件后以 fast-forward 方式推进真实 Git 分支。
+**Dae-Wings** 衍生自确定性代码交付控制平面 **Daedalus（`v0.2.0`）**，保留了底层的全部工程护栏（并在 Python 包层面保持 `daedalus` 命名以确保完全兼容），同时向上构建了完整的个人代理运行时（`src/daedalus/harness/`）：面向**日常协作、效率提升、工作总结汇报与受监督代码交付**，默认避免高风险金融交易自动化，将不可信的模型面严格约束在可验证、可恢复、防注入、跨会话一致的本地工程边界之内。
 
 ---
 
-## 为什么是 Daedalus
+## 为什么是 Dae-Wings
 
 | 维度 | 常见自主编程代理（Model-Driven） | Daedalus（Control-Plane-Driven） |
 | --- | --- | --- |
@@ -48,11 +48,11 @@
 
 ## 最新更新
 
-### v0.4.0-dots（`dots` 分支：Personal Agent / Harness 完整能力）
+### v0.4.0 · Dae-Wings（Personal Agent / Harness 独立仓库首发）
 
-> 以 Daedalus `v0.2.0` 确定性控制平面为内核，完整保留原有 Git + Tier-1/Tier-2 代码交付闭环作为 `coding_repo` 专家工具，同时旁路新建独立的 `src/daedalus/harness/` 个人代理运行时。详细版本演进见 [CHANGELOG.md](CHANGELOG.md)。
+> 以 Daedalus `v0.2.0` 确定性控制平面为内核，完整保留原有 Git + Tier-1/Tier-2 代码交付闭环作为 `coding_repo` 专家工具，并构建独立的 `src/daedalus/harness/` 个人代理运行时，正式以 **Dae-Wings** 独立开源发布。详细版本演进见 [CHANGELOG.md](CHANGELOG.md)。
 
-| 能力域 | `v0.4.0-dots` 核心特性 |
+| 能力域 | `v0.4.0`（Dae-Wings）核心特性 |
 | --- | --- |
 | **防冗余存储与 Schema v8** | 剥离 23 个历史研究评测文件；新增内容寻址去重存储 `ContentAddressedBlobStore`（SHA-256 去重、>1KB 自动 gzip、默认秘钥脱敏、无引用回收）与无变化跳过/轮转备份；SQLite Schema v7 → v8 无损增量迁移。 |
 | **通用工具 / MCP 与事前安全门禁** | `ToolRegistry` / `ToolExecutor` + 零 SDK MCP 客户端（`stdio` / `HTTP`）；内置 `filesystem`（写前去重快照与回滚）、`safe_shell`、`web_fetch`、`browser_browse`/`browser_interact` 与 `coding_repo`；四级风险分类（L0–L3）、外联白名单与 SSRF/DNS Rebinding/302 重定向弹跳防护、污点追踪（Taint Tracking）防间接提示词注入、以及事务性幂等 `ToolOutbox`（崩溃重放严防二次副作用、防审批 TOCTOU）。 |
@@ -108,8 +108,8 @@ flowchart TD
 ### 1. 源码安装
 
 ```bash
-git clone https://github.com/LiontoLine/Daedalus.git
-cd Daedalus
+git clone https://github.com/LiontoLine/dae-wings.git
+cd dae-wings
 
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
@@ -138,7 +138,7 @@ daedalus preflight --config daedalus.toml
 daedalus serve --config daedalus.toml --host 127.0.0.1 --port 13475
 ```
 
-在浏览器打开 <http://127.0.0.1:13475> 即可开始：
+在浏览器打开 <http://127.0.0.1:13475/dots> 即可进入 **Dae-Wings 个人代理工作台**（无需 Git 仓库即可创建协作/汇总任务、管理四层热力学温度记忆与审批队列），或访问 <http://127.0.0.1:13475> 使用受监督代码交付工作流：
 
 1. 在首页「模型设置」配置规划、编码、审查模型连接并测试连通性；
 2. 选择一个受信任的本地 Git 仓库，用自然语言描述目标与需要保留的旧行为；
@@ -214,6 +214,7 @@ flowchart TD
 
 | 目录 | 职责边界 |
 | --- | --- |
+| [`src/daedalus/harness/`](src/daedalus/harness/) | Dae-Wings 个人代理运行时：有界循环、跨会话防漂移交接、四层热力学记忆、四级风险策略、幂等 Outbox、工具/MCP、异步渠道、常驻触发与独立 Verifier |
 | [`src/daedalus/domain/`](src/daedalus/domain/) | 纯领域契约、FSM 状态机、规格、事件、摘要与制品定义；**零 I/O、零上层导入** |
 | [`src/daedalus/application/`](src/daedalus/application/) | 规划、调度、编码 Worker、预算策略、两层门禁、审批、分支修复、恢复与检索 |
 | [`src/daedalus/infrastructure/`](src/daedalus/infrastructure/) | SQLite 事件库、Git worktree、隔离驱动（Container / Seatbelt / Host）、脱敏与知识存储 |
@@ -244,6 +245,7 @@ python -m ruff check src tests --select E9,F63,F7,F82   # 阻塞级静态检查
 python -m pytest -q                                     # 全量离线行为与对抗测试
 python scripts/run_demo.py                              # 9 场景离线闭环演示
 python scripts/live_check.py                            # 真实本机服务 + HTTP + 前端渲染检查
+python scripts/dots_live_check.py                       # Dae-Wings 个人代理端到端联调检查
 python -m build --wheel                                 # 构建发行 Wheel
 ```
 

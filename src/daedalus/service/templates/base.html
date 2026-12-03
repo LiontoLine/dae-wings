@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{% block title %}Daedalus{% endblock %}</title>
+  <title>{% block title %}Dae-Wings · Daedalus{% endblock %}</title>
   {# Everything is served from this process: no CDN, so the console works on a machine that is
      deliberately offline, and `pip install` remains the only install step. The vendored files
      are pinned by digest in static/vendor/MANIFEST.json. #}
@@ -29,12 +29,12 @@
         </svg>
       </span>
       <div class="brand-text">
-        <strong>Daedalus</strong>
-        <span class="muted">项目交付工作台</span>
+        <strong>Dae-Wings</strong>
+        <span class="muted">个人协作代理 · Daedalus 内核</span>
       </div>
     </div>
     <nav aria-label="主导航">
-      <a href="/dots" class="{{ 'active' if page == 'dots' else '' }}">Dots 代理 <span id="dots-approval-badge" class="badge" hidden>0</span></a>
+      <a href="/dots" class="{{ 'active' if page == 'dots' else '' }}">Dae-Wings 代理 <span id="dots-approval-badge" class="badge" hidden>0</span></a>
       <a href="/" class="{{ 'active' if page in ['intake', 'planning', 'execution', 'audit', 'workflow'] else '' }}">任务工作流 <span id="escalation-badge" class="badge" hidden>0</span></a>
       <a href="/runs" class="{{ 'active' if page == 'board' else '' }}">全部任务</a>
       <a href="/operations" class="{{ 'active' if page == 'operations' else '' }}">运行环境 <span id="alert-badge" class="badge" hidden>0</span></a>
@@ -57,7 +57,7 @@
   {% include "_service_control.html" %}
 
   <footer class="muted">
-    Daedalus · <code>{{ workspace }}</code>
+    Dae-Wings (Daedalus Core) · <code>{{ workspace }}</code>
   </footer>
 
   <script src="/static/vendor/diff2html.min.js"></script>
