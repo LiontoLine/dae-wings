@@ -185,11 +185,8 @@ def test_a_run_is_accepted_and_then_executed(service, tmp_path) -> None:
     assert audit["goal_audit"] == goal_audit
     task = next(run for run in client.get("/api/runs").json()["runs"] if run["run_id"] == receipt["run_id"])
     assert task["objective"] == "make summarize() count words"
-    workspace = client.get(f"/execution/{receipt['run_id']}").text
-    assert f'data-run-id="{receipt["run_id"]}"' in workspace
-    assert 'data-page="workflow"' in workspace
-    assert 'href="#flow-plan"' in workspace
-    assert 'href="#flow-audit"' in workspace
+    assert client.get(f"/api/runs/{receipt['run_id']}/route").status_code == 200
+    assert client.get(f"/execution/{receipt['run_id']}").status_code == 404
     # And the commit really landed.
     from daedalus.infrastructure.git_sandbox import _git
 
@@ -517,34 +514,17 @@ def test_rollback_over_http_records_a_rollback(service, tmp_path) -> None:
 
 
 def test_the_console_renders_every_page(service) -> None:
-    """Every page answers 200 and carries a heading only that page would render.
-
-    The markers are asserted on the rendered text rather than on a status code, because a
-    template that renders an empty shell answers 200 as well.
-    """
+    """All Dae-Wings entry routes serve standalone HTML with unique IDs and zero legacy bloat."""
     client, _state, _settings = service
-    for path, marker in (
-        # `/` is the intake now; the run list and its rates moved to `/runs`.
-        ("/", "从一个目标开始"),
-        ("/runs", "运行"),
-        ("/escalations", "待处理事项"),
-        ("/operations", "故障修复"),
-        ("/planning", "任务依赖图"),
-        ("/audit", "事件追溯"),
-        ("/execution", "执行任务"),
-    ):
+    for path in ("/", "/wings", "/dots"):
         response = client.get(path)
         assert response.status_code == 200, path
-        assert marker in response.text, path
-        if path in {"/", "/planning", "/execution", "/audit"}:
-            stages = ['id="flow-' + name + '"' for name in ("task", "plan", "execute", "audit")]
-            assert [response.text.index(stage) for stage in stages] == sorted(response.text.index(stage) for stage in stages)
-            assert 'data-page="workflow"' in response.text
-            assert response.text.count('id="workflow-history"') == 1
-            assert response.text.count('id="refresh"') == 1
-        # Same-origin assets, so there is no CORS surface and no second deployment.
-        assert "/static/console.css" in response.text
-        assert "/static/console.js" in response.text
+        assert "<title>Dae-Wings</title>" in response.text, path
+        assert 'id="dots-shell"' in response.text, path
+        assert "/static/dots.css" in response.text
+        assert "/static/dots.js" in response.text
+        assert "/static/wings-md.js" in response.text
+        assert "/static/console.js" not in response.text
         from html.parser import HTMLParser
 
         class PageStructure(HTMLParser):
@@ -567,7 +547,6 @@ def test_the_console_renders_every_page(service) -> None:
         assert len(structure.ids) == len(set(structure.ids)), path
 
 
-
 def test_the_run_page_renders_for_a_real_run(service, tmp_path) -> None:
     client, state, _settings = service
     repo = _repo(tmp_path)
@@ -587,17 +566,17 @@ def test_the_run_page_renders_for_a_real_run(service, tmp_path) -> None:
     ).json()
     _wait_for(client, receipt["run_id"], terminal={"COMPLETED", "FAILED", "PARTIAL_FAILURE"})
 
-    page = client.get(f"/runs/{receipt['run_id']}")
-    assert page.status_code == 200
-    assert receipt["run_id"] in page.text
+    detail = client.get(f"/api/runs/{receipt['run_id']}")
+    assert detail.status_code == 200
+    assert detail.json()["run"]["run_id"] == receipt["run_id"]
 
-    assert client.get("/runs/unknown-run").status_code == 404
+    assert client.get("/api/runs/unknown-run").status_code == 404
 
 
 def test_the_console_never_serves_a_credential(service, monkeypatch) -> None:
     client, _state, _settings = service
     monkeypatch.setenv("DAEDALUS_MODEL_API_KEY", "sk-abcdefghijklmnopqrstuvwxyz012345")
-    for path in ("/", "/operations", "/escalations"):
+    for path in ("/", "/wings", "/dots"):
         assert "sk-abcdefghijklmnopqrstuvwxyz012345" not in client.get(path).text
 
 

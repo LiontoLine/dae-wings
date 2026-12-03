@@ -276,13 +276,11 @@ def main() -> int:
             print("\n[1] service boot")
             check(True, "daedalus serve is healthy over HTTP")
 
-            print("\n[2] console pages")
+            print("\n[2] Dae-Wings console pages")
             pages = {
-                # `/` is the intake: the front door, not a dashboard.
-                "/": ('id="intake-start"',),
-                "/runs": ('id="runs"',),
-                "/operations": ('id="metrics-bars"',),
-                "/escalations": (),
+                "/": ('id="dots-shell"', 'data-effort="high"'),
+                "/wings": ('id="dots-composer"', 'id="wings-model-dialog"'),
+                "/dots": ('id="dots-missions"', 'id="dots-memories"'),
             }
             for path, markers in pages.items():
                 status, body = request(f"{base}{path}")
@@ -291,20 +289,15 @@ def main() -> int:
                     check(marker in body, f"{path} payload references {marker!r}")
 
             print("\n[3] static bundle")
-            # Asset contents are exercised by the render check below; source names and
-            # CSS classes are not a public contract.
-            for asset in ("/static/console.js", "/static/console.css"):
-                status, body = request(f"{base}{asset}")
-                check(status == 200, f"GET {asset} -> HTTP {status}")
-            # The console must not reach the network at runtime: a vendored renderer that is
-            # actually served is what makes the audit diff work on an offline machine.
-            for vendored in (
-                "/static/vendor/diff2html.min.js",
-                "/static/vendor/diff2html.min.css",
+            for asset in (
+                "/static/dots.js",
+                "/static/dots.css",
+                "/static/wings-md.js",
+                "/static/wings-icon.svg",
                 "/static/vendor/inter-latin.woff2",
             ):
-                status, _ = request(f"{base}{vendored}")
-                check(status == 200, f"GET {vendored} -> HTTP {status}")
+                status, body = request(f"{base}{asset}")
+                check(status == 200, f"GET {asset} -> HTTP {status}")
 
             print("\n[4] drive a real run to a terminal state")
             repo = _prepare_repo(root)
@@ -452,30 +445,16 @@ def main() -> int:
             metrics = json.loads(body)
             check(len(metrics) >= 4, f"the metrics projection carries {len(metrics)} keys")
 
-            print("[6] the three modules render their own hooks")
-            for path, markers in (
-                (
-                    f"/execution/{run_id}",
-                    ("id=\"run-stats\"", "id=\"lane\"", "id=\"lane-track\"",
-                     "id=\"step-panel\"", "id=\"step-actions\"", "id=\"step-body\"",
-                     "id=\"escalation-body\""),
-                ),
-                (
-                    f"/planning/{run_id}",
-                    ("id=\"spec-cards\"", "id=\"spec-approval\"", "id=\"spec-registry\""),
-                ),
-                (
-                    f"/audit/{run_id}",
-                    ("id=\"audit-main\"", "id=\"diff\"", "id=\"diff-step\"",
-                     "id=\"diff-mode\"", "id=\"events\"", "id=\"export-jsonl\""),
-                ),
+            print("[6] standalone Dae-Wings routes and retired legacy HTML checks")
+            for api_path in (
+                f"/api/runs/{run_id}/route",
+                f"/api/runs/{run_id}/specs",
+                f"/api/runs/{run_id}/audit",
             ):
-                status, body = request(f"{base}{path}")
-                check(status == 200, f"GET {path} -> HTTP {status}")
-                for marker in markers:
-                    check(marker in body, f"{path} contains {marker}")
-            redirected, _ = request(f"{base}/runs/{run_id}")
-            check(redirected in {200, 307}, f"the old run URL still resolves (HTTP {redirected})")
+                status, _ = request(f"{base}{api_path}")
+                check(status == 200, f"GET {api_path} -> HTTP {status}")
+            retired_status, _ = request(f"{base}/execution/{run_id}")
+            check(retired_status == 404, f"retired legacy HTML route returns 404 (HTTP {retired_status})")
 
             print("\n[6a] the model endpoint panel")
             code, body = request(f"{base}/api/model")
@@ -589,78 +568,13 @@ def main() -> int:
                 bool(step.get("result_commit")),
                 "the run view names the commit a step produced, so 重现 has a commit to name",
             )
-            render_report = render_payloads(
-                # The *answered* session: the review state has nothing to show otherwise, and
-                # passing the pre-answer copy asserted against a session no operator ever sees.
-                intake=derived["intake"],
-                intake_specs=derived["specs"],
-                intake_repos=json.loads(request(f"{base}/api/repos")[1])["repos"],
-                model=json.loads(request(f"{base}/api/model")[1]),
-                detail=view,
-                route=json.loads(request(f"{base}/api/runs/{run_id}/route")[1]),
-                patch=json.loads(
-                    request(f"{base}/api/runs/{run_id}/steps/{step_id}/patch")[1]
-                ),
-                gate=next(
-                    gate
-                    for listed in view["steps"]
-                    for gate in listed["gates"]
-                    if gate["checks"]
-                ),
-                specs=specs_payload,
-                registry=json.loads(request(f"{base}/api/specs")[1]),
-                score=score_payload,
-                metrics=json.loads(request(f"{base}/api/metrics")[1]),
-                owners=json.loads(request(f"{base}/api/owners")[1]),
-                executions=json.loads(request(f"{base}/api/executions")[1]),
-                workers=json.loads(request(f"{base}/api/workers")[1]),
-                audit=json.loads(request(f"{base}/api/runs/{run_id}/audit")[1]),
-                audit_trail=[
-                    json.loads(line)
-                    for line in request(f"{base}/api/runs/{run_id}/export?fmt=jsonl")[1]
-                    .strip().splitlines()
-                    if line
-                ],
+            audit_payload = json.loads(request(f"{base}/api/runs/{run_id}/audit")[1])
+            check(bool(audit_payload), "GET /api/runs/<id>/audit returns structured audit evidence")
+            digest_payload = json.loads(request(f"{base}/api/dots/digest")[1])
+            check(
+                isinstance(digest_payload.get("digest"), dict),
+                "GET /api/dots/digest returns daily operational digest",
             )
-            if render_report.get("skipped"):
-                # Say so rather than reporting a pass the check did not earn: the render functions
-                # are the point of this section, and a machine without Node has not run them.
-                print(f"      SKIPPED: {render_report['skipped']}")
-            else:
-                check(
-                    render_report["failures"] == [],
-                    "the console renders the live payload without a failed assertion"
-                    + (f": {render_report['failures']}" if render_report["failures"] else ""),
-                )
-                check(
-                    render_report.get("diff2html") is True,
-                    "the audit diff is rendered by the vendored diff2html bundle",
-                )
-                check(
-                    render_report["step_boxes"] == render_report["steps"] >= 1,
-                    f"执行 drew {render_report['step_boxes']} box(es) for "
-                    f"{render_report['steps']} step(s)",
-                )
-                check(
-                    render_report["spec_cards"] == 4,
-                    "规划 rendered all four spec cards",
-                )
-                check(
-                    render_report["score_components"] >= 5,
-                    f"审计 rendered the score's {render_report['score_components']} components",
-                )
-                check(
-                    render_report["checks"] == len(checks),
-                    f"审计 rendered {render_report['checks']} Tier-1 gate check(s)",
-                )
-                check(render_report["model_roles"] >= 1,
-                      "模型 rendered the endpoint panel")
-                check(
-                    render_report["intake_questions"] >= 1
-                    and render_report["intake_options"] >= 2,
-                    f"提任务 rendered {render_report['intake_questions']} question(s) with "
-                    f"{render_report['intake_options']} option(s) each",
-                )
 
 
         print("\nall live checks passed")

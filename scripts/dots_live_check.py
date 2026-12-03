@@ -535,8 +535,8 @@ def main() -> int:
         _check(code_d2 == 200, "GET coding mission detail -> HTTP 200")
         linked_runs = json.loads(d2_raw)["linked_coding_runs"]
         _check(bool(linked_runs), f"mission linked Daedalus run_id ({linked_runs[0]})")
-        code_audit, _, _ = _req(base, f"/audit/{linked_runs[0]}")
-        _check(code_audit == 200, f"GET /audit/{linked_runs[0]} -> HTTP 200")
+        code_audit, _, _ = _req(base, f"/api/runs/{linked_runs[0]}/audit")
+        _check(code_audit == 200, f"GET /api/runs/{linked_runs[0]}/audit -> HTTP 200")
 
         # [6] Real Node.js rendering check on live HTTP payloads
         print("\n[5] Node.js render assertions on live HTTP payloads")

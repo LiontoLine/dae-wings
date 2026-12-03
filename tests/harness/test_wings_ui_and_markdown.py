@@ -19,15 +19,16 @@ STATIC_DIR = REPO_ROOT / "src" / "daedalus" / "service" / "static"
 
 
 def test_wings_routes_svg_icon_and_four_view_shell(tmp_path: Path) -> None:
-    """Both `/wings` and `/dots` serve the zero-CDN 4-view dual-theme workbench & SVG icon."""
+    """`/`, `/wings`, and `/dots` serve standalone zero-CDN Dae-Wings without legacy Daedalus UI."""
     settings = load_settings(None, workspace_root=str(tmp_path / "ws"))
     app = create_app(settings)
     with TestClient(app) as client:
-        for route in ("/wings", "/dots"):
+        for route in ("/", "/wings", "/dots"):
             resp = client.get(route)
             assert resp.status_code == 200
             html = resp.text
             for hook in (
+                "<title>Dae-Wings</title>",
                 'id="dots-shell"',
                 'data-wings-theme="light"',
                 'data-view-panel="chat"',
@@ -38,12 +39,25 @@ def test_wings_routes_svg_icon_and_four_view_shell(tmp_path: Path) -> None:
                 'data-role="report"',
                 'data-role="notes"',
                 'data-role="coder"',
+                'data-effort="low"',
+                'data-effort="medium"',
+                'data-effort="high"',
+                'data-cap="files"',
+                'data-cap="memory"',
+                'data-cap="web"',
+                'data-cap="shell"',
+                'data-cap="code"',
+                'id="wings-tpl-menu"',
+                'id="wings-ctx-popover"',
+                'id="wings-model-dialog"',
                 'id="wings-drawer"',
                 'id="wings-kill-card"',
                 "/static/wings-icon.svg",
                 "/static/wings-md.js",
             ):
                 assert hook in html, f"{route} missing expected UI hook {hook!r}"
+            assert "Daedalus" not in html
+            assert "/static/console.js" not in html
             assert "cdn.jsdelivr.net" not in html
             assert "unpkg.com" not in html
 
@@ -159,6 +173,71 @@ def test_trigger_toggle_endpoint(tmp_path: Path) -> None:
         resumed = client.post(f"/api/dots/triggers/{tid}/toggle", json={"enabled": True})
         assert resumed.status_code == 200
         assert resumed.json()["trigger"]["enabled"] is True
+
+
+def test_chat_thinking_effort_role_preset_and_capability_filtering(tmp_path: Path) -> None:
+    """Thinking effort, role preset, and capability toggles shape loop prompt and active tools."""
+    from daedalus.model.base import Completion, Message
+
+    captured_prompts: list[str] = []
+
+    class _CapturingModel:
+        name = "capture"
+        model = "fake-wings"
+
+        def complete(
+            self,
+            messages: list[Message],
+            *,
+            temperature: float = 0.0,
+            max_tokens: int = 4096,
+            response_format_json: bool = False,
+        ) -> Completion:
+            del temperature, max_tokens, response_format_json
+            captured_prompts.append(messages[0].content)
+            return Completion(
+                text=json.dumps({"action": "final", "thought": "ok", "answer": "## 已完成"}),
+                model=self.model,
+                prompt_tokens=20,
+                completion_tokens=15,
+            )
+
+    settings = load_settings(None, workspace_root=str(tmp_path / "ws"))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        app.state.daedalus.dots.set_model_factory(lambda: _CapturingModel())
+        mid = client.post(
+            "/api/dots/missions",
+            json={"title": "Weekly Report", "objective": "Summarize weekly work."},
+        ).json()["mission"]["mission_id"]
+
+        resp = client.post(
+            f"/api/dots/missions/{mid}/chat",
+            json={
+                "message": "请按深度思考模式整理周报，只使用本地文件。",
+                "wait": True,
+                "thinking_effort": "high",
+                "role_preset": "report",
+                "enabled_capabilities": ["files"],
+            },
+        )
+        assert resp.status_code == 200
+        assert len(captured_prompts) == 1
+        sys_prompt = captured_prompts[0]
+        assert "Thinking effort: HIGH" in sys_prompt
+        assert "Work Report Specialist" in sys_prompt
+        assert "=== REGISTERED TOOLS ===" in sys_prompt
+        tools_section = sys_prompt.split("=== REGISTERED TOOLS ===", 1)[1]
+        assert "fs_read" in tools_section
+        assert "safe_shell" not in tools_section
+        assert "web_fetch" not in tools_section
+        assert "CORE MEMORY BASELINE" not in sys_prompt
+
+        detail = client.get(f"/api/dots/missions/{mid}").json()
+        user_events = [e for e in detail["events"] if e["type"] == "user_message"]
+        assert user_events
+        assert user_events[-1]["payload"]["thinking_effort"] == "high"
+        assert user_events[-1]["payload"]["enabled_capabilities"] == ["files"]
 
 
 def test_wings_markdown_and_xss_neutralization_in_node() -> None:

@@ -88,16 +88,12 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "service/terminal.py",
     "service/requirement_routes.py",
     "service/startup_manifest.py",
-    "service/static/console.js",
     "service/static/dots.js",
     "service/static/dots.css",
     "service/static/wings-md.js",
     "service/static/wings-icon.svg",
     "service/static/access-handoff.js",
-    "service/templates/workflow.html",
     "service/templates/dots.html",
-    "service/templates/base.html",
-    "service/templates/_model_settings.html",
 )
 
 OPTIONAL_COMPONENT_FILES: dict[str, tuple[str, ...]] = {}

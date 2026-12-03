@@ -17,19 +17,14 @@ from daedalus.service.app import create_app
 PATHS = (
     "/api/health",
     "/",
-    "/runs",
-    "/planning",
-    "/execution",
-    "/audit",
-    "/dots",
     "/wings",
-    "/static/console.css",
-    "/static/console.js",
+    "/dots",
     "/static/dots.css",
     "/static/dots.js",
     "/static/wings-md.js",
     "/static/wings-icon.svg",
     "/static/model-providers.json",
+    "/static/vendor/inter-latin.woff2",
     "/api/model",
     "/api/model/catalog",
     "/api/model/template",
@@ -43,9 +38,6 @@ PATHS = (
     "/api/dots/kill-switch",
     "/api/dots/digest",
     "/api/dots/connectors",
-    "/static/vendor/diff2html.min.js",
-    "/static/vendor/diff2html.min.css",
-    "/static/vendor/inter-latin.woff2",
 )
 
 

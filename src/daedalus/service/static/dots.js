@@ -1,5 +1,5 @@
-/* Dae-Wings Personal Agent Workbench Client (P5.1).
- * Zero external dependencies; pure renderers exported for Node live-check & unit tests.
+/* Dae-Wings Standalone Personal Agent Workbench Client (P5.1.1).
+ * Zero external dependencies; pure renderers exported for Node verification.
  */
 (function (root) {
   "use strict";
@@ -60,6 +60,24 @@
     return map[s] || s || "未知";
   }
 
+  function effortLabel(effort) {
+    var e = String(effort || "medium").toLowerCase();
+    if (e === "low") return "⚡ 快速";
+    if (e === "high") return "🧠 深度";
+    return "⚖️ 均衡";
+  }
+
+  function capabilityLabel(cap) {
+    var map = {
+      files: "📁 文件",
+      memory: "🧠 记忆",
+      web: "🌐 联网",
+      shell: "⌨️ 终端",
+      code: "🛠️ 代码",
+    };
+    return map[String(cap || "").toLowerCase()] || String(cap || "");
+  }
+
   function riskBadge(riskLevel) {
     var r = String(riskLevel || "").toLowerCase();
     if (r === "privileged_irreversible") return { label: "L3 特权不可逆", tone: "bad" };
@@ -85,7 +103,7 @@
 
   function renderMissionList(missions, activeId) {
     if (!Array.isArray(missions) || missions.length === 0) {
-      return '<div class="dots-empty">还没有任务，直接点右侧快捷卡或左上角「+ 新建」开工。</div>';
+      return '<div class="dots-empty">还没有会话，直接点右侧快捷卡或下方输入即可开聊。</div>';
     }
     return missions
       .map(function (m) {
@@ -138,6 +156,16 @@
       : "";
 
     if (type === "user_message") {
+      var metaTags = [];
+      if (payload.thinking_effort) {
+        metaTags.push('<span class="dots-pill">' + esc(effortLabel(payload.thinking_effort)) + "</span>");
+      }
+      if (Array.isArray(payload.enabled_capabilities) && payload.enabled_capabilities.length) {
+        payload.enabled_capabilities.forEach(function (c) {
+          metaTags.push('<span class="dots-pill">' + esc(capabilityLabel(c)) + "</span>");
+        });
+      }
+      var tagRow = metaTags.length ? '<div class="dots-badges">' + metaTags.join("") + "</div>" : "";
       return (
         '<article class="dots-event user" data-seq="' +
         esc(evt.seq || "") +
@@ -147,7 +175,9 @@
         "</span></div>" +
         '<div class="dots-event-body">' +
         esc(payload.message || "") +
-        "</div></article>"
+        "</div>" +
+        tagRow +
+        "</article>"
       );
     }
 
@@ -249,7 +279,7 @@
         approved_tool_executed: "已执行签批动作 · " + (payload.tool_name || ""),
         turn_started: "第 " + (payload.turn || "") + " 轮推理",
         session_started: "启动新会话",
-        mission_created: "任务已创建",
+        mission_created: "会话已创建",
         trigger_fired: "常驻触发器已唤醒 · " + (payload.kind || ""),
       };
       return (
@@ -413,9 +443,7 @@
           esc(mem.memory_id) +
           '">遗忘</button>' +
           "</div>" +
-          '<div class="wings-evolve-box" data-evolve-box="' +
-          esc(mem.memory_id) +
-          '" hidden>' +
+          '<div class="wings-evolve-box" hidden>' +
           '<textarea rows="2" class="wings-evolve-input" placeholder="输入更新后的记忆内容（旧版本自动降温归档）...">' +
           esc(mem.content) +
           "</textarea>" +
@@ -434,7 +462,7 @@
 
   function renderProgressCard(detail) {
     if (!detail || !detail.mission) {
-      return '<div class="dots-empty">尚未选中任务。</div>';
+      return '<div class="dots-empty">尚未选中会话。</div>';
     }
     var m = detail.mission;
     var p = detail.latest_progress;
@@ -573,7 +601,7 @@
     var bands = digest.memory_bands || {};
     var memStr = "🔥" + (bands.hot || 0) + " / 🌤️" + (bands.warm || 0) + " / ❄️" + (bands.cold || 0);
     var cards = [
-      { label: "受管任务总数", value: String(digest.missions_total || 0), sub: "今日会话 " + (digest.sessions_today || 0) + " 轮" },
+      { label: "受管会话总数", value: String(digest.missions_total || 0), sub: "今日推进 " + (digest.sessions_today || 0) + " 轮" },
       { label: "待人工签批", value: String(digest.approvals_pending || 0), sub: "已拒绝 " + (digest.approvals_rejected || 0) + " 项" },
       { label: "热力学记忆分布", value: memStr, sub: "HOT / WARM / COLD" },
       {
@@ -644,7 +672,7 @@
       esc(statusLabel(rep.status)) +
       "</span></div>" +
       checksHtml +
-      (rep.auto_paused ? '<div class="dots-pill warn">已因漂移自动暂停该任务</div>' : "") +
+      (rep.auto_paused ? '<div class="dots-pill warn">已因漂移自动暂停该会话</div>' : "") +
       "</article>"
     );
   }
@@ -654,6 +682,8 @@
     renderMd: renderMd,
     statusTone: statusTone,
     statusLabel: statusLabel,
+    effortLabel: effortLabel,
+    capabilityLabel: capabilityLabel,
     riskBadge: riskBadge,
     temperatureMeta: temperatureMeta,
     renderMissionList: renderMissionList,
@@ -709,16 +739,18 @@
     if (!shell) return;
 
     var ROLE_HINTS = {
-      general: "直接输入你的想法、要整理的文字，或 Cmd/Ctrl+Enter 发送...",
-      report: "告诉汇报官时间范围或工作要点，输出结论先行的周报/日报/复盘...",
-      notes: "粘贴会议纪要或资料路径，提炼结论、决策与勾选待办清单...",
-      coder: "描述仓库路径、修改范围与验收命令，通过 Daedalus 沙箱门禁交付...",
+      general: "输入你的工作想法、直接粘贴会议记录或资料，按 ⌘/Ctrl + Enter 发送...",
+      report: "告诉汇报官时间范围与工作要点，输出结论先行的周报 / 日报 / 复盘...",
+      notes: "粘贴会议记录或资料内容，提炼结论、决策与勾选待办清单...",
+      coder: "描述本地仓库路径、修改范围与验收命令，受控安全交付...",
     };
 
     var state = {
       activeMissionId: shell.dataset.initialMission || "",
       activeView: "chat",
       activeRole: "general",
+      thinkingEffort: "medium",
+      capabilities: { files: true, memory: true, web: false, shell: false, code: false },
       activeFilePath: "",
       activeFileContent: "",
       lastDigest: null,
@@ -726,6 +758,7 @@
       memBand: "",
       memQuery: "",
       killSwitchActive: false,
+      providerCatalog: [],
       source: null,
       lastSeq: 0,
       missions: [],
@@ -735,7 +768,6 @@
     var elStream = document.getElementById("dots-stream");
     var elTitle = document.getElementById("dots-active-title");
     var elMeta = document.getElementById("dots-active-meta");
-    var elCodingLinks = document.getElementById("dots-coding-links");
     var elSse = document.getElementById("dots-sse-indicator");
     var elApprovals = document.getElementById("dots-approvals");
     var elMemories = document.getElementById("dots-memories");
@@ -755,11 +787,13 @@
     var elBriefKpis = document.getElementById("wings-brief-kpis");
     var elBriefBody = document.getElementById("wings-brief-body");
     var elBriefMeta = document.getElementById("wings-brief-meta");
+    var elContextChips = document.getElementById("wings-context-chips");
     var btnPause = document.getElementById("dots-btn-pause");
     var btnRecover = document.getElementById("dots-btn-recover");
     var btnVerify = document.getElementById("wings-btn-verify");
     var btnClearTaint = document.getElementById("dots-btn-clear-taint");
     var inputBox = document.getElementById("dots-input");
+    var modelDialog = document.getElementById("wings-model-dialog");
 
     function api(path, options) {
       var opts = Object.assign({ headers: { "Content-Type": "application/json" } }, options || {});
@@ -771,10 +805,11 @@
       });
     }
 
-    // Theme persistence (Morning Light default, Calm Dark optional)
+    // Theme (Morning Light default, Calm Dark optional)
     function applyTheme(theme) {
       var t = theme === "dark" ? "dark" : "light";
       shell.dataset.wingsTheme = t;
+      document.body.style.background = t === "dark" ? "#0f131c" : "#f5f7fb";
       var ico = document.getElementById("wings-theme-ico");
       var lbl = document.getElementById("wings-theme-lbl");
       if (ico) ico.textContent = t === "dark" ? "☀️" : "🌙";
@@ -782,7 +817,7 @@
       try {
         localStorage.setItem("dae_wings_theme", t);
       } catch (_err) {
-        /* ignore storage denial */
+        /* ignore */
       }
     }
     try {
@@ -794,7 +829,7 @@
       applyTheme(shell.dataset.wingsTheme === "dark" ? "light" : "dark");
     });
 
-    // View switcher (小豆 4-view navigation)
+    // View switching
     function switchView(viewName) {
       state.activeView = viewName;
       shell.dataset.activeView = viewName;
@@ -814,14 +849,13 @@
         refreshChannels();
       }
     }
-
     document.querySelectorAll(".wings-nav-btn[data-view]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         switchView(btn.dataset.view);
       });
     });
 
-    // Right drawer toggle + tab selection
+    // Right drawer
     function setDrawerOpen(open, tabName) {
       shell.dataset.drawerOpen = open ? "true" : "false";
       if (tabName) {
@@ -854,18 +888,233 @@
       });
     });
 
-    // Role preset pills (Grokbot style)
+    // Composer Controls: Thinking Effort, Capabilities, Role Presets, Popovers
+    function setThinkingEffort(effort) {
+      var val = effort === "low" || effort === "high" ? effort : "medium";
+      state.thinkingEffort = val;
+      document.querySelectorAll(".wings-effort-btn").forEach(function (btn) {
+        var on = btn.dataset.effort === val;
+        btn.classList.toggle("active", on);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
+    document.querySelectorAll(".wings-effort-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        setThinkingEffort(btn.dataset.effort);
+      });
+    });
+
+    function syncCapabilityButtons() {
+      document.querySelectorAll(".wings-cap-btn").forEach(function (btn) {
+        var on = Boolean(state.capabilities[btn.dataset.cap]);
+        btn.classList.toggle("active", on);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
+    document.querySelectorAll(".wings-cap-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var key = btn.dataset.cap;
+        state.capabilities[key] = !state.capabilities[key];
+        syncCapabilityButtons();
+      });
+    });
+
+    function enabledCapabilitiesList() {
+      return Object.keys(state.capabilities).filter(function (k) {
+        return Boolean(state.capabilities[k]);
+      });
+    }
+
     function selectRole(role) {
       state.activeRole = role || "general";
       document.querySelectorAll(".wings-role-pill").forEach(function (p) {
         p.classList.toggle("active", p.dataset.role === state.activeRole);
       });
+      if (state.activeRole === "coder") {
+        state.capabilities.code = true;
+        state.capabilities.files = true;
+        syncCapabilityButtons();
+      }
       if (inputBox) inputBox.placeholder = ROLE_HINTS[state.activeRole] || ROLE_HINTS.general;
     }
     document.querySelectorAll(".wings-role-pill").forEach(function (pill) {
       pill.addEventListener("click", function () {
         selectRole(pill.dataset.role);
       });
+    });
+
+    function refreshContextChips() {
+      var ws = (document.getElementById("wings-quick-workspace").value || "").trim();
+      var doms = (document.getElementById("wings-quick-domains").value || "").trim();
+      var chips = [];
+      if (ws) chips.push('<span class="dots-pill accent">📁 目录：' + esc(ws) + "</span>");
+      if (doms) chips.push('<span class="dots-pill accent">🌐 允许域名：' + esc(doms) + "</span>");
+      elContextChips.innerHTML = chips.join("");
+      elContextChips.hidden = chips.length === 0;
+    }
+    document.getElementById("wings-quick-workspace").addEventListener("input", refreshContextChips);
+    document.getElementById("wings-quick-domains").addEventListener("input", refreshContextChips);
+
+    var tplMenu = document.getElementById("wings-tpl-menu");
+    var ctxPop = document.getElementById("wings-ctx-popover");
+    document.getElementById("wings-tpl-btn").addEventListener("click", function () {
+      ctxPop.hidden = true;
+      tplMenu.hidden = !tplMenu.hidden;
+    });
+    document.getElementById("wings-ctx-btn").addEventListener("click", function () {
+      tplMenu.hidden = true;
+      ctxPop.hidden = !ctxPop.hidden;
+    });
+    document.querySelectorAll("[data-close-popover]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var el = document.getElementById(btn.dataset.closePopover);
+        if (el) el.hidden = true;
+      });
+    });
+    tplMenu.addEventListener("click", function (ev) {
+      var item = ev.target.closest("[data-insert-tpl]");
+      if (!item) return;
+      inputBox.value = (item.dataset.insertTpl || "").replace(/\\n/g, "\n");
+      tplMenu.hidden = true;
+      inputBox.focus();
+    });
+
+    // Built-in Model Settings Modal
+    function refreshModelStatus() {
+      return api("/api/model")
+        .then(function (data) {
+          var dot = document.getElementById("wings-model-dot");
+          var lbl = document.getElementById("wings-model-label");
+          var activeBox = document.getElementById("wings-model-active-box");
+          var roles = Array.isArray(data && data.roles) ? data.roles : [];
+          var picked =
+            roles.find(function (r) {
+              return r.role === "coder";
+            }) ||
+            roles[0] ||
+            (data && data.override) ||
+            null;
+          var hasModel = Boolean(picked && picked.model);
+          var isReady = Boolean(hasModel && (picked.key_set || picked.loopback));
+          if (dot) dot.className = "wings-model-dot" + (isReady ? " ready" : "");
+          if (lbl) {
+            lbl.textContent = isReady
+              ? picked.model
+              : hasModel
+                ? picked.model + " · 待填密钥"
+                : "未配置模型 · 点此连接";
+          }
+          if (activeBox) {
+            activeBox.innerHTML = hasModel
+              ? "<strong>当前配置：</strong>" +
+                esc(picked.model) +
+                " <span class='mono'>(" +
+                esc(picked.base_url || "") +
+                ")</span> · " +
+                esc(picked.key || picked.source || "")
+              : "尚未配置可用模型连接，填写下方信息并测试连通即可开始真实对话。";
+          }
+        })
+        .catch(function () {
+          var lbl = document.getElementById("wings-model-label");
+          if (lbl) lbl.textContent = "配置模型";
+        });
+    }
+
+    function loadProviderCatalog() {
+      return api("/api/model/catalog")
+        .then(function (data) {
+          var providers = (data && data.providers) || [];
+          state.providerCatalog = providers;
+          var sel = document.getElementById("wings-m-provider");
+          if (!sel || !providers.length) return;
+          sel.innerHTML = providers
+            .map(function (p) {
+              return '<option value="' + esc(p.id || p.provider) + '">' + esc(p.label || p.name || p.id) + "</option>";
+            })
+            .join("");
+        })
+        .catch(function () {
+          /* keep default custom option */
+        });
+    }
+
+    function openModelDialog() {
+      refreshModelStatus();
+      if (!state.providerCatalog.length) loadProviderCatalog();
+      if (modelDialog && typeof modelDialog.showModal === "function") {
+        modelDialog.showModal();
+      }
+    }
+    document.getElementById("wings-model-open").addEventListener("click", openModelDialog);
+    document.getElementById("wings-model-pill").addEventListener("click", openModelDialog);
+    document.getElementById("wings-model-close").addEventListener("click", function () {
+      if (modelDialog) modelDialog.close();
+    });
+    document.getElementById("wings-m-provider").addEventListener("change", function (ev) {
+      var id = ev.target.value;
+      var found = state.providerCatalog.find(function (p) {
+        return (p.id || p.provider) === id;
+      });
+      if (!found) return;
+      if (found.base_url) document.getElementById("wings-m-base-url").value = found.base_url;
+      if (found.api_format) document.getElementById("wings-m-format").value = found.api_format;
+      if (found.default_model) document.getElementById("wings-m-model").value = found.default_model;
+    });
+
+    function readModelFormPayload() {
+      return {
+        provider: document.getElementById("wings-m-provider").value || "custom",
+        api_format: document.getElementById("wings-m-format").value || "openai_chat",
+        base_url: document.getElementById("wings-m-base-url").value.trim(),
+        model: document.getElementById("wings-m-model").value.trim(),
+        api_key: document.getElementById("wings-m-key").value.trim(),
+        timeout_sec: Number(document.getElementById("wings-m-timeout").value || 120),
+        persist: document.getElementById("wings-m-persist").checked,
+        acknowledge_remote: document.getElementById("wings-m-ack").checked,
+      };
+    }
+
+    var modelFb = document.getElementById("wings-model-feedback");
+    document.getElementById("wings-model-test").addEventListener("click", function () {
+      var payload = readModelFormPayload();
+      modelFb.hidden = false;
+      modelFb.textContent = "正在探测模型接口连通性...";
+      api("/api/model/test", { method: "POST", body: JSON.stringify(payload) })
+        .then(function (res) {
+          modelFb.textContent =
+            "✅ 连通成功：" + (res.model || payload.model) + "（延迟 " + (res.latency_ms || 0) + "ms）";
+        })
+        .catch(function (err) {
+          modelFb.textContent = "❌ 探测失败：" + err.message;
+        });
+    });
+    document.getElementById("wings-model-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var payload = readModelFormPayload();
+      modelFb.hidden = false;
+      modelFb.textContent = "正在保存并启用模型连接...";
+      api("/api/model", { method: "POST", body: JSON.stringify(payload) })
+        .then(function () {
+          modelFb.textContent = "✅ 已启用 " + payload.model;
+          document.getElementById("wings-m-key").value = "";
+          refreshModelStatus();
+        })
+        .catch(function (err) {
+          modelFb.textContent = "❌ 保存失败：" + err.message;
+        });
+    });
+    document.getElementById("wings-model-reset").addEventListener("click", function () {
+      api("/api/model", { method: "DELETE" })
+        .then(function () {
+          modelFb.hidden = false;
+          modelFb.textContent = "已恢复启动默认配置。";
+          refreshModelStatus();
+        })
+        .catch(function (err) {
+          modelFb.hidden = false;
+          modelFb.textContent = "恢复失败：" + err.message;
+        });
     });
 
     // SSE stream
@@ -964,20 +1213,6 @@
         btnVerify.disabled = false;
         btnClearTaint.hidden = !detail.tainted;
 
-        var runs = detail.linked_coding_runs || [];
-        if (runs.length) {
-          elCodingLinks.hidden = false;
-          elCodingLinks.innerHTML =
-            "<span>关联 Daedalus 确定性编码审计：</span>" +
-            runs
-              .map(function (rid) {
-                return '<a class="dots-pill accent" href="/audit/' + esc(rid) + '">审计 ' + esc(rid.slice(0, 18)) + " →</a>";
-              })
-              .join(" ");
-        } else {
-          elCodingLinks.hidden = true;
-        }
-
         elProgress.innerHTML = renderProgressCard(detail);
         if (!keepStream) {
           var evs = detail.events || [];
@@ -987,7 +1222,7 @@
             elStream.scrollTop = elStream.scrollHeight;
           } else {
             elStream.innerHTML =
-              '<div class="dots-empty">任务已就绪，输入下一条指令即可开始推进。</div>';
+              '<div class="dots-empty">会话已就绪，输入下一条指令即可开始推进。</div>';
           }
           connectStream(missionId);
         }
@@ -1053,7 +1288,7 @@
               );
             })
             .join("")
-        : '<option value="">请先在对话页新建任务</option>';
+        : '<option value="">请先在对话页新建会话</option>';
     }
 
     function refreshMissions() {
@@ -1083,11 +1318,6 @@
         }
         var drawerBadge = document.getElementById("wings-drawer-approvals-badge");
         if (drawerBadge) drawerBadge.textContent = String(pending);
-        var topBadge = document.getElementById("dots-approval-badge");
-        if (topBadge) {
-          topBadge.textContent = String(pending);
-          topBadge.hidden = pending === 0;
-        }
         elApprovals.innerHTML = renderApprovalCards(list, Boolean(data.signature_enforced));
         if (pending > 0 && shell.dataset.initialOutbox) {
           setDrawerOpen(true, "approvals");
@@ -1200,7 +1430,7 @@
         });
     }
 
-    // Event bindings: Quick-start cards (zero-form friction!)
+    // Stream clicks: copy / export / quick-start cards
     elStream.addEventListener("click", function (ev) {
       var copyCodeBtn = ev.target.closest("[data-md-copy]");
       if (copyCodeBtn) {
@@ -1220,9 +1450,17 @@
       var quick = ev.target.closest("[data-quick-prompt]");
       if (quick) {
         selectRole(quick.dataset.quickRole || "general");
-        var title = quick.dataset.quickTitle || "日常协作任务";
+        if (quick.dataset.quickEffort) setThinkingEffort(quick.dataset.quickEffort);
+        if (quick.dataset.quickCaps) {
+          var setCaps = quick.dataset.quickCaps.split(",");
+          Object.keys(state.capabilities).forEach(function (k) {
+            state.capabilities[k] = setCaps.indexOf(k) !== -1;
+          });
+          syncCapabilityButtons();
+        }
+        var title = quick.dataset.quickTitle || "日常协作会话";
         var prompt = quick.dataset.quickPrompt || "";
-        elComposerStatus.textContent = "正在创建任务并启动对话...";
+        elComposerStatus.textContent = "正在创建会话并启动...";
         api("/api/dots/missions", {
           method: "POST",
           body: JSON.stringify({ title: title, objective: prompt }),
@@ -1236,12 +1474,19 @@
               .then(function () {
                 return api("/api/dots/missions/" + encodeURIComponent(mid) + "/chat", {
                   method: "POST",
-                  body: JSON.stringify({ actor: "user", message: prompt, wait: false }),
+                  body: JSON.stringify({
+                    actor: "user",
+                    message: prompt,
+                    wait: false,
+                    thinking_effort: state.thinkingEffort,
+                    role_preset: state.activeRole,
+                    enabled_capabilities: enabledCapabilitiesList(),
+                  }),
                 });
               });
           })
           .then(function () {
-            elComposerStatus.textContent = "已交给 Dae-Wings 推进中";
+            elComposerStatus.textContent = "Dae-Wings 推进中";
           })
           .catch(function (err) {
             elComposerStatus.textContent = "启动失败：" + err.message;
@@ -1249,7 +1494,7 @@
       }
     });
 
-    // New mission form
+    // New mission sidebar form
     var newForm = document.getElementById("dots-new-mission-form");
     document.getElementById("dots-toggle-new").addEventListener("click", function () {
       newForm.hidden = !newForm.hidden;
@@ -1289,17 +1534,18 @@
         });
     });
 
-    // Select mission
     elMissions.addEventListener("click", function (ev) {
       var btn = ev.target.closest("[data-mission-id]");
       if (btn) loadMissionDetail(btn.dataset.missionId, false);
     });
 
-    // Send chat or live steering (auto-creates a mission if user just starts typing!)
+    // Composer submit
     function submitComposer() {
       var text = inputBox.value.trim();
       if (!text) return;
       var mode = document.querySelector('input[name="dots-mode"]:checked').value;
+      tplMenu.hidden = true;
+      ctxPop.hidden = true;
 
       function dispatchToMission(mid) {
         var path =
@@ -1309,21 +1555,46 @@
         var body =
           mode === "steer"
             ? { actor: "owner", instruction: text }
-            : { actor: "user", message: text, wait: false };
+            : {
+                actor: "user",
+                message: text,
+                wait: false,
+                thinking_effort: state.thinkingEffort,
+                role_preset: state.activeRole,
+                enabled_capabilities: enabledCapabilitiesList(),
+              };
         elComposerStatus.textContent = mode === "steer" ? "正在写入新约束版本..." : "已提交会话...";
         return api(path, { method: "POST", body: JSON.stringify(body) }).then(function () {
           inputBox.value = "";
-          elComposerStatus.textContent = mode === "steer" ? "Live Steering 已生效" : "Dae-Wings 推进中";
+          elComposerStatus.textContent =
+            mode === "steer"
+              ? "Live Steering 已生效"
+              : effortLabel(state.thinkingEffort) + " · Dae-Wings 推进中";
           refreshMissions();
           loadMissionDetail(mid, true);
         });
       }
 
       if (!state.activeMissionId) {
-        api("/api/dots/missions", {
-          method: "POST",
-          body: JSON.stringify({ title: text.slice(0, 42), objective: text }),
-        })
+        var quickWs = (document.getElementById("wings-quick-workspace").value || "").trim();
+        var quickDomains = (document.getElementById("wings-quick-domains").value || "")
+          .split(",")
+          .map(function (s) {
+            return s.trim();
+          })
+          .filter(Boolean);
+        var createPayload = {
+          title: text.slice(0, 42),
+          objective: text,
+          workspace_root: quickWs,
+        };
+        if (quickDomains.length) {
+          createPayload.constraints = {
+            allowed_egress_domains: quickDomains,
+            allowed_egress_methods: ["GET"],
+          };
+        }
+        api("/api/dots/missions", { method: "POST", body: JSON.stringify(createPayload) })
           .then(function (res) {
             return refreshMissions()
               .then(function () {
@@ -1389,7 +1660,7 @@
       });
     });
 
-    // Workspace artifact clicks
+    // Workspace files
     document.getElementById("wings-refresh-files").addEventListener("click", function () {
       if (state.activeMissionId) refreshWorkspaceFiles(state.activeMissionId);
     });
@@ -1405,7 +1676,7 @@
       triggerDownload(name, state.activeFileContent);
     });
 
-    // Approvals actions
+    // Approvals
     document.getElementById("dots-refresh-approvals").addEventListener("click", refreshApprovals);
     elApprovals.addEventListener("click", function (ev) {
       var apprBtn = ev.target.closest("[data-approve-id]");
@@ -1443,7 +1714,7 @@
       }
     });
 
-    // Brief view actions
+    // Brief
     document.getElementById("wings-brief-refresh").addEventListener("click", function () {
       refreshBrief(false);
     });
@@ -1458,7 +1729,7 @@
       );
     });
 
-    // Followups / Triggers / Kill Switch actions
+    // Followups / Triggers / Kill Switch
     var trgForm = document.getElementById("wings-trigger-form");
     document.getElementById("wings-trigger-new-toggle").addEventListener("click", function () {
       trgForm.hidden = !trgForm.hidden;
@@ -1523,7 +1794,7 @@
       });
     });
 
-    // Memories actions (filter, search, add, confirm, reinforce, evolve, delete, prune)
+    // Memories
     document.getElementById("dots-mem-layer-filter").addEventListener("change", refreshMemories);
     document.getElementById("wings-mem-search").addEventListener("input", function (ev) {
       state.memQuery = ev.target.value || "";
@@ -1649,5 +1920,6 @@
     refreshTriggers();
     refreshChannels();
     refreshConnectors();
+    refreshModelStatus();
   });
 })(typeof window !== "undefined" ? window : globalThis);

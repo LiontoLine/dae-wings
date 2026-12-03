@@ -631,19 +631,20 @@ def test_known_repos_skips_a_repository_that_no_longer_exists(tmp_path) -> None:
 
 
 def test_the_console_page_and_its_hooks_are_served(git_repo, tmp_path) -> None:
-    """The intake is the landing page, and it renders the panels the script fills."""
+    """The landing page serves standalone Dae-Wings, while `/api/runs` remains available."""
     client, _model = _http_app(tmp_path)
     with client:
         page = client.get("/")
         assert page.status_code == 200
         for marker in (
-            'id="intake-objective"', 'id="intake-repos"', 'id="intake-start"',
-            'id="intake-step-questions"', 'id="intake-options"', 'id="intake-document"',
-            'id="intake-freeze"',
+            'id="dots-shell"',
+            'id="dots-composer"',
+            'id="wings-model-dialog"',
+            'data-effort="high"',
+            'data-cap="web"',
         ):
             assert marker in page.text, marker
-        # The run list moved to /runs, and the old URL still resolves.
-        assert client.get("/runs").status_code == 200
+        assert client.get("/api/runs").status_code == 200
 
 
 # ------------------------------------------------------------------ the format repair

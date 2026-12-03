@@ -41,7 +41,7 @@ from daedalus.harness.contracts import (
     WorkspaceKind,
 )
 from daedalus.harness.handoff import MissionManager, MissionRecord
-from daedalus.harness.loop import AgentLoop, LoopConfig, LoopResult
+from daedalus.harness.loop import AgentLoop, LoopConfig, LoopResult, build_effort_loop_config
 from daedalus.harness.memory import PersonalMemoryStore, register_memory_tools
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
@@ -87,6 +87,36 @@ class DotsApprovalNotFound(DotsRuntimeError):
 
 class DotsFileNotFound(DotsRuntimeError):
     code = "dots_file_not_found"
+
+
+_CAPABILITY_TOOL_MAP: dict[str, tuple[str, ...]] = {
+    "files": ("fs_read", "fs_list", "fs_write", "fs_delete", "fs_rollback"),
+    "memory": ("memory_recall", "memory_save", "memory_propose_preference"),
+    "web": ("web_fetch", "browser_browse", "browser_interact"),
+    "shell": ("safe_shell",),
+    "code": ("coding_repo",),
+}
+
+
+def resolve_capability_tools(
+    capabilities: list[str] | tuple[str, ...] | None,
+    *,
+    fallback: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Map high-level UI capability toggles to concrete harness tool names."""
+    if capabilities is None:
+        return fallback
+    selected: list[str] = []
+    for raw in capabilities:
+        key = str(raw).strip().lower()
+        for tool_name in _CAPABILITY_TOOL_MAP.get(key, ()):
+            if tool_name not in selected:
+                selected.append(tool_name)
+    # Keep only tools permitted by mission constraints when a mission specifies an allowlist.
+    if fallback:
+        allowed = set(fallback)
+        selected = [t for t in selected if t in allowed]
+    return tuple(selected)
 
 
 _IGNORED_WORKSPACE_DIRS = frozenset(
@@ -506,6 +536,7 @@ class DotsRuntime:
         mission: MissionRecord,
         *,
         config: LoopConfig | None = None,
+        allowed_tools_override: tuple[str, ...] | None = None,
     ) -> AgentLoop:
         ws_path = (
             Path(mission.workspace_root)
@@ -598,6 +629,8 @@ class DotsRuntime:
             default_scope="global",
             taint_provider=lambda: loop.current_tainted,
         )
+        if allowed_tools_override is not None:
+            registry.retain_only(allowed_tools_override)
         return loop
 
     def _record_coding_runs_from_events(self, mission_id: str) -> None:
@@ -652,6 +685,9 @@ class DotsRuntime:
         wait: bool = False,
         actor: str = "user",
         config: LoopConfig | None = None,
+        thinking_effort: str = "medium",
+        role_preset: str = "general",
+        enabled_capabilities: list[str] | None = None,
     ) -> dict[str, Any]:
         mission = self.missions.get_mission(mission_id)
         if mission is None:
@@ -663,16 +699,62 @@ class DotsRuntime:
         if self.is_mission_busy(mission_id):
             raise DotsRuntimeError(f"mission {mission_id!r} already has a running session")
 
+        eff_config = config or build_effort_loop_config(
+            thinking_effort=thinking_effort,
+            role_preset=role_preset,
+        )
+        if enabled_capabilities is not None:
+            normalized_caps = [
+                str(c).strip().lower() for c in enabled_capabilities if str(c).strip()
+            ]
+            if "memory" not in normalized_caps:
+                eff_config = LoopConfig(
+                    max_turns=eff_config.max_turns,
+                    max_tokens=eff_config.max_tokens,
+                    max_wall_sec=eff_config.max_wall_sec,
+                    max_tool_calls_per_turn=eff_config.max_tool_calls_per_turn,
+                    max_identical_failures=eff_config.max_identical_failures,
+                    max_consecutive_error_turns=eff_config.max_consecutive_error_turns,
+                    max_history_messages=eff_config.max_history_messages,
+                    max_history_chars=eff_config.max_history_chars,
+                    max_observation_chars=eff_config.max_observation_chars,
+                    temperature=eff_config.temperature,
+                    max_completion_tokens=eff_config.max_completion_tokens,
+                    thinking_effort=eff_config.thinking_effort,
+                    role_preset=eff_config.role_preset,
+                    auto_recall_memory=False,
+                    auto_record_episodic=eff_config.auto_record_episodic,
+                    auto_clear_working_memory=eff_config.auto_clear_working_memory,
+                )
+        else:
+            normalized_caps = None
+
         if message.strip():
-            self.events.publish(
-                mission_id,
-                "user_message",
-                {"actor": actor, "message": redact_text(message.strip())[:4000]},
-            )
+            msg_payload: dict[str, Any] = {
+                "actor": actor,
+                "message": redact_text(message.strip())[:4000],
+                "thinking_effort": eff_config.thinking_effort,
+                "role_preset": eff_config.role_preset,
+            }
+            if normalized_caps is not None:
+                msg_payload["enabled_capabilities"] = normalized_caps
+            self.events.publish(mission_id, "user_message", msg_payload)
 
         def _execute() -> LoopResult:
             latest = self.missions.get_mission(mission_id) or mission
-            loop = self._build_loop_for_mission(latest, config=config)
+            tools_override = (
+                resolve_capability_tools(
+                    normalized_caps,
+                    fallback=latest.constraints.allowed_tools,
+                )
+                if normalized_caps is not None
+                else None
+            )
+            loop = self._build_loop_for_mission(
+                latest,
+                config=eff_config,
+                allowed_tools_override=tools_override,
+            )
             result = loop.run_mission_session(
                 mission_id,
                 user_message=message,

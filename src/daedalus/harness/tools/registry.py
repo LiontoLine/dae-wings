@@ -8,7 +8,7 @@ Every tool — built-in or MCP-discovered — executes strictly through `ToolExe
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -144,6 +144,12 @@ class ToolRegistry:
 
     def list_specs(self) -> tuple[ToolSpec, ...]:
         return tuple(self._tools[name].spec for name in sorted(self._tools))
+
+    def retain_only(self, allowed_names: Iterable[str]) -> None:
+        keep = set(allowed_names)
+        for name in list(self._tools):
+            if name not in keep:
+                self._tools.pop(name, None)
 
     def describe_for_model(self, allowed_tools: tuple[str, ...] = ()) -> list[dict[str, Any]]:
         specs = self.list_specs()

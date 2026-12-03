@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -77,6 +77,9 @@ class ChatRequest(BaseModel):
     message: str = Field(default="", max_length=8000)
     wait: bool = False
     actor: str = Field(default="user", min_length=1, max_length=80)
+    thinking_effort: Literal["low", "medium", "high"] = "medium"
+    role_preset: Literal["general", "report", "notes", "coder"] = "general"
+    enabled_capabilities: list[str] | None = None
 
 
 class SteerRequest(BaseModel):
@@ -261,6 +264,9 @@ def dots_router(state: Any) -> APIRouter:
                 message=body.message,
                 wait=body.wait,
                 actor=body.actor,
+                thinking_effort=body.thinking_effort,
+                role_preset=body.role_preset,
+                enabled_capabilities=body.enabled_capabilities,
             )
             status = 200 if body.wait else 202
             return JSONResponse(status_code=status, content=payload)
