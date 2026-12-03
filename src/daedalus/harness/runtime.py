@@ -44,17 +44,21 @@ from daedalus.harness.loop import AgentLoop, LoopConfig, LoopResult
 from daedalus.harness.memory import PersonalMemoryStore, register_memory_tools
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
+from daedalus.harness.tools.browser import BrowserBackend, register_browser_tools
 from daedalus.harness.tools.coding_repo import register_coding_repo_tool
 from daedalus.harness.tools.filesystem import register_filesystem_tools
 from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
 from daedalus.harness.tools.shell import register_shell_tool
 from daedalus.harness.tools.web import register_web_fetch_tool
+from daedalus.harness.triggers import TriggerDaemon, TriggerRecord
+from daedalus.harness.verifier import PeriodicVerifier
 from daedalus.harness.workspace import LocalDirWorkspace
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.knowledge import atomic_json
 from daedalus.infrastructure.redact import redact, redact_text
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import ModelClient
+from daedalus.security.connectors import ConnectorVault
 
 ModelFactory = Callable[[], ModelClient]
 ToolPluginRegistrar = Callable[[ToolRegistry, MissionRecord], None]
@@ -214,6 +218,9 @@ class DotsRuntime:
         dns_resolver: Callable[[str], list[str]] | None = None,
         console_base_url: str = "",
         max_workers: int = 2,
+        connectors: ConnectorVault | None = None,
+        browser_backend: BrowserBackend | None = None,
+        weekly_token_limit: int = 0,
     ) -> None:
         self.store = store
         self.workspace_root = Path(workspace_root).resolve()
@@ -225,6 +232,8 @@ class DotsRuntime:
         self.missions = MissionManager(store, self.blob_store, outbox=self.outbox)
         self.memory = PersonalMemoryStore(store)
         self.channels = channels or _build_default_channels()
+        self.connectors = connectors or ConnectorVault(dns_resolver=dns_resolver)
+        self._browser_backend = browser_backend
         self.events = MissionEventBus()
         self.console_base_url = console_base_url.rstrip("/")
         if allow_loopback_egress is None:
@@ -243,6 +252,51 @@ class DotsRuntime:
             max_workers=max(1, int(max_workers)),
             thread_name_prefix="dots-worker",
         )
+        self.triggers = TriggerDaemon(
+            store=store,
+            missions=self.missions,
+            workspace_root=self.workspace_root,
+            on_fire=self._handle_trigger_fire,
+            channels=self.channels,
+            weekly_token_limit=weekly_token_limit,
+        )
+        self.verifier = PeriodicVerifier(
+            store=store,
+            missions=self.missions,
+            memory=self.memory,
+            channels=self.channels,
+            kill_switch_probe=lambda: self.triggers.kill_switch_active,
+        )
+        if os.environ.get("DAEDALUS_DOTS_TRIGGERS_ENABLED", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            self.triggers.start()
+
+    def _handle_trigger_fire(
+        self,
+        trigger: TriggerRecord,
+        dedup_key: str,
+        payload: dict[str, Any],
+    ) -> None:
+        self.events.publish(
+            trigger.mission_id,
+            "trigger_fired",
+            {
+                "trigger_id": trigger.trigger_id,
+                "kind": trigger.kind.value,
+                "dedup_key": dedup_key[:64],
+                "payload": self.connectors.scrub_payload(payload),
+            },
+        )
+        summary = json.dumps(payload, ensure_ascii=False)[:500]
+        self.run_chat(
+            trigger.mission_id,
+            message=f"[TRIGGER:{trigger.kind.value}] {summary}",
+            wait=False,
+            actor=f"trigger:{trigger.trigger_id}",
+        )
 
     def register_tool_plugin(self, registrar: ToolPluginRegistrar) -> None:
         with self._lock:
@@ -257,6 +311,7 @@ class DotsRuntime:
             self._coding_worker_factory = factory
 
     def close(self) -> None:
+        self.triggers.stop()
         self._pool.shutdown(wait=True)
 
     # ----------------------------------------------------- pending approval call persistence
@@ -430,6 +485,14 @@ class DotsRuntime:
             registry,
             allowed_domains=mission.constraints.allowed_egress_domains,
             allowed_methods=mission.constraints.allowed_egress_methods,
+            allow_loopback=self.allow_loopback_egress,
+            dns_resolver=self._dns_resolver,
+        )
+        register_browser_tools(
+            registry,
+            backend=self._browser_backend,
+            connectors=self.connectors,
+            allowed_domains=mission.constraints.allowed_egress_domains,
             allow_loopback=self.allow_loopback_egress,
             dns_resolver=self._dns_resolver,
         )

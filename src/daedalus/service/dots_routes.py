@@ -19,7 +19,12 @@ from daedalus.application.identity import IdentityRequired
 from daedalus.domain.fsm import RUN_TERMINAL
 from daedalus.domain.identity import IdentityError
 from daedalus.errors import DaedalusError, IllegalTransition
-from daedalus.harness.contracts import MemoryLayer, MissionConstraints, WorkspaceKind
+from daedalus.harness.contracts import (
+    MemoryLayer,
+    MissionConstraints,
+    TriggerKind,
+    WorkspaceKind,
+)
 from daedalus.harness.handoff import DailyBudgetExhausted, HandoffDriftError, HandoffError
 from daedalus.harness.memory import MemoryError as HarnessMemoryError
 from daedalus.harness.memory import MemoryPoisoningBlocked
@@ -30,6 +35,8 @@ from daedalus.harness.runtime import (
     DotsRuntime,
     DotsRuntimeError,
 )
+from daedalus.harness.triggers import TriggerError
+from daedalus.security.connectors import ConnectorError, ConnectorScopeDenied
 from daedalus.security.outbound import SecretInPayload
 
 
@@ -128,16 +135,54 @@ class PruneMemoriesRequest(BaseModel):
     actor: str = Field(default="owner", min_length=1, max_length=80)
 
 
+class CreateTriggerRequest(BaseModel):
+    mission_id: str = Field(min_length=1, max_length=120)
+    kind: TriggerKind
+    schedule_or_pattern: str = Field(min_length=1, max_length=512)
+    min_interval_sec: int = Field(default=60, ge=0, le=86400)
+    max_fires_per_day: int = Field(default=24, ge=1, le=1000)
+    enabled: bool = True
+    actor: str = Field(default="owner", min_length=1, max_length=80)
+
+
+class WebhookFireRequest(BaseModel):
+    payload: dict[str, Any] = Field(default_factory=dict)
+    dedup_key: str = Field(default="", max_length=128)
+
+
+class KillSwitchRequest(BaseModel):
+    active: bool
+    actor: str = Field(default="owner", min_length=1, max_length=80)
+    reason: str = Field(default="operator_requested", max_length=240)
+
+
+class VerifyMissionRequest(BaseModel):
+    expected_files: list[str] = Field(default_factory=list)
+    auto_pause_on_drift: bool = True
+    actor: str = Field(default="periodic_verifier", min_length=1, max_length=80)
+
+
 def _raise_http(error: Exception) -> None:
     if isinstance(error, (DotsMissionNotFound, DotsApprovalNotFound)):
         raise HTTPException(status_code=404, detail=str(error)) from error
-    if isinstance(error, (IdentityError, IdentityRequired, MemoryPoisoningBlocked)):
+    if isinstance(
+        error,
+        (IdentityError, IdentityRequired, MemoryPoisoningBlocked, ConnectorScopeDenied),
+    ):
         raise HTTPException(status_code=403, detail=str(error)) from error
     if isinstance(error, (OutboxError, HandoffDriftError, DailyBudgetExhausted, IllegalTransition)):
         raise HTTPException(status_code=409, detail=str(error)) from error
     if isinstance(
         error,
-        (SecretInPayload, HarnessMemoryError, HandoffError, DotsRuntimeError, DaedalusError),
+        (
+            SecretInPayload,
+            HarnessMemoryError,
+            HandoffError,
+            TriggerError,
+            ConnectorError,
+            DotsRuntimeError,
+            DaedalusError,
+        ),
     ):
         raise HTTPException(status_code=422, detail=str(error)) from error
     if isinstance(error, ValueError):
@@ -487,5 +532,91 @@ def dots_router(state: Any) -> APIRouter:
             "channels": _dots().channels.channels(),
             "recent_receipts": _dots().channels.recent_receipts(limit=25),
         }
+
+    # -------------------------------------------------------- triggers & kill switch
+    @router.get("/triggers")
+    def list_triggers(mission_id: str = Query(default="")) -> dict[str, Any]:
+        dots = _dots()
+        return {
+            "triggers": [t.to_dict() for t in dots.triggers.list_triggers(mission_id=mission_id)],
+            "kill_switch": dots.triggers.kill_switch_status(),
+        }
+
+    @router.post("/triggers", status_code=201)
+    def create_trigger(body: CreateTriggerRequest) -> dict[str, Any]:
+        try:
+            trg = _dots().triggers.register_trigger(
+                mission_id=body.mission_id,
+                kind=body.kind,
+                schedule_or_pattern=body.schedule_or_pattern,
+                min_interval_sec=body.min_interval_sec,
+                max_fires_per_day=body.max_fires_per_day,
+                enabled=body.enabled,
+                actor=body.actor,
+            )
+            return {"trigger": trg.to_dict()}
+        except Exception as error:
+            _raise_http(error)
+            raise
+
+    @router.post("/triggers/tick")
+    def tick_triggers() -> dict[str, Any]:
+        decisions = _dots().triggers.tick()
+        return {"decisions": [d.to_dict() for d in decisions]}
+
+    @router.post("/triggers/{trigger_id}/webhook")
+    def fire_webhook_trigger(trigger_id: str, body: WebhookFireRequest) -> dict[str, Any]:
+        try:
+            decision = _dots().triggers.fire_webhook(
+                trigger_id,
+                payload=body.payload,
+                dedup_key=body.dedup_key,
+            )
+            return {"decision": decision.to_dict()}
+        except Exception as error:
+            _raise_http(error)
+            raise
+
+    @router.get("/kill-switch")
+    def get_kill_switch() -> dict[str, Any]:
+        return {"kill_switch": _dots().triggers.kill_switch_status()}
+
+    @router.post("/kill-switch")
+    def set_kill_switch(body: KillSwitchRequest) -> dict[str, Any]:
+        dots = _dots()
+        status = (
+            dots.triggers.activate_kill_switch(actor=body.actor, reason=body.reason)
+            if body.active
+            else dots.triggers.deactivate_kill_switch(actor=body.actor, reason=body.reason)
+        )
+        return {"kill_switch": status}
+
+    # ---------------------------------------------- periodic verifier, digest & connectors
+    @router.post("/missions/{mission_id}/verify")
+    def verify_mission(mission_id: str, body: VerifyMissionRequest) -> dict[str, Any]:
+        report = _dots().verifier.verify_mission(
+            mission_id,
+            expected_files=tuple(body.expected_files),
+            auto_pause_on_drift=body.auto_pause_on_drift,
+            actor=body.actor,
+        )
+        return {"verification": report.to_dict()}
+
+    @router.get("/digest")
+    def daily_digest(
+        day: str = Query(default=""),
+        push: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        verifier = _dots().verifier
+        digest = (
+            verifier.push_daily_digest(day_iso=day)
+            if push
+            else verifier.generate_daily_digest(day_iso=day, record_event=False)
+        )
+        return {"digest": digest.to_dict()}
+
+    @router.get("/connectors")
+    def list_connectors() -> dict[str, Any]:
+        return {"connectors": _dots().connectors.list_connectors()}
 
     return router

@@ -1,7 +1,7 @@
 [project]
 name = "daedalus"
-version = "0.2.0"
-description = "A deterministic control plane that confines uncertain model capability inside a verifiable, recoverable, auditable engineering system."
+version = "0.4.0"
+description = "Daedalus & Dots — deterministic control plane and personal agent harness with verifiable safety, cross-session consistency, and thermodynamic memory."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

@@ -1,5 +1,32 @@
 # 更新记录
 
+## v0.4.0-dots (2026-12-03)
+
+> 在 `v0.2.0` 确定性控制平面基座上完成 **Dots（Personal Agent / Harness）** 全四阶段改造与混沌安全演练，完整保留原有 Daedalus 代码交付引擎并封板 `v0.4.0-dots`。
+
+### Phase 0 — 基座瘦身、防冗余存储与 Schema v8
+- 移除 23 个历史研究评测源码/静态文件及 11 组研究测试（消除重复全仓拷贝导致的数十 GB 磁盘冗余），核心控制面测试 100% 保留。
+- 新增 `ContentAddressedBlobStore`（SHA-256 去重、>1KB 自动 gzip、默认秘钥脱敏、篡改校验、`prune_unreferenced()`）与支持 `skip_if_unchanged` / `max_keep` 轮转的备份策略。
+- SQLite Schema 无损升级 v7 → v8，增量新增 `blobs`、`missions`、`sessions`、`tool_outbox`、`memories`、`triggers` 六张表，扩展 `RunState.PAUSED` / `WAITING_EVENT` 与非 Git `LocalDirWorkspace`。
+
+### Phase 1 — 通用 Tool/MCP 运行时、事前安全门禁与幂等 Outbox
+- 新增 `security/egress.py`（域名/方法白名单、私网/云元数据/IPv4-mapped IPv6/DNS Rebinding 防护）、`harness/policy.py`（L0–L3 风险判定、结构化污点隔离、带毒上下文阻断自动 L2/L3 外写）与 `harness/outbox.py`（事务性幂等防重发、崩溃 `PENDING` Fail-Closed、防 TOCTOU `args_digest` 校验）。
+- 新增 `harness/tools/{registry,mcp_client,filesystem,shell,web,coding_repo}.py`，实现零依赖严格 Schema 校验、零 SDK JSON-RPC 2.0 `stdio`/`HTTP` MCP 客户端，以及带快照回滚的文件工具、受控 Shell、逐跳防重定向 SSRF 的 Web 抓取与 `try/finally` 零泄漏清理 worktree 的 `coding_repo` 专家工具。
+
+### Phase 2 — 有界多轮 `AgentLoop`、跨会话交接与热力学温度个人记忆
+- 新增 `harness/memory.py`：四层个人记忆（`working`/`episodic`/`semantic`/`procedural`）叠加确定性热力学温度模型（高温底色保底保护、间隔重复升温晋升、`evolve_memory` 演化覆写降温、低温自适应遗忘清理 `forget_cold_memories`、防带毒记忆投毒与中英双语/向量混合召回）。
+- 新增 `harness/handoff.py` 与 `harness/loop.py`：基于 SHA-256 校验 `ProgressArtifact` 的跨会话防漂移交接、崩溃恢复、跨重启污点继承、不篡改历史事件的 Live Steering 中途纠偏，以及硬限步数/Token/墙钟/滑动窗口/停滞早停的 `AgentLoop`。
+
+### Phase 3 — 流式个人工作台 MVP 与异步审批通道
+- 新增 `harness/channels/{base,macos_notify,webhook}.py`（故障隔离分发、零密钥泄露脱敏、macOS `osascript` 本机通知与 Egress 校验 + HMAC-SHA256 签名 Webhook）。
+- 新增 `harness/runtime.py`、`service/dots_routes.py` 与零外链三栏前端工作台（`templates/dots.html`、`static/dots.{css,js}`）：支持免 Git 任务创建、SSE 零丢包断线重连（`Last-Event-ID`）、`OwnerRegistry` HMAC 签批、温度记忆管理与关联 Daedalus `/audit/<run_id>` 一键穿透，以及端到端实测脚本 `scripts/dots_live_check.py`。
+
+### Phase 4 — 常驻主动触发、定期独立校验、隔离浏览器与混沌加固
+- 新增 `harness/triggers.py`（Cron / Interval / Webhook / FileWatch 常驻调度，内置重复事件去重、速率限制、指数退避、日/周 Token 预算熔断与持久化全局 Kill Switch）。
+- 新增 `harness/verifier.py`（独立机器校验 ProgressArtifact、磁盘文件与 Outbox 实态，自动识别假报完成并标为 `DRIFT_DETECTED` 暂停告警，生成每日安全/费用/记忆摘要）。
+- 新增 `security/connectors.py`（Per-Connector Keychain/Env 工具与域名双作用域凭据隔离 + 100% 秘钥擦洗）与 `harness/tools/browser.py`（`browser_browse` L0 强制染毒只读浏览与 `browser_interact` L3 审批交互）。
+- 完成全链路混沌与安全渗透演练（崩溃重放、网页注入多向量越权、Webhook 风暴、Kill Switch 与全量脱敏检查），并将全部 Dots 模块纳入 `startup_manifest.py` 启动防篡改哈希清单。
+
 ## v0.2.0 (2026-12-01)
 
 > 本次大版本更新聚焦 **可证伪修复假设闭环、动态预算与隔离硬化、默认工作台瘦身与研究组件解耦**，同时完整保留 `ab5db1e` 的 Ubuntu 容器验收修复与全套确定性门禁契约。

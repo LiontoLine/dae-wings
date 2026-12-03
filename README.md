@@ -1,13 +1,13 @@
 <div align="center">
 
-# Daedalus
+# Daedalus · Dots (`dots` 分支)
 
-**面向受监督代码任务的确定性控制平面**  
-*A deterministic control plane that confines uncertain model capability inside a verifiable, recoverable, and auditable engineering system.*
+**面向受监督代码交付与个人常驻代理（Personal Agent / Harness）的确定性控制平面**  
+*A deterministic control plane and personal agent harness that confines uncertain model capability inside verifiable, recoverable, anti-injection, and cross-session consistent engineering boundaries.*
 
 [![CI](https://github.com/LiontoLine/Daedalus/actions/workflows/ci.yml/badge.svg)](https://github.com/LiontoLine/Daedalus/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
-![Version v0.2.0](https://img.shields.io/badge/version-v0.2.0-0969DA)
+![Version v0.4.0-dots](https://img.shields.io/badge/version-v0.4.0--dots-0969DA)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2EA043)](LICENSE)
 
 [为什么是 Daedalus](#为什么是-daedalus) · [核心能力](#核心能力) · [最新更新](#最新更新) · [快速开始](#快速开始) · [架构设计](#架构设计) · [安全边界](#安全边界) · [文档地图](#文档地图)
@@ -47,6 +47,19 @@
 ---
 
 ## 最新更新
+
+### v0.4.0-dots（`dots` 分支：Personal Agent / Harness 完整能力）
+
+> 以 Daedalus `v0.2.0` 确定性控制平面为内核，完整保留原有 Git + Tier-1/Tier-2 代码交付闭环作为 `coding_repo` 专家工具，同时旁路新建独立的 `src/daedalus/harness/` 个人代理运行时。详细版本演进见 [CHANGELOG.md](CHANGELOG.md)。
+
+| 能力域 | `v0.4.0-dots` 核心特性 |
+| --- | --- |
+| **防冗余存储与 Schema v8** | 剥离 23 个历史研究评测文件；新增内容寻址去重存储 `ContentAddressedBlobStore`（SHA-256 去重、>1KB 自动 gzip、默认秘钥脱敏、无引用回收）与无变化跳过/轮转备份；SQLite Schema v7 → v8 无损增量迁移。 |
+| **通用工具 / MCP 与事前安全门禁** | `ToolRegistry` / `ToolExecutor` + 零 SDK MCP 客户端（`stdio` / `HTTP`）；内置 `filesystem`（写前去重快照与回滚）、`safe_shell`、`web_fetch`、`browser_browse`/`browser_interact` 与 `coding_repo`；四级风险分类（L0–L3）、外联白名单与 SSRF/DNS Rebinding/302 重定向弹跳防护、污点追踪（Taint Tracking）防间接提示词注入、以及事务性幂等 `ToolOutbox`（崩溃重放严防二次副作用、防审批 TOCTOU）。 |
+| **有界长任务循环与跨会话防漂移** | `AgentLoop` 强制限制步数、Token、墙钟、滑动窗口与连续失败早停；`MissionManager` 通过 SHA-256 校验的 `ProgressArtifact` 实现跨重启防漂移冷启动、崩溃恢复、跨会话污点继承与不改写历史的 Live Steering 中途纠偏。 |
+| **四层热力学温度个人记忆** | `PersonalMemoryStore` 支持 `working` / `episodic` / `semantic` / `procedural` 四层记忆与确定性温度模型 $T \in [0, 1]$：高温记忆底色（`pinned` / 已确认 `procedural`）永久保底防遗忘，习得记忆随间隔重复升温进化与覆写降温，低温临时/过时记忆支持按阈值遗忘清理；严格拦截带毒输入投毒高权限记忆。 |
+| **流式个人工作台与异步通道** | 新增免 Git 仓库的 `/dots` 零外链三栏工作台与 `/api/dots/*` REST/SSE API（支持 `Last-Event-ID` 断线零丢包续传、HMAC 签批队列、温度记忆面板、关联 `/audit/<run_id>` 跳转）；内置 macOS 本机通知与带 HMAC 签名的 Egress 校验 Webhook 通道。 |
+| **常驻触发守护、独立校验与凭据隔离** | `TriggerDaemon` 支持 Cron / Interval / Webhook / FileWatch，内置重复事件去重、指数退避、日/周 Token 预算熔断与持久化全局 Kill Switch 急停开关；`PeriodicVerifier` 独立核对磁盘文件与 Outbox 实态识别假报进度（`DRIFT_DETECTED`）并推送每日摘要；`ConnectorVault` 实现 Per-Connector 工具/域名双作用域凭据隔离与 100% 输出脱敏。 |
 
 ### v0.2.0 重点变更（相对 `v0.1.0` / `ab5db1e`）
 

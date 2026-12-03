@@ -58,6 +58,12 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "MemoryEvolved",
         "MemoryPruned",
         "MemoryDeleted",
+        "TriggerRegistered",
+        "TriggerFired",
+        "TriggerBlocked",
+        "TriggerKillSwitchChanged",
+        "MissionVerificationRecorded",
+        "DailyDigestGenerated",
         # spec lifecycle
         "SpecRegistered",
         "SpecSuperseded",
