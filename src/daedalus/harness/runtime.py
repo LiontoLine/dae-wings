@@ -24,7 +24,7 @@ from daedalus.application.worker import CodingWorker
 from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.domain.spec import RiskLevel
-from daedalus.errors import BoundaryViolation, DaedalusError
+from daedalus.errors import BoundaryViolation, DaedalusError, ModelResponseIncomplete
 from daedalus.harness.evidence import (
     MAX_SOURCES_PER_BATCH,
     SourceEvidenceError,
@@ -120,6 +120,11 @@ def _session_error_hint(error: Exception) -> str:
     """Turn a runtime or model exception into an actionable, user-facing hint."""
     from daedalus.model.tls import connection_hint
 
+    if isinstance(error, ModelResponseIncomplete):
+        return (
+            "本轮输出（含推理链）触及单轮 Token 上限，已自动扩容重试仍被截断；"
+            "建议要求分章节输出，或在模型设置切换常规对话模型后重试。"
+        )
     if isinstance(error, DaedalusError):
         hint = connection_hint(error)
         if hint:
@@ -900,6 +905,7 @@ class DotsRuntime:
                 max_observation_chars=eff_config.max_observation_chars,
                 temperature=eff_config.temperature,
                 max_completion_tokens=eff_config.max_completion_tokens,
+                max_adaptive_completion_tokens=eff_config.max_adaptive_completion_tokens,
                 thinking_effort=eff_config.thinking_effort,
                 role_preset=eff_config.role_preset,
                 auto_recall_memory=auto_recall,

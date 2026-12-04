@@ -384,6 +384,20 @@
       );
     }
 
+    if (type === "output_budget_expanded") {
+      return (
+        '<div class="wings-reopen-divider" data-seq="' +
+        esc(evt.seq || "") +
+        '"><span>⚡ 内容较长，已自动扩容输出预算（' +
+        esc(payload.previous_max_tokens || "") +
+        " → " +
+        esc(payload.next_max_tokens || "") +
+        ' tokens）</span><span class="mono">' +
+        seq +
+        "</span></div>"
+      );
+    }
+
     if (type === "mission_reopened") {
       return (
         '<div class="wings-reopen-divider" data-seq="' +
@@ -1898,6 +1912,7 @@
         "user_message",
         "session_started",
         "turn_started",
+        "output_budget_expanded",
         "tool_called",
         "tool_result",
         "steering_applied",

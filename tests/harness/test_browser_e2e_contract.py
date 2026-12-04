@@ -545,3 +545,67 @@ def test_writable_paths_split_capabilities_honest_memory_and_daemon_status(
         assert "fs_read" in ro_names
         assert "fs_write" not in ro_names
         assert "fs_delete" not in ro_names
+
+
+def test_model_response_incomplete_auto_expands_output_budget_and_succeeds(
+    tmp_path: Path,
+) -> None:
+    """When a reasoning/long-report model hits max_tokens, AgentLoop auto-expands and recovers."""
+    from daedalus.errors import ModelResponseIncomplete
+
+    seen_max_tokens: list[int] = []
+
+    class _ExpandingModel(ModelClient):
+        def complete(
+            self,
+            messages: list[Message],
+            *,
+            temperature: float = 0.0,
+            max_tokens: int = 1024,
+            response_format_json: bool = False,
+        ) -> Completion:
+            del messages, temperature, response_format_json
+            seen_max_tokens.append(max_tokens)
+            if len(seen_max_tokens) == 1:
+                raise ModelResponseIncomplete(
+                    "模型输出未完成或没有可见文本，请增加输出预算后重试",
+                    model="reasoning-model",
+                    finish_reason="length",
+                    usage={"prompt_tokens": 500, "completion_tokens": max_tokens},
+                )
+            return Completion(
+                text=json.dumps(
+                    {
+                        "action": "final",
+                        "thought": "Completed cleanly after budget expansion.",
+                        "answer": "## Agent 最新进展汇报\n\n已完成完整长篇汇报输出。",
+                        "progress": {"completed_items": ["agent report"], "pending_items": []},
+                    },
+                    ensure_ascii=False,
+                ),
+                prompt_tokens=500,
+                completion_tokens=1200,
+            )
+
+    settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws")))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        app.state.daedalus.dots.set_model_factory(lambda: _ExpandingModel())
+        mid = client.post(
+            "/api/dots/missions",
+            json={"title": "Agent 进展汇报", "objective": "生成完整 Agent 进展汇报"},
+        ).json()["mission"]["mission_id"]
+
+        resp = client.post(
+            f"/api/dots/missions/{mid}/chat",
+            json={"message": "做一份有关agent最新进展的汇报", "wait": False},
+        )
+        assert resp.status_code == 202
+        detail = _wait_until_not_busy(client, mid, expect_event="session_finished", min_count=1)
+        assert detail["mission"]["status"] == "COMPLETED"
+        assert len(seen_max_tokens) == 2
+        assert seen_max_tokens[0] == 4096
+        assert seen_max_tokens[1] == 8192
+        assert any(e["type"] == "output_budget_expanded" for e in detail["events"])
+        fin = [e for e in detail["events"] if e["type"] == "session_finished"][-1]
+        assert "Agent 最新进展汇报" in fin["payload"]["answer"]
