@@ -21,7 +21,7 @@ from typing import Any
 
 from daedalus.application.identity import ApprovalOutcome, OwnerRegistry
 from daedalus.application.worker import CodingWorker
-from daedalus.domain.fsm import RUN_TERMINAL
+from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.domain.spec import RiskLevel
 from daedalus.errors import DaedalusError
@@ -91,11 +91,34 @@ class DotsFileNotFound(DotsRuntimeError):
 
 _CAPABILITY_TOOL_MAP: dict[str, tuple[str, ...]] = {
     "files": ("fs_read", "fs_list", "fs_write", "fs_delete", "fs_rollback"),
+    "files_read": ("fs_read", "fs_list"),
+    "files_write": ("fs_write", "fs_rollback"),
+    "files_delete": ("fs_delete",),
     "memory": ("memory_recall", "memory_save", "memory_propose_preference"),
     "web": ("web_fetch", "browser_browse", "browser_interact"),
     "shell": ("safe_shell",),
     "code": ("coding_repo",),
 }
+
+
+def _session_error_hint(error: Exception) -> str:
+    """Turn a runtime or model exception into an actionable, user-facing hint."""
+    from daedalus.model.tls import connection_hint
+
+    if isinstance(error, DaedalusError):
+        hint = connection_hint(error)
+        if hint:
+            return hint
+    text = str(error).lower()
+    if "401" in text or "403" in text or "api key" in text or "unauthorized" in text:
+        return "请点击右上角模型设置检查 API Key 是否有效、模型名称是否有权限。"
+    if "timeout" in text or "timed out" in text:
+        return "模型响应超时，可在模型设置调大超时时间或切换到更轻量的思考强度后重试。"
+    if "json" in text or "protocol" in text:
+        return "模型返回格式不符合协议要求，建议切换兼容 OpenAI / Anthropic 协议的模型后重试。"
+    if "connection" in text or "refused" in text or "unreachable" in text:
+        return "无法连接到模型地址，请确认接口地址可访问或本地模型服务已启动。"
+    return "本轮执行遇到异常，对话已安全恢复，可直接重试或调整配置后再发。"
 
 
 def resolve_capability_tools(
@@ -182,28 +205,86 @@ class StreamEvent:
 
 
 class MissionEventBus:
-    """Per-mission monotonic event buffer supporting zero-drop SSE reconnects."""
+    """SQLite-backed monotonic per-mission event bus supporting zero-drop SSE & restarts."""
 
-    def __init__(self, *, max_events_per_mission: int = 500) -> None:
+    def __init__(
+        self,
+        *,
+        store: EventStore | None = None,
+        max_events_per_mission: int = 500,
+    ) -> None:
+        self._store = store
         self._max_events = max(20, int(max_events_per_mission))
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._seqs: dict[str, int] = {}
         self._buffers: dict[str, list[StreamEvent]] = {}
+        self._loaded_missions: set[str] = set()
 
-    def publish(self, mission_id: str, event_type: str, payload: dict[str, Any]) -> StreamEvent:
+    @staticmethod
+    def _aggregate_id(mission_id: str) -> str:
+        return f"dots_timeline:{mission_id}"
+
+    @staticmethod
+    def _from_stored_event(mission_id: str, ev: Any) -> StreamEvent:
+        envelope = dict(ev.payload)
+        inner_type = str(envelope.get("stream_event_type") or ev.event_type)
+        inner_data = envelope.get("data")
+        payload = dict(inner_data) if isinstance(inner_data, dict) else envelope
+        return StreamEvent(
+            seq=ev.sequence,
+            mission_id=mission_id,
+            event_type=inner_type,
+            payload=payload,
+            created_at=ev.timestamp,
+        )
+
+    def _ensure_loaded_locked(self, mission_id: str) -> None:
+        if self._store is None or mission_id in self._loaded_missions:
+            return
+        rows = self._store.events_for(self._aggregate_id(mission_id), after_sequence=0)
+        events = [self._from_stored_event(mission_id, ev) for ev in rows]
+        if events:
+            self._seqs[mission_id] = events[-1].seq
+            self._buffers[mission_id] = events[-self._max_events :]
+        else:
+            self._seqs.setdefault(mission_id, 0)
+            self._buffers.setdefault(mission_id, [])
+        self._loaded_missions.add(mission_id)
+
+    def publish(
+        self,
+        mission_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        actor: str = "dots",
+    ) -> StreamEvent:
         safe_payload = redact(payload)
         if not isinstance(safe_payload, dict):
             safe_payload = {"value": str(safe_payload)}
         with self._cond:
-            seq = self._seqs.get(mission_id, 0) + 1
+            self._ensure_loaded_locked(mission_id)
+            if self._store is not None:
+                stored = self._store.append(
+                    aggregate_id=self._aggregate_id(mission_id),
+                    execution_id=mission_id,
+                    event_type="DotsTimelineEvent",
+                    actor=actor,
+                    payload={"stream_event_type": event_type, "data": safe_payload},
+                )
+                event = self._from_stored_event(mission_id, stored)
+                seq = event.seq
+            else:
+                seq = self._seqs.get(mission_id, 0) + 1
+                event = StreamEvent(
+                    seq=seq,
+                    mission_id=mission_id,
+                    event_type=event_type,
+                    payload=safe_payload,
+                    created_at=utc_now(),
+                )
             self._seqs[mission_id] = seq
-            event = StreamEvent(
-                seq=seq,
-                mission_id=mission_id,
-                event_type=event_type,
-                payload=safe_payload,
-            )
             buf = self._buffers.setdefault(mission_id, [])
             buf.append(event)
             if len(buf) > self._max_events:
@@ -213,7 +294,19 @@ class MissionEventBus:
 
     def events_after(self, mission_id: str, after_seq: int = 0) -> list[StreamEvent]:
         with self._lock:
-            return [e for e in self._buffers.get(mission_id, ()) if e.seq > after_seq]
+            self._ensure_loaded_locked(mission_id)
+            buf = self._buffers.get(mission_id, ())
+            if (
+                self._store is not None
+                and buf
+                and after_seq < buf[0].seq - 1
+            ):
+                rows = self._store.events_for(
+                    self._aggregate_id(mission_id),
+                    after_sequence=after_seq,
+                )
+                return [self._from_stored_event(mission_id, ev) for ev in rows]
+            return [e for e in buf if e.seq > after_seq]
 
     def wait_for_events(
         self,
@@ -223,11 +316,31 @@ class MissionEventBus:
         timeout_sec: float = 15.0,
     ) -> list[StreamEvent]:
         with self._cond:
+            self._ensure_loaded_locked(mission_id)
             pending = [e for e in self._buffers.get(mission_id, ()) if e.seq > after_seq]
             if pending:
                 return pending
             self._cond.wait(timeout=max(0.05, float(timeout_sec)))
             return [e for e in self._buffers.get(mission_id, ()) if e.seq > after_seq]
+
+    def conversation_history(
+        self,
+        mission_id: str,
+        *,
+        max_messages: int = 10,
+    ) -> list[tuple[str, str]]:
+        """Extract persisted (role, text) conversation turns for multi-turn continuity."""
+        turns: list[tuple[str, str]] = []
+        for evt in self.events_after(mission_id, 0):
+            if evt.event_type == "user_message":
+                msg = str(evt.payload.get("message") or "").strip()
+                if msg:
+                    turns.append(("user", msg))
+            elif evt.event_type == "session_finished":
+                ans = str(evt.payload.get("answer") or "").strip()
+                if ans:
+                    turns.append(("assistant", ans))
+        return turns[-max(1, int(max_messages)) :]
 
 
 def approval_sign_subject(outbox_id: str, args_digest: str) -> str:
@@ -299,7 +412,7 @@ class DotsRuntime:
         self.channels = channels or _build_default_channels()
         self.connectors = connectors or ConnectorVault(dns_resolver=dns_resolver)
         self._browser_backend = browser_backend
-        self.events = MissionEventBus()
+        self.events = MissionEventBus(store=store)
         self.console_base_url = console_base_url.rstrip("/")
         if allow_loopback_egress is None:
             env_flag = os.environ.get("DAEDALUS_DOTS_ALLOW_LOOPBACK_EGRESS", "").strip().lower()
@@ -311,7 +424,7 @@ class DotsRuntime:
         self._missions_ws_root = self.workspace_root / "dots_missions"
         self._tool_plugins: list[ToolPluginRegistrar] = []
         self._linked_runs: dict[str, list[str]] = {}
-        self._active_futures: dict[str, Future[LoopResult]] = {}
+        self._active_futures: dict[str, Future[LoopResult | None]] = {}
         self._lock = threading.RLock()
         self._pool = ThreadPoolExecutor(
             max_workers=max(1, int(max_workers)),
@@ -505,6 +618,10 @@ class DotsRuntime:
         return mission
 
     def describe_mission(self, mission_id: str) -> dict[str, Any]:
+        # Sample running_in_background BEFORE reading SQLite projections & timeline so that
+        # once a worker thread finishes (`running_in_background=False`), mission status,
+        # sessions, and session_finished/session_failed events are guaranteed consistent.
+        busy = self.is_mission_busy(mission_id)
         mission = self.missions.get_mission(mission_id)
         if mission is None:
             raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
@@ -527,7 +644,7 @@ class DotsRuntime:
             "approvals": approvals,
             "events": stream_events,
             "linked_coding_runs": coding_runs,
-            "running_in_background": self.is_mission_busy(mission_id),
+            "running_in_background": busy,
         }
 
     # ------------------------------------------------------------ tool & loop construction
@@ -544,7 +661,16 @@ class DotsRuntime:
             else (self._missions_ws_root / mission.mission_id)
         )
         ws_path.mkdir(parents=True, exist_ok=True)
-        workspace = LocalDirWorkspace(ws_path, blob_store=self.blob_store)
+        writable_globs = (
+            tuple(mission.constraints.writable_paths)
+            if mission.constraints.writable_paths
+            else ("**",)
+        )
+        workspace = LocalDirWorkspace(
+            ws_path,
+            blob_store=self.blob_store,
+            writable_globs=writable_globs,
+        )
 
         registry = ToolRegistry()
         register_filesystem_tools(registry, workspace)
@@ -688,46 +814,81 @@ class DotsRuntime:
         thinking_effort: str = "medium",
         role_preset: str = "general",
         enabled_capabilities: list[str] | None = None,
+        allow_reopen: bool = True,
+        record_memory: bool | None = None,
     ) -> dict[str, Any]:
         mission = self.missions.get_mission(mission_id)
         if mission is None:
             raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
-        if mission.status in RUN_TERMINAL:
+        if self.is_mission_busy(mission_id):
+            raise DotsRuntimeError(f"mission {mission_id!r} already has a running session")
+        if mission.status is RunState.COMPLETED:
+            if allow_reopen and not str(actor).startswith("trigger:"):
+                mission = self.missions.reopen_mission(
+                    mission_id,
+                    actor=actor,
+                    reason="user_followup",
+                )
+                self.events.publish(
+                    mission_id,
+                    "mission_reopened",
+                    {
+                        "actor": actor,
+                        "reason": "user_followup",
+                        "status": mission.status.value,
+                    },
+                    actor=actor,
+                )
+            else:
+                raise DotsRuntimeError(
+                    f"mission {mission_id!r} is terminal ({mission.status.value})"
+                )
+        elif mission.status in RUN_TERMINAL:
             raise DotsRuntimeError(
                 f"mission {mission_id!r} is terminal ({mission.status.value})"
             )
-        if self.is_mission_busy(mission_id):
-            raise DotsRuntimeError(f"mission {mission_id!r} already has a running session")
 
         eff_config = config or build_effort_loop_config(
             thinking_effort=thinking_effort,
             role_preset=role_preset,
         )
+        auto_recall = eff_config.auto_recall_memory
+        auto_record = eff_config.auto_record_episodic
         if enabled_capabilities is not None:
             normalized_caps = [
                 str(c).strip().lower() for c in enabled_capabilities if str(c).strip()
             ]
             if "memory" not in normalized_caps:
-                eff_config = LoopConfig(
-                    max_turns=eff_config.max_turns,
-                    max_tokens=eff_config.max_tokens,
-                    max_wall_sec=eff_config.max_wall_sec,
-                    max_tool_calls_per_turn=eff_config.max_tool_calls_per_turn,
-                    max_identical_failures=eff_config.max_identical_failures,
-                    max_consecutive_error_turns=eff_config.max_consecutive_error_turns,
-                    max_history_messages=eff_config.max_history_messages,
-                    max_history_chars=eff_config.max_history_chars,
-                    max_observation_chars=eff_config.max_observation_chars,
-                    temperature=eff_config.temperature,
-                    max_completion_tokens=eff_config.max_completion_tokens,
-                    thinking_effort=eff_config.thinking_effort,
-                    role_preset=eff_config.role_preset,
-                    auto_recall_memory=False,
-                    auto_record_episodic=eff_config.auto_record_episodic,
-                    auto_clear_working_memory=eff_config.auto_clear_working_memory,
-                )
+                auto_recall = False
+                auto_record = False
         else:
             normalized_caps = None
+        if record_memory is not None:
+            auto_record = bool(record_memory)
+        if (
+            auto_recall != eff_config.auto_recall_memory
+            or auto_record != eff_config.auto_record_episodic
+        ):
+            eff_config = LoopConfig(
+                max_turns=eff_config.max_turns,
+                max_tokens=eff_config.max_tokens,
+                max_wall_sec=eff_config.max_wall_sec,
+                max_tool_calls_per_turn=eff_config.max_tool_calls_per_turn,
+                max_identical_failures=eff_config.max_identical_failures,
+                max_consecutive_error_turns=eff_config.max_consecutive_error_turns,
+                max_history_messages=eff_config.max_history_messages,
+                max_history_chars=eff_config.max_history_chars,
+                max_observation_chars=eff_config.max_observation_chars,
+                temperature=eff_config.temperature,
+                max_completion_tokens=eff_config.max_completion_tokens,
+                thinking_effort=eff_config.thinking_effort,
+                role_preset=eff_config.role_preset,
+                auto_recall_memory=auto_recall,
+                auto_record_episodic=auto_record,
+                auto_clear_working_memory=eff_config.auto_clear_working_memory,
+            )
+
+        prior_history = self.events.conversation_history(mission_id)
 
         if message.strip():
             msg_payload: dict[str, Any] = {
@@ -738,7 +899,7 @@ class DotsRuntime:
             }
             if normalized_caps is not None:
                 msg_payload["enabled_capabilities"] = normalized_caps
-            self.events.publish(mission_id, "user_message", msg_payload)
+            self.events.publish(mission_id, "user_message", msg_payload, actor=actor)
 
         def _execute() -> LoopResult:
             latest = self.missions.get_mission(mission_id) or mission
@@ -759,6 +920,7 @@ class DotsRuntime:
                 mission_id,
                 user_message=message,
                 approved_calls=approved_calls or (),
+                conversation_history=prior_history,
                 actor=actor,
             )
             for trace in result.traces:
@@ -776,11 +938,45 @@ class DotsRuntime:
                                     bucket.append(rid)
             return result
 
+        def _handle_failure(error: Exception) -> None:
+            current = self.missions.get_mission(mission_id)
+            if current is not None and current.status is RunState.RUNNING:
+                try:
+                    self.missions.recover_crashed_session(
+                        mission_id,
+                        actor="runtime_error_recovery",
+                        reason=f"session_error:{type(error).__name__}",
+                    )
+                except Exception:  # noqa: BLE001 - best-effort recovery
+                    pass
+            self.events.publish(
+                mission_id,
+                "session_failed",
+                {
+                    "error": redact_text(str(error))[:1500],
+                    "error_type": type(error).__name__,
+                    "error_code": str(getattr(error, "code", "session_error")),
+                    "hint": _session_error_hint(error),
+                },
+                actor="runtime",
+            )
+
         if wait:
-            result = _execute()
+            try:
+                result = _execute()
+            except Exception as error:
+                _handle_failure(error)
+                raise
             return {"accepted": True, "completed": True, "result": result.to_dict()}
 
-        future = self._pool.submit(_execute)
+        def _execute_bg() -> LoopResult | None:
+            try:
+                return _execute()
+            except Exception as error:  # noqa: BLE001 - surface error over SSE instead of silent drop
+                _handle_failure(error)
+                return None
+
+        future = self._pool.submit(_execute_bg)
         with self._lock:
             self._active_futures[mission_id] = future
         return {

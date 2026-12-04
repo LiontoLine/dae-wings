@@ -809,10 +809,10 @@ class MissionManager:
         progress: ProgressArtifact | None = None,
         actor: str = "harness",
         summary: str = "",
+        now_override: str = "",
     ) -> SessionRecord:
         """Persist turn counters, taint flag, and optional progress artifact mid-session."""
-        now = utc_now()
-        today = now[:10]
+        now = now_override or utc_now()
         blob_ref: BlobRef | None = None
         if progress is not None:
             blob_ref = self.blob_store.put_json(progress.to_dict())
@@ -833,8 +833,9 @@ class MissionManager:
             if blob_ref is not None:
                 self._record_blob_row(conn, blob_ref, now)
 
+            budget_day = (now_override or session.started_at or now)[:10]
             new_tokens_session = session.tokens_used + max(0, int(tokens_delta))
-            base_today = mission.tokens_used_today if mission.budget_day == today else 0
+            base_today = mission.tokens_used_today if mission.budget_day == budget_day else 0
             new_tokens_today = base_today + max(0, int(tokens_delta))
             merged_taint = session.tainted or bool(tainted)
             progress_sha = blob_ref.sha256 if blob_ref is not None else session.progress_blob_sha256
@@ -861,7 +862,7 @@ class MissionManager:
                 SET tokens_used_today = ?, budget_day = ?, updated_at = ?
                 WHERE mission_id = ?
                 """,
-                (new_tokens_today, today, now, session.mission_id),
+                (new_tokens_today, budget_day, now, session.mission_id),
             )
             self._append_session_event(
                 session_id=session_id,
@@ -895,13 +896,13 @@ class MissionManager:
         reason: str = "",
         actor: str = "harness",
         allow_completed_reset: bool = False,
+        now_override: str = "",
     ) -> tuple[SessionRecord, MissionRecord, str]:
         """Validate and persist a session's `ProgressArtifact` and transition mission state."""
         if target_status not in _RUN_EVENT_BY_TARGET:
             raise HandoffError(f"unsupported handoff target_status: {target_status.value!r}")
 
-        now = utc_now()
-        today = now[:10]
+        now = now_override or utc_now()
 
         with self.store.transaction() as conn:
             s_row = conn.execute(
@@ -940,8 +941,9 @@ class MissionManager:
             self._record_blob_row(conn, ref, now)
 
             merged_taint = session.tainted or bool(tainted)
+            budget_day = (now_override or session.started_at or now)[:10]
             extra_tokens = max(0, int(tokens_used_total) - session.tokens_used)
-            base_today = mission.tokens_used_today if mission.budget_day == today else 0
+            base_today = mission.tokens_used_today if mission.budget_day == budget_day else 0
             new_tokens_today = base_today + extra_tokens
 
             conn.execute(
@@ -970,7 +972,7 @@ class MissionManager:
                 SET status = ?, tokens_used_today = ?, budget_day = ?, updated_at = ?
                 WHERE mission_id = ?
                 """,
-                (next_state.value, new_tokens_today, today, now, mission.mission_id),
+                (next_state.value, new_tokens_today, budget_day, now, mission.mission_id),
             )
             self._append_session_event(
                 session_id=session_id,
@@ -1176,6 +1178,42 @@ class MissionManager:
                 mission_id=mission_id,
                 execution_id=mission.active_session_id or mission_id,
                 event_type="MissionCancelled",
+                actor=actor,
+                payload={"reason": reason[:240]},
+            )
+            return MissionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+            )
+
+    def reopen_mission(
+        self,
+        mission_id: str,
+        *,
+        actor: str = "user",
+        reason: str = "user_followup",
+    ) -> MissionRecord:
+        """Reopen a COMPLETED conversation thread into PAUSED for multi-turn follow-ups."""
+        now = utc_now()
+        with self.store.transaction() as conn:
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if m_row is None:
+                raise HandoffError(f"unknown mission_id: {mission_id!r}")
+            mission = MissionRecord.from_row(m_row)
+            next_state = resolve_run_transition(mission.status, "MissionReopened")
+            conn.execute(
+                "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
+                (next_state.value, now, mission_id),
+            )
+            self._append_mission_event(
+                mission_id=mission_id,
+                execution_id=mission.active_session_id or mission_id,
+                event_type="MissionReopened",
                 actor=actor,
                 payload={"reason": reason[:240]},
             )

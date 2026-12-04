@@ -80,6 +80,7 @@ class ChatRequest(BaseModel):
     thinking_effort: Literal["low", "medium", "high"] = "medium"
     role_preset: Literal["general", "report", "notes", "coder"] = "general"
     enabled_capabilities: list[str] | None = None
+    record_memory: bool | None = None
 
 
 class SteerRequest(BaseModel):
@@ -267,6 +268,7 @@ def dots_router(state: Any) -> APIRouter:
                 thinking_effort=body.thinking_effort,
                 role_preset=body.role_preset,
                 enabled_capabilities=body.enabled_capabilities,
+                record_memory=body.record_memory,
             )
             status = 200 if body.wait else 202
             return JSONResponse(status_code=status, content=payload)
@@ -573,6 +575,7 @@ def dots_router(state: Any) -> APIRouter:
         return {
             "triggers": [t.to_dict() for t in dots.triggers.list_triggers(mission_id=mission_id)],
             "kill_switch": dots.triggers.kill_switch_status(),
+            "daemon_running": dots.triggers.is_running,
         }
 
     @router.post("/triggers", status_code=201)

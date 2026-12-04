@@ -300,6 +300,12 @@ class TriggerDaemon:
     def kill_switch_active(self) -> bool:
         return bool(self.kill_switch_status()["active"])
 
+    @property
+    def is_running(self) -> bool:
+        """True only when the background trigger polling thread is actually alive."""
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
     def activate_kill_switch(
         self,
         *,

@@ -1717,6 +1717,71 @@ pre,
   font-size: 0.82rem;
 }
 
+.dots-banner.error {
+  background: rgba(235, 77, 75, 0.12);
+  border: 1px solid rgba(235, 77, 75, 0.35);
+  color: var(--w-bad, #d63031);
+}
+
+.dots-event.error {
+  border: 1px solid rgba(235, 77, 75, 0.4);
+  background: rgba(235, 77, 75, 0.08);
+}
+
+.dots-event-hint {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--w-surface-soft);
+  font-size: 0.8rem;
+  color: var(--w-ink-dim);
+}
+
+.wings-artifact-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.wings-reopen-divider {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 0;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--w-surface-soft);
+  border: 1px dashed var(--w-border-strong);
+  font-size: 0.76rem;
+  color: var(--w-ink-dim);
+}
+
+.wings-egress-pill {
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  background: var(--w-surface-soft);
+  border: 1px solid var(--w-border);
+  color: var(--w-ink-dim);
+}
+
+.wings-egress-pill.local {
+  border-color: rgba(46, 204, 113, 0.35);
+  background: rgba(46, 204, 113, 0.09);
+}
+
+.wings-egress-pill.remote {
+  border-color: rgba(245, 166, 35, 0.4);
+  background: rgba(245, 166, 35, 0.09);
+}
+
+.wings-kill-dot.warn {
+  background: #f5a623;
+}
+
 .dots-empty {
   padding: 16px;
   text-align: center;

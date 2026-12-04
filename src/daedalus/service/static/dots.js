@@ -69,13 +69,58 @@
 
   function capabilityLabel(cap) {
     var map = {
-      files: "📁 写报告",
+      files: "📁 文件读写",
+      files_read: "📖 读文件",
+      files_write: "✍️ 写草稿",
+      files_delete: "🗑️ 删文件",
       memory: "🧠 记习惯",
       web: "🌐 联网",
       shell: "⌨️ 终端",
       code: "🛠️ 代码",
     };
     return map[String(cap || "").toLowerCase()] || String(cap || "");
+  }
+
+  function formatModelTestResult(res, fallbackModel) {
+    if (!res || res.ok === false) {
+      var errMsg = (res && res.error) ? String(res.error) : "模型接口返回未通过";
+      var hint = (res && res.hint) ? "（" + String(res.hint) + "）" : "";
+      return {
+        ok: false,
+        text: "❌ 探测失败：" + errMsg + hint,
+      };
+    }
+    var modelName = (res && res.model) || fallbackModel || "目标模型";
+    var latency = (res && res.latency_ms != null) ? res.latency_ms : 0;
+    return {
+      ok: true,
+      text: "✅ 连通成功：" + modelName + "（延迟 " + latency + "ms）",
+    };
+  }
+
+  function formatEgressBadge(picked) {
+    if (!picked || !picked.model) {
+      return {
+        local: false,
+        text: "⚠️ 尚未配置可用模型连接（点击右下角模型按钮配置本地或云端模型）",
+      };
+    }
+    if (picked.loopback) {
+      return {
+        local: true,
+        text: "🔒 本机模型（" + picked.model + "）· 对话正文与文件全程不出本机",
+      };
+    }
+    var host = String(picked.base_url || "远程端点");
+    try {
+      host = new URL(host).host || host;
+    } catch (_err) {
+      /* keep raw url */
+    }
+    return {
+      local: false,
+      text: "☁️ 远程模型（" + picked.model + "）· 仅本轮发送的对话与工具结果会发往 " + host + "；涉密资料请切本地模型或脱敏副本",
+    };
   }
 
   function layerLabel(layer) {
@@ -194,11 +239,27 @@
     if (type === "session_finished") {
       var answer = String(payload.answer || "").trim();
       var statusText = statusLabel(payload.status || "COMPLETED");
+      var written = Array.isArray(payload.artifacts_written) ? payload.artifacts_written : [];
       var bodyHtml = answer
         ? renderMd(answer)
         : '<div class="dots-event-body">' +
           esc("本轮会话已结束（状态：" + statusText + (payload.stop_reason ? " · " + payload.stop_reason : "") + "）。") +
           "</div>";
+      var artifactChips = written.length
+        ? '<div class="wings-artifact-bar">' +
+          written
+            .map(function (p) {
+              return (
+                '<button type="button" class="wings-btn ghost small" data-open-artifact="' +
+                esc(p) +
+                '">📄 打开产物：' +
+                esc(p) +
+                "</button>"
+              );
+            })
+            .join("") +
+          "</div>"
+        : "";
       var actions = answer
         ? '<div class="wings-bubble-actions">' +
           '<button type="button" class="wings-btn ghost small" data-copy-text="' +
@@ -223,8 +284,37 @@
         seq +
         "</span></div></div>" +
         bodyHtml +
+        artifactChips +
         actions +
         "</article>"
+      );
+    }
+
+    if (type === "session_failed") {
+      var errText = String(payload.error || "未知错误");
+      var hintText = String(payload.hint || "");
+      return (
+        '<article class="dots-event error" data-seq="' +
+        esc(evt.seq || "") +
+        '">' +
+        '<div class="dots-event-head"><strong>❌ 本轮执行未完成</strong><span class="mono">' +
+        seq +
+        "</span></div>" +
+        '<div class="dots-event-body">' +
+        esc(errText) +
+        "</div>" +
+        (hintText ? '<div class="dots-event-hint">💡 ' + esc(hintText) + "</div>" : "") +
+        "</article>"
+      );
+    }
+
+    if (type === "mission_reopened") {
+      return (
+        '<div class="wings-reopen-divider" data-seq="' +
+        esc(evt.seq || "") +
+        '"><span>↩️ 继续对话 · 已承接前文上下文</span><span class="mono">' +
+        seq +
+        "</span></div>"
       );
     }
 
@@ -694,6 +784,8 @@
     statusLabel: statusLabel,
     effortLabel: effortLabel,
     capabilityLabel: capabilityLabel,
+    formatModelTestResult: formatModelTestResult,
+    formatEgressBadge: formatEgressBadge,
     riskBadge: riskBadge,
     temperatureMeta: temperatureMeta,
     renderMissionList: renderMissionList,
@@ -760,7 +852,15 @@
       activeView: "chat",
       activeRole: "general",
       thinkingEffort: "medium",
-      capabilities: { files: true, memory: true, web: false, shell: false, code: false },
+      capabilities: {
+        files_read: true,
+        files_write: true,
+        files_delete: false,
+        memory: true,
+        web: false,
+        shell: false,
+        code: false,
+      },
       attachments: [],
       activeFilePath: "",
       activeFileContent: "",
@@ -944,7 +1044,8 @@
       });
       if (state.activeRole === "coder") {
         state.capabilities.code = true;
-        state.capabilities.files = true;
+        state.capabilities.files_read = true;
+        state.capabilities.files_write = true;
         syncCapabilityButtons();
       }
       if (inputBox) inputBox.placeholder = ROLE_HINTS[state.activeRole] || ROLE_HINTS.general;
@@ -1060,6 +1161,15 @@
                 esc(picked.key || picked.source || "")
               : "尚未配置可用模型连接，填写下方信息并测试连通即可开始真实对话。";
           }
+          var egress = formatEgressBadge(picked);
+          var egressBadge = document.getElementById("wings-egress-badge");
+          var egressNote = document.getElementById("wings-model-egress-note");
+          [egressBadge, egressNote].forEach(function (el) {
+            if (!el) return;
+            el.textContent = egress.text;
+            el.classList.toggle("local", Boolean(egress.local));
+            el.classList.toggle("remote", !egress.local && hasModel);
+          });
         })
         .catch(function () {
           var lbl = document.getElementById("wings-model-label");
@@ -1125,13 +1235,16 @@
     document.getElementById("wings-model-test").addEventListener("click", function () {
       var payload = readModelFormPayload();
       modelFb.hidden = false;
+      modelFb.classList.remove("error");
       modelFb.textContent = "正在探测模型接口连通性...";
       api("/api/model/test", { method: "POST", body: JSON.stringify(payload) })
         .then(function (res) {
-          modelFb.textContent =
-            "✅ 连通成功：" + (res.model || payload.model) + "（延迟 " + (res.latency_ms || 0) + "ms）";
+          var verdict = formatModelTestResult(res, payload.model);
+          modelFb.classList.toggle("error", !verdict.ok);
+          modelFb.textContent = verdict.text;
         })
         .catch(function (err) {
+          modelFb.classList.add("error");
           modelFb.textContent = "❌ 探测失败：" + err.message;
         });
     });
@@ -1175,6 +1288,7 @@
       state.source = es;
       [
         "mission_created",
+        "mission_reopened",
         "user_message",
         "session_started",
         "turn_started",
@@ -1187,6 +1301,7 @@
         "approval_rejected",
         "approved_tool_executed",
         "session_finished",
+        "session_failed",
         "mission_paused",
         "mission_recovered",
         "taint_cleared",
@@ -1200,8 +1315,19 @@
             state.lastSeq = seq;
             if (evName === "session_started" || evName === "turn_started") {
               shell.dataset.busy = "true";
-            } else if (evName === "session_finished" || evName === "approval_parked") {
+            } else if (
+              evName === "session_finished" ||
+              evName === "session_failed" ||
+              evName === "approval_parked"
+            ) {
               shell.dataset.busy = "false";
+              if (evName === "session_finished") {
+                elComposerStatus.textContent = "已完成回复（可直接追问或要求修订）";
+              } else if (evName === "session_failed") {
+                elComposerStatus.textContent = "本轮执行出错，请查看上方原因后重试";
+              } else if (evName === "approval_parked") {
+                elComposerStatus.textContent = "等待右侧抽屉签批后继续";
+              }
             }
             var wrapper = document.createElement("div");
             wrapper.innerHTML = renderTimelineEvent({ seq: seq, type: evName, payload: data });
@@ -1212,7 +1338,12 @@
             if (evName === "approval_parked") {
               setDrawerOpen(true, "approvals");
             }
-            if (evName === "approval_parked" || evName === "session_finished" || evName === "approval_approved") {
+            if (
+              evName === "approval_parked" ||
+              evName === "session_finished" ||
+              evName === "session_failed" ||
+              evName === "approval_approved"
+            ) {
               refreshMissions();
               refreshApprovals();
               loadMissionDetail(missionId, true);
@@ -1258,8 +1389,8 @@
         btnClearTaint.hidden = !detail.tainted;
 
         elProgress.innerHTML = renderProgressCard(detail);
+        var evs = detail.events || [];
         if (!keepStream) {
-          var evs = detail.events || [];
           state.lastSeq = evs.length ? Number(evs[evs.length - 1].seq || 0) : 0;
           if (evs.length) {
             elStream.innerHTML = evs.map(renderTimelineEvent).join("");
@@ -1269,6 +1400,25 @@
               '<div class="dots-empty">会话已就绪，输入下一条指令即可开始推进。</div>';
           }
           connectStream(missionId);
+        } else {
+          // Catch up any fast-completing events missed before EventSource connected.
+          evs.forEach(function (evt) {
+            var seq = Number(evt.seq || 0);
+            if (seq <= state.lastSeq) return;
+            state.lastSeq = seq;
+            var wrapper = document.createElement("div");
+            wrapper.innerHTML = renderTimelineEvent(evt);
+            var welcome = elStream.querySelector(".wings-welcome, .dots-empty");
+            if (welcome) elStream.innerHTML = "";
+            if (wrapper.firstElementChild) elStream.appendChild(wrapper.firstElementChild);
+            elStream.scrollTop = elStream.scrollHeight;
+          });
+          if (!state.source || state.source.readyState === 2) {
+            connectStream(missionId);
+          }
+        }
+        if (!detail.running_in_background && elComposerStatus.textContent.indexOf("思考中") !== -1) {
+          elComposerStatus.textContent = m.status === "COMPLETED" ? "已完成回复（可直接追问）" : "";
         }
         elMissions.innerHTML = renderMissionList(state.missions, state.activeMissionId);
         refreshWorkspaceFiles(missionId);
@@ -1409,23 +1559,30 @@
       });
     }
 
-    function updateKillSwitchUI(ks) {
+    function updateKillSwitchUI(ks, daemonRunning) {
       var active = Boolean(ks && ks.active);
+      var running = daemonRunning !== false;
       state.killSwitchActive = active;
       var dot = document.getElementById("wings-kill-dot");
       var card = document.getElementById("wings-kill-card");
       var title = document.getElementById("wings-kill-title");
       var desc = document.getElementById("wings-kill-desc");
       var btn = document.getElementById("wings-kill-toggle-btn");
-      if (dot) dot.className = "wings-kill-dot " + (active ? "bad" : "ok");
+      if (dot) dot.className = "wings-kill-dot " + (active ? "bad" : running ? "ok" : "warn");
       if (card) card.classList.toggle("active", active);
       if (title) {
-        title.textContent = active ? "🛑 全局急停开关已激活（全部自动触发已冻结）" : "🛡️ 全局常驻护栏正常守护中";
+        title.textContent = active
+          ? "🛑 全局急停开关已激活（全部自动触发已冻结）"
+          : running
+            ? "🛡️ 后台定时跟进守护中"
+            : "⏸️ 后台定时轮询未开启（仅手动点击「立即检查一次」生效）";
       }
       if (desc) {
         desc.textContent = active
           ? "原因：" + (ks.reason || "手动冻结") + "（操作者：" + (ks.actor || "owner") + "）"
-          : "定时巡检与触发器按预算和去重策略正常运行；紧急情况下可一键冻结所有自动触发。";
+          : running
+            ? "定时巡检与触发器按预算和去重策略正常运行；紧急情况下可一键冻结所有自动触发。"
+            : "当前进程未开启后台轮询线程（启动前设置 DAEDALUS_DOTS_TRIGGERS_ENABLED=1 启用）；你仍可随时手动点右上角「⚡ 立即检查一次」。";
       }
       if (btn) {
         btn.textContent = active ? "解除全局急停" : "开启全局急停";
@@ -1443,7 +1600,7 @@
           navTrg.textContent = String(list.length);
           navTrg.hidden = list.length === 0;
         }
-        updateKillSwitchUI(data.kill_switch);
+        updateKillSwitchUI(data.kill_switch, Boolean(data.daemon_running));
       });
     }
 
@@ -1491,6 +1648,12 @@
         triggerDownload(exportBtn.dataset.exportName || "dae-wings-report.md", exportBtn.dataset.exportMd);
         return;
       }
+      var openArtifactBtn = ev.target.closest("[data-open-artifact]");
+      if (openArtifactBtn) {
+        setDrawerOpen(true, "artifacts");
+        openWorkspaceFile(openArtifactBtn.dataset.openArtifact);
+        return;
+      }
       var quick = ev.target.closest("[data-quick-prompt]");
       if (quick) {
         selectRole(quick.dataset.quickRole || "general");
@@ -1504,10 +1667,25 @@
         }
         var title = quick.dataset.quickTitle || "日常协作会话";
         var prompt = quick.dataset.quickPrompt || "";
+        var quickWsCard = (document.getElementById("wings-quick-workspace").value || "").trim();
+        var quickWritableCard = (document.getElementById("wings-quick-writable").value || "")
+          .split(",")
+          .map(function (s) {
+            return s.trim();
+          })
+          .filter(Boolean);
+        var cardCreatePayload = {
+          title: title,
+          objective: prompt,
+          workspace_root: quickWsCard,
+        };
+        if (quickWritableCard.length) {
+          cardCreatePayload.constraints = { writable_paths: quickWritableCard };
+        }
         elComposerStatus.textContent = "正在创建会话并启动...";
         api("/api/dots/missions", {
           method: "POST",
-          body: JSON.stringify({ title: title, objective: prompt }),
+          body: JSON.stringify(cardCreatePayload),
         })
           .then(function (res) {
             var mid = res.mission.mission_id;
@@ -1561,6 +1739,13 @@
             .join("\n\n")
         : "";
       var text = (baseText || "请帮我阅读并整理以下附件资料：") + attachBlock;
+      if (text.length > 7900) {
+        elComposerStatus.textContent =
+          "当前内容共 " +
+          text.length +
+          " 字，超出单条消息上限（8,000 字）；建议在「⋯ 更多」指定文件夹让 Dae-Wings 直接读取磁盘文件。";
+        return;
+      }
       var steerEl = document.getElementById("wings-steer-check");
       var isSteer = Boolean(steerEl && steerEl.checked && state.activeMissionId);
       morePopover.hidden = true;
@@ -1588,12 +1773,20 @@
           if (steerEl) steerEl.checked = false;
           elComposerStatus.textContent = isSteer ? "方向已调整" : effortLabel(state.thinkingEffort) + " · 思考中";
           refreshMissions();
-          loadMissionDetail(mid, true);
+          return loadMissionDetail(mid, true).then(function () {
+            connectStream(mid);
+          });
         });
       }
 
       if (!state.activeMissionId) {
         var quickWs = (document.getElementById("wings-quick-workspace").value || "").trim();
+        var quickWritable = (document.getElementById("wings-quick-writable").value || "")
+          .split(",")
+          .map(function (s) {
+            return s.trim();
+          })
+          .filter(Boolean);
         var quickDomains = (document.getElementById("wings-quick-domains").value || "")
           .split(",")
           .map(function (s) {
@@ -1605,11 +1798,15 @@
           objective: text.slice(0, 3800),
           workspace_root: quickWs,
         };
-        if (quickDomains.length) {
-          createPayload.constraints = {
-            allowed_egress_domains: quickDomains,
-            allowed_egress_methods: ["GET"],
-          };
+        if (quickDomains.length || quickWritable.length) {
+          createPayload.constraints = {};
+          if (quickDomains.length) {
+            createPayload.constraints.allowed_egress_domains = quickDomains;
+            createPayload.constraints.allowed_egress_methods = ["GET"];
+          }
+          if (quickWritable.length) {
+            createPayload.constraints.writable_paths = quickWritable;
+          }
         }
         api("/api/dots/missions", { method: "POST", body: JSON.stringify(createPayload) })
           .then(function (res) {

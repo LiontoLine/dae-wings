@@ -63,6 +63,8 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "TriggerBlocked",
         "TriggerKillSwitchChanged",
         "MissionVerificationRecorded",
+        "MissionReopened",
+        "DotsTimelineEvent",
         "DailyDigestGenerated",
         # spec lifecycle
         "SpecRegistered",

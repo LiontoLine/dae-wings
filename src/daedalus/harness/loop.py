@@ -511,6 +511,7 @@ class AgentLoop:
         *,
         user_message: str = "",
         approved_calls: Sequence[tuple[str, ToolCall]] = (),
+        conversation_history: Sequence[tuple[str, str]] = (),
         actor: str = "harness",
     ) -> LoopResult:
         """Run one bounded session for `mission_id`, handling handoff, steering, and approvals."""
@@ -604,11 +605,29 @@ class AgentLoop:
 
         messages: list[Message] = [
             Message(role="system", content=system_prompt),
-            Message(role="user", content="\n\n".join(initial_parts)),
         ]
+        if conversation_history:
+            history_budget = 10_000
+            kept_history: list[Message] = []
+            for role, text in reversed(list(conversation_history)[-10:]):
+                clean_role = "assistant" if str(role).strip().lower() == "assistant" else "user"
+                clean_text = redact_text(str(text or "").strip())[:2500]
+                if not clean_text:
+                    continue
+                if len(clean_text) > history_budget:
+                    if not kept_history:
+                        clean_text = clean_text[:history_budget]
+                    else:
+                        break
+                kept_history.append(Message(role=clean_role, content=clean_text))
+                history_budget -= len(clean_text)
+            kept_history.reverse()
+            messages.extend(kept_history)
+        messages.append(Message(role="user", content="\n\n".join(initial_parts)))
 
         traces: list[TurnTrace] = []
         pending_outbox_ids: list[str] = []
+        artifacts_written: list[str] = []
         failure_counts: dict[tuple[str, str, str], int] = {}
         consecutive_error_turns = 0
         total_tokens = 0
@@ -938,6 +957,10 @@ class AgentLoop:
 
                     if res.ok:
                         any_succeeded = True
+                        if call.tool_name == "fs_write":
+                            written_path = str(call.arguments.get("path") or "").strip()
+                            if written_path and written_path not in artifacts_written:
+                                artifacts_written.append(written_path)
                     else:
                         sig = (call.tool_name, call.args_digest(), res.error[:120])
                         failure_counts[sig] = failure_counts.get(sig, 0) + 1
@@ -1054,6 +1077,8 @@ class AgentLoop:
             session_id=session.session_id,
             status=target_status.value,
             stop_reason=stop_reason,
+            answer=redact_text(final_answer)[:32_000],
+            artifacts_written=list(artifacts_written),
             turns=turns_executed,
             tokens_used=total_tokens,
             tainted=session_tainted,
