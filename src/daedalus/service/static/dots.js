@@ -1228,8 +1228,9 @@
     var btnClearTaint = document.getElementById("dots-btn-clear-taint");
     var inputBox = document.getElementById("dots-input");
     var modelDialog = document.getElementById("wings-model-dialog");
-    var morePopover = document.getElementById("wings-more-popover");
+    var advDialog = document.getElementById("wings-advanced-dialog");
     var moreBtn = document.getElementById("wings-more-btn");
+    var moreBadge = document.getElementById("wings-more-badge");
     var fileInput = document.getElementById("wings-file-input");
 
     function api(path, options) {
@@ -1341,12 +1342,40 @@
       });
     });
 
+    function syncAdvancedBadge() {
+      if (!moreBadge) return;
+      var tags = [];
+      if (state.capabilities.web) tags.push("联网");
+      if (state.capabilities.shell) tags.push("终端");
+      if (state.capabilities.code) tags.push("代码");
+      if (state.capabilities.files_delete) tags.push("删文件");
+      if (!state.capabilities.files_write) tags.push("只读");
+      if (!state.capabilities.memory) tags.push("无痕");
+      var wsEl = document.getElementById("wings-quick-workspace");
+      var wrEl = document.getElementById("wings-quick-writable");
+      var stEl = document.getElementById("wings-steer-check");
+      if (wsEl && wsEl.value.trim()) tags.push("目录");
+      if (wrEl && wrEl.value.trim()) tags.push("限写");
+      if (stEl && stEl.checked) tags.push("纠偏");
+      if (elSavePrefCheck && elSavePrefCheck.checked) tags.push("记口径");
+      if (!tags.length) {
+        moreBadge.textContent = "";
+        moreBadge.hidden = true;
+        if (moreBtn) moreBtn.classList.remove("has-custom");
+      } else {
+        moreBadge.textContent = tags.length <= 2 ? tags.join("·") : tags.length + "项";
+        moreBadge.hidden = false;
+        if (moreBtn) moreBtn.classList.add("has-custom");
+      }
+    }
+
     function syncCapabilityButtons() {
       document.querySelectorAll(".wings-cap-btn").forEach(function (btn) {
         var on = Boolean(state.capabilities[btn.dataset.cap]);
         btn.classList.toggle("active", on);
         btn.setAttribute("aria-pressed", on ? "true" : "false");
       });
+      syncAdvancedBadge();
     }
     document.querySelectorAll(".wings-cap-btn").forEach(function (btn) {
       btn.addEventListener("click", function () {
@@ -1455,10 +1484,42 @@
       renderAttachmentChips();
     });
 
-    moreBtn.addEventListener("click", function () {
-      morePopover.hidden = !morePopover.hidden;
-      moreBtn.classList.toggle("active", !morePopover.hidden);
+    function openAdvancedDialog() {
+      if (advDialog && typeof advDialog.showModal === "function") {
+        advDialog.showModal();
+      }
+    }
+    function closeAdvancedDialog() {
+      if (advDialog && advDialog.open) advDialog.close();
+      syncAdvancedBadge();
+    }
+    moreBtn.addEventListener("click", openAdvancedDialog);
+    document.getElementById("wings-adv-close").addEventListener("click", closeAdvancedDialog);
+    document.getElementById("wings-adv-done").addEventListener("click", closeAdvancedDialog);
+    if (advDialog) {
+      advDialog.addEventListener("click", function (ev) {
+        if (ev.target === advDialog) closeAdvancedDialog();
+      });
+    }
+    [
+      "wings-quick-workspace",
+      "wings-quick-writable",
+      "wings-quick-domains",
+      "wings-steer-check",
+      "wings-save-pref-check",
+    ].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.addEventListener("change", syncAdvancedBadge);
     });
+
+    function autoResizeInput() {
+      if (!inputBox) return;
+      inputBox.style.height = "auto";
+      inputBox.style.height = Math.min(140, Math.max(36, inputBox.scrollHeight)) + "px";
+    }
+    if (inputBox) {
+      inputBox.addEventListener("input", autoResizeInput);
+    }
 
     // Quick schedule preset buttons in Follow-ups
     document.querySelectorAll("[data-schedule-preset]").forEach(function (btn) {
@@ -2362,8 +2423,7 @@
       var steerEl = document.getElementById("wings-steer-check");
       var isSteer = Boolean(steerEl && steerEl.checked && state.activeMissionId);
       var savePref = Boolean(elSavePrefCheck && elSavePrefCheck.checked && state.activeMissionId && !isSteer);
-      morePopover.hidden = true;
-      moreBtn.classList.remove("active");
+      closeAdvancedDialog();
 
       function uploadAndDispatch(mid) {
         var uploadStep = pendingAttachments.length
@@ -2423,10 +2483,12 @@
           elComposerStatus.textContent = isSteer ? "正在调整方向..." : "发送中...";
           return api(path, { method: "POST", body: JSON.stringify(body) }).then(function () {
             inputBox.value = "";
+            autoResizeInput();
             state.attachments = [];
             renderAttachmentChips();
             if (steerEl) steerEl.checked = false;
             if (elSavePrefCheck) elSavePrefCheck.checked = false;
+            syncAdvancedBadge();
             elComposerStatus.textContent = isSteer ? "方向已调整" : effortLabel(state.thinkingEffort) + " · 思考中";
             refreshMissions();
             if (savePref) refreshMemories();

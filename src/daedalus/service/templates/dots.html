@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Dae-Wings</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-6" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-6" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-7" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-7" />
 </head>
 <body data-page="wings">
   <section
@@ -128,7 +128,7 @@
           <!-- Spacious Conversation Stream / Welcome Cards -->
           <div id="dots-stream" class="dots-stream" aria-live="polite">
             <div class="wings-welcome" id="wings-welcome">
-              <img src="/static/wings-icon.svg?v=wings-p5-6" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
+              <img src="/static/wings-icon.svg?v=wings-p5-7" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
               <h3>今天想一起搞定什么？</h3>
               <p class="wings-sub">点下面一张卡片直接开始，或在底部输入框随口交代就好</p>
               <div class="wings-quick-grid">
@@ -152,64 +152,23 @@
             </div>
           </div>
 
-          <!-- Consumer-Friendly Flagship Composer: Rich, Clear, Zero Jargon -->
+          <!-- Gemini-Style Ultra-Clean Composer: Airy, Never Blocks Stream Above -->
           <form id="dots-composer" class="dots-composer">
             <!-- Attachment Chips (uploaded into read-only sources/ on send) -->
             <div id="wings-attach-chips" class="wings-attach-chips" hidden></div>
 
-            <!-- Revision Feedback Split Bar (shown on follow-up turns) -->
-            <div id="wings-revision-bar" class="wings-revision-bar" hidden>
-              <span class="wings-more-label">改稿意图：</span>
-              <label class="dots-mode-opt" title="勾选后将本条改稿要求同时记入「关于你」，作为以后长期适用的汇报口径（随时可改可删）">
-                <input type="checkbox" id="wings-save-pref-check" />
-                <span>💡 同时记住这条汇报口径（不勾选则仅修订本次草稿）</span>
-              </label>
-            </div>
-
-            <!-- Main Spacious Input -->
+            <!-- Auto-Growing Clean Input -->
             <textarea
               id="dots-input"
-              rows="2"
-              placeholder="发消息给 Dae-Wings，或把会议纪要、待整理文本直接贴在这里..."
+              rows="1"
+              placeholder="问点什么，或直接把笔记 / Markdown 文件拖进来..."
             ></textarea>
 
-            <!-- Compact Advanced Popover (tucked quietly behind `⋯ 更多`) -->
-            <div id="wings-more-popover" class="wings-more-popover" hidden>
-              <div class="wings-more-row">
-                <span class="wings-more-label">进阶工具</span>
-                <div class="wings-caps-group">
-                  <button type="button" class="wings-cap-btn" data-cap="files_delete" aria-pressed="false" title="允许删除工作区文件（默认关闭，谨慎开启）">🗑️ 允许删文件</button>
-                  <button type="button" class="wings-cap-btn" data-cap="shell" aria-pressed="false" title="允许运行本机安全终端命令">⌨️ 本机终端</button>
-                  <button type="button" class="wings-cap-btn" data-cap="code" aria-pressed="false" title="允许受控修改本地代码仓库">🛠️ 代码交付</button>
-                </div>
-                <label class="dots-mode-opt wings-steer-toggle" title="正在执行的任务，在不打断前文的前提下调整方向">
-                  <input type="checkbox" id="wings-steer-check" />
-                  <span>🧭 中途调整方向</span>
-                </label>
-              </div>
-              <div class="wings-more-grid">
-                <label>
-                  <span>指定工作文件夹（可选，新建对话时生效）</span>
-                  <input id="wings-quick-workspace" type="text" placeholder="留空自动分配安全空间" />
-                </label>
-                <label>
-                  <span>仅允许写入的子目录（推荐填 drafts/**，保护源笔记只读）</span>
-                  <input id="wings-quick-writable" type="text" placeholder="如：drafts/**, reports/**（留空则全目录可写）" />
-                </label>
-                <label class="wings-span-2">
-                  <span>允许访问的网站（开启联网时生效）</span>
-                  <input id="wings-quick-domains" type="text" placeholder="如：api.notion.com, docs.python.org" />
-                </label>
-              </div>
-              <div id="wings-egress-badge" class="wings-egress-pill">正在检查模型数据外发范围...</div>
-            </div>
-
-            <!-- Single Clean Bottom Control Bar -->
+            <!-- Single Airy Bottom Toolbar -->
             <div class="wings-composer-foot">
               <div class="wings-composer-left">
-                <!-- Real File Picker (ingests into read-only sources/) -->
                 <input id="wings-file-input" type="file" accept=".md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.log,.rst" multiple hidden />
-                <button type="button" id="wings-attach-btn" class="wings-tool-btn" title="添加本地资料到只读 sources/ 目录（单文件最大 512KB，支持直接拖入输入框）">📎 添素材</button>
+                <button type="button" id="wings-attach-btn" class="wings-tool-btn" title="添加本地资料到只读 sources/ 目录（最大 512KB/文件，支持拖入）">📎 添素材</button>
 
                 <span class="wings-divider" aria-hidden="true"></span>
 
@@ -220,15 +179,10 @@
                   <button type="button" class="wings-effort-btn" data-effort="high" aria-pressed="false" title="深度思考、严谨拆解与详尽汇总">🧠 深度</button>
                 </div>
 
-                <!-- Everyday C-End Capability Toggles -->
-                <div class="wings-caps-group" role="group" aria-label="常用能力">
-                  <button type="button" class="wings-cap-btn active" data-cap="files_read" aria-pressed="true" title="允许只读查阅授权文件夹里的文档与笔记">📖 读文件</button>
-                  <button type="button" class="wings-cap-btn active" data-cap="files_write" aria-pressed="true" title="允许生成并修改草稿文件（不含删文件，可配合更多设置限定写入子目录）">✍️ 写草稿</button>
-                  <button type="button" class="wings-cap-btn active" data-cap="memory" aria-pressed="true" title="召回并记录你的工作习惯；关闭后本轮既不读取也不保存记忆">🧠 记习惯</button>
-                  <button type="button" class="wings-cap-btn" data-cap="web" aria-pressed="false" title="查阅外部网页资料（自动隔离风险）">🌐 联网</button>
-                </div>
-
-                <button type="button" id="wings-more-btn" class="wings-tool-btn" title="更多权限、写入子目录与数据边界">⋯ 更多</button>
+                <button type="button" id="wings-more-btn" class="wings-tool-btn" title="打开高级设置窗口（读写权限、工作目录、改稿口径与外发范围）">
+                  <span>⚙️ 高级</span>
+                  <span id="wings-more-badge" class="wings-more-badge" hidden></span>
+                </button>
               </div>
 
               <div class="wings-composer-right">
@@ -237,8 +191,8 @@
                   <span class="wings-model-dot" id="wings-model-dot"></span>
                   <span id="wings-model-label">连接模型</span>
                 </button>
-                <button type="submit" id="dots-send" class="wings-btn primary wings-send-btn" title="发送（⌘/Ctrl + Enter）">
-                  <span>发送 ↑</span>
+                <button type="submit" id="dots-send" class="wings-btn primary wings-send-btn" title="发送（⌘/Ctrl + Enter）" aria-label="发送">
+                  <span>↑</span>
                 </button>
               </div>
             </div>
@@ -541,7 +495,80 @@
       </div>
     </aside>
 
-    <!-- 4. Built-in Native Model Settings Modal -->
+    <!-- 4. Built-in Native Advanced Chat Settings Modal -->
+    <dialog id="wings-advanced-dialog" class="wings-modal" aria-labelledby="wings-adv-title">
+      <div class="wings-modal-card">
+        <header class="wings-modal-head">
+          <div>
+            <h3 id="wings-adv-title">⚙️ 对话高级设置</h3>
+            <p class="wings-sub">按需开关权限、限定只写子目录或设置本轮改稿偏好；平时保持收起即可专注聊天。</p>
+          </div>
+          <button type="button" id="wings-adv-close" class="wings-icon-close" aria-label="关闭">✕</button>
+        </header>
+
+        <div id="wings-more-popover" class="wings-adv-body">
+          <div class="wings-adv-section">
+            <span class="wings-more-label">常用能力权限</span>
+            <div class="wings-caps-group" role="group" aria-label="常用能力">
+              <button type="button" class="wings-cap-btn active" data-cap="files_read" aria-pressed="true" title="允许只读查阅授权文件夹里的文档与笔记">📖 读文件</button>
+              <button type="button" class="wings-cap-btn active" data-cap="files_write" aria-pressed="true" title="允许生成并修改草稿文件（不含删文件，可配合下方限定写入子目录）">✍️ 写草稿</button>
+              <button type="button" class="wings-cap-btn active" data-cap="memory" aria-pressed="true" title="召回并记录你的工作习惯；关闭后本轮既不读取也不保存记忆">🧠 记习惯</button>
+              <button type="button" class="wings-cap-btn" data-cap="web" aria-pressed="false" title="查阅外部网页资料（自动隔离风险）">🌐 联网</button>
+            </div>
+          </div>
+
+          <div class="wings-adv-section">
+            <span class="wings-more-label">进阶工程权限（默认关闭）</span>
+            <div class="wings-caps-group" role="group" aria-label="进阶权限">
+              <button type="button" class="wings-cap-btn" data-cap="files_delete" aria-pressed="false" title="允许删除工作区文件（默认关闭，谨慎开启）">🗑️ 允许删文件</button>
+              <button type="button" class="wings-cap-btn" data-cap="shell" aria-pressed="false" title="允许运行本机安全终端命令">⌨️ 本机终端</button>
+              <button type="button" class="wings-cap-btn" data-cap="code" aria-pressed="false" title="允许受控修改本地代码仓库">🛠️ 代码交付</button>
+            </div>
+          </div>
+
+          <div class="wings-adv-section">
+            <span class="wings-more-label">工作目录与读写隔离</span>
+            <div class="wings-more-grid">
+              <label>
+                <span>指定工作文件夹（可选，新建对话时生效）</span>
+                <input id="wings-quick-workspace" type="text" placeholder="留空自动分配安全空间" />
+              </label>
+              <label>
+                <span>仅允许写入的子目录（推荐填 drafts/**）</span>
+                <input id="wings-quick-writable" type="text" placeholder="如：drafts/**, reports/**" />
+              </label>
+              <label class="wings-span-2">
+                <span>允许访问的网站（开启联网时生效）</span>
+                <input id="wings-quick-domains" type="text" placeholder="如：api.notion.com, docs.python.org" />
+              </label>
+            </div>
+          </div>
+
+          <div class="wings-adv-section">
+            <span class="wings-more-label">本轮对话控制</span>
+            <label class="dots-check" title="正在执行的任务，在不打断前文的前提下调整方向">
+              <input type="checkbox" id="wings-steer-check" />
+              <span>🧭 中途调整方向（作为纠偏指令发送，不新建轮次）</span>
+            </label>
+            <div id="wings-revision-bar" class="wings-revision-bar" hidden>
+              <label class="dots-check" title="勾选后将本条改稿要求同时记入「关于你」，作为以后长期适用的汇报口径（随时可改可删）">
+                <input type="checkbox" id="wings-save-pref-check" />
+                <span>💡 改稿时同时记住这条汇报口径（不勾选则仅修订本次草稿）</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="wings-egress-badge" class="wings-egress-pill">正在检查模型数据外发范围...</div>
+        </div>
+
+        <div class="wings-modal-actions">
+          <div class="wings-roles-spacer"></div>
+          <button type="button" id="wings-adv-done" class="wings-btn primary">完成</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- 5. Built-in Native Model Settings Modal -->
     <dialog id="wings-model-dialog" class="wings-modal" aria-labelledby="wings-model-title">
       <div class="wings-modal-card">
         <header class="wings-modal-head">
@@ -618,7 +645,7 @@
     </dialog>
   </section>
 
-  <script src="/static/wings-md.js?v=wings-p5-6"></script>
-  <script src="/static/dots.js?v=wings-p5-6"></script>
+  <script src="/static/wings-md.js?v=wings-p5-7"></script>
+  <script src="/static/dots.js?v=wings-p5-7"></script>
 </body>
 </html>

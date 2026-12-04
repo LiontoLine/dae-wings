@@ -774,18 +774,19 @@ pre,
   flex-wrap: wrap;
 }
 
-/* ---------------------------------------------------------------- Consumer-Friendly Composer */
+/* ---------------------------------------------------------------- Gemini-Style Minimal Composer */
 .dots-composer {
-  margin: 0 auto 18px;
-  width: min(860px, calc(100% - 40px));
+  margin: 0 auto 14px;
+  width: min(820px, calc(100% - 36px));
   background: var(--w-surface);
   border: 1px solid var(--w-border-strong);
-  border-radius: 20px;
-  padding: 12px 15px 10px;
+  border-radius: 22px;
+  padding: 10px 14px 8px;
   box-shadow: var(--w-shadow);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .wings-attach-chips {
@@ -969,13 +970,14 @@ pre,
 .dots-composer textarea {
   border: none !important;
   background: transparent !important;
-  padding: 4px 4px !important;
+  padding: 2px 4px !important;
   box-shadow: none !important;
   resize: none;
-  min-height: 52px;
-  max-height: 180px;
+  min-height: 36px;
+  max-height: 140px;
   font-size: 0.94rem !important;
-  line-height: 1.55;
+  line-height: 1.5;
+  overflow-y: auto;
 }
 
 .wings-composer-foot {
@@ -983,9 +985,8 @@ pre,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
-  padding-top: 6px;
-  border-top: 1px solid var(--w-border);
+  flex-wrap: nowrap;
+  padding-top: 4px;
 }
 
 .wings-composer-left,
@@ -993,7 +994,59 @@ pre,
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.wings-status-text {
+  font-size: 0.75rem;
+  color: var(--w-ink-dim);
+  max-width: 170px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wings-send-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0 !important;
+  border-radius: 999px !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.wings-more-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--w-accent-soft);
+  color: var(--w-accent-ink);
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.wings-tool-btn.has-custom {
+  border-color: rgba(76, 102, 255, 0.35);
+  color: var(--w-accent-ink);
+}
+
+.wings-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.wings-adv-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .wings-chip-btn {
