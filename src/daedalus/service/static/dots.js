@@ -570,12 +570,15 @@
       type === "tool_result" ||
       type === "approved_tool_executed" ||
       type === "turn_started" ||
+      type === "context_compacted" ||
       type === "session_started" ||
       type === "mission_created" ||
       type === "trigger_fired"
     ) {
       var isResumed = Boolean(payload.resumed_context);
       var histCount = Number(payload.history_messages || 0);
+      var estTok = Number(payload.estimated_input_tokens || 0);
+      var budTok = Number(payload.input_token_budget || 0);
       var icon =
         type === "tool_result"
           ? payload.ok === false
@@ -583,16 +586,31 @@
             : "✓"
           : type === "trigger_fired"
             ? "⚡"
-            : type === "session_started"
-              ? isResumed
-                ? "↩️"
-                : "🪶"
-              : "🔧";
+            : type === "context_compacted"
+              ? "🗜️"
+              : type === "session_started"
+                ? isResumed
+                  ? "↩️"
+                  : "🪶"
+                : "🔧";
       var labelMap = {
         tool_called: "调用工具 · " + (payload.tool_name || ""),
         tool_result: "工具返回 · " + (payload.tool_name || ""),
         approved_tool_executed: "已执行签批动作 · " + (payload.tool_name || ""),
-        turn_started: "第 " + (payload.turn || "") + " 轮推理",
+        turn_started:
+          "第 " +
+          (payload.turn || "") +
+          " 轮推理" +
+          (estTok > 0 ? "（预估输入 ~" + estTok + (budTok > 0 ? " / " + budTok : "") + " tokens）" : ""),
+        context_compacted:
+          "上下文自动整理（Stage " +
+          (payload.compaction_stage || 1) +
+          " · 预估 " +
+          estTok +
+          (budTok > 0 ? " / " + budTok : "") +
+          " tokens · 钉住 " +
+          (payload.evidence_count || 0) +
+          " 条关键证据）",
         session_started: isResumed
           ? "承接前文继续推进" + (histCount > 0 ? "（已载入 " + histCount + " 条上下文）" : "")
           : "开始处理本轮任务",
@@ -2061,6 +2079,7 @@
         "user_message",
         "session_started",
         "turn_started",
+        "context_compacted",
         "output_budget_expanded",
         "tool_called",
         "tool_result",

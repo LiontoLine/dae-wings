@@ -60,6 +60,7 @@ from daedalus.harness.memory import PersonalMemoryStore, register_memory_tools
 from daedalus.harness.memory_auto import run_auto_memory_maintenance
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
+from daedalus.harness.tools.blobs import register_blob_read_tool
 from daedalus.harness.tools.browser import BrowserBackend, register_browser_tools
 from daedalus.harness.tools.coding_repo import register_coding_repo_tool
 from daedalus.harness.tools.filesystem import register_filesystem_tools
@@ -106,8 +107,8 @@ class DotsFileNotFound(DotsRuntimeError):
 
 
 _CAPABILITY_TOOL_MAP: dict[str, tuple[str, ...]] = {
-    "files": ("fs_read", "fs_list", "source_search", "fs_write", "fs_delete", "fs_rollback"),
-    "files_read": ("fs_read", "fs_list", "source_search"),
+    "files": ("fs_read", "fs_list", "source_search", "blob_read", "fs_write", "fs_delete", "fs_rollback"),
+    "files_read": ("fs_read", "fs_list", "source_search", "blob_read"),
     "files_write": ("fs_write", "fs_rollback"),
     "files_delete": ("fs_delete",),
     "memory": ("memory_recall", "memory_save", "memory_propose_preference"),
@@ -365,7 +366,7 @@ class MissionEventBus:
             if pending_tools:
                 parts.append(
                     "[上一轮已执行工具与结果摘要，无需重复调用]\n"
-                    + "\n".join(pending_tools[-6:])
+                    + "\n".join(pending_tools[-10:])
                 )
             if note:
                 parts.append(note)
@@ -385,17 +386,21 @@ class MissionEventBus:
             elif etype == "tool_result":
                 tname = str(p.get("tool_name") or "tool")
                 ok = bool(p.get("ok", True))
+                blob_sha = str(p.get("blob_sha256") or "").strip().lower()
                 preview = str(p.get("output_preview") or p.get("error") or "").strip()
-                preview = " ".join(preview.split())[:180]
+                preview = " ".join(preview.split())[:320]
                 status = "ok" if ok else "failed"
-                pending_tools.append(f"- {tname} ({status})" + (f": {preview}" if preview else ""))
+                blob_part = f" [blob:{blob_sha}]" if len(blob_sha) == 64 else ""
+                pending_tools.append(
+                    f"- {tname} ({status}){blob_part}" + (f": {preview}" if preview else "")
+                )
             elif etype == "session_finished":
                 ans = str(p.get("answer") or "").strip()
                 written = p.get("artifacts_written") or []
                 chunks: list[str] = []
                 if pending_tools:
                     chunks.append(
-                        "[本轮已执行工具摘要]\n" + "\n".join(pending_tools[-6:])
+                        "[本轮已执行工具摘要]\n" + "\n".join(pending_tools[-10:])
                     )
                     pending_tools = []
                 if isinstance(written, list) and written:
@@ -414,6 +419,19 @@ class MissionEventBus:
         if pending_tools:
             _flush_pending_tools()
         return turns[-max(1, int(max_messages)) :]
+
+    def mission_authorized_blobs(self, mission_id: str) -> dict[str, bool]:
+        """Collect all `blob_sha256 -> tainted` handles created by this mission across sessions."""
+        authorized: dict[str, bool] = {}
+        for evt in self.events_after(mission_id, 0):
+            if evt.event_type != "tool_result":
+                continue
+            p = evt.payload
+            digest = str(p.get("blob_sha256") or "").strip().lower()
+            if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+                tainted = bool(p.get("tainted", False))
+                authorized[digest] = bool(authorized.get(digest, False) or tainted)
+        return authorized
 
 
 def approval_sign_subject(outbox_id: str, args_digest: str) -> str:
@@ -657,6 +675,7 @@ class DotsRuntime:
                 "fs_read",
                 "fs_list",
                 "source_search",
+                "blob_read",
                 "fs_write",
                 "fs_delete",
                 "fs_rollback",
@@ -830,6 +849,14 @@ class DotsRuntime:
             default_scope="global",
             taint_provider=lambda: loop.current_tainted,
         )
+        register_blob_read_tool(
+            registry,
+            self.blob_store,
+            authorized_blobs_provider=lambda: {
+                **self.events.mission_authorized_blobs(mission.mission_id),
+                **loop.authorized_blobs(),
+            },
+        )
         if allowed_tools_override is not None:
             registry.retain_only(allowed_tools_override)
         return loop
@@ -955,6 +982,7 @@ class DotsRuntime:
                 max_consecutive_error_turns=eff_config.max_consecutive_error_turns,
                 max_history_messages=eff_config.max_history_messages,
                 max_history_chars=eff_config.max_history_chars,
+                max_input_tokens=eff_config.max_input_tokens,
                 max_observation_chars=eff_config.max_observation_chars,
                 temperature=eff_config.temperature,
                 max_completion_tokens=eff_config.max_completion_tokens,
@@ -1030,6 +1058,7 @@ class DotsRuntime:
                 user_message=message,
                 approved_calls=approved_calls or (),
                 conversation_history=prior_history,
+                initial_authorized_blobs=self.events.mission_authorized_blobs(mission_id),
                 actor=actor,
             )
             for trace in result.traces:
