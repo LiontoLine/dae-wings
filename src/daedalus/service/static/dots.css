@@ -1860,6 +1860,40 @@ pre,
   display: none;
 }
 
+.wings-model-picker-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wings-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wings-field-head label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--w-ink-dim);
+}
+
+.wings-field-hint {
+  font-size: 0.74rem;
+  color: var(--w-ink-faint);
+  margin-top: 2px;
+}
+
+.wings-model-picker {
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--w-accent);
+  background: var(--w-accent-soft);
+  color: var(--w-ink);
+  font-size: 0.82rem;
+}
+
 .dots-empty {
   padding: 16px;
   text-align: center;

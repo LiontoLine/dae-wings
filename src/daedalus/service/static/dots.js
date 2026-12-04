@@ -98,6 +98,82 @@
     };
   }
 
+  function formatModelDiscoverResult(res) {
+    if (!res || res.ok === false) {
+      var errMsg = (res && res.error) ? String(res.error) : "接口未返回可用模型列表";
+      var hint = (res && res.hint) ? "（" + String(res.hint) + "）" : "";
+      return {
+        ok: false,
+        models: [],
+        text: "❌ 自动识别失败：" + errMsg + hint,
+      };
+    }
+    var list = Array.isArray(res.models) ? res.models : [];
+    if (!list.length) {
+      return {
+        ok: true,
+        models: [],
+        text: "⚠️ 接口已连通，但未返回可用模型；请手动输入模型 ID 或先在本地拉取模型。",
+      };
+    }
+    return {
+      ok: true,
+      models: list,
+      text: "✅ 自动识别到 " + list.length + " 个可用模型，可直接在下方切换选择。",
+    };
+  }
+
+  function inferProviderFromInput(baseUrl, apiKey, catalog) {
+    var list = Array.isArray(catalog) ? catalog : [];
+    var rawUrl = String(baseUrl || "").trim();
+    if (rawUrl) {
+      var urlHost = "";
+      try {
+        urlHost = new URL(rawUrl).host.toLowerCase();
+      } catch (_err) {
+        urlHost = rawUrl.toLowerCase();
+      }
+      for (var i = 0; i < list.length; i += 1) {
+        var p = list[i];
+        if (!p || !p.base_url) continue;
+        try {
+          var pHost = new URL(p.base_url).host.toLowerCase();
+          if (pHost && urlHost === pHost) return p;
+        } catch (_err2) {
+          /* ignore */
+        }
+      }
+      if (urlHost.indexOf("openai.azure.com") !== -1) {
+        return list.find(function (x) { return x && x.id === "azure"; }) || null;
+      }
+      if (urlHost.indexOf(":11434") !== -1) {
+        return list.find(function (x) { return x && x.id === "ollama"; }) || null;
+      }
+      if (urlHost.indexOf(":1234") !== -1) {
+        return list.find(function (x) { return x && x.id === "lmstudio"; }) || null;
+      }
+    }
+    var key = String(apiKey || "").trim();
+    if (!rawUrl && key) {
+      if (key.indexOf("sk-ant-") === 0) {
+        return list.find(function (x) { return x && x.id === "anthropic"; }) || null;
+      }
+      if (key.indexOf("AIza") === 0) {
+        return list.find(function (x) { return x && x.id === "gemini"; }) || null;
+      }
+      if (key.indexOf("sk-or-") === 0) {
+        return list.find(function (x) { return x && x.id === "openrouter"; }) || null;
+      }
+      if (key.indexOf("gsk_") === 0) {
+        return list.find(function (x) { return x && x.id === "groq"; }) || null;
+      }
+      if (key.indexOf("xai-") === 0) {
+        return list.find(function (x) { return x && x.id === "xai"; }) || null;
+      }
+    }
+    return null;
+  }
+
   function formatEgressBadge(picked) {
     if (!picked || !picked.model) {
       return {
@@ -1010,6 +1086,8 @@
     effortLabel: effortLabel,
     capabilityLabel: capabilityLabel,
     formatModelTestResult: formatModelTestResult,
+    formatModelDiscoverResult: formatModelDiscoverResult,
+    inferProviderFromInput: inferProviderFromInput,
     formatEgressBadge: formatEgressBadge,
     riskBadge: riskBadge,
     temperatureMeta: temperatureMeta,
@@ -1101,6 +1179,8 @@
       memQuery: "",
       killSwitchActive: false,
       providerCatalog: [],
+      discoveredModels: [],
+      activeModelConfig: null,
       source: null,
       lastSeq: 0,
       missions: [],
@@ -1406,6 +1486,7 @@
             roles[0] ||
             (data && data.override) ||
             null;
+          state.activeModelConfig = picked;
           var hasModel = Boolean(picked && picked.model);
           var isReady = Boolean(hasModel && (picked.key_set || picked.loopback));
           if (dot) dot.className = "wings-model-dot" + (isReady ? " ready" : "");
@@ -1442,6 +1523,85 @@
         });
     }
 
+    function updateProviderHint(providerObj) {
+      var hintEl = document.getElementById("wings-m-provider-hint");
+      if (!hintEl) return;
+      if (providerObj && providerObj.hint) {
+        hintEl.textContent = "💡 " + providerObj.hint;
+        hintEl.hidden = false;
+      } else {
+        hintEl.textContent = "";
+        hintEl.hidden = true;
+      }
+    }
+
+    function applyDiscoveredModels(models) {
+      state.discoveredModels = Array.isArray(models) ? models : [];
+      var datalist = document.getElementById("wings-m-model-datalist");
+      var picker = document.getElementById("wings-m-model-picker");
+      var input = document.getElementById("wings-m-model");
+      if (datalist) {
+        datalist.innerHTML = state.discoveredModels
+          .map(function (m) {
+            var id = typeof m === "string" ? m : m.id;
+            return '<option value="' + esc(id) + '"></option>';
+          })
+          .join("");
+      }
+      if (!picker) return;
+      if (!state.discoveredModels.length) {
+        picker.innerHTML = "";
+        picker.hidden = true;
+        return;
+      }
+      var curVal = input ? input.value.trim() : "";
+      picker.innerHTML =
+        '<option value="">— 从已识别的 ' +
+        state.discoveredModels.length +
+        " 个模型中选择 —</option>" +
+        state.discoveredModels
+          .map(function (m) {
+            var id = typeof m === "string" ? m : m.id;
+            var label = typeof m === "string" ? m : m.name && m.name !== m.id ? m.id + " · " + m.name : m.id;
+            var selected = curVal && curVal === id ? " selected" : "";
+            return '<option value="' + esc(id) + '"' + selected + ">" + esc(label) + "</option>";
+          })
+          .join("");
+      picker.hidden = false;
+      if (input && !curVal) {
+        var firstId =
+          typeof state.discoveredModels[0] === "string"
+            ? state.discoveredModels[0]
+            : state.discoveredModels[0].id;
+        if (firstId) {
+          input.value = firstId;
+          picker.value = firstId;
+        }
+      }
+    }
+
+    function prefillModelFormFromActive() {
+      var picked = state.activeModelConfig;
+      if (!picked) return;
+      var urlEl = document.getElementById("wings-m-base-url");
+      var modelEl = document.getElementById("wings-m-model");
+      var fmtEl = document.getElementById("wings-m-format");
+      var provEl = document.getElementById("wings-m-provider");
+      if (urlEl && !urlEl.value.trim() && picked.base_url) urlEl.value = picked.base_url;
+      if (modelEl && !modelEl.value.trim() && picked.model) modelEl.value = picked.model;
+      if (fmtEl && picked.api_format) fmtEl.value = picked.api_format;
+      var matched =
+        (picked.provider &&
+          state.providerCatalog.find(function (p) {
+            return (p.id || p.provider) === picked.provider;
+          })) ||
+        inferProviderFromInput(urlEl ? urlEl.value : "", "", state.providerCatalog);
+      if (matched && provEl) {
+        provEl.value = matched.id || matched.provider || "custom";
+        updateProviderHint(matched);
+      }
+    }
+
     function loadProviderCatalog() {
       return api("/api/model/catalog")
         .then(function (data) {
@@ -1451,9 +1611,17 @@
           if (!sel || !providers.length) return;
           sel.innerHTML = providers
             .map(function (p) {
-              return '<option value="' + esc(p.id || p.provider) + '">' + esc(p.label || p.name || p.id) + "</option>";
+              var grp = p.group ? "[" + p.group + "] " : "";
+              return (
+                '<option value="' +
+                esc(p.id || p.provider) +
+                '">' +
+                esc(grp + (p.label || p.name || p.id)) +
+                "</option>"
+              );
             })
             .join("");
+          prefillModelFormFromActive();
         })
         .catch(function () {
           /* keep default custom option */
@@ -1461,8 +1629,13 @@
     }
 
     function openModelDialog() {
-      refreshModelStatus();
-      if (!state.providerCatalog.length) loadProviderCatalog();
+      Promise.resolve(refreshModelStatus())
+        .then(function () {
+          return state.providerCatalog.length ? null : loadProviderCatalog();
+        })
+        .then(function () {
+          prefillModelFormFromActive();
+        });
       if (modelDialog && typeof modelDialog.showModal === "function") {
         modelDialog.showModal();
       }
@@ -1472,24 +1645,21 @@
     document.getElementById("wings-model-close").addEventListener("click", function () {
       if (modelDialog) modelDialog.close();
     });
-    document.getElementById("wings-m-provider").addEventListener("change", function (ev) {
-      var id = ev.target.value;
-      var found = state.providerCatalog.find(function (p) {
-        return (p.id || p.provider) === id;
-      });
-      if (!found) return;
-      if (found.base_url) document.getElementById("wings-m-base-url").value = found.base_url;
-      if (found.api_format) document.getElementById("wings-m-format").value = found.api_format;
-      if (found.default_model) document.getElementById("wings-m-model").value = found.default_model;
-    });
 
     function readModelFormPayload() {
+      var providerId = document.getElementById("wings-m-provider").value || "custom";
+      var found = state.providerCatalog.find(function (p) {
+        return (p.id || p.provider) === providerId;
+      });
+      var keyVal = document.getElementById("wings-m-key").value.trim();
       return {
-        provider: document.getElementById("wings-m-provider").value || "custom",
+        provider: providerId,
         api_format: document.getElementById("wings-m-format").value || "openai_chat",
         base_url: document.getElementById("wings-m-base-url").value.trim(),
         model: document.getElementById("wings-m-model").value.trim(),
-        api_key: document.getElementById("wings-m-key").value.trim(),
+        api_key: keyVal,
+        reuse_existing_key: !keyVal,
+        request_options: (found && found.request_options) || {},
         timeout_sec: Number(document.getElementById("wings-m-timeout").value || 120),
         persist: document.getElementById("wings-m-persist").checked,
         acknowledge_remote: document.getElementById("wings-m-ack").checked,
@@ -1497,6 +1667,114 @@
     }
 
     var modelFb = document.getElementById("wings-model-feedback");
+    function discoverAvailableModels(opts) {
+      var silent = Boolean(opts && opts.silent);
+      var payload = readModelFormPayload();
+      if (!payload.base_url) {
+        if (!silent) {
+          modelFb.hidden = false;
+          modelFb.classList.add("error");
+          modelFb.textContent = "请先选择服务商或填写 API 地址后再自动识别模型。";
+        }
+        return Promise.resolve();
+      }
+      var btn = document.getElementById("wings-model-discover");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "识别中...";
+      }
+      if (!silent) {
+        modelFb.hidden = false;
+        modelFb.classList.remove("error");
+        modelFb.textContent = "正在连接接口并自动识别可用模型列表...";
+      }
+      return api("/api/model/models", { method: "POST", body: JSON.stringify(payload) })
+        .then(function (res) {
+          var verdict = formatModelDiscoverResult(res);
+          applyDiscoveredModels(verdict.models);
+          if (!silent || verdict.models.length) {
+            modelFb.hidden = false;
+            modelFb.classList.toggle("error", !verdict.ok);
+            modelFb.textContent = verdict.text;
+          }
+        })
+        .catch(function (err) {
+          applyDiscoveredModels([]);
+          if (!silent) {
+            modelFb.hidden = false;
+            modelFb.classList.add("error");
+            modelFb.textContent = "❌ 自动识别失败：" + err.message;
+          }
+        })
+        .finally(function () {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "🔍 自动识别模型";
+          }
+        });
+    }
+
+    document.getElementById("wings-model-discover").addEventListener("click", function () {
+      discoverAvailableModels({ silent: false });
+    });
+
+    document.getElementById("wings-m-model-picker").addEventListener("change", function (ev) {
+      if (ev.target.value) {
+        document.getElementById("wings-m-model").value = ev.target.value;
+      }
+    });
+
+    document.getElementById("wings-m-provider").addEventListener("change", function (ev) {
+      var id = ev.target.value;
+      var found = state.providerCatalog.find(function (p) {
+        return (p.id || p.provider) === id;
+      });
+      updateProviderHint(found);
+      applyDiscoveredModels([]);
+      if (!found) return;
+      if (found.base_url) document.getElementById("wings-m-base-url").value = found.base_url;
+      if (found.api_format) document.getElementById("wings-m-format").value = found.api_format;
+      if (found.default_model) {
+        document.getElementById("wings-m-model").value = found.default_model;
+      } else {
+        document.getElementById("wings-m-model").value = "";
+      }
+      // Local providers (Ollama / LM Studio) need no key -> auto-discover models immediately!
+      if (found.group === "本地" && found.base_url) {
+        discoverAvailableModels({ silent: true });
+      }
+    });
+
+    function syncInferredProvider() {
+      var urlEl = document.getElementById("wings-m-base-url");
+      var keyEl = document.getElementById("wings-m-key");
+      var provEl = document.getElementById("wings-m-provider");
+      var fmtEl = document.getElementById("wings-m-format");
+      var matched = inferProviderFromInput(
+        urlEl ? urlEl.value : "",
+        keyEl ? keyEl.value : "",
+        state.providerCatalog
+      );
+      if (!matched) return;
+      if (provEl) provEl.value = matched.id || matched.provider || "custom";
+      if (fmtEl && matched.api_format) fmtEl.value = matched.api_format;
+      if (urlEl && !urlEl.value.trim() && matched.base_url) urlEl.value = matched.base_url;
+      updateProviderHint(matched);
+    }
+
+    document.getElementById("wings-m-base-url").addEventListener("change", function () {
+      syncInferredProvider();
+    });
+    document.getElementById("wings-m-key").addEventListener("change", function () {
+      syncInferredProvider();
+      var urlVal = document.getElementById("wings-m-base-url").value.trim();
+      var keyVal = document.getElementById("wings-m-key").value.trim();
+      var modelVal = document.getElementById("wings-m-model").value.trim();
+      if (urlVal && keyVal && !modelVal) {
+        discoverAvailableModels({ silent: false });
+      }
+    });
+
     document.getElementById("wings-model-test").addEventListener("click", function () {
       var payload = readModelFormPayload();
       modelFb.hidden = false;

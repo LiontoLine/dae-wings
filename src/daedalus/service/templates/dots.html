@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Dae-Wings</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-5" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-5" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-6" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-6" />
 </head>
 <body data-page="wings">
   <section
@@ -128,7 +128,7 @@
           <!-- Spacious Conversation Stream / Welcome Cards -->
           <div id="dots-stream" class="dots-stream" aria-live="polite">
             <div class="wings-welcome" id="wings-welcome">
-              <img src="/static/wings-icon.svg?v=wings-p5-5" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
+              <img src="/static/wings-icon.svg?v=wings-p5-6" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
               <h3>今天想一起搞定什么？</h3>
               <p class="wings-sub">点下面一张卡片直接开始，或在底部输入框随口交代就好</p>
               <div class="wings-quick-grid">
@@ -573,21 +573,27 @@
               </select>
             </label>
             <label class="wings-span-2">
-              <span>API 地址</span>
+              <span>API 地址（填好后可自动匹配服务商与协议）</span>
               <input id="wings-m-base-url" type="text" required placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false" />
-            </label>
-            <label class="wings-span-2">
-              <span>模型名称</span>
-              <input id="wings-m-model" type="text" required placeholder="例如：gpt-4o / deepseek-chat / claude-sonnet-4" autocomplete="off" spellcheck="false" />
+              <span id="wings-m-provider-hint" class="wings-field-hint" hidden></span>
             </label>
             <label>
-              <span>API Key（本地模型可留空）</span>
-              <input id="wings-m-key" type="password" placeholder="sk-..." autocomplete="new-password" />
+              <span>API Key（本地模型可留空；已保存过可不重填）</span>
+              <input id="wings-m-key" type="password" placeholder="sk-... / sk-ant-... / AIza..." autocomplete="new-password" />
             </label>
             <label>
               <span>超时（秒）</span>
               <input id="wings-m-timeout" type="number" min="10" max="600" value="120" />
             </label>
+            <div class="wings-span-2 wings-model-picker-field">
+              <div class="wings-field-head">
+                <label for="wings-m-model">模型名称</label>
+                <button type="button" id="wings-model-discover" class="wings-btn ghost small">🔍 自动识别模型</button>
+              </div>
+              <input id="wings-m-model" list="wings-m-model-datalist" type="text" required placeholder="点右上角「自动识别模型」拉取，或手动输入模型 ID" autocomplete="off" spellcheck="false" />
+              <datalist id="wings-m-model-datalist"></datalist>
+              <select id="wings-m-model-picker" class="wings-model-picker" hidden aria-label="从已识别模型中选择"></select>
+            </div>
           </div>
 
           <label class="dots-check">
@@ -612,7 +618,7 @@
     </dialog>
   </section>
 
-  <script src="/static/wings-md.js?v=wings-p5-5"></script>
-  <script src="/static/dots.js?v=wings-p5-5"></script>
+  <script src="/static/wings-md.js?v=wings-p5-6"></script>
+  <script src="/static/dots.js?v=wings-p5-6"></script>
 </body>
 </html>

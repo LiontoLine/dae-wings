@@ -436,11 +436,24 @@ class MultiProviderClient(OpenAICompatibleClient):
             else "/models"
         )
         payload, safe, _recovered = self._json(path)
-        values = payload.get("models" if self.api_format == "gemini" else "data")
+        if self.api_format == "gemini":
+            values = payload.get("models") if isinstance(payload, dict) else None
+        elif isinstance(payload, dict):
+            values = payload.get("data")
+            if not isinstance(values, list):
+                values = payload.get("models")
+        elif isinstance(payload, list):
+            values = payload
+        else:
+            values = None
         if not isinstance(values, list):
             raise ModelError("接口没有返回模型列表，请手动填写控制台中的模型 ID")
         models = []
         for value in values[:1000]:
+            if isinstance(value, str) and value.strip():
+                clean_id = safe(value.strip())
+                models.append({"id": clean_id, "name": clean_id})
+                continue
             if not isinstance(value, dict):
                 continue
             if self.api_format == "gemini" and "generateContent" not in value.get(

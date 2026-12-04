@@ -390,6 +390,43 @@ assert(remoteBadge.text.includes("api.deepseek.com"));
 """
         )
 
+        # Also verify /api/model/models auto-discovery (empty model field) + provider inference!
+        disc_fail = client.post(
+            "/api/model/models",
+            json={"base_url": "http://127.0.0.1:9/v1", "model": "", "timeout_sec": 5},
+        )
+        assert disc_fail.status_code == 200
+        disc_body = disc_fail.json()
+        assert disc_body["ok"] is False and disc_body["models"] == []
+        catalog_providers = client.get("/api/model/catalog").json()["providers"]
+
+        _run_node(
+            f"""
+const assert = require("assert");
+global.WingsMD = require({json.dumps(str(STATIC_DIR / "wings-md.js"))});
+const ui = require({json.dumps(str(STATIC_DIR / "dots.js"))});
+const catalog = {json.dumps(catalog_providers)};
+
+const failDisc = ui.formatModelDiscoverResult({json.dumps(disc_body)});
+assert.strictEqual(failDisc.ok, false);
+assert.strictEqual(failDisc.models.length, 0);
+assert(failDisc.text.includes("自动识别失败"));
+
+const okDisc = ui.formatModelDiscoverResult({{
+  ok: true,
+  models: [{{ id: "deepseek-chat", name: "DeepSeek Chat" }}, {{ id: "deepseek-reasoner", name: "R1" }}],
+}});
+assert.strictEqual(okDisc.ok, true);
+assert.strictEqual(okDisc.models.length, 2);
+assert(okDisc.text.includes("自动识别到 2 个可用模型"));
+
+assert.strictEqual(ui.inferProviderFromInput("https://api.deepseek.com", "", catalog).id, "deepseek");
+assert.strictEqual(ui.inferProviderFromInput("http://127.0.0.1:11434/v1", "", catalog).id, "ollama");
+assert.strictEqual(ui.inferProviderFromInput("", "sk-ant-api03-xxxx", catalog).id, "anthropic");
+assert.strictEqual(ui.inferProviderFromInput("", "AIzaSyExampleKey1234567890", catalog).id, "gemini");
+"""
+        )
+
 
 def test_writable_paths_split_capabilities_honest_memory_and_daemon_status(
     tmp_path: Path,
