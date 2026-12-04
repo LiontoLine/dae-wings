@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Dae-Wings</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-7" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-7" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-8" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-8" />
 </head>
 <body data-page="wings">
   <section
@@ -128,7 +128,7 @@
           <!-- Spacious Conversation Stream / Welcome Cards -->
           <div id="dots-stream" class="dots-stream" aria-live="polite">
             <div class="wings-welcome" id="wings-welcome">
-              <img src="/static/wings-icon.svg?v=wings-p5-7" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
+              <img src="/static/wings-icon.svg?v=wings-p5-8" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
               <h3>今天想一起搞定什么？</h3>
               <p class="wings-sub">点下面一张卡片直接开始，或在底部输入框随口交代就好</p>
               <div class="wings-quick-grid">
@@ -161,7 +161,7 @@
             <textarea
               id="dots-input"
               rows="1"
-              placeholder="问点什么，或直接把笔记 / Markdown 文件拖进来..."
+              placeholder="问点什么（Enter 发送，Shift + Enter 换行），或直接拖入笔记 / Markdown 文件..."
             ></textarea>
 
             <!-- Single Airy Bottom Toolbar -->
@@ -191,7 +191,7 @@
                   <span class="wings-model-dot" id="wings-model-dot"></span>
                   <span id="wings-model-label">连接模型</span>
                 </button>
-                <button type="submit" id="dots-send" class="wings-btn primary wings-send-btn" title="发送（⌘/Ctrl + Enter）" aria-label="发送">
+                <button type="submit" id="dots-send" class="wings-btn primary wings-send-btn" title="发送（Enter 发送，Shift + Enter 换行）" aria-label="发送">
                   <span>↑</span>
                 </button>
               </div>
@@ -358,13 +358,15 @@
         <div class="wings-page-head">
           <div>
             <h2>🪪 关于你 · 记忆与偏好</h2>
-            <p class="wings-sub">你钉选的核心习惯会永久保留，常用偏好会越用越默契，过时的临时记录可以随时清理。</p>
+            <p class="wings-sub">对话中会自动识别你的背景与习惯、随使用频率升温、长期未用自动淡忘；这里随时供你查看、确认或撤销。</p>
           </div>
           <div class="dots-head-actions">
             <button type="button" id="dots-mem-prune-dry" class="wings-btn ghost small">查看可清理项</button>
             <button type="button" id="dots-mem-prune-run" class="wings-btn ghost small">清理旧记忆</button>
           </div>
         </div>
+
+        <div id="wings-mem-suggestions" class="wings-card-panel wings-mem-suggestions" hidden></div>
 
         <div class="wings-mem-controls">
           <input id="wings-mem-search" type="search" placeholder="搜索记住的内容..." aria-label="搜索记忆" />
@@ -383,24 +385,30 @@
           </div>
         </div>
 
-        <form id="dots-mem-add-form" class="dots-mem-form wings-card-panel">
-          <div class="dots-mem-form-row">
-            <select id="dots-mem-layer">
-              <option value="procedural">长期原则（始终遵守）</option>
-              <option value="semantic" selected>工作偏好 / 常用事实</option>
-              <option value="episodic">项目背景经历</option>
-            </select>
-            <input id="dots-mem-key" type="text" placeholder="起个简短标签，如：周报风格" />
-          </div>
-          <textarea id="dots-mem-content" rows="2" required placeholder="例如：写周报时先给 3 条核心结论，再用表格列出交付项与风险..."></textarea>
-          <div class="dots-mem-form-foot">
-            <label class="dots-check">
-              <input id="dots-mem-pin" type="checkbox" />
-              <span>钉选为核心底色（永久记住不遗忘）</span>
-            </label>
-            <button type="submit" class="wings-btn primary small">记下来</button>
-          </div>
-        </form>
+        <details class="wings-card-panel wings-diag-details wings-mem-manual-details">
+          <summary class="wings-diag-summary">
+            <strong>✏️ 手动补充一条记忆</strong>
+            <span class="wings-sub">平时聊天会自动识别与更新，仅在想主动录入时展开</span>
+          </summary>
+          <form id="dots-mem-add-form" class="dots-mem-form">
+            <div class="dots-mem-form-row">
+              <select id="dots-mem-layer">
+                <option value="procedural">长期原则（始终遵守）</option>
+                <option value="semantic" selected>工作偏好 / 常用事实</option>
+                <option value="episodic">项目背景经历</option>
+              </select>
+              <input id="dots-mem-key" type="text" placeholder="起个简短标签，如：周报风格" />
+            </div>
+            <textarea id="dots-mem-content" rows="2" required placeholder="例如：写周报时先给 3 条核心结论，再用表格列出交付项与风险..."></textarea>
+            <div class="dots-mem-form-foot">
+              <label class="dots-check">
+                <input id="dots-mem-pin" type="checkbox" />
+                <span>钉选为核心底色（永久记住不遗忘）</span>
+              </label>
+              <button type="submit" class="wings-btn primary small">记下来</button>
+            </div>
+          </form>
+        </details>
 
         <div id="dots-mem-prune-banner" class="dots-banner" hidden></div>
 
@@ -645,7 +653,7 @@
     </dialog>
   </section>
 
-  <script src="/static/wings-md.js?v=wings-p5-7"></script>
-  <script src="/static/dots.js?v=wings-p5-7"></script>
+  <script src="/static/wings-md.js?v=wings-p5-8"></script>
+  <script src="/static/dots.js?v=wings-p5-8"></script>
 </body>
 </html>

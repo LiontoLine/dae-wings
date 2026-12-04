@@ -436,6 +436,8 @@ class AgentLoop:
         self,
         bundle: ColdStartBundle,
         constraints: MissionConstraints,
+        *,
+        user_message: str = "",
     ) -> str:
         tool_specs = self.executor.registry.describe_for_model(constraints.allowed_tools)
         sections: list[str] = [
@@ -471,10 +473,16 @@ class AgentLoop:
                 ]
                 sections.append("=== CORE MEMORY BASELINE (HOT) ===\n" + "\n".join(core_lines))
 
+            recall_query = (
+                f"{bundle.mission.objective}\n{user_message.strip()}".strip()
+                if user_message.strip()
+                else bundle.mission.objective
+            )
             recalled = self.memory.recall(
-                bundle.mission.objective,
+                recall_query,
                 scopes=scopes,
                 limit=6,
+                reinforce_hits=True,
             )
             core_ids = {m.memory_id for m in core}
             extra_hits = [h for h in recalled if h.record.memory_id not in core_ids]
@@ -499,6 +507,15 @@ class AgentLoop:
                 "do NOT silently decide on the user's behalf.\n"
                 "- Never fabricate owners, metrics, or deadlines — write `未明确` when missing.\n"
                 "- Write generated drafts under `drafts/` (e.g., `drafts/minutes-v1.md`) and NEVER modify `sources/`."
+            )
+
+        if active_tool_names & {"memory_save", "memory_propose_preference"}:
+            sections.append(
+                "=== MEMORY TAXONOMY ===\n"
+                "- `working`: short-lived scratch notes for this session only.\n"
+                "- `episodic`: one-off task outcomes (auto-recorded on finish; naturally decays).\n"
+                "- `semantic`: durable personal/work facts (team, role, projects, tools); save via `memory_save`.\n"
+                "- `procedural`: standing user habits/rules (e.g. report format); propose via `memory_propose_preference` for 1-click user confirmation."
             )
 
         sections.append(
@@ -572,7 +589,11 @@ class AgentLoop:
             ),
         )
 
-        system_prompt = self._build_system_prompt(bundle, active_constraints)
+        system_prompt = self._build_system_prompt(
+            bundle,
+            active_constraints,
+            user_message=user_message,
+        )
         initial_parts = [
             user_message.strip() or f"Continue mission objective: {bundle.mission.objective}"
         ]
@@ -665,6 +686,8 @@ class AgentLoop:
             session_id=session.session_id,
             tainted=session_tainted,
             constraints_version=seen_steering_version,
+            resumed_context=bool(conversation_history),
+            history_messages=len(conversation_history),
         )
 
         try:
@@ -975,6 +998,9 @@ class AgentLoop:
                         turn=turn,
                         call_id=call.call_id,
                         tool_name=call.tool_name,
+                        arguments_preview=redact_text(
+                            json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":"))
+                        )[:240],
                     )
                     res = self.executor.execute(
                         call,
@@ -997,6 +1023,8 @@ class AgentLoop:
                         tool_name=call.tool_name,
                         ok=res.ok,
                         tainted=res.tainted,
+                        output_preview=redact_text(str(res.output or ""))[:360],
+                        error=redact_text(str(res.error or ""))[:220],
                     )
 
                     if res.extra.get("approval_required"):

@@ -492,6 +492,79 @@
       );
     }
 
+    if (type === "memory_auto_updated") {
+      var learnedList = Array.isArray(payload.learned) ? payload.learned : [];
+      var evolvedList = Array.isArray(payload.evolved) ? payload.evolved : [];
+      var proposedList = Array.isArray(payload.proposed) ? payload.proposed : [];
+      var prunedCount = Number(payload.auto_pruned_count || 0);
+      var rows = [];
+      learnedList.forEach(function (item) {
+        rows.push(
+          '<div class="wings-auto-mem-row">' +
+            '<span><span class="dots-pill warm">自动记下</span> <strong>' +
+            esc(item.memory_key || "工作背景") +
+            "</strong>：" +
+            esc(item.content || "") +
+            "</span>" +
+            '<div class="wings-auto-mem-actions">' +
+            '<button type="button" class="wings-btn ghost small" data-stream-mem-delete="' +
+            esc(item.memory_id || "") +
+            '">撤销</button>' +
+            "</div></div>"
+        );
+      });
+      evolvedList.forEach(function (item) {
+        rows.push(
+          '<div class="wings-auto-mem-row">' +
+            '<span><span class="dots-pill accent">认知演化</span> <strong>' +
+            esc(item.memory_key || "工作背景") +
+            "</strong> 已更新为：" +
+            esc(item.content || "") +
+            "</span>" +
+            '<div class="wings-auto-mem-actions">' +
+            '<button type="button" class="wings-btn ghost small" data-stream-mem-delete="' +
+            esc(item.memory_id || "") +
+            '">撤销</button>' +
+            "</div></div>"
+        );
+      });
+      proposedList.forEach(function (item) {
+        rows.push(
+          '<div class="wings-auto-mem-row">' +
+            '<span><span class="dots-pill hot">习惯建议</span> ' +
+            esc(item.content || "") +
+            "</span>" +
+            '<div class="wings-auto-mem-actions">' +
+            '<button type="button" class="wings-btn primary small" data-stream-mem-confirm="' +
+            esc(item.memory_id || "") +
+            '">✓ 固定为长期习惯</button>' +
+            '<button type="button" class="wings-btn ghost small" data-stream-mem-delete="' +
+            esc(item.memory_id || "") +
+            '">忽略</button>' +
+            "</div></div>"
+        );
+      });
+      if (prunedCount > 0) {
+        rows.push(
+          '<div class="wings-auto-mem-row"><span><span class="dots-pill cold">自动淡忘</span> 已静默清理 ' +
+            esc(prunedCount) +
+            " 条长期未用的低温记忆（核心底色不受影响）</span></div>"
+        );
+      }
+      return (
+        '<article class="dots-event auto-memory" data-seq="' +
+        esc(evt.seq || "") +
+        '">' +
+        '<div class="dots-event-head"><strong>🧠 记忆自动整理</strong>' +
+        '<span class="mono">' +
+        seq +
+        "</span></div>" +
+        '<div class="wings-auto-mem-list">' +
+        rows.join("") +
+        "</div></article>"
+      );
+    }
+
     if (
       type === "tool_called" ||
       type === "tool_result" ||
@@ -501,13 +574,28 @@
       type === "mission_created" ||
       type === "trigger_fired"
     ) {
-      var icon = type === "tool_result" ? (payload.ok === false ? "⚠️" : "✓") : type === "trigger_fired" ? "⚡" : "🔧";
+      var isResumed = Boolean(payload.resumed_context);
+      var histCount = Number(payload.history_messages || 0);
+      var icon =
+        type === "tool_result"
+          ? payload.ok === false
+            ? "⚠️"
+            : "✓"
+          : type === "trigger_fired"
+            ? "⚡"
+            : type === "session_started"
+              ? isResumed
+                ? "↩️"
+                : "🪶"
+              : "🔧";
       var labelMap = {
         tool_called: "调用工具 · " + (payload.tool_name || ""),
         tool_result: "工具返回 · " + (payload.tool_name || ""),
         approved_tool_executed: "已执行签批动作 · " + (payload.tool_name || ""),
         turn_started: "第 " + (payload.turn || "") + " 轮推理",
-        session_started: "启动新会话",
+        session_started: isResumed
+          ? "承接前文继续推进" + (histCount > 0 ? "（已载入 " + histCount + " 条上下文）" : "")
+          : "开始处理本轮任务",
         mission_created: "会话已创建",
         trigger_fired: "常驻触发器已唤醒 · " + (payload.kind || ""),
       };
@@ -609,6 +697,64 @@
         );
       })
       .join("");
+  }
+
+  function renderMemorySuggestions(memories, promotionCandidates) {
+    var pending = (Array.isArray(memories) ? memories : []).filter(function (m) {
+      return !m.verified && !m.tainted;
+    });
+    var promos = (Array.isArray(promotionCandidates) ? promotionCandidates : []).filter(function (p) {
+      return !p.pinned && !p.tainted;
+    });
+    if (!pending.length && !promos.length) return "";
+    var rows = [];
+    pending.forEach(function (item) {
+      rows.push(
+        '<div class="wings-auto-mem-row">' +
+          '<span><span class="dots-pill warn">待你确认</span> <strong>' +
+          esc(layerLabel(item.layer)) +
+          "</strong> · " +
+          esc(item.content || "") +
+          "</span>" +
+          '<div class="wings-auto-mem-actions">' +
+          '<button type="button" class="wings-btn primary small" data-mem-confirm="' +
+          esc(item.memory_id) +
+          '" data-mem-pin-on-confirm="true">✓ 确认并固定</button>' +
+          '<button type="button" class="wings-btn ghost small" data-mem-delete="' +
+          esc(item.memory_id) +
+          '">忽略</button>' +
+          "</div></div>"
+      );
+    });
+    promos.forEach(function (item) {
+      var tm = temperatureMeta(item.temperature);
+      rows.push(
+        '<div class="wings-auto-mem-row">' +
+          '<span><span class="dots-pill hot">高频升温 · T=' +
+          esc(tm.text) +
+          " · 命中 " +
+          esc(item.access_count || 0) +
+          " 次</span> " +
+          esc(item.content || "") +
+          "</span>" +
+          '<div class="wings-auto-mem-actions">' +
+          '<button type="button" class="wings-btn primary small" data-mem-promote-pin="' +
+          esc(item.memory_id) +
+          '">🔥 升格为核心底色</button>' +
+          "</div></div>"
+      );
+    });
+    return (
+      '<div class="wings-panel-head">' +
+      "<strong>✨ 自动整理建议（" +
+      esc(rows.length) +
+      " 项）</strong>" +
+      '<span class="wings-sub">对话中自动识别的习惯提案，或反复命中的高频偏好</span>' +
+      "</div>" +
+      '<div class="wings-auto-mem-list">' +
+      rows.join("") +
+      "</div>"
+    );
   }
 
   function renderMemoryCards(memories) {
@@ -1108,6 +1254,7 @@
     renderMissionList: renderMissionList,
     renderTimelineEvent: renderTimelineEvent,
     renderApprovalCards: renderApprovalCards,
+    renderMemorySuggestions: renderMemorySuggestions,
     renderMemoryCards: renderMemoryCards,
     renderProgressCard: renderProgressCard,
     renderChannels: renderChannels,
@@ -1164,10 +1311,10 @@
     if (!shell) return;
 
     var ROLE_HINTS = {
-      general: "输入你的工作想法、直接粘贴会议记录或资料，按 ⌘/Ctrl + Enter 发送...",
-      report: "告诉汇报官时间范围与工作要点，输出结论先行的周报 / 日报 / 复盘...",
-      notes: "粘贴会议记录或资料内容，提炼结论、决策与勾选待办清单...",
-      coder: "描述本地仓库路径、修改范围与验收命令，受控安全交付...",
+      general: "问点什么（Enter 发送，Shift + Enter 换行），或直接拖入笔记 / Markdown 文件...",
+      report: "告诉汇报官时间范围与工作要点，输出结论先行的周报 / 日报 / 复盘（Enter 发送）...",
+      notes: "粘贴或拖入会议记录，提炼结论、决策与勾选待办清单（Enter 发送）...",
+      coder: "描述本地仓库路径、修改范围与验收命令，受控安全交付（Enter 发送）...",
     };
 
     var state = {
@@ -1189,6 +1336,7 @@
       activeFileContent: "",
       lastDigest: null,
       allMemories: [],
+      promotionCandidates: [],
       memBand: "",
       memQuery: "",
       killSwitchActive: false,
@@ -1207,6 +1355,7 @@
     var elMeta = document.getElementById("dots-active-meta");
     var elApprovals = document.getElementById("dots-approvals");
     var elMemories = document.getElementById("dots-memories");
+    var elMemSuggestions = document.getElementById("wings-mem-suggestions");
     var elProgress = document.getElementById("dots-progress");
     var elChannels = document.getElementById("dots-channels");
     var elConnectors = document.getElementById("wings-connectors");
@@ -1921,6 +2070,7 @@
         "approval_approved",
         "approval_rejected",
         "approved_tool_executed",
+        "memory_auto_updated",
         "session_finished",
         "session_failed",
         "mission_paused",
@@ -1964,10 +2114,12 @@
               evName === "approval_parked" ||
               evName === "session_finished" ||
               evName === "session_failed" ||
-              evName === "approval_approved"
+              evName === "approval_approved" ||
+              evName === "memory_auto_updated"
             ) {
               refreshMissions();
               refreshApprovals();
+              refreshMemories();
               loadMissionDetail(missionId, true);
               refreshWorkspaceFiles(missionId);
             }
@@ -2175,10 +2327,16 @@
       var qs = layer ? "?layer=" + encodeURIComponent(layer) : "";
       return api("/api/dots/memories" + qs).then(function (data) {
         state.allMemories = data.memories || [];
+        state.promotionCandidates = data.promotion_candidates || [];
         var badge = document.getElementById("dots-tab-memories-count");
         if (badge) {
           badge.textContent = String(state.allMemories.length);
           badge.hidden = state.allMemories.length === 0;
+        }
+        if (elMemSuggestions) {
+          var sugHtml = renderMemorySuggestions(state.allMemories, state.promotionCandidates);
+          elMemSuggestions.innerHTML = sugHtml;
+          elMemSuggestions.hidden = !sugHtml;
         }
         renderFilteredMemories();
       });
@@ -2349,6 +2507,43 @@
       if (openArtifactBtn) {
         setDrawerOpen(true, "artifacts");
         openWorkspaceFile(openArtifactBtn.dataset.openArtifact);
+        return;
+      }
+      var streamMemConfirm = ev.target.closest("[data-stream-mem-confirm]");
+      if (streamMemConfirm) {
+        var confirmMid = streamMemConfirm.dataset.streamMemConfirm;
+        if (!confirmMid) return;
+        streamMemConfirm.disabled = true;
+        api("/api/dots/memories/" + encodeURIComponent(confirmMid) + "/confirm", {
+          method: "POST",
+          body: JSON.stringify({ confirmed_by: "owner", pin: true }),
+        })
+          .then(function () {
+            streamMemConfirm.textContent = "已固定为长期习惯 ✓";
+            refreshMemories();
+          })
+          .catch(function (err) {
+            streamMemConfirm.disabled = false;
+            elComposerStatus.textContent = "确认记忆失败：" + err.message;
+          });
+        return;
+      }
+      var streamMemDelete = ev.target.closest("[data-stream-mem-delete]");
+      if (streamMemDelete) {
+        var delMid = streamMemDelete.dataset.streamMemDelete;
+        if (!delMid) return;
+        streamMemDelete.disabled = true;
+        api("/api/dots/memories/" + encodeURIComponent(delMid), {
+          method: "DELETE",
+        })
+          .then(function () {
+            streamMemDelete.textContent = "已撤销";
+            refreshMemories();
+          })
+          .catch(function (err) {
+            streamMemDelete.disabled = false;
+            elComposerStatus.textContent = "撤销记忆失败：" + err.message;
+          });
         return;
       }
       var quick = ev.target.closest("[data-quick-prompt]");
@@ -2574,6 +2769,12 @@
       submitComposer();
     });
     inputBox.addEventListener("keydown", function (ev) {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Enter" && !ev.shiftKey && !ev.altKey) {
+        ev.preventDefault();
+        submitComposer();
+        return;
+      }
       if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
         ev.preventDefault();
         submitComposer();
@@ -2802,6 +3003,35 @@
           elPruneBanner.textContent = "写入失败：" + err.message;
         });
     });
+    if (elMemSuggestions) {
+      elMemSuggestions.addEventListener("click", function (ev) {
+        var confirmBtn = ev.target.closest("[data-mem-confirm]");
+        if (confirmBtn) {
+          api("/api/dots/memories/" + encodeURIComponent(confirmBtn.dataset.memConfirm) + "/confirm", {
+            method: "POST",
+            body: JSON.stringify({
+              confirmed_by: "owner",
+              pin: confirmBtn.dataset.memPinOnConfirm === "true",
+            }),
+          }).then(refreshMemories);
+          return;
+        }
+        var promoteBtn = ev.target.closest("[data-mem-promote-pin]");
+        if (promoteBtn) {
+          api("/api/dots/memories/" + encodeURIComponent(promoteBtn.dataset.memPromotePin) + "/confirm", {
+            method: "POST",
+            body: JSON.stringify({ confirmed_by: "owner", pin: true }),
+          }).then(refreshMemories);
+          return;
+        }
+        var delBtn = ev.target.closest("[data-mem-delete]");
+        if (delBtn) {
+          api("/api/dots/memories/" + encodeURIComponent(delBtn.dataset.memDelete), {
+            method: "DELETE",
+          }).then(refreshMemories);
+        }
+      });
+    }
     elMemories.addEventListener("click", function (ev) {
       var confirmBtn = ev.target.closest("[data-mem-confirm]");
       if (confirmBtn) {

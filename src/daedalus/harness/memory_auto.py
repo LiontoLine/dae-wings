@@ -1,0 +1,286 @@
+# ruff: noqa: RUF001
+"""Self-organizing thermodynamic memory automation for Dae-Wings.
+
+Automatically:
+1. Classifies durable personal context (`semantic`) vs standing habits/rules (`procedural`)
+   from clean user turns while ignoring one-off dated task instructions.
+2. Auto-evolves conflicting `semantic` facts under canonical profile keys (cooling superseded
+   entries by 0.25x automatically).
+3. Proposes standing `procedural` preferences as lightweight 1-click confirmation cards
+   (strictly preserving anti-poisoning human sign-off).
+4. Runs background temperature refresh and silent cold-memory GC (`T < 0.15`) so users
+   never have to manually manage memory layers or click prune buttons.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from daedalus.domain.canonical import sha256_hex
+from daedalus.harness.contracts import MemoryLayer
+from daedalus.harness.memory import (
+    DEFAULT_FORGET_THRESHOLD,
+    PersonalMemoryStore,
+)
+from daedalus.security.outbound import scan_text
+
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？\n;；]+")
+_ONE_OFF_MARKERS = (
+    "只改这次",
+    "仅本次",
+    "仅这次",
+    "这次先",
+    "今天先",
+    "暂时先",
+    "临时先",
+    "just this once",
+    "only this time",
+)
+_QUESTION_ENDINGS = ("?", "？", "吗", "呢")
+_PROCEDURAL_CUES = re.compile(
+    r"(?:以后|今后|每次|以后每次|默认|一律|始终|一直|请记住|记住|不要把|绝不要|绝不把|"
+    r"习惯上|我喜欢|我偏好|我的习惯是|汇报时请|周报请|纪要请|"
+    r"\balways\b|\bnever\b|\bfrom now on\b|\bby default\b|\bi prefer\b|\bremember that\b)",
+    re.IGNORECASE,
+)
+
+_SEMANTIC_PROFILE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "profile.org",
+        re.compile(
+            r"(?:我(?:现在|目前|已经|刚)?(?:在|属于|换到了?|转到了?|调到了?|加入了?)|刚转到)\s*[\u4e00-\u9fffA-Za-z0-9_\-]{2,24}(?:组|部门|团队|中心|事业部|BU|工作室)"
+        ),
+    ),
+    (
+        "profile.role",
+        re.compile(
+            r"(?:我负责|我的角色是|我的岗位是|我主要负责|我主要做|my role is|i am responsible for)\s*[\u4e00-\u9fffA-Za-z0-9_\-、，, ]{2,45}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "profile.team",
+        re.compile(r"(?:我们团队|我带了?|团队有|小组有)\s*[\u4e00-\u9fffA-Za-z0-9_\- ]{2,35}"),
+    ),
+    (
+        "profile.tools",
+        re.compile(
+            r"(?:我平时用|我们平时用|我主要用|我们常用|常用工具是|我用)\s*[^，,。！？\n]{0,20}"
+            r"(?:Obsidian|飞书|钉钉|企微|企业微信|Notion|Git|Word|Excel|Markdown|Cursor|VSCode)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "profile.project",
+        re.compile(
+            r"(?:我的主项目是|当前负责的项目是|我做的项目叫|正在推进的项目叫|my main project is)\s*[\u4e00-\u9fffA-Za-z0-9_\- ]{2,40}",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AutoMemoryCandidate:
+    layer: MemoryLayer
+    memory_key: str
+    content: str
+    reason: str
+
+
+def _clean_clause(raw: str) -> str:
+    text = " ".join(str(raw or "").strip().split())
+    text = re.sub(r"^\[已挂载只读素材:[^\]]+\]\s*", "", text).strip()
+    return text
+
+
+def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandidate]:
+    """Deterministically classify durable background facts vs standing preference rules."""
+    raw = str(user_message or "").strip()
+    if not raw or raw.startswith("[TRIGGER:") or len(raw) > 2000:
+        return []
+    if scan_text(raw):
+        return []
+
+    candidates: list[AutoMemoryCandidate] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for part in _SENTENCE_SPLIT_RE.split(raw):
+        clause = _clean_clause(part)
+        if len(clause) < 6 or len(clause) > 260:
+            continue
+        if clause.startswith("[已挂载只读素材:"):
+            continue
+        lowered = clause.lower()
+        if any(marker in lowered for marker in _ONE_OFF_MARKERS):
+            continue
+        if clause.endswith(_QUESTION_ENDINGS):
+            continue
+
+        # Support mixed sentences like "我在研发效能组负责周报，以后周报一律结论先行，不要把计划写成已交付".
+        subclauses = [s.strip() for s in re.split(r"[，,]+", clause) if s.strip()]
+        proc_start_idx: int | None = None
+        for idx, sub in enumerate(subclauses):
+            if _PROCEDURAL_CUES.search(sub):
+                if proc_start_idx is None:
+                    proc_start_idx = idx
+                continue
+            # Durable personal/work background -> semantic (auto-saved & auto-evolved)
+            if len(sub) < 4 or len(sub) > 160:
+                continue
+            for profile_key, pattern in _SEMANTIC_PROFILE_PATTERNS:
+                if pattern.search(sub):
+                    sig = (MemoryLayer.SEMANTIC.value, profile_key)
+                    if sig not in seen_keys:
+                        seen_keys.add(sig)
+                        candidates.append(
+                            AutoMemoryCandidate(
+                                layer=MemoryLayer.SEMANTIC,
+                                memory_key=profile_key,
+                                content=sub,
+                                reason=f"detected_{profile_key}",
+                            )
+                        )
+                    break
+
+        if proc_start_idx is not None:
+            proc_text = "，".join(subclauses[proc_start_idx:]).strip()
+            if 6 <= len(proc_text) <= 220:
+                key = f"pref.auto.{sha256_hex(proc_text.encode('utf-8'))[:10]}"
+                sig = (MemoryLayer.PROCEDURAL.value, key)
+                if sig not in seen_keys:
+                    seen_keys.add(sig)
+                    candidates.append(
+                        AutoMemoryCandidate(
+                            layer=MemoryLayer.PROCEDURAL,
+                            memory_key=key,
+                            content=proc_text,
+                            reason="detected_standing_preference",
+                        )
+                    )
+
+    return candidates[:6]
+
+
+def run_auto_memory_maintenance(
+    memory: PersonalMemoryStore,
+    *,
+    user_message: str,
+    mission_id: str,
+    session_tainted: bool,
+    actor: str = "user",
+) -> dict[str, Any]:
+    """Run post-session auto-classification, conflict evolution, temperature sync, and cold GC."""
+    learned: list[dict[str, Any]] = []
+    evolved: list[dict[str, Any]] = []
+    proposed: list[dict[str, Any]] = []
+
+    if not session_tainted and user_message.strip():
+        candidates = classify_and_extract_candidates(user_message)
+        existing_global_semantic = memory.list_memories(
+            scopes=("global",),
+            layers=(MemoryLayer.SEMANTIC,),
+            include_unverified=True,
+            include_tainted=False,
+            include_superseded=False,
+            limit=200,
+        )
+        by_key = {rec.memory_key: rec for rec in existing_global_semantic if rec.memory_key}
+
+        for cand in candidates:
+            try:
+                if cand.layer is MemoryLayer.SEMANTIC:
+                    prev = by_key.get(cand.memory_key)
+                    if prev is not None:
+                        if prev.content.strip() == cand.content.strip():
+                            memory.reinforce_memory(prev.memory_id, actor="auto_memory")
+                            continue
+                        old_rec, new_rec = memory.evolve_memory(
+                            prev.memory_id,
+                            new_content=cand.content,
+                            actor="auto_memory",
+                            source_ref=f"auto_evolve:{mission_id}",
+                        )
+                        by_key[cand.memory_key] = new_rec
+                        evolved.append(
+                            {
+                                "memory_id": new_rec.memory_id,
+                                "superseded_id": old_rec.memory_id,
+                                "memory_key": new_rec.memory_key,
+                                "previous_content": old_rec.content,
+                                "content": new_rec.content,
+                                "layer": new_rec.layer.value,
+                            }
+                        )
+                    else:
+                        outcome = memory.remember(
+                            layer=MemoryLayer.SEMANTIC,
+                            scope="global",
+                            memory_key=cand.memory_key,
+                            content=cand.content,
+                            importance=0.62,
+                            source_ref=f"auto_learned:{mission_id}",
+                            tainted=False,
+                            actor="auto_memory",
+                        )
+                        if outcome.created:
+                            by_key[cand.memory_key] = outcome.record
+                            learned.append(
+                                {
+                                    "memory_id": outcome.record.memory_id,
+                                    "memory_key": outcome.record.memory_key,
+                                    "content": outcome.record.content,
+                                    "layer": outcome.record.layer.value,
+                                }
+                            )
+                elif cand.layer is MemoryLayer.PROCEDURAL:
+                    outcome = memory.propose_preference(
+                        memory_key=cand.memory_key,
+                        content=cand.content,
+                        scope="global",
+                        source_ref=f"auto_proposed:{mission_id}",
+                        tainted=False,
+                        actor=actor,
+                    )
+                    if outcome.created and not outcome.record.verified:
+                        proposed.append(
+                            {
+                                "memory_id": outcome.record.memory_id,
+                                "memory_key": outcome.record.memory_key,
+                                "content": outcome.record.content,
+                                "layer": outcome.record.layer.value,
+                            }
+                        )
+            except Exception:  # noqa: BLE001 - auto memory is best-effort and never breaks chat
+                continue
+
+    # Automatic background thermodynamic refresh & silent cold-memory forgetting.
+    memory.evaluate_temperatures()
+    prune_report = memory.forget_cold_memories(
+        threshold=DEFAULT_FORGET_THRESHOLD,
+        dry_run=False,
+        actor="auto_memory_gc",
+    )
+    promo = memory.promotion_candidates(
+        scopes=("global",),
+        min_access_count=3,
+        min_temperature=0.65,
+    )
+    return {
+        "learned": learned,
+        "evolved": evolved,
+        "proposed": proposed,
+        "auto_pruned_count": len(prune_report.forgotten_ids),
+        "promotion_candidates": [
+            {
+                "memory_id": rec.memory_id,
+                "memory_key": rec.memory_key,
+                "content": rec.content,
+                "access_count": rec.access_count,
+                "temperature": round(rec.live_temperature(), 3),
+            }
+            for rec in promo[:5]
+        ],
+    }

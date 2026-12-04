@@ -25,20 +25,6 @@ from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.domain.spec import RiskLevel
 from daedalus.errors import BoundaryViolation, DaedalusError, ModelResponseIncomplete
-from daedalus.harness.evidence import (
-    MAX_SOURCES_PER_BATCH,
-    SourceEvidenceError,
-    audit_draft_evidence,
-    build_obsidian_uri,
-    extract_source_snippet,
-    find_obsidian_vault,
-    index_workspace_sources,
-    parse_markdown_document,
-    sanitize_source_filename,
-    sha256_text,
-    short_hash,
-    validate_source_content,
-)
 from daedalus.harness.channels import (
     ChannelDispatcher,
     MacOSNotifyChannel,
@@ -54,9 +40,24 @@ from daedalus.harness.contracts import (
     ToolCall,
     WorkspaceKind,
 )
+from daedalus.harness.evidence import (
+    MAX_SOURCES_PER_BATCH,
+    SourceEvidenceError,
+    audit_draft_evidence,
+    build_obsidian_uri,
+    extract_source_snippet,
+    find_obsidian_vault,
+    index_workspace_sources,
+    parse_markdown_document,
+    sanitize_source_filename,
+    sha256_text,
+    short_hash,
+    validate_source_content,
+)
 from daedalus.harness.handoff import MissionManager, MissionRecord
 from daedalus.harness.loop import AgentLoop, LoopConfig, LoopResult, build_effort_loop_config
 from daedalus.harness.memory import PersonalMemoryStore, register_memory_tools
+from daedalus.harness.memory_auto import run_auto_memory_maintenance
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
 from daedalus.harness.tools.browser import BrowserBackend, register_browser_tools
@@ -347,19 +348,71 @@ class MissionEventBus:
         self,
         mission_id: str,
         *,
-        max_messages: int = 10,
+        max_messages: int = 12,
     ) -> list[tuple[str, str]]:
-        """Extract persisted (role, text) conversation turns for multi-turn continuity."""
+        """Extract complete persisted conversation turns INCLUDING prior tool calls & failures.
+
+        Preserving prior tool observations and interrupted-turn errors guarantees that
+        follow-up messages in the same conversation pick up seamlessly without re-running
+        already-completed `fs_list`/`source_search`/`memory_recall` steps from scratch.
+        """
         turns: list[tuple[str, str]] = []
+        pending_tools: list[str] = []
+
+        def _flush_pending_tools(note: str = "") -> None:
+            nonlocal pending_tools
+            parts: list[str] = []
+            if pending_tools:
+                parts.append(
+                    "[上一轮已执行工具与结果摘要，无需重复调用]\n"
+                    + "\n".join(pending_tools[-6:])
+                )
+            if note:
+                parts.append(note)
+            if parts:
+                turns.append(("assistant", "\n\n".join(parts)))
+            pending_tools = []
+
         for evt in self.events_after(mission_id, 0):
-            if evt.event_type == "user_message":
-                msg = str(evt.payload.get("message") or "").strip()
+            etype = evt.event_type
+            p = evt.payload
+            if etype == "user_message":
+                if pending_tools:
+                    _flush_pending_tools()
+                msg = str(p.get("message") or "").strip()
                 if msg:
                     turns.append(("user", msg))
-            elif evt.event_type == "session_finished":
-                ans = str(evt.payload.get("answer") or "").strip()
+            elif etype == "tool_result":
+                tname = str(p.get("tool_name") or "tool")
+                ok = bool(p.get("ok", True))
+                preview = str(p.get("output_preview") or p.get("error") or "").strip()
+                preview = " ".join(preview.split())[:180]
+                status = "ok" if ok else "failed"
+                pending_tools.append(f"- {tname} ({status})" + (f": {preview}" if preview else ""))
+            elif etype == "session_finished":
+                ans = str(p.get("answer") or "").strip()
+                written = p.get("artifacts_written") or []
+                chunks: list[str] = []
+                if pending_tools:
+                    chunks.append(
+                        "[本轮已执行工具摘要]\n" + "\n".join(pending_tools[-6:])
+                    )
+                    pending_tools = []
+                if isinstance(written, list) and written:
+                    chunks.append("[已写入产物: " + ", ".join(str(x) for x in written) + "]")
                 if ans:
-                    turns.append(("assistant", ans))
+                    chunks.append(ans)
+                if chunks:
+                    turns.append(("assistant", "\n\n".join(chunks)))
+            elif etype == "session_failed":
+                err = str(p.get("error") or "").strip()[:220]
+                _flush_pending_tools(
+                    f"[上一轮在最后一步因异常中断：{err}；请承接以上已有工具结果继续完成]"
+                    if err
+                    else ""
+                )
+        if pending_tools:
+            _flush_pending_tools()
         return turns[-max(1, int(max_messages)) :]
 
 
@@ -992,6 +1045,26 @@ class DotsRuntime:
                                 bucket = self._linked_runs.setdefault(mission_id, [])
                                 if rid not in bucket:
                                     bucket.append(rid)
+            if eff_config.auto_record_episodic and not save_preference:
+                mem_summary = run_auto_memory_maintenance(
+                    self.memory,
+                    user_message=message,
+                    mission_id=mission_id,
+                    session_tainted=result.tainted,
+                    actor=actor,
+                )
+                if (
+                    mem_summary["learned"]
+                    or mem_summary["evolved"]
+                    or mem_summary["proposed"]
+                    or mem_summary["auto_pruned_count"] > 0
+                ):
+                    self.events.publish(
+                        mission_id,
+                        "memory_auto_updated",
+                        mem_summary,
+                        actor="auto_memory",
+                    )
             return result
 
         def _handle_failure(error: Exception) -> None:

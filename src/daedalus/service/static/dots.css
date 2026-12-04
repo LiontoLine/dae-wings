@@ -1947,6 +1947,52 @@ pre,
   font-size: 0.82rem;
 }
 
+.dots-event.auto-memory {
+  border: 1px solid var(--w-border-strong);
+  background: var(--w-surface-soft);
+  padding: 10px 14px;
+}
+
+.wings-mem-suggestions {
+  border-color: var(--w-accent);
+  background: var(--w-accent-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wings-auto-mem-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.wings-auto-mem-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--w-surface);
+  border: 1px solid var(--w-border);
+  font-size: 0.81rem;
+  line-height: 1.45;
+}
+
+.wings-auto-mem-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.wings-mem-manual-details .dots-mem-form {
+  margin-top: 10px;
+}
+
 .dots-empty {
   padding: 16px;
   text-align: center;
