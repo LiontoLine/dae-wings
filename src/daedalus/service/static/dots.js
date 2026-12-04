@@ -318,6 +318,45 @@
       );
     }
 
+    if (type === "sources_ingested") {
+      var list = Array.isArray(payload.sources) ? payload.sources : [];
+      var pills = list
+        .map(function (s) {
+          return (
+            '<button type="button" class="wmd-cite" data-cite-path="' +
+            esc(s.path || "") +
+            '" data-cite-heading="" data-cite-hash="' +
+            esc(s.short_hash || "") +
+            '">🔒 ' +
+            esc(s.path || "") +
+            (s.short_hash ? " @" + esc(s.short_hash) : "") +
+            "</button>"
+          );
+        })
+        .join(" ");
+      return (
+        '<article class="dots-event system" data-seq="' +
+        esc(evt.seq || "") +
+        '"><div class="dots-event-head"><strong>📚 已挂载只读素材（sources/，禁止改写）</strong><span class="mono">' +
+        seq +
+        '</span></div><div class="dots-badges">' +
+        (pills || esc("已入库 " + (payload.count || 0) + " 份素材")) +
+        "</div></article>"
+      );
+    }
+
+    if (type === "preference_saved") {
+      return (
+        '<article class="dots-event steering" data-seq="' +
+        esc(evt.seq || "") +
+        '"><div class="dots-event-head"><strong>💡 已记为长期汇报口径（可在「关于你」随时修改或删除）</strong><span class="mono">' +
+        seq +
+        '</span></div><div class="dots-event-body">' +
+        esc(payload.content || "") +
+        "</div></article>"
+      );
+    }
+
     if (type === "mission_steered" || type === "steering_applied") {
       var steerText = payload.instruction || (Array.isArray(payload.directives) ? payload.directives.join("；") : "");
       return (
@@ -725,6 +764,192 @@
       .join("");
   }
 
+  function renderWorkBriefKpis(brief) {
+    if (!brief || !brief.summary) return '<div class="dots-empty">暂无今日工作数据。</div>';
+    var s = brief.summary;
+    var cards = [
+      { label: "最新生成草稿", value: String(s.recent_drafts_count || 0), sub: "点开直接对照原文出处" },
+      { label: "待你决定事项", value: String(s.pending_decisions_count || 0), sub: "敏感签批、冲突与阻塞" },
+      { label: "缺证据 / 待核验", value: String(s.evidence_gaps_count || 0), sub: "缺来源、过期引用或未明确" },
+      { label: "授权只读素材", value: String(s.changed_sources_count || 0), sub: "sources/ 与授权笔记目录" },
+    ];
+    return cards
+      .map(function (c) {
+        return (
+          '<article class="wings-kpi-card"><div class="wings-kpi-label">' +
+          esc(c.label) +
+          '</div><div class="wings-kpi-val">' +
+          esc(c.value) +
+          '</div><div class="wings-sub">' +
+          esc(c.sub) +
+          "</div></article>"
+        );
+      })
+      .join("");
+  }
+
+  function renderWorkBriefDrafts(drafts) {
+    if (!Array.isArray(drafts) || !drafts.length) {
+      return '<div class="dots-empty">还没有草稿产物；在「💬 对话」上传资料并生成草稿后会显示在这里。</div>';
+    }
+    return drafts
+      .map(function (d) {
+        var pct = Math.round(Number(d.coverage_ratio || 0) * 100);
+        var tone = pct >= 80 && !d.broken_citations_count ? "ok" : "warn";
+        return (
+          '<article class="dots-card wings-brief-item">' +
+          '<div class="dots-card-head"><strong>📝 ' +
+          esc(d.path) +
+          '</strong><span class="dots-pill ' +
+          tone +
+          '">出处覆盖 ' +
+          esc(pct) +
+          "%（" +
+          esc(d.citations_count || 0) +
+          " 处）</span></div>" +
+          '<div class="dots-kv"><span>所属会话：' +
+          esc(d.mission_title || d.mission_id) +
+          "</span><span>更新：" +
+          esc(String(d.modified_at || "").replace("T", " ").replace("Z", "")) +
+          "</span></div>" +
+          '<div class="dots-card-actions">' +
+          '<button type="button" class="wings-btn ghost small" data-brief-open-mission="' +
+          esc(d.mission_id) +
+          '" data-brief-open-file="' +
+          esc(d.path) +
+          '">打开草稿预览</button>' +
+          (d.obsidian_uri
+            ? '<a class="wings-btn ghost small" href="' + esc(d.obsidian_uri) + '">Obsidian ↗</a>'
+            : "") +
+          "</div></article>"
+        );
+      })
+      .join("");
+  }
+
+  function renderWorkBriefDecisions(decisions) {
+    if (!Array.isArray(decisions) || !decisions.length) {
+      return '<div class="dots-empty">当前没有待你拍板的签批、冲突或阻塞。</div>';
+    }
+    return decisions
+      .map(function (item) {
+        var tone = item.kind === "approval" ? "bad" : "warn";
+        var badge = item.kind === "approval" ? "待签批" : item.kind === "conflict" ? "信息冲突" : "任务阻塞";
+        return (
+          '<article class="dots-card wings-brief-item">' +
+          '<div class="dots-card-head"><strong>' +
+          esc(item.title || "") +
+          '</strong><span class="dots-pill ' +
+          tone +
+          '">' +
+          esc(badge) +
+          "</span></div>" +
+          '<div class="dots-kv">' +
+          esc(item.detail || "") +
+          "</div>" +
+          '<div class="dots-card-actions">' +
+          '<button type="button" class="wings-btn ghost small" data-brief-open-mission="' +
+          esc(item.mission_id) +
+          '" data-brief-open-file="' +
+          esc(item.draft_path || "") +
+          '" data-brief-open-tab="' +
+          (item.kind === "approval" ? "approvals" : "artifacts") +
+          '">去处理 →</button></div></article>'
+        );
+      })
+      .join("");
+  }
+
+  function renderWorkBriefGaps(gaps) {
+    if (!Array.isArray(gaps) || !gaps.length) {
+      return '<div class="dots-empty">已检查草稿中暂未发现缺出处、失效引用或未明确项。</div>';
+    }
+    return gaps
+      .map(function (g) {
+        var tone = g.kind === "broken_citation" || g.kind === "stale_citation" ? "bad" : "warn";
+        return (
+          '<article class="dots-card wings-brief-item">' +
+          '<div class="dots-card-head"><strong>' +
+          esc(g.draft_path || "") +
+          (g.line ? " · L" + esc(g.line) : "") +
+          '</strong><span class="dots-pill ' +
+          tone +
+          '">' +
+          esc(g.reason || "待核验") +
+          "</span></div>" +
+          '<div class="dots-kv">' +
+          esc(g.text || "") +
+          "</div>" +
+          '<div class="dots-card-actions">' +
+          '<button type="button" class="wings-btn ghost small" data-brief-open-mission="' +
+          esc(g.mission_id) +
+          '" data-brief-open-file="' +
+          esc(g.draft_path || "") +
+          '">定位草稿核对</button></div></article>'
+        );
+      })
+      .join("");
+  }
+
+  function renderWorkBriefSources(sources) {
+    if (!Array.isArray(sources) || !sources.length) {
+      return '<div class="dots-empty">暂无已挂载的只读素材；在对话框点「📎 添素材」或直接拖拽文件即可入库。</div>';
+    }
+    return sources
+      .map(function (s) {
+        return (
+          '<article class="dots-card wings-brief-item">' +
+          '<div class="dots-card-head"><strong>🔒 ' +
+          esc(s.path || "") +
+          '</strong><span class="dots-pill ' +
+          (s.changed_today ? "accent" : "neutral") +
+          '">@' +
+          esc(s.short_hash || "") +
+          (s.changed_today ? " · 今日变动" : "") +
+          "</span></div>" +
+          '<div class="dots-kv"><span>会话：' +
+          esc(s.mission_title || s.mission_id) +
+          "</span><span>未完待办：" +
+          esc(s.open_tasks_count || 0) +
+          " 条</span></div>" +
+          '<div class="dots-card-actions">' +
+          '<button type="button" class="wings-btn ghost small" data-brief-open-mission="' +
+          esc(s.mission_id) +
+          '" data-brief-open-file="' +
+          esc(s.path) +
+          '">查看原文</button>' +
+          (s.obsidian_uri
+            ? '<a class="wings-btn ghost small" href="' + esc(s.obsidian_uri) + '">Obsidian ↗</a>'
+            : "") +
+          "</div></article>"
+        );
+      })
+      .join("");
+  }
+
+  function renderSourceSnippetMeta(snip) {
+    if (!snip) return "";
+    var verBadge = snip.version_changed
+      ? '<span class="dots-pill bad">⚠️ 源文件在引用后已更新（引用 @' +
+        esc(snip.expected_hash || "") +
+        " → 当前 @" +
+        esc(snip.short_hash || "") +
+        "）</span>"
+      : '<span class="dots-pill ok">✅ 版本一致 @' + esc(snip.short_hash || "") + "</span>";
+    return (
+      '<span class="dots-pill">' +
+      esc(snip.path || "") +
+      (snip.heading ? " · #" + esc(snip.heading) : "") +
+      "</span>" +
+      '<span class="dots-pill">L' +
+      esc(snip.line_start || 1) +
+      "–L" +
+      esc(snip.line_end || 1) +
+      "</span>" +
+      verBadge
+    );
+  }
+
   function renderWorkspaceFiles(files, activePath) {
     if (!Array.isArray(files) || !files.length) {
       return '<div class="dots-empty">当前工作区暂无产出文件。</div>';
@@ -797,6 +1022,12 @@
     renderConnectors: renderConnectors,
     renderTriggersList: renderTriggersList,
     renderBriefKpis: renderBriefKpis,
+    renderWorkBriefKpis: renderWorkBriefKpis,
+    renderWorkBriefDrafts: renderWorkBriefDrafts,
+    renderWorkBriefDecisions: renderWorkBriefDecisions,
+    renderWorkBriefGaps: renderWorkBriefGaps,
+    renderWorkBriefSources: renderWorkBriefSources,
+    renderSourceSnippetMeta: renderSourceSnippetMeta,
     renderWorkspaceFiles: renderWorkspaceFiles,
     renderVerificationReport: renderVerificationReport,
   };
@@ -896,9 +1127,23 @@
     var elTickBanner = document.getElementById("wings-tick-banner");
     var elVerifyResult = document.getElementById("wings-verify-result");
     var elBriefKpis = document.getElementById("wings-brief-kpis");
+    var elBriefDiagKpis = document.getElementById("wings-brief-diag-kpis");
+    var elBriefDrafts = document.getElementById("wings-brief-drafts");
+    var elBriefDecisions = document.getElementById("wings-brief-decisions");
+    var elBriefGaps = document.getElementById("wings-brief-gaps");
+    var elBriefSources = document.getElementById("wings-brief-sources");
     var elBriefBody = document.getElementById("wings-brief-body");
     var elBriefMeta = document.getElementById("wings-brief-meta");
     var elAttachChips = document.getElementById("wings-attach-chips");
+    var elRevisionBar = document.getElementById("wings-revision-bar");
+    var elSavePrefCheck = document.getElementById("wings-save-pref-check");
+    var elCiteBox = document.getElementById("wings-cite-box");
+    var elCiteTitle = document.getElementById("wings-cite-title");
+    var elCiteMeta = document.getElementById("wings-cite-meta");
+    var elCiteBody = document.getElementById("wings-cite-body");
+    var elCiteObsidian = document.getElementById("wings-cite-obsidian");
+    var elFileObsidian = document.getElementById("wings-file-obsidian");
+    var composerForm = document.getElementById("dots-composer");
     var btnPause = document.getElementById("dots-btn-pause");
     var btnClearTaint = document.getElementById("dots-btn-clear-taint");
     var inputBox = document.getElementById("dots-input");
@@ -1078,29 +1323,49 @@
         .join("");
     }
 
+    function enqueueSourceFiles(fileList) {
+      var files = Array.prototype.slice.call(fileList || []).slice(0, 10);
+      files.forEach(function (file) {
+        if (file.size > 512000) {
+          elComposerStatus.textContent = file.name + " 超过 512KB，已跳过";
+          return;
+        }
+        var reader = new FileReader();
+        reader.onload = function () {
+          state.attachments.push({
+            name: file.name,
+            size: file.size,
+            content: String(reader.result || ""),
+          });
+          renderAttachmentChips();
+        };
+        reader.readAsText(file);
+      });
+    }
+
     document.getElementById("wings-attach-btn").addEventListener("click", function () {
       if (fileInput) fileInput.click();
     });
     if (fileInput) {
       fileInput.addEventListener("change", function () {
-        var files = Array.prototype.slice.call(fileInput.files || []).slice(0, 5);
-        files.forEach(function (file) {
-          if (file.size > 120000) {
-            elComposerStatus.textContent = file.name + " 超过 120KB，已跳过";
-            return;
-          }
-          var reader = new FileReader();
-          reader.onload = function () {
-            state.attachments.push({
-              name: file.name,
-              size: file.size,
-              content: String(reader.result || "").slice(0, 30000),
-            });
-            renderAttachmentChips();
-          };
-          reader.readAsText(file);
-        });
+        enqueueSourceFiles(fileInput.files);
         fileInput.value = "";
+      });
+    }
+    if (composerForm) {
+      composerForm.addEventListener("dragover", function (ev) {
+        ev.preventDefault();
+        composerForm.classList.add("drag-over");
+      });
+      composerForm.addEventListener("dragleave", function () {
+        composerForm.classList.remove("drag-over");
+      });
+      composerForm.addEventListener("drop", function (ev) {
+        ev.preventDefault();
+        composerForm.classList.remove("drag-over");
+        if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
+          enqueueSourceFiles(ev.dataTransfer.files);
+        }
       });
     }
     elAttachChips.addEventListener("click", function (ev) {
@@ -1289,6 +1554,8 @@
       [
         "mission_created",
         "mission_reopened",
+        "sources_ingested",
+        "preference_saved",
         "user_message",
         "session_started",
         "turn_started",
@@ -1323,6 +1590,7 @@
               shell.dataset.busy = "false";
               if (evName === "session_finished") {
                 elComposerStatus.textContent = "已完成回复（可直接追问或要求修订）";
+                if (elRevisionBar) elRevisionBar.hidden = false;
               } else if (evName === "session_failed") {
                 elComposerStatus.textContent = "本轮执行出错，请查看上方原因后重试";
               } else if (evName === "approval_parked") {
@@ -1369,6 +1637,9 @@
       elMeta.innerHTML = "";
       btnPause.hidden = true;
       btnClearTaint.hidden = true;
+      if (elRevisionBar) elRevisionBar.hidden = true;
+      if (elSavePrefCheck) elSavePrefCheck.checked = false;
+      if (elCiteBox) elCiteBox.hidden = true;
       elStream.innerHTML = initialWelcomeHtml;
       elMissions.innerHTML = renderMissionList(state.missions, "");
       if (inputBox) inputBox.focus();
@@ -1420,6 +1691,10 @@
         if (!detail.running_in_background && elComposerStatus.textContent.indexOf("思考中") !== -1) {
           elComposerStatus.textContent = m.status === "COMPLETED" ? "已完成回复（可直接追问）" : "";
         }
+        var hasReplies = evs.some(function (e) {
+          return e.type === "session_finished";
+        });
+        if (elRevisionBar) elRevisionBar.hidden = !hasReplies;
         elMissions.innerHTML = renderMissionList(state.missions, state.activeMissionId);
         refreshWorkspaceFiles(missionId);
       });
@@ -1449,6 +1724,14 @@
           state.activeFileContent = data.content || "";
           elPreviewWrap.hidden = false;
           elPreviewName.textContent = data.path + (data.truncated ? " (已截断)" : "");
+          if (elFileObsidian) {
+            if (data.obsidian_uri) {
+              elFileObsidian.href = data.obsidian_uri;
+              elFileObsidian.hidden = false;
+            } else {
+              elFileObsidian.hidden = true;
+            }
+          }
           if (data.binary) {
             elPreview.innerHTML = '<div class="dots-empty">二进制文件，暂不支持文本预览。</div>';
           } else if (data.is_markdown) {
@@ -1604,13 +1887,64 @@
       });
     }
 
+    function openCitationPreview(citePath, citeHeading, citeHash) {
+      if (!state.activeMissionId || !citePath) return;
+      setDrawerOpen(true, "artifacts");
+      if (elCiteBox) elCiteBox.hidden = false;
+      if (elCiteTitle) elCiteTitle.textContent = "📎 原文出处对照 · " + citePath;
+      if (elCiteMeta) elCiteMeta.innerHTML = '<span class="dots-pill">加载原文片段...</span>';
+      if (elCiteBody) elCiteBody.textContent = "";
+      if (elCiteObsidian) elCiteObsidian.hidden = true;
+      var qs =
+        "?path=" +
+        encodeURIComponent(citePath) +
+        "&heading=" +
+        encodeURIComponent(citeHeading || "") +
+        "&expected_hash=" +
+        encodeURIComponent(citeHash || "");
+      api("/api/dots/missions/" + encodeURIComponent(state.activeMissionId) + "/source-snippet" + qs)
+        .then(function (snip) {
+          if (elCiteTitle) elCiteTitle.textContent = "📎 原文出处对照";
+          if (elCiteMeta) elCiteMeta.innerHTML = renderSourceSnippetMeta(snip);
+          if (elCiteBody) elCiteBody.textContent = snip.snippet || "";
+          if (elCiteObsidian) {
+            if (snip.obsidian_uri) {
+              elCiteObsidian.href = snip.obsidian_uri;
+              elCiteObsidian.hidden = false;
+            } else {
+              elCiteObsidian.hidden = true;
+            }
+          }
+        })
+        .catch(function (err) {
+          if (elCiteMeta) {
+            elCiteMeta.innerHTML = '<span class="dots-pill bad">无法定位原文：' + esc(err.message) + "</span>";
+          }
+        });
+    }
+
+    document.getElementById("wings-cite-close").addEventListener("click", function () {
+      if (elCiteBox) elCiteBox.hidden = true;
+    });
+
     function refreshBrief(push) {
-      return api("/api/dots/digest" + (push ? "?push=true" : "")).then(function (data) {
-        var d = data.digest;
-        state.lastDigest = d;
-        elBriefKpis.innerHTML = renderBriefKpis(d);
-        elBriefMeta.textContent = d ? d.day + (push ? " · 已推送通知" : "") : "";
-        elBriefBody.innerHTML = d ? renderMd(d.rendered_summary || "") : '<div class="dots-empty">暂无摘要。</div>';
+      var workReq = api("/api/dots/work-brief");
+      var pushReq = push ? api("/api/dots/digest?push=true") : Promise.resolve(null);
+      return Promise.all([workReq, pushReq]).then(function (results) {
+        var brief = results[0] && results[0].brief;
+        var pushedDigest = results[1] && results[1].digest;
+        var diag = pushedDigest || (brief && brief.diagnostics) || null;
+        state.lastDigest = diag;
+        elBriefKpis.innerHTML = renderWorkBriefKpis(brief);
+        if (elBriefDrafts) elBriefDrafts.innerHTML = renderWorkBriefDrafts(brief && brief.recent_drafts);
+        if (elBriefDecisions) elBriefDecisions.innerHTML = renderWorkBriefDecisions(brief && brief.pending_decisions);
+        if (elBriefGaps) elBriefGaps.innerHTML = renderWorkBriefGaps(brief && brief.evidence_gaps);
+        if (elBriefSources) elBriefSources.innerHTML = renderWorkBriefSources(brief && brief.changed_sources);
+        if (elBriefDiagKpis) elBriefDiagKpis.innerHTML = renderBriefKpis(diag);
+        elBriefMeta.textContent = diag
+          ? diag.day + (push ? " · 已推送通知" : " · 点击展开运行指标")
+          : "";
+        elBriefBody.innerHTML = diag ? renderMd(diag.rendered_summary || "") : '<div class="dots-empty">暂无诊断摘要。</div>';
       });
     }
 
@@ -1646,6 +1980,15 @@
       var exportBtn = ev.target.closest("[data-export-md]");
       if (exportBtn) {
         triggerDownload(exportBtn.dataset.exportName || "dae-wings-report.md", exportBtn.dataset.exportMd);
+        return;
+      }
+      var citeBtn = ev.target.closest("[data-cite-path]");
+      if (citeBtn) {
+        openCitationPreview(
+          citeBtn.dataset.citePath,
+          citeBtn.dataset.citeHeading || "",
+          citeBtn.dataset.citeHash || ""
+        );
         return;
       }
       var openArtifactBtn = ev.target.closest("[data-open-artifact]");
@@ -1726,55 +2069,92 @@
       if (btn) loadMissionDetail(btn.dataset.missionId, false);
     });
 
-    // Composer submit
+    // Composer submit (uploads attachments into read-only sources/ instead of concatenating raw text!)
     function submitComposer() {
       var baseText = inputBox.value.trim();
-      if (!baseText && !state.attachments.length) return;
-      var attachBlock = state.attachments.length
-        ? "\n\n" +
-          state.attachments
-            .map(function (a) {
-              return "[附件：" + a.name + "]\n" + a.content;
-            })
-            .join("\n\n")
-        : "";
-      var text = (baseText || "请帮我阅读并整理以下附件资料：") + attachBlock;
-      if (text.length > 7900) {
+      var pendingAttachments = state.attachments.slice();
+      if (!baseText && !pendingAttachments.length) return;
+      if (baseText.length > 7900) {
         elComposerStatus.textContent =
-          "当前内容共 " +
-          text.length +
-          " 字，超出单条消息上限（8,000 字）；建议在「⋯ 更多」指定文件夹让 Dae-Wings 直接读取磁盘文件。";
+          "当前指令共 " +
+          baseText.length +
+          " 字，超出单条消息上限（8,000 字）；建议存成 .md 文件通过「📎 添素材」挂载到只读区。";
         return;
       }
       var steerEl = document.getElementById("wings-steer-check");
       var isSteer = Boolean(steerEl && steerEl.checked && state.activeMissionId);
+      var savePref = Boolean(elSavePrefCheck && elSavePrefCheck.checked && state.activeMissionId && !isSteer);
       morePopover.hidden = true;
       moreBtn.classList.remove("active");
 
-      function dispatchToMission(mid) {
-        var path = isSteer
-          ? "/api/dots/missions/" + encodeURIComponent(mid) + "/steer"
-          : "/api/dots/missions/" + encodeURIComponent(mid) + "/chat";
-        var body = isSteer
-          ? { actor: "owner", instruction: text }
-          : {
-              actor: "user",
-              message: text,
-              wait: false,
-              thinking_effort: state.thinkingEffort,
-              role_preset: state.activeRole,
-              enabled_capabilities: enabledCapabilitiesList(),
-            };
-        elComposerStatus.textContent = isSteer ? "正在调整方向..." : "发送中...";
-        return api(path, { method: "POST", body: JSON.stringify(body) }).then(function () {
-          inputBox.value = "";
-          state.attachments = [];
-          renderAttachmentChips();
-          if (steerEl) steerEl.checked = false;
-          elComposerStatus.textContent = isSteer ? "方向已调整" : effortLabel(state.thinkingEffort) + " · 思考中";
-          refreshMissions();
-          return loadMissionDetail(mid, true).then(function () {
-            connectStream(mid);
+      function uploadAndDispatch(mid) {
+        var uploadStep = pendingAttachments.length
+          ? api("/api/dots/missions/" + encodeURIComponent(mid) + "/sources", {
+              method: "POST",
+              body: JSON.stringify({
+                actor: "user",
+                files: pendingAttachments.map(function (a) {
+                  return { name: a.name, content: a.content };
+                }),
+              }),
+            })
+          : Promise.resolve(null);
+
+        return uploadStep.then(function (upRes) {
+          var refBlock = "";
+          if (upRes && Array.isArray(upRes.sources) && upRes.sources.length) {
+            refBlock =
+              "\n\n" +
+              upRes.sources
+                .map(function (s) {
+                  var hs = (s.headings || [])
+                    .slice(0, 4)
+                    .map(function (h) {
+                      return h.text;
+                    })
+                    .join(" / ");
+                  return (
+                    "[已挂载只读素材: " +
+                    s.path +
+                    " @" +
+                    s.short_hash +
+                    (hs ? " · 小标题: " + hs : "") +
+                    "]"
+                  );
+                })
+                .join("\n");
+          }
+          var finalMessage =
+            (baseText || "请使用 source_search 或 fs_read 阅读刚挂载到 sources/ 的只读素材，生成带 [来源: 文件#小标题 @短哈希] 出处的草稿写入 drafts/。") +
+            refBlock;
+          var path = isSteer
+            ? "/api/dots/missions/" + encodeURIComponent(mid) + "/steer"
+            : "/api/dots/missions/" + encodeURIComponent(mid) + "/chat";
+          var body = isSteer
+            ? { actor: "owner", instruction: finalMessage }
+            : {
+                actor: "user",
+                message: finalMessage,
+                wait: false,
+                thinking_effort: state.thinkingEffort,
+                role_preset: state.activeRole,
+                enabled_capabilities: enabledCapabilitiesList(),
+                save_preference: savePref,
+                preference_rule: savePref ? baseText : "",
+              };
+          elComposerStatus.textContent = isSteer ? "正在调整方向..." : "发送中...";
+          return api(path, { method: "POST", body: JSON.stringify(body) }).then(function () {
+            inputBox.value = "";
+            state.attachments = [];
+            renderAttachmentChips();
+            if (steerEl) steerEl.checked = false;
+            if (elSavePrefCheck) elSavePrefCheck.checked = false;
+            elComposerStatus.textContent = isSteer ? "方向已调整" : effortLabel(state.thinkingEffort) + " · 思考中";
+            refreshMissions();
+            if (savePref) refreshMemories();
+            return loadMissionDetail(mid, true).then(function () {
+              connectStream(mid);
+            });
           });
         });
       }
@@ -1787,6 +2167,10 @@
             return s.trim();
           })
           .filter(Boolean);
+        // Protect uploaded sources/ by defaulting writable scope to drafts/** when user attaches files!
+        if (!quickWritable.length && pendingAttachments.length) {
+          quickWritable = ["drafts/**"];
+        }
         var quickDomains = (document.getElementById("wings-quick-domains").value || "")
           .split(",")
           .map(function (s) {
@@ -1794,8 +2178,8 @@
           })
           .filter(Boolean);
         var createPayload = {
-          title: (baseText || (state.attachments[0] && state.attachments[0].name) || "新对话").slice(0, 42),
-          objective: text.slice(0, 3800),
+          title: (baseText || (pendingAttachments[0] && pendingAttachments[0].name) || "新对话").slice(0, 42),
+          objective: (baseText || "基于 sources/ 只读素材整理可溯源草稿").slice(0, 3800),
           workspace_root: quickWs,
         };
         if (quickDomains.length || quickWritable.length) {
@@ -1808,6 +2192,7 @@
             createPayload.constraints.writable_paths = quickWritable;
           }
         }
+        elComposerStatus.textContent = pendingAttachments.length ? "正在安全入库只读素材..." : "正在创建会话...";
         api("/api/dots/missions", { method: "POST", body: JSON.stringify(createPayload) })
           .then(function (res) {
             return refreshMissions()
@@ -1815,7 +2200,7 @@
                 return loadMissionDetail(res.mission.mission_id, false);
               })
               .then(function () {
-                return dispatchToMission(res.mission.mission_id);
+                return uploadAndDispatch(res.mission.mission_id);
               });
           })
           .catch(function (err) {
@@ -1824,7 +2209,7 @@
         return;
       }
 
-      dispatchToMission(state.activeMissionId).catch(function (err) {
+      uploadAndDispatch(state.activeMissionId).catch(function (err) {
         elComposerStatus.textContent = "发送失败：" + err.message;
       });
     }
@@ -1871,6 +2256,33 @@
       var btn = ev.target.closest("[data-ws-file]");
       if (btn) openWorkspaceFile(btn.dataset.wsFile);
     });
+    elPreview.addEventListener("click", function (ev) {
+      var citeBtn = ev.target.closest("[data-cite-path]");
+      if (citeBtn) {
+        openCitationPreview(
+          citeBtn.dataset.citePath,
+          citeBtn.dataset.citeHeading || "",
+          citeBtn.dataset.citeHash || ""
+        );
+      }
+    });
+    var briefPanel = document.querySelector('.wings-view[data-view-panel="brief"]');
+    if (briefPanel) {
+      briefPanel.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-brief-open-mission]");
+        if (!btn) return;
+        var targetMid = btn.dataset.briefOpenMission;
+        var targetFile = btn.dataset.briefOpenFile || "";
+        var targetTab = btn.dataset.briefOpenTab || "artifacts";
+        switchView("chat");
+        loadMissionDetail(targetMid, false).then(function () {
+          setDrawerOpen(true, targetTab);
+          if (targetFile && targetTab === "artifacts") {
+            openWorkspaceFile(targetFile);
+          }
+        });
+      });
+    }
     document.getElementById("wings-file-copy").addEventListener("click", function (ev) {
       copyToClipboard(state.activeFileContent, ev.currentTarget);
     });

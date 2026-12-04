@@ -37,6 +37,7 @@ PATHS = (
     "/api/dots/triggers",
     "/api/dots/kill-switch",
     "/api/dots/digest",
+    "/api/dots/work-brief",
     "/api/dots/connectors",
 )
 

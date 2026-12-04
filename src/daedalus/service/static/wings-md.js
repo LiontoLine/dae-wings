@@ -36,6 +36,24 @@
     return "";
   }
 
+  function parseCitationSpec(rawSpec) {
+    var spec = String(rawSpec == null ? "" : rawSpec).trim();
+    var shortHash = "";
+    var hashMatch = spec.match(/\s+@([A-Fa-f0-9]{6,64})\s*$/);
+    if (hashMatch) {
+      shortHash = hashMatch[1].toLowerCase();
+      spec = spec.slice(0, hashMatch.index).trim();
+    }
+    var pathPart = spec;
+    var headingPart = "";
+    var hashIdx = spec.indexOf("#");
+    if (hashIdx !== -1) {
+      pathPart = spec.slice(0, hashIdx).trim();
+      headingPart = spec.slice(hashIdx + 1).trim();
+    }
+    return { path: pathPart, heading: headingPart, hash: shortHash };
+  }
+
   function renderInline(rawText) {
     var text = String(rawText == null ? "" : rawText);
     var tokens = [];
@@ -61,6 +79,30 @@
       var attrs = isExternal ? ' target="_blank" rel="noopener noreferrer"' : "";
       return stash(
         '<a class="wmd-link" href="' + esc(safeHref) + '"' + attrs + ">" + esc(label) + "</a>"
+      );
+    });
+
+    // 2b. Provenance citations [来源: path#heading @hash] / [Source: ...] rendered as XSS-safe buttons.
+    work = work.replace(/\[(?:来源|Source)\s*[:：]\s*([^\]\n]{1,180})\]/g, function (_m, rawSpec) {
+      var parsed = parseCitationSpec(rawSpec);
+      if (!parsed.path || /[<>]/.test(parsed.path)) {
+        return stash(esc(_m));
+      }
+      var baseName = parsed.path.split("/").pop() || parsed.path;
+      var label = parsed.heading ? baseName + "#" + parsed.heading : baseName;
+      var title = "点击核对原文出处：" + parsed.path + (parsed.heading ? "#" + parsed.heading : "");
+      return stash(
+        '<button type="button" class="wmd-cite" data-cite-path="' +
+          esc(parsed.path) +
+          '" data-cite-heading="' +
+          esc(parsed.heading) +
+          '" data-cite-hash="' +
+          esc(parsed.hash) +
+          '" title="' +
+          esc(title) +
+          '">📎 ' +
+          esc(label) +
+          "</button>"
       );
     });
 
@@ -300,6 +342,7 @@
   var api = {
     esc: esc,
     sanitizeUrl: sanitizeUrl,
+    parseCitationSpec: parseCitationSpec,
     renderInline: renderInline,
     renderMarkdown: renderMarkdown,
   };

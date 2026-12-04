@@ -61,12 +61,14 @@ class LocalDirWorkspace:
         *,
         blob_store: ContentAddressedBlobStore,
         writable_globs: tuple[str, ...] = ("**",),
+        readonly_globs: tuple[str, ...] = ("sources/**",),
         ephemeral: bool = False,
     ) -> None:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.blob_store = blob_store
         self.writable_globs = writable_globs
+        self.readonly_globs = readonly_globs
         if ephemeral:
             self.kind = WorkspaceKind.EPHEMERAL
 
@@ -92,9 +94,32 @@ class LocalDirWorkspace:
 
         if matches_any(ALWAYS_DENIED_PATHS, rel_resolved):
             raise BoundaryViolation(f"resolved path denied by platform policy: {rel_resolved}")
+        if for_write and self.readonly_globs and matches_any(self.readonly_globs, rel_resolved):
+            raise BoundaryViolation(
+                f"path is protected read-only source and cannot be modified: {rel_resolved}"
+            )
         if for_write and self.writable_globs and not matches_any(self.writable_globs, rel_resolved):
             raise BoundaryViolation(f"path outside workspace writable scope: {rel_resolved}")
         return candidate
+
+    def ingest_source(self, safe_filename: str, content: str) -> tuple[str, Path]:
+        """Host-controlled write into the agent-immutable `sources/` folder."""
+        rel = normalize_path(f"sources/{safe_filename}")
+        if not rel.startswith("sources/") or "/" in rel[len("sources/") :]:
+            raise BoundaryViolation(f"invalid source filename: {safe_filename!r}")
+        if matches_any(ALWAYS_DENIED_PATHS, rel):
+            raise BoundaryViolation(f"source path denied by platform policy: {rel}")
+        sources_dir = (self.root / "sources").resolve()
+        if not sources_dir.is_relative_to(self.root):
+            raise BoundaryViolation("sources directory escapes workspace root")
+        sources_dir.mkdir(parents=True, exist_ok=True)
+        target = (sources_dir / rel[len("sources/") :]).resolve()
+        if not target.is_relative_to(sources_dir):
+            raise BoundaryViolation(f"source target escapes sources/: {safe_filename!r}")
+        if target.exists() and target.is_symlink():
+            raise BoundaryViolation(f"symlink source refused: {safe_filename!r}")
+        target.write_text(content, encoding="utf-8")
+        return rel, target
 
     def read_text(self, relative_path: str, *, max_bytes: int = 256_000) -> str:
         path = self.resolve_path(relative_path, for_write=False)

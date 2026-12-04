@@ -18,13 +18,14 @@ from pydantic import BaseModel, Field
 from daedalus.application.identity import IdentityRequired
 from daedalus.domain.fsm import RUN_TERMINAL
 from daedalus.domain.identity import IdentityError
-from daedalus.errors import DaedalusError, IllegalTransition
+from daedalus.errors import BoundaryViolation, DaedalusError, IllegalTransition
 from daedalus.harness.contracts import (
     MemoryLayer,
     MissionConstraints,
     TriggerKind,
     WorkspaceKind,
 )
+from daedalus.harness.evidence import SourceEvidenceError
 from daedalus.harness.handoff import DailyBudgetExhausted, HandoffDriftError, HandoffError
 from daedalus.harness.memory import MemoryError as HarnessMemoryError
 from daedalus.harness.memory import MemoryPoisoningBlocked
@@ -81,6 +82,18 @@ class ChatRequest(BaseModel):
     role_preset: Literal["general", "report", "notes", "coder"] = "general"
     enabled_capabilities: list[str] | None = None
     record_memory: bool | None = None
+    save_preference: bool = False
+    preference_rule: str = Field(default="", max_length=600)
+
+
+class SourceFileUpload(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    content: str = Field(default="")
+
+
+class IngestSourcesRequest(BaseModel):
+    files: list[SourceFileUpload] = Field(min_length=1, max_length=20)
+    actor: str = Field(default="user", min_length=1, max_length=80)
 
 
 class SteerRequest(BaseModel):
@@ -185,6 +198,8 @@ def _raise_http(error: Exception) -> None:
         error,
         (
             SecretInPayload,
+            SourceEvidenceError,
+            BoundaryViolation,
             HarnessMemoryError,
             HandoffError,
             TriggerError,
@@ -257,6 +272,50 @@ def dots_router(state: Any) -> APIRouter:
             _raise_http(error)
             raise
 
+    @router.get("/missions/{mission_id}/sources")
+    def list_mission_sources(
+        mission_id: str,
+        max_files: int = Query(default=120, ge=1, le=400),
+    ) -> dict[str, Any]:
+        try:
+            return _dots().list_sources(mission_id, max_files=max_files)
+        except Exception as error:
+            _raise_http(error)
+            raise
+
+    @router.post("/missions/{mission_id}/sources", status_code=201)
+    def ingest_mission_sources(
+        mission_id: str,
+        body: IngestSourcesRequest,
+    ) -> dict[str, Any]:
+        try:
+            return _dots().ingest_sources(
+                mission_id,
+                [{"name": f.name, "content": f.content} for f in body.files],
+                actor=body.actor,
+            )
+        except Exception as error:
+            _raise_http(error)
+            raise
+
+    @router.get("/missions/{mission_id}/source-snippet")
+    def get_mission_source_snippet(
+        mission_id: str,
+        path: str = Query(min_length=1, max_length=512),
+        heading: str = Query(default="", max_length=200),
+        expected_hash: str = Query(default="", max_length=64),
+    ) -> dict[str, Any]:
+        try:
+            return _dots().get_source_snippet(
+                mission_id,
+                path,
+                heading=heading,
+                expected_hash=expected_hash,
+            )
+        except Exception as error:
+            _raise_http(error)
+            raise
+
     @router.post("/missions/{mission_id}/chat")
     def chat_mission(mission_id: str, body: ChatRequest) -> JSONResponse:
         try:
@@ -269,6 +328,8 @@ def dots_router(state: Any) -> APIRouter:
                 role_preset=body.role_preset,
                 enabled_capabilities=body.enabled_capabilities,
                 record_memory=body.record_memory,
+                save_preference=body.save_preference,
+                preference_rule=body.preference_rule,
             )
             status = 200 if body.wait else 202
             return JSONResponse(status_code=status, content=payload)
@@ -659,6 +720,10 @@ def dots_router(state: Any) -> APIRouter:
             else verifier.generate_daily_digest(day_iso=day, record_event=False)
         )
         return {"digest": digest.to_dict()}
+
+    @router.get("/work-brief")
+    def daily_work_brief(day: str = Query(default="")) -> dict[str, Any]:
+        return {"brief": _dots().build_work_brief(day_iso=day)}
 
     @router.get("/connectors")
     def list_connectors() -> dict[str, Any]:

@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Dae-Wings</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-4" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-4" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-5" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-5" />
 </head>
 <body data-page="wings">
   <section
@@ -128,7 +128,7 @@
           <!-- Spacious Conversation Stream / Welcome Cards -->
           <div id="dots-stream" class="dots-stream" aria-live="polite">
             <div class="wings-welcome" id="wings-welcome">
-              <img src="/static/wings-icon.svg?v=wings-p5-4" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
+              <img src="/static/wings-icon.svg?v=wings-p5-5" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
               <h3>今天想一起搞定什么？</h3>
               <p class="wings-sub">点下面一张卡片直接开始，或在底部输入框随口交代就好</p>
               <div class="wings-quick-grid">
@@ -154,8 +154,17 @@
 
           <!-- Consumer-Friendly Flagship Composer: Rich, Clear, Zero Jargon -->
           <form id="dots-composer" class="dots-composer">
-            <!-- Attachment Chips (populated when user picks local files) -->
+            <!-- Attachment Chips (uploaded into read-only sources/ on send) -->
             <div id="wings-attach-chips" class="wings-attach-chips" hidden></div>
+
+            <!-- Revision Feedback Split Bar (shown on follow-up turns) -->
+            <div id="wings-revision-bar" class="wings-revision-bar" hidden>
+              <span class="wings-more-label">改稿意图：</span>
+              <label class="dots-mode-opt" title="勾选后将本条改稿要求同时记入「关于你」，作为以后长期适用的汇报口径（随时可改可删）">
+                <input type="checkbox" id="wings-save-pref-check" />
+                <span>💡 同时记住这条汇报口径（不勾选则仅修订本次草稿）</span>
+              </label>
+            </div>
 
             <!-- Main Spacious Input -->
             <textarea
@@ -198,9 +207,9 @@
             <!-- Single Clean Bottom Control Bar -->
             <div class="wings-composer-foot">
               <div class="wings-composer-left">
-                <!-- Real File Picker -->
-                <input id="wings-file-input" type="file" accept=".md,.txt,.csv,.json,.yaml,.yml,.log,.html,.py,.js,.ts" multiple hidden />
-                <button type="button" id="wings-attach-btn" class="wings-tool-btn" title="添加本地文本或 Markdown 资料">📎 添文件</button>
+                <!-- Real File Picker (ingests into read-only sources/) -->
+                <input id="wings-file-input" type="file" accept=".md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.log,.rst" multiple hidden />
+                <button type="button" id="wings-attach-btn" class="wings-tool-btn" title="添加本地资料到只读 sources/ 目录（单文件最大 512KB，支持直接拖入输入框）">📎 添素材</button>
 
                 <span class="wings-divider" aria-hidden="true"></span>
 
@@ -237,12 +246,12 @@
         </div>
       </section>
 
-      <!-- VIEW 2: ✨ 今日简报 -->
+      <!-- VIEW 2: ✨ 今日简报 (Business Work Brief + Collapsible Diagnostics) -->
       <section class="wings-view" data-view-panel="brief" aria-label="今日工作简报">
         <div class="wings-page-head">
           <div>
             <h2>✨ 今日简报</h2>
-            <p class="wings-sub">一屏看完今天的对话进展、待确认事项与记忆沉淀，支持一键导出汇报。</p>
+            <p class="wings-sub">一眼看清今日变动素材、最新草稿出处覆盖、待你决定事项与缺证据提醒。</p>
           </div>
           <div class="dots-head-actions">
             <button type="button" id="wings-brief-refresh" class="wings-btn ghost small">刷新</button>
@@ -251,17 +260,61 @@
           </div>
         </div>
         <div id="wings-brief-kpis" class="wings-kpi-grid">
-          <div class="dots-empty">正在汇总今日动态...</div>
+          <div class="dots-empty">正在汇总今日工作进展...</div>
         </div>
-        <div class="wings-card-panel">
-          <div class="wings-panel-head">
-            <strong>今日工作与安全小结</strong>
-            <span id="wings-brief-meta" class="wings-sub"></span>
+
+        <div class="wings-two-col wings-brief-grid">
+          <div class="wings-card-panel">
+            <div class="wings-panel-head">
+              <strong>📝 最新生成草稿</strong>
+              <span class="wings-sub">点任意草稿直接预览与核对出处</span>
+            </div>
+            <div id="wings-brief-drafts" class="dots-card-stack">
+              <div class="dots-empty">暂无草稿产物。</div>
+            </div>
           </div>
+
+          <div class="wings-card-panel">
+            <div class="wings-panel-head">
+              <strong>⏳ 待你决定的事项</strong>
+              <span class="wings-sub">敏感签批、信息冲突与任务阻塞</span>
+            </div>
+            <div id="wings-brief-decisions" class="dots-card-stack">
+              <div class="dots-empty">当前没有需要你拍板的事项。</div>
+            </div>
+          </div>
+
+          <div class="wings-card-panel">
+            <div class="wings-panel-head">
+              <strong>🔍 缺证据与待核验提醒</strong>
+              <span class="wings-sub">发布前建议核对的缺出处、过期引用或“未明确”项</span>
+            </div>
+            <div id="wings-brief-gaps" class="dots-card-stack">
+              <div class="dots-empty">草稿证据覆盖良好，暂无明显缺口。</div>
+            </div>
+          </div>
+
+          <div class="wings-card-panel">
+            <div class="wings-panel-head">
+              <strong>📂 授权素材与近期变动</strong>
+              <span class="wings-sub">只读素材区（sources/）与关联笔记</span>
+            </div>
+            <div id="wings-brief-sources" class="dots-card-stack">
+              <div class="dots-empty">暂无已挂载的只读素材。</div>
+            </div>
+          </div>
+        </div>
+
+        <details class="wings-card-panel wings-diag-details">
+          <summary class="wings-diag-summary">
+            <strong>⚙️ 系统运行诊断</strong>
+            <span id="wings-brief-meta" class="wings-sub">会话、Token、触发器与记忆温度统计（点击展开）</span>
+          </summary>
+          <div id="wings-brief-diag-kpis" class="wings-kpi-grid"></div>
           <div id="wings-brief-body" class="wings-brief-body">
-            <div class="dots-empty">暂无摘要内容。</div>
+            <div class="dots-empty">暂无诊断摘要。</div>
           </div>
-        </div>
+        </details>
       </section>
 
       <!-- VIEW 3: 📌 帮你跟进 -->
@@ -441,8 +494,19 @@
 
       <div class="dots-tab-panel active" data-panel="artifacts">
         <div class="dots-panel-toolbar">
-          <span class="wings-sub">点任意文件直接预览、复制或下载</span>
+          <span class="wings-sub">点任意文件或正文中的 📎 出处胶囊即可对照原文</span>
           <button type="button" id="wings-refresh-files" class="wings-btn ghost small">刷新</button>
+        </div>
+        <div id="wings-cite-box" class="wings-cite-box" hidden>
+          <div class="wings-preview-head">
+            <strong id="wings-cite-title">📎 原文出处对照</strong>
+            <div class="dots-toolbar-btns">
+              <a id="wings-cite-obsidian" class="wings-btn ghost small" href="#" hidden>在 Obsidian 中打开 ↗</a>
+              <button type="button" id="wings-cite-close" class="wings-icon-close" aria-label="关闭出处">✕</button>
+            </div>
+          </div>
+          <div id="wings-cite-meta" class="wings-cite-meta"></div>
+          <pre id="wings-cite-body" class="wings-step-pre"></pre>
         </div>
         <div id="wings-files-list" class="wings-files-list">
           <div class="dots-empty">本次对话还没有生成文件。</div>
@@ -451,6 +515,7 @@
           <div class="wings-preview-head">
             <strong id="wings-file-preview-name" class="mono"></strong>
             <div class="dots-toolbar-btns">
+              <a id="wings-file-obsidian" class="wings-btn ghost small" href="#" hidden>Obsidian ↗</a>
               <button type="button" id="wings-file-copy" class="wings-btn ghost small">复制</button>
               <button type="button" id="wings-file-download" class="wings-btn primary small">下载</button>
             </div>
@@ -547,7 +612,7 @@
     </dialog>
   </section>
 
-  <script src="/static/wings-md.js?v=wings-p5-4"></script>
-  <script src="/static/dots.js?v=wings-p5-4"></script>
+  <script src="/static/wings-md.js?v=wings-p5-5"></script>
+  <script src="/static/dots.js?v=wings-p5-5"></script>
 </body>
 </html>

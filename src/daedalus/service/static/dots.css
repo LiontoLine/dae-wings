@@ -1782,6 +1782,84 @@ pre,
   background: #f5a623;
 }
 
+.wmd-cite {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin: 0 2px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--w-border-strong);
+  background: var(--w-accent-soft);
+  color: var(--w-accent-ink);
+  font-size: 0.76rem;
+  font-family: inherit;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+
+.wmd-cite:hover {
+  transform: translateY(-1px);
+  border-color: var(--w-accent);
+}
+
+.wings-cite-box {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--w-accent);
+  background: var(--w-surface-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wings-cite-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wings-revision-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: 9px;
+  background: var(--w-surface-soft);
+  border: 1px solid var(--w-border);
+  font-size: 0.78rem;
+}
+
+.dots-composer.drag-over {
+  outline: 2px dashed var(--w-accent);
+  outline-offset: 2px;
+  background: var(--w-accent-soft);
+}
+
+.wings-brief-grid {
+  margin-top: 12px;
+}
+
+.wings-diag-details {
+  margin-top: 14px;
+}
+
+.wings-diag-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.wings-diag-summary::-webkit-details-marker {
+  display: none;
+}
+
 .dots-empty {
   padding: 16px;
   text-align: center;

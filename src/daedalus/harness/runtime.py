@@ -24,7 +24,21 @@ from daedalus.application.worker import CodingWorker
 from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.domain.spec import RiskLevel
-from daedalus.errors import DaedalusError
+from daedalus.errors import BoundaryViolation, DaedalusError
+from daedalus.harness.evidence import (
+    MAX_SOURCES_PER_BATCH,
+    SourceEvidenceError,
+    audit_draft_evidence,
+    build_obsidian_uri,
+    extract_source_snippet,
+    find_obsidian_vault,
+    index_workspace_sources,
+    parse_markdown_document,
+    sanitize_source_filename,
+    sha256_text,
+    short_hash,
+    validate_source_content,
+)
 from daedalus.harness.channels import (
     ChannelDispatcher,
     MacOSNotifyChannel,
@@ -50,6 +64,7 @@ from daedalus.harness.tools.coding_repo import register_coding_repo_tool
 from daedalus.harness.tools.filesystem import register_filesystem_tools
 from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
 from daedalus.harness.tools.shell import register_shell_tool
+from daedalus.harness.tools.sources import register_source_tools
 from daedalus.harness.tools.web import register_web_fetch_tool
 from daedalus.harness.triggers import TriggerDaemon, TriggerRecord
 from daedalus.harness.verifier import PeriodicVerifier
@@ -90,8 +105,8 @@ class DotsFileNotFound(DotsRuntimeError):
 
 
 _CAPABILITY_TOOL_MAP: dict[str, tuple[str, ...]] = {
-    "files": ("fs_read", "fs_list", "fs_write", "fs_delete", "fs_rollback"),
-    "files_read": ("fs_read", "fs_list"),
+    "files": ("fs_read", "fs_list", "source_search", "fs_write", "fs_delete", "fs_rollback"),
+    "files_read": ("fs_read", "fs_list", "source_search"),
     "files_write": ("fs_write", "fs_rollback"),
     "files_delete": ("fs_delete",),
     "memory": ("memory_recall", "memory_save", "memory_propose_preference"),
@@ -583,6 +598,7 @@ class DotsRuntime:
             allowed_tools=(
                 "fs_read",
                 "fs_list",
+                "source_search",
                 "fs_write",
                 "fs_delete",
                 "fs_rollback",
@@ -674,6 +690,7 @@ class DotsRuntime:
 
         registry = ToolRegistry()
         register_filesystem_tools(registry, workspace)
+        register_source_tools(registry, workspace)
         register_shell_tool(registry, workspace)
         register_web_fetch_tool(
             registry,
@@ -816,6 +833,8 @@ class DotsRuntime:
         enabled_capabilities: list[str] | None = None,
         allow_reopen: bool = True,
         record_memory: bool | None = None,
+        save_preference: bool = False,
+        preference_rule: str = "",
     ) -> dict[str, Any]:
         mission = self.missions.get_mission(mission_id)
         if mission is None:
@@ -890,6 +909,35 @@ class DotsRuntime:
 
         prior_history = self.events.conversation_history(mission_id)
 
+        saved_preference: dict[str, Any] | None = None
+        if save_preference:
+            rule_text = (preference_rule.strip() or message.strip())[:600]
+            if rule_text:
+                outcome = self.memory.remember(
+                    layer=MemoryLayer.SEMANTIC,
+                    scope="global",
+                    memory_key=f"pref.rule.{sha256_text(rule_text)[:10]}",
+                    content=rule_text,
+                    importance=0.8,
+                    pinned=False,
+                    confirmed_by=actor,
+                    tainted=False,
+                    source_ref=f"revision_rule:{mission_id}",
+                    actor=actor,
+                )
+                saved_preference = outcome.record.to_dict()
+                self.events.publish(
+                    mission_id,
+                    "preference_saved",
+                    {
+                        "memory_id": outcome.record.memory_id,
+                        "memory_key": outcome.record.memory_key,
+                        "content": outcome.record.content,
+                        "actor": actor,
+                    },
+                    actor=actor,
+                )
+
         if message.strip():
             msg_payload: dict[str, Any] = {
                 "actor": actor,
@@ -899,6 +947,8 @@ class DotsRuntime:
             }
             if normalized_caps is not None:
                 msg_payload["enabled_capabilities"] = normalized_caps
+            if saved_preference is not None:
+                msg_payload["saved_preference_id"] = saved_preference["memory_id"]
             self.events.publish(mission_id, "user_message", msg_payload, actor=actor)
 
         def _execute() -> LoopResult:
@@ -967,7 +1017,10 @@ class DotsRuntime:
             except Exception as error:
                 _handle_failure(error)
                 raise
-            return {"accepted": True, "completed": True, "result": result.to_dict()}
+            out: dict[str, Any] = {"accepted": True, "completed": True, "result": result.to_dict()}
+            if saved_preference is not None:
+                out["saved_preference"] = saved_preference
+            return out
 
         def _execute_bg() -> LoopResult | None:
             try:
@@ -979,12 +1032,15 @@ class DotsRuntime:
         future = self._pool.submit(_execute_bg)
         with self._lock:
             self._active_futures[mission_id] = future
-        return {
+        bg_out: dict[str, Any] = {
             "accepted": True,
             "completed": False,
             "mission_id": mission_id,
             "message": "session started in background; subscribe to SSE stream for live updates",
         }
+        if saved_preference is not None:
+            bg_out["saved_preference"] = saved_preference
+        return bg_out
 
     def steer_mission(
         self,
@@ -1324,4 +1380,292 @@ class DotsRuntime:
             "binary": is_binary,
             "is_markdown": suffix in {".md", ".markdown"},
             "content": text,
+            "obsidian_uri": build_obsidian_uri(root, resolved.relative_to(root).as_posix()),
+        }
+
+    # ---------------------------------------------- read-only source ingestion & provenance
+    def ingest_sources(
+        self,
+        mission_id: str,
+        files: list[dict[str, str]],
+        *,
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        """Safely upload user files into the agent-immutable `sources/` folder."""
+        if not files:
+            raise SourceEvidenceError("请至少提供一个素材文件")
+        if len(files) > MAX_SOURCES_PER_BATCH:
+            raise SourceEvidenceError(f"单次最多上传 {MAX_SOURCES_PER_BATCH} 个素材文件")
+        root = self._mission_workspace_dir(mission_id)
+        ws = LocalDirWorkspace(root, blob_store=self.blob_store)
+        ingested: list[dict[str, Any]] = []
+        for item in files:
+            safe_name = sanitize_source_filename(str(item.get("name") or ""))
+            clean_content = validate_source_content(safe_name, str(item.get("content") or ""))
+            rel, target = ws.ingest_source(safe_name, clean_content)
+            full_sha = sha256_text(clean_content)
+            parsed = parse_markdown_document(clean_content)
+            ingested.append(
+                {
+                    "path": rel,
+                    "name": safe_name,
+                    "size_bytes": len(clean_content.encode("utf-8")),
+                    "sha256": full_sha,
+                    "short_hash": short_hash(full_sha),
+                    "readonly_protected": True,
+                    "headings": parsed["headings"][:20],
+                    "tags": parsed["tags"][:15],
+                    "open_tasks_count": len(parsed["open_tasks"]),
+                    "obsidian_uri": build_obsidian_uri(root, rel),
+                }
+            )
+        self.events.publish(
+            mission_id,
+            "sources_ingested",
+            {
+                "actor": actor,
+                "count": len(ingested),
+                "sources": [
+                    {
+                        "path": s["path"],
+                        "short_hash": s["short_hash"],
+                        "size_bytes": s["size_bytes"],
+                        "headings": [h["text"] for h in s["headings"][:6]],
+                    }
+                    for s in ingested
+                ],
+            },
+            actor=actor,
+        )
+        vault_info = find_obsidian_vault(root)
+        return {
+            "mission_id": mission_id,
+            "obsidian_vault": vault_info[1] if vault_info else "",
+            "sources": ingested,
+        }
+
+    def list_sources(self, mission_id: str, *, max_files: int = 120) -> dict[str, Any]:
+        root = self._mission_workspace_dir(mission_id)
+        report = index_workspace_sources(root, include_drafts=False, max_files=max_files)
+        return {"mission_id": mission_id, **report}
+
+    def get_source_snippet(
+        self,
+        mission_id: str,
+        rel_path: str,
+        *,
+        heading: str = "",
+        expected_hash: str = "",
+    ) -> dict[str, Any]:
+        root = self._mission_workspace_dir(mission_id)
+        try:
+            snip = extract_source_snippet(
+                root,
+                rel_path,
+                heading=heading,
+                expected_hash=expected_hash,
+            )
+        except FileNotFoundError as error:
+            raise DotsFileNotFound(str(error)) from error
+        except BoundaryViolation as error:
+            raise DotsRuntimeError(str(error)) from error
+        return {"mission_id": mission_id, **snip}
+
+    # ------------------------------------------------- business-oriented daily work brief
+    def build_work_brief(self, *, day_iso: str = "") -> dict[str, Any]:
+        """Produce a user-centric work brief (changes, decisions, drafts, evidence gaps) + diagnostics."""
+        target_day = (day_iso.strip() or utc_now()[:10])[:10]
+        missions = self.list_missions(limit=25)
+        approvals = self.list_approvals(status=OutboxStatus.AWAITING_APPROVAL.value, limit=30)
+
+        changed_sources: list[dict[str, Any]] = []
+        recent_drafts: list[dict[str, Any]] = []
+        pending_decisions: list[dict[str, Any]] = []
+        evidence_gaps: list[dict[str, Any]] = []
+
+        for appr in approvals:
+            pending_decisions.append(
+                {
+                    "kind": "approval",
+                    "mission_id": appr["mission_id"],
+                    "outbox_id": appr["outbox_id"],
+                    "title": f"待签批外部/敏感动作：{appr['tool_name']}",
+                    "detail": f"风险级别 {appr['risk_level']} · {'含外部内容隔离' if appr['tainted_context'] else '本地发起'}",
+                    "created_at": appr["created_at"],
+                }
+            )
+
+        seen_source_keys: set[tuple[str, str]] = set()
+        seen_draft_keys: set[tuple[str, str]] = set()
+
+        for m in missions:
+            mid = str(m["mission_id"])
+            m_title = str(m.get("title") or mid)
+            try:
+                ws_root = self._mission_workspace_dir(mid)
+            except DotsMissionNotFound:
+                continue
+            if not ws_root.is_dir():
+                continue
+
+            # 1. Indexed sources
+            src_idx = index_workspace_sources(ws_root, include_drafts=False, max_files=30)
+            for src in src_idx["sources"]:
+                key = (str(ws_root), src["path"])
+                if key in seen_source_keys:
+                    continue
+                seen_source_keys.add(key)
+                changed_sources.append(
+                    {
+                        "mission_id": mid,
+                        "mission_title": m_title,
+                        "path": src["path"],
+                        "name": src["name"],
+                        "role": src["role"],
+                        "short_hash": src["short_hash"],
+                        "modified_at": src["modified_at"],
+                        "open_tasks_count": src["open_tasks_count"],
+                        "obsidian_uri": src["obsidian_uri"],
+                        "changed_today": str(src["modified_at"]).startswith(target_day),
+                    }
+                )
+
+            # 2. Recent drafts under drafts/ or reports/
+            draft_idx = index_workspace_sources(ws_root, include_drafts=True, max_files=60)
+            for item in draft_idx["sources"]:
+                if item["role"] != "draft":
+                    continue
+                dkey = (str(ws_root), item["path"])
+                if dkey in seen_draft_keys:
+                    continue
+                seen_draft_keys.add(dkey)
+                try:
+                    full_text = (ws_root / item["path"]).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                audit = audit_draft_evidence(ws_root, item["path"], full_text)
+                recent_drafts.append(
+                    {
+                        "mission_id": mid,
+                        "mission_title": m_title,
+                        "path": item["path"],
+                        "name": item["name"],
+                        "modified_at": item["modified_at"],
+                        "short_hash": item["short_hash"],
+                        "obsidian_uri": item["obsidian_uri"],
+                        "citations_count": audit["citations_count"],
+                        "cited_claims": audit["cited_claims"],
+                        "uncited_claims_count": audit["uncited_claims_count"],
+                        "coverage_ratio": audit["coverage_ratio"],
+                        "conflicts_count": len(audit["conflicts"]),
+                        "unresolved_count": len(audit["unresolved_items"]),
+                        "broken_citations_count": len(audit["broken_citations"]),
+                        "stale_citations_count": len(audit["stale_citations"]),
+                    }
+                )
+                for conflict in audit["conflicts"]:
+                    pending_decisions.append(
+                        {
+                            "kind": "conflict",
+                            "mission_id": mid,
+                            "mission_title": m_title,
+                            "draft_path": item["path"],
+                            "title": f"草稿存在信息冲突：{item['name']}",
+                            "detail": conflict["text"],
+                            "line": conflict["line"],
+                        }
+                    )
+                for gap in audit["uncited_claims"]:
+                    evidence_gaps.append(
+                        {
+                            "kind": "uncited_claim",
+                            "mission_id": mid,
+                            "mission_title": m_title,
+                            "draft_path": item["path"],
+                            "heading": gap["heading"],
+                            "line": gap["line"],
+                            "text": gap["text"],
+                            "reason": "缺少 [来源: ...] 出处标注",
+                        }
+                    )
+                for stale in audit["stale_citations"]:
+                    evidence_gaps.append(
+                        {
+                            "kind": "stale_citation",
+                            "mission_id": mid,
+                            "mission_title": m_title,
+                            "draft_path": item["path"],
+                            "heading": stale.get("heading", ""),
+                            "line": stale["line"],
+                            "text": stale["raw"],
+                            "reason": f"源文档已更新（引用 @{stale['short_hash']} → 当前 @{stale['current_hash']}）",
+                        }
+                    )
+                for broken in audit["broken_citations"]:
+                    evidence_gaps.append(
+                        {
+                            "kind": "broken_citation",
+                            "mission_id": mid,
+                            "mission_title": m_title,
+                            "draft_path": item["path"],
+                            "heading": broken.get("heading", ""),
+                            "line": broken["line"],
+                            "text": broken["raw"],
+                            "reason": f"引用的源文件不存在：{broken['path']}",
+                        }
+                    )
+                for unres in audit["unresolved_items"]:
+                    evidence_gaps.append(
+                        {
+                            "kind": "unresolved_item",
+                            "mission_id": mid,
+                            "mission_title": m_title,
+                            "draft_path": item["path"],
+                            "heading": unres["heading"],
+                            "line": unres["line"],
+                            "text": unres["text"],
+                            "reason": "待确认或未明确负责人/日期",
+                        }
+                    )
+
+            # 3. Open blockers from latest verified ProgressArtifact
+            sessions = self.missions.list_sessions(mid)
+            for sess in reversed(sessions):
+                prog = self.missions.load_progress(sess)
+                if prog is not None:
+                    for blocker in prog.open_blockers:
+                        if not blocker.startswith("awaiting_approval:"):
+                            pending_decisions.append(
+                                {
+                                    "kind": "blocker",
+                                    "mission_id": mid,
+                                    "mission_title": m_title,
+                                    "title": f"任务阻塞：{m_title}",
+                                    "detail": blocker,
+                                }
+                            )
+                    break
+
+        changed_sources.sort(key=lambda r: (not r["changed_today"], r["modified_at"]), reverse=False)
+        changed_sources.sort(key=lambda r: r["modified_at"], reverse=True)
+        recent_drafts.sort(key=lambda r: r["modified_at"], reverse=True)
+
+        diagnostics = self.verifier.generate_daily_digest(
+            day_iso=target_day,
+            record_event=False,
+        ).to_dict()
+
+        return {
+            "day": target_day,
+            "summary": {
+                "changed_sources_count": len(changed_sources),
+                "recent_drafts_count": len(recent_drafts),
+                "pending_decisions_count": len(pending_decisions),
+                "evidence_gaps_count": len(evidence_gaps),
+            },
+            "changed_sources": changed_sources[:20],
+            "recent_drafts": recent_drafts[:20],
+            "pending_decisions": pending_decisions[:20],
+            "evidence_gaps": evidence_gaps[:30],
+            "diagnostics": diagnostics,
         }

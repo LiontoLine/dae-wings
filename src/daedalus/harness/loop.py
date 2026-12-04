@@ -89,11 +89,11 @@ _ROLE_GUIDANCE: dict[str, str] = {
     "general": "Role preset: Wings General Assistant for everyday collaboration and productivity.",
     "report": (
         "Role preset: Work Report Specialist. Lead with key conclusions, quantify outcomes, "
-        "list risks and next-week priorities in crisp Markdown."
+        "cite source files for every delivered claim, list risks and next-week priorities in crisp Markdown."
     ),
     "notes": (
-        "Role preset: Meeting & Notes Specialist. Extract decisions, owners, deadlines, and "
-        "Markdown task checklists (- [ ] / - [x])."
+        "Role preset: Meeting & Notes Specialist. Separate '已决定', '待确认', and '行动项' (- [ ] / - [x]). "
+        "Cite source headings, flag conflicting notes explicitly, and write '未明确' for missing owners or dates."
     ),
     "coder": (
         "Role preset: Supervised Engineering Specialist. Confirm target repo/scope and use "
@@ -479,6 +479,21 @@ class AgentLoop:
                     for h in extra_hits
                 ]
                 sections.append("=== RELEVANT PERSONAL MEMORIES ===\n" + "\n".join(mem_lines))
+
+        active_tool_names = {str(spec.get("name", "")) for spec in tool_specs}
+        if active_tool_names & {"source_search", "fs_read"}:
+            sections.append(
+                "=== EVIDENCE & CITATION CONTRACT ===\n"
+                "- Prefer `source_search` to discover read-only files under `sources/` or authorized notes "
+                "and retrieve exact headings and `@short_hash` tags.\n"
+                "- When drafting meeting minutes, weekly reports, or summaries from files, attach an inline "
+                "source tag to every key decision, fact, or action item using exact format: "
+                "`[来源: relative/path.md#Heading @short_hash]` (or `[来源: relative/path.md @short_hash]`).\n"
+                "- If two source files conflict, mark it explicitly as `⚠️ 冲突待确认` with both citations; "
+                "do NOT silently decide on the user's behalf.\n"
+                "- Never fabricate owners, metrics, or deadlines — write `未明确` when missing.\n"
+                "- Write generated drafts under `drafts/` (e.g., `drafts/minutes-v1.md`) and NEVER modify `sources/`."
+            )
 
         sections.append(
             "=== REGISTERED TOOLS ===\n"
