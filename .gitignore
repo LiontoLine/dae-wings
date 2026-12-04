@@ -77,6 +77,8 @@ scratch/
 !/docs/roadmap.md
 !/docs/publishing.md
 !/docs/release-notes-2026-11.md
+!/docs/screenshots/
+!/docs/screenshots/*.png
 
 # Local release bundles and review output
 /public-release/

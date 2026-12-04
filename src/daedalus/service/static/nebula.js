@@ -113,16 +113,16 @@
     var clusterColors = {};
     var count = Math.max(1, clusters.length);
 
-    // Place clouds along a gentle tilted 3D galactic spiral ring with realistic Z depth!
-    var baseRadius = count <= 1 ? 0 : Math.min(340, 175 + count * 28);
+    // Place clouds along a spacious tilted 3D galactic spiral ring with realistic Z depth!
+    var baseRadius = count <= 1 ? 0 : Math.min(450, 240 + count * 36);
     clusters.forEach(function (cl, idx) {
       var angle = (idx / count) * Math.PI * 2 - Math.PI / 2;
-      var elev = Math.sin(idx * 1.9 + 0.6) * 105;
-      var radialJitter = (idx % 2 === 0 ? 1.06 : 0.88) * baseRadius;
+      var elev = Math.sin(idx * 2.1 + 0.5) * 125;
+      var radialJitter = (idx % 2 === 0 ? 1.12 : 0.88) * baseRadius;
       clusterAnchors[cl.cluster_id] = {
         x: Math.cos(angle) * radialJitter,
         y: elev,
-        z: Math.sin(angle) * radialJitter * 0.92,
+        z: Math.sin(angle) * radialJitter * 0.94,
       };
       clusterColors[cl.cluster_id] = cl.color || "#6c8cff";
     });
@@ -189,20 +189,20 @@
         b: Math.min(255, Math.round(baseRgb.b * 0.85 + 85)),
       };
 
-      // 1) Core volumetric wisps enveloping the cluster center
-      var corePuffs = 12;
+      // 1) Core volumetric wisps enveloping the cluster center (jewel-toned, never overexposed!)
+      var corePuffs = 9;
       for (var p = 0; p < corePuffs; p++) {
         var key = cl.cluster_id + ":p:" + p;
         var a1 = hash01(key + "a") * Math.PI * 2;
         var a2 = Math.acos(2 * hash01(key + "b") - 1);
-        var rad = 22 + hash01(key + "r") * 110;
+        var rad = 28 + hash01(key + "r") * 115;
         cloudPuffs.push({
           cluster_id: cl.cluster_id,
           x: cx + Math.sin(a2) * Math.cos(a1) * rad,
           y: cy + Math.cos(a2) * rad * 0.68,
           z: cz + Math.sin(a2) * Math.sin(a1) * rad,
-          size: 78 + hash01(key + "s") * 96,
-          alpha: 0.13 + hash01(key + "al") * 0.12,
+          size: 74 + hash01(key + "s") * 92,
+          alpha: 0.055 + hash01(key + "al") * 0.048,
           rgb: p % 3 === 0 ? companionRgb : baseRgb,
           spriteIdx: p % 3,
           rot: hash01(key + "rot") * Math.PI * 2,
@@ -212,12 +212,12 @@
       members.forEach(function (m, mIdx) {
         cloudPuffs.push({
           cluster_id: cl.cluster_id,
-          x: m.x + (hash01(m.id + ":nx") - 0.5) * 26,
-          y: m.y + (hash01(m.id + ":ny") - 0.5) * 20,
-          z: m.z + (hash01(m.id + ":nz") - 0.5) * 26,
-          size: 52 + (m.radius || 10) * 3.4,
-          alpha: m.temperature_band === "hot" ? 0.18 : 0.11,
-          rgb: m.temperature_band === "hot" ? { r: 255, g: 162, b: 74 } : baseRgb,
+          x: m.x + (hash01(m.id + ":nx") - 0.5) * 28,
+          y: m.y + (hash01(m.id + ":ny") - 0.5) * 22,
+          z: m.z + (hash01(m.id + ":nz") - 0.5) * 28,
+          size: 46 + (m.radius || 10) * 2.8,
+          alpha: m.temperature_band === "hot" ? 0.085 : 0.05,
+          rgb: m.temperature_band === "hot" ? { r: 255, g: 158, b: 68 } : baseRgb,
           spriteIdx: (mIdx + 1) % 3,
           rot: hash01(m.id + ":nr") * Math.PI * 2,
         });
@@ -595,8 +595,8 @@
       var ly = half + Math.sin(a) * dist * 0.82;
       var lr = (i === 0 ? 74 : 34 + hash01("r" + seed) * 44);
       var grad = g.createRadialGradient(lx, ly, 2, lx, ly, lr);
-      grad.addColorStop(0, rgba(rgb, i === 0 ? 0.42 : 0.26));
-      grad.addColorStop(0.45, rgba(rgb, 0.11));
+      grad.addColorStop(0, rgba(rgb, i === 0 ? 0.28 : 0.17));
+      grad.addColorStop(0.48, rgba(rgb, 0.08));
       grad.addColorStop(1, rgba(rgb, 0));
       g.fillStyle = grad;
       g.beginPath();

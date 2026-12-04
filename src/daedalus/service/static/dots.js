@@ -719,7 +719,7 @@
 
   function renderMemorySuggestions(memories, promotionCandidates) {
     var pending = (Array.isArray(memories) ? memories : []).filter(function (m) {
-      return !m.verified && !m.tainted;
+      return !m.verified && !m.tainted && m.layer === "procedural";
     });
     var promos = (Array.isArray(promotionCandidates) ? promotionCandidates : []).filter(function (p) {
       return !p.pinned && !p.tainted;

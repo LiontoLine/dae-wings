@@ -1513,6 +1513,11 @@ pre,
   gap: 6px;
 }
 
+.wings-evolve-box[hidden],
+.wings-mem-suggestions[hidden] {
+  display: none;
+}
+
 /* ---------------------------------------------------------------- Right Drawer */
 .wings-drawer {
   background: var(--w-surface);
