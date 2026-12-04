@@ -192,8 +192,27 @@ def test_nebula_js_layout_physics_connected_set_and_inspector_xss_safety() -> No
         const layout = ui.computeInitialLayout(sampleGraph);
         assert.strictEqual(layout.nodes.length, 3);
         layout.nodes.forEach((n) => {{
-          assert(Number.isFinite(n.x) && Number.isFinite(n.y), "node coordinates must be finite");
+          assert(Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.z), "3D coords must be finite");
         }});
+        assert(layout.nodes.some((n) => Math.abs(n.z) > 1), "3D galaxy layout must have real Z depth");
+        assert(Array.isArray(layout.cloudPuffs) && layout.cloudPuffs.length >= 12, "volumetric nebula puffs must exist");
+
+        // 3D perspective foreshortening: closer star has larger projected scale than farther star
+        const cam = {{ yaw: 0, pitch: 0, distance: 600, tx: 0, ty: 0, tz: 0, focal: 700 }};
+        const nearP = ui.project3D(10, 0, -120, cam, 1280, 800);
+        const farP = ui.project3D(10, 0, 180, cam, 1280, 800);
+        const behindP = ui.project3D(0, 0, -620, cam, 1280, 800);
+        assert(nearP.visible && farP.visible && nearP.scale > farP.scale, "near point must project larger");
+        assert.strictEqual(behindP.visible, false, "point behind camera plane must be culled");
+
+        // Semantic zoom-in LOD: zooming into cluster activates floating memory content cards
+        assert.strictEqual(ui.getLodLevel(920).showCards, false);
+        assert.strictEqual(ui.getLodLevel(560).level, 2);
+        assert.strictEqual(ui.getLodLevel(280).showCards, true);
+        assert.strictEqual(ui.getLodLevel(280).showEdgeLabels, true);
+
+        const wrapped = ui.wrapLines("周报一律结论先行：先用三条核心结论总结本周交付，再用表格列出产出指标、风险与下周优先级。", 16, 3);
+        assert(wrapped.length >= 2 && wrapped.length <= 3);
 
         const connected = ui.computeConnectedSet("mem_1", layout.edges, {{ origin: true, semantic: true }});
         assert(connected["mem_1"] && connected["origin:m1"] && connected["mem_2"]);

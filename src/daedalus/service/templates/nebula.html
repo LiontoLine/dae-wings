@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Dae-Wings · 记忆星云</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-nebula-1" />
-  <link rel="stylesheet" href="/static/nebula.css?v=wings-nebula-1" />
+  <title>Dae-Wings · 3D 记忆星云</title>
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-nebula-2" />
+  <link rel="stylesheet" href="/static/nebula.css?v=wings-nebula-2" />
 </head>
 <body data-page="wings-nebula">
   <div id="nebula-shell" class="nebula-shell" data-version="{{ version }}">
-    <!-- Full-Viewport Interactive Starfield Canvas -->
-    <canvas id="nebula-canvas" class="nebula-canvas" aria-label="记忆星云关系图谱画布"></canvas>
+    <!-- Full-Viewport 3D Volumetric Starfield Canvas -->
+    <canvas id="nebula-canvas" class="nebula-canvas" aria-label="3D 记忆星云关系图谱画布"></canvas>
 
     <!-- Floating Hover Tooltip -->
     <div id="nebula-tooltip" class="nebula-tooltip" hidden></div>
@@ -19,8 +19,8 @@
     <div id="nebula-empty" class="nebula-empty-overlay" hidden>
       <div class="nebula-empty-card">
         <div class="nebula-empty-orb" aria-hidden="true">🌌</div>
-        <h2>你的记忆星海还很安静</h2>
-        <p>随着日常对话推进，Dae-Wings 会自动沉淀背景、习惯与演化脉络；也可以先一键载入一组可随时无痕清空的示例记忆星云，提前体验全景视角。</p>
+        <h2>你的 3D 记忆星海还很安静</h2>
+        <p>随着日常对话推进，Dae-Wings 会自动沉淀背景、习惯与演化脉络；也可以先一键载入一组可随时无痕清空的示例记忆星云，在 3D 星空中穿梭查看。</p>
         <div class="nebula-empty-actions">
           <button type="button" id="nebula-empty-seed" class="neb-btn primary">✨ 载入示例记忆星云</button>
           <a href="/wings" class="neb-btn ghost">← 回到工作台聊天</a>
@@ -33,8 +33,8 @@
       <div class="nebula-brand">
         <a href="/wings" class="neb-btn ghost small" title="返回 Dae-Wings 对话工作台">← 返回工作台</a>
         <div class="nebula-title-wrap">
-          <h1>🌌 记忆星云</h1>
-          <span class="nebula-sub">任务源星 · 认知演化 · 语义缠绕 · 热力学温变全景</span>
+          <h1>🌌 3D 记忆星云</h1>
+          <span class="nebula-sub">左键旋转星空 · 滚轮深入星团看记忆内容 · Shift+拖拽平移</span>
         </div>
       </div>
 
@@ -48,9 +48,10 @@
 
       <div class="nebula-actions">
         <input id="nebula-search" type="search" class="neb-search" placeholder="搜索记忆、标签或任务..." aria-label="搜索星云节点" />
+        <button type="button" id="nebula-orbit-btn" class="neb-btn accent small active" title="开关缓慢 3D 环绕漫游">🌀 漫游中</button>
         <button type="button" id="nebula-seed-btn" class="neb-btn accent small" title="一键注入带 demo 标记的示例记忆星云（可随时无痕清空）">✨ 载入示例</button>
         <button type="button" id="nebula-clear-demo-btn" class="neb-btn warn small" hidden title="仅删除带 demo_nebula 标记的示例记忆，不触碰真实记忆">🧹 清空示例</button>
-        <button type="button" id="nebula-reset-view" class="neb-btn ghost small" title="居中适配全部星云">⌖ 居中</button>
+        <button type="button" id="nebula-reset-view" class="neb-btn ghost small" title="回到星系全景视角">⌖ 全景</button>
         <button type="button" id="nebula-refresh" class="neb-btn ghost small" title="重新从本地数据库刷新星云">↻</button>
       </div>
     </header>
@@ -59,8 +60,12 @@
     <aside class="nebula-dock" aria-label="云团目录与图层筛选">
       <div class="nebula-dock-section">
         <div class="nebula-dock-head">
-          <strong>记忆云团</strong>
-          <span id="nebula-cloud-summary" class="nebula-hint">点击云团聚焦</span>
+          <strong>记忆星团（点击飞入近景细看）</strong>
+          <div class="nebula-zoom-controls">
+            <span id="nebula-lod-badge" class="neb-lod-badge">🔭 星系全景</span>
+            <button type="button" id="nebula-zoom-in" class="neb-mini-btn" title="推近进入星团内部">＋</button>
+            <button type="button" id="nebula-zoom-out" class="neb-mini-btn" title="拉远回到星系全景">－</button>
+          </div>
         </div>
         <div id="nebula-cloud-list" class="nebula-cloud-list"></div>
       </div>
@@ -83,10 +88,10 @@
       </div>
 
       <div class="nebula-legend-foot">
-        <span>◆ 菱星 = 任务源头</span>
-        <span>● 暖金 = 高温核心</span>
-        <span>◎ 外圈 = 钉选底色</span>
-        <span>滚轮缩放 · 拖拽星体与画布</span>
+        <span>✦ 脉冲菱星 = 任务源头</span>
+        <span>☀ 暖金星芒 = 核心底色</span>
+        <span>滚轮推进即可展开星团记忆全文卡片</span>
+        <span id="nebula-cloud-summary" class="nebula-hint"></span>
       </div>
     </aside>
 
@@ -106,6 +111,6 @@
     <div id="nebula-toast" class="nebula-toast" hidden></div>
   </div>
 
-  <script src="/static/nebula.js?v=wings-nebula-1"></script>
+  <script src="/static/nebula.js?v=wings-nebula-2"></script>
 </body>
 </html>
