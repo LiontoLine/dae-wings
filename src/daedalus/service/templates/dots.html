@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Dae-Wings</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-9" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-9" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-10" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-10" />
 </head>
 <body data-page="wings">
   <section
@@ -57,6 +57,10 @@
           <span class="wings-nav-lbl">关于你</span>
           <span id="dots-tab-memories-count" class="wings-nav-badge neutral" hidden>0</span>
         </button>
+        <a href="/wings/nebula" id="wings-nav-nebula" class="wings-nav-btn" title="在独立星空云团全景中观察记忆来源、演化与缠绕">
+          <span class="wings-nav-ico" aria-hidden="true">🌌</span>
+          <span class="wings-nav-lbl">星云</span>
+        </a>
       </div>
 
       <div class="wings-nav-foot">
@@ -128,7 +132,7 @@
           <!-- Spacious Conversation Stream / Welcome Cards -->
           <div id="dots-stream" class="dots-stream" aria-live="polite">
             <div class="wings-welcome" id="wings-welcome">
-              <img src="/static/wings-icon.svg?v=wings-p5-9" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
+              <img src="/static/wings-icon.svg?v=wings-p5-10" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
               <h3>今天想一起搞定什么？</h3>
               <p class="wings-sub">点下面一张卡片直接开始，或在底部输入框随口交代就好</p>
               <div class="wings-quick-grid">
@@ -361,6 +365,7 @@
             <p class="wings-sub">对话中会自动识别你的背景与习惯、随使用频率升温、长期未用自动淡忘；这里随时供你查看、确认或撤销。</p>
           </div>
           <div class="dots-head-actions">
+            <a href="/wings/nebula" class="wings-btn primary small" title="进入独立全景记忆星云观察页">🌌 记忆星云 ↗</a>
             <button type="button" id="dots-mem-prune-dry" class="wings-btn ghost small">查看可清理项</button>
             <button type="button" id="dots-mem-prune-run" class="wings-btn ghost small">清理旧记忆</button>
           </div>
@@ -653,7 +658,7 @@
     </dialog>
   </section>
 
-  <script src="/static/wings-md.js?v=wings-p5-9"></script>
-  <script src="/static/dots.js?v=wings-p5-9"></script>
+  <script src="/static/wings-md.js?v=wings-p5-10"></script>
+  <script src="/static/dots.js?v=wings-p5-10"></script>
 </body>
 </html>

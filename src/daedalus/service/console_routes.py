@@ -35,4 +35,18 @@ def console_router(state: Any, templates: Any) -> APIRouter:
         with log_context(component="wings"):
             return _render_wings(request, mission=mission, outbox=outbox)
 
+    @router.get("/wings/nebula", response_class=HTMLResponse)
+    @router.get("/nebula", response_class=HTMLResponse)
+    def console_nebula(request: Request) -> HTMLResponse:
+        """Dae-Wings Memory Nebula observatory: interactive starfield graph."""
+        with log_context(component="wings_nebula"):
+            return templates.TemplateResponse(
+                request,
+                "nebula.html",
+                {
+                    "version": __version__,
+                    "workspace": str(state.settings.workspace.root_path),
+                },
+            )
+
     return router

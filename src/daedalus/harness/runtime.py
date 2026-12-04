@@ -58,6 +58,11 @@ from daedalus.harness.handoff import MissionManager, MissionRecord
 from daedalus.harness.loop import AgentLoop, LoopConfig, LoopResult, build_effort_loop_config
 from daedalus.harness.memory import PersonalMemoryStore, register_memory_tools
 from daedalus.harness.memory_auto import run_auto_memory_maintenance
+from daedalus.harness.memory_nebula import (
+    build_memory_nebula,
+    clear_demo_nebula,
+    seed_demo_nebula,
+)
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
 from daedalus.harness.tools.blobs import register_blob_read_tool
@@ -1384,6 +1389,25 @@ class DotsRuntime:
             "core_count": len(core),
             "promotion_candidates": [rec.to_dict(now_iso=now) for rec in promos],
         }
+
+    def memory_nebula(
+        self,
+        *,
+        include_superseded: bool = True,
+        include_tainted: bool = True,
+    ) -> dict[str, Any]:
+        return build_memory_nebula(
+            self.memory,
+            self.store,
+            include_superseded=include_superseded,
+            include_tainted=include_tainted,
+        )
+
+    def seed_demo_nebula(self, *, reset: bool = False, actor: str = "owner") -> dict[str, Any]:
+        return seed_demo_nebula(self.memory, reset=reset, actor=actor)
+
+    def clear_demo_nebula(self, *, actor: str = "owner") -> dict[str, Any]:
+        return clear_demo_nebula(self.memory, actor=actor)
 
     # -------------------------------------------------------- read-only workspace artifacts
     def _mission_workspace_dir(self, mission_id: str) -> Path:

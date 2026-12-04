@@ -518,6 +518,29 @@ def dots_router(state: Any) -> APIRouter:
             _raise_http(error)
             raise
 
+    @router.get("/memories/nebula")
+    def get_memory_nebula(
+        include_superseded: bool = Query(default=True),
+        include_tainted: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        return _dots().memory_nebula(
+            include_superseded=include_superseded,
+            include_tainted=include_tainted,
+        )
+
+    @router.post("/memories/nebula/seed-demo")
+    def post_seed_demo_nebula(
+        reset: bool = Query(default=False),
+        actor: str = Query(default="owner"),
+    ) -> dict[str, Any]:
+        res = _dots().seed_demo_nebula(reset=reset, actor=actor)
+        return {**res, "nebula": _dots().memory_nebula()}
+
+    @router.delete("/memories/nebula/seed-demo")
+    def delete_seed_demo_nebula(actor: str = Query(default="owner")) -> dict[str, Any]:
+        res = _dots().clear_demo_nebula(actor=actor)
+        return {**res, "nebula": _dots().memory_nebula()}
+
     @router.get("/memories/recall")
     def recall_memories(
         q: str = Query(min_length=1, max_length=500),
