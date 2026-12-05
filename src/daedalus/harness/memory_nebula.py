@@ -21,6 +21,7 @@ import re
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 from daedalus.domain.ids import utc_now
 from daedalus.harness.contracts import MemoryLayer
@@ -398,7 +399,7 @@ def build_memory_nebula(
                     "label": origin_title[:24] + ("…" if len(origin_title) > 24 else ""),
                     "title": origin_title,
                     "mission_id": real_mid,
-                    "mission_url": f"/wings?mission={real_mid}" if real_mid else "",
+                    "mission_url": f"/wings?mission={quote(real_mid, safe='')}" if real_mid else "",
                     "status": str(mission_meta["status"]) if mission_meta else "ORIGIN",
                     "cluster_id": cluster_id,
                     "spawned_count": 0,

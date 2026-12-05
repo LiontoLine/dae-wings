@@ -220,5 +220,86 @@ assert.strictEqual(
   neb.shouldContinueAnimationLoop({{ autoOrbit: false, dragging: true, cam: settledCam, reducedMotion: true }}),
   true
 );
+
+// Tainted star hides reinforce button; non-/wings mission_url refused
+const taintedHtml = neb.renderInspectorHtml(
+  {{ id: "m1", kind: "memory", label: "x", content: "c", layer: "episodic", temperature: 0.5, tainted: true, verified: false }},
+  [], {{}}, {{}}
+);
+assert(!taintedHtml.includes("data-neb-reinforce"), "tainted star must not show reinforce button");
+const badOriginHtml = neb.renderInspectorHtml(
+  {{ id: "o1", kind: "mission", label: "x", title: "x", mission_url: "javascript:alert(1)", spawned_count: 1 }},
+  [], {{}}, {{}}
+);
+assert(!badOriginHtml.includes("javascript:alert(1)"), "mission_url must validate /wings prefix");
 """
     )
+
+
+def test_wave_a_no_orphan_task_card_protocol_relative_link_and_readonly_brief(
+    tmp_path: Path,
+) -> None:
+    """Wave A regression guards: zero orphan task card, no //evil links, zero DB write on GET brief."""
+    from fastapi.testclient import TestClient
+
+    from daedalus.config import Settings, WorkspaceSettings
+    from daedalus.harness.contracts import MemoryLayer
+    from daedalus.service.app import create_app
+
+    # 1. No orphan task card above user_message + wings-md.js blocks //evil.example
+    _run_node(
+        f"""
+const assert = require("assert");
+const wmd = require({json.dumps(str(STATIC_DIR / "wings-md.js"))});
+global.WingsMD = wmd;
+const ui = require({json.dumps(str(STATIC_DIR / "dots.js"))});
+
+const badLinkHtml = wmd.renderMarkdown("[点击](//evil.example/phish)");
+assert(!badLinkHtml.includes('href="//evil.example'), "protocol-relative URL must be rejected: " + badLinkHtml);
+
+const grouped = ui.groupTimelineItems([
+  {{ seq: 1, type: "mission_created", payload: {{}} }},
+  {{ seq: 2, type: "user_message", payload: {{ message: "第一轮" }} }},
+  {{ seq: 3, type: "session_started", payload: {{}} }},
+  {{ seq: 4, type: "session_finished", payload: {{ status: "COMPLETED", answer: "回答1" }} }},
+  {{ seq: 5, type: "mission_reopened", payload: {{}} }},
+  {{ seq: 6, type: "user_message", payload: {{ message: "第二轮" }} }},
+  {{ seq: 7, type: "session_started", payload: {{}} }},
+  {{ seq: 8, type: "session_finished", payload: {{ status: "COMPLETED", answer: "回答2" }} }},
+]);
+const taskItems = grouped.filter((it) => it.kind === "task");
+assert.strictEqual(taskItems.length, 2, "must have exactly 2 task cards (1 per turn), got " + taskItems.length);
+assert(taskItems.every((it) => it.summary.phase === "completed"), "no orphan phase-starting cards allowed");
+"""
+    )
+
+    # 2. Read-only GET /api/dots/work-brief & /digest MUST NOT mutate memories.temperature in SQLite!
+    settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws")))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        dots = app.state.daedalus.dots
+        rec = dots.memory.remember(
+            layer=MemoryLayer.SEMANTIC,
+            scope="global",
+            memory_key="pref.temp_guard",
+            content="温度持久化保护测试记忆",
+            importance=0.8,
+            confirmed_by="owner",
+            actor="owner",
+        ).record
+        before_temp = float(
+            dots.store.connection.execute(
+                "SELECT temperature FROM memories WHERE memory_id = ?",
+                (rec.memory_id,),
+            ).fetchone()[0]
+        )
+        assert client.get("/api/dots/work-brief", params={"day": "2099-01-01"}).status_code == 200
+        assert client.get("/api/dots/digest", params={"day": "2020-01-01"}).status_code == 200
+        after_temp = float(
+            dots.store.connection.execute(
+                "SELECT temperature FROM memories WHERE memory_id = ?",
+                (rec.memory_id,),
+            ).fetchone()[0]
+        )
+        assert after_temp == pytest.approx(before_temp, abs=1e-9)
+

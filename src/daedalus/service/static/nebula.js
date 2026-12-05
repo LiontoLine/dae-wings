@@ -417,9 +417,13 @@
             .join("")
         : '<div class="nebula-hint">暂无衍生记忆。</div>';
 
-      var jumpBtn = node.mission_url
+      var safeMissionUrl =
+        node.mission_url && String(node.mission_url).indexOf("/wings") === 0
+          ? String(node.mission_url)
+          : "";
+      var jumpBtn = safeMissionUrl
         ? '<a href="' +
-          esc(node.mission_url) +
+          esc(safeMissionUrl) +
           '" class="neb-btn primary small">前往原对话 ↗</a>'
         : '<span class="neb-pill warn">示例任务源星（不会污染对话列表）</span>';
 
@@ -496,11 +500,13 @@
       );
     }
     if (!node.superseded_by) {
-      actions.push(
-        '<button type="button" class="neb-btn accent small" data-neb-reinforce="' +
-          esc(node.id) +
-          '">🔥 升温</button>'
-      );
+      if (!node.tainted) {
+        actions.push(
+          '<button type="button" class="neb-btn accent small" data-neb-reinforce="' +
+            esc(node.id) +
+            '">🔥 升温</button>'
+        );
+      }
       if (!node.pinned) {
         actions.push(
           '<button type="button" class="neb-btn ghost small" data-neb-pin="' +
@@ -764,7 +770,13 @@
     function api(path, options) {
       var opts = Object.assign({ headers: { "Content-Type": "application/json" } }, options || {});
       return fetch(path, opts).then(function (resp) {
-        return resp.json().then(function (data) {
+        return resp.text().then(function (raw) {
+          var data = {};
+          try {
+            data = raw ? JSON.parse(raw) : {};
+          } catch (_err) {
+            data = { detail: raw.slice(0, 160) };
+          }
           if (!resp.ok) throw new Error(data.detail || "HTTP " + resp.status);
           return data;
         });
@@ -1982,10 +1994,14 @@
         api("/api/dots/memories/" + encodeURIComponent(confirmBtn.dataset.nebConfirm) + "/confirm", {
           method: "POST",
           body: JSON.stringify({ confirmed_by: "owner", pin: true }),
-        }).then(function () {
-          showToast("✓ 已确认并固定为核心底色");
-          loadNebula(true);
-        });
+        })
+          .then(function () {
+            showToast("✓ 已确认并固定为核心底色");
+            loadNebula(true);
+          })
+          .catch(function (err) {
+            showToast("确认失败：" + err.message);
+          });
         return;
       }
       var reinBtn = ev.target.closest("[data-neb-reinforce]");
@@ -1993,10 +2009,14 @@
         api("/api/dots/memories/" + encodeURIComponent(reinBtn.dataset.nebReinforce) + "/reinforce", {
           method: "POST",
           body: JSON.stringify({ actor: "owner" }),
-        }).then(function () {
-          showToast("🔥 记忆已升温强化");
-          loadNebula(true);
-        });
+        })
+          .then(function () {
+            showToast("🔥 记忆已升温强化");
+            loadNebula(true);
+          })
+          .catch(function (err) {
+            showToast("升温失败：" + err.message);
+          });
         return;
       }
       var pinBtn = ev.target.closest("[data-neb-pin]");
@@ -2004,22 +2024,30 @@
         api("/api/dots/memories/" + encodeURIComponent(pinBtn.dataset.nebPin) + "/confirm", {
           method: "POST",
           body: JSON.stringify({ confirmed_by: "owner", pin: true }),
-        }).then(function () {
-          showToast("📌 已钉选为核心底色");
-          loadNebula(true);
-        });
+        })
+          .then(function () {
+            showToast("📌 已钉选为核心底色");
+            loadNebula(true);
+          })
+          .catch(function (err) {
+            showToast("钉选失败：" + err.message);
+          });
         return;
       }
       var delBtn = ev.target.closest("[data-neb-delete]");
       if (delBtn) {
         api("/api/dots/memories/" + encodeURIComponent(delBtn.dataset.nebDelete), {
           method: "DELETE",
-        }).then(function () {
-          showToast("🗑️ 已遗忘该条记忆");
-          state.selectedId = "";
-          elInspector.hidden = true;
-          loadNebula(false);
-        });
+        })
+          .then(function () {
+            showToast("🗑️ 已遗忘该条记忆");
+            state.selectedId = "";
+            elInspector.hidden = true;
+            loadNebula(false);
+          })
+          .catch(function (err) {
+            showToast("遗忘失败：" + err.message);
+          });
       }
     });
 

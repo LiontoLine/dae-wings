@@ -1201,8 +1201,9 @@ class PersonalMemoryStore:
         scopes: Sequence[str] = (),
         now_iso: str = "",
         forget_threshold: float = DEFAULT_FORGET_THRESHOLD,
+        persist: bool = True,
     ) -> dict[str, Any]:
-        """Recompute and persist live temperatures across stored memories."""
+        """Recompute live temperatures across stored memories (optionally read-only)."""
         now = now_iso or utc_now()
         records = self.list_memories(
             scopes=scopes,
@@ -1212,17 +1213,21 @@ class PersonalMemoryStore:
             limit=10_000,
         )
         counts = {"hot": 0, "warm": 0, "cold": 0, "forgetting_candidates": 0}
-        with self.store.transaction() as conn:
-            for rec in records:
-                live = rec.live_temperature(now_iso=now)
-                band = classify_temperature(live)
-                counts[band.value] += 1
-                if live < forget_threshold and not rec.is_protected_from_forgetting:
-                    counts["forgetting_candidates"] += 1
-                conn.execute(
-                    "UPDATE memories SET temperature = ? WHERE memory_id = ?",
-                    (live, rec.memory_id),
-                )
+        updates: list[tuple[float, str]] = []
+        for rec in records:
+            live = rec.live_temperature(now_iso=now)
+            band = classify_temperature(live)
+            counts[band.value] += 1
+            if live < forget_threshold and not rec.is_protected_from_forgetting:
+                counts["forgetting_candidates"] += 1
+            updates.append((live, rec.memory_id))
+        if persist and updates:
+            with self.store.transaction() as conn:
+                for live, mid in updates:
+                    conn.execute(
+                        "UPDATE memories SET temperature = ? WHERE memory_id = ?",
+                        (live, mid),
+                    )
         return {"evaluated": len(records), "now": now, **counts}
 
     def forget_cold_memories(

@@ -28,7 +28,7 @@
       lower.startsWith("http://") ||
       lower.startsWith("https://") ||
       lower.startsWith("mailto:") ||
-      trimmed.startsWith("/") ||
+      (trimmed.startsWith("/") && !trimmed.startsWith("//")) ||
       trimmed.startsWith("#")
     ) {
       return trimmed;
@@ -55,7 +55,7 @@
   }
 
   function renderInline(rawText) {
-    var text = String(rawText == null ? "" : rawText);
+    var text = String(rawText == null ? "" : rawText).replace(/\u0000/g, "");
     var tokens = [];
 
     function stash(html) {

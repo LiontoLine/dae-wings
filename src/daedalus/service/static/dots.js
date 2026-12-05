@@ -844,9 +844,11 @@
           "</div>" +
           '<div class="dots-card-actions">' +
           confirmBtn +
-          '<button type="button" class="wings-btn ghost small" data-mem-reinforce="' +
-          esc(mem.memory_id) +
-          '">升温</button>' +
+          (mem.tainted
+            ? ""
+            : '<button type="button" class="wings-btn ghost small" data-mem-reinforce="' +
+              esc(mem.memory_id) +
+              '">升温</button>') +
           '<button type="button" class="wings-btn ghost small" data-mem-evolve-open="' +
           esc(mem.memory_id) +
           '">演化更新</button>' +
@@ -1102,8 +1104,8 @@
           '" data-brief-open-file="' +
           esc(d.path) +
           '">打开草稿预览</button>' +
-          (d.obsidian_uri
-            ? '<a class="wings-btn ghost small" href="' + esc(d.obsidian_uri) + '">Obsidian ↗</a>'
+          (safeObsidianUri(d.obsidian_uri)
+            ? '<a class="wings-btn ghost small" href="' + esc(safeObsidianUri(d.obsidian_uri)) + '">Obsidian ↗</a>'
             : "") +
           "</div></article>"
         );
@@ -1202,8 +1204,8 @@
           '" data-brief-open-file="' +
           esc(s.path) +
           '">查看原文</button>' +
-          (s.obsidian_uri
-            ? '<a class="wings-btn ghost small" href="' + esc(s.obsidian_uri) + '">Obsidian ↗</a>'
+          (safeObsidianUri(s.obsidian_uri)
+            ? '<a class="wings-btn ghost small" href="' + esc(safeObsidianUri(s.obsidian_uri)) + '">Obsidian ↗</a>'
             : "") +
           "</div></article>"
         );
@@ -1211,9 +1213,12 @@
       .join("");
   }
 
+  function safeObsidianUri(raw) {
+    var s = String(raw || "").trim();
+    return /^obsidian:\/\/open\?/i.test(s) ? s : "";
+  }
+
   var TASK_CARD_PROGRESS_TYPES = {
-    mission_created: true,
-    mission_reopened: true,
     session_started: true,
     turn_started: true,
     context_compacted: true,
@@ -1831,6 +1836,7 @@
       memBand: "",
       memQuery: "",
       killSwitchActive: false,
+      daemonRunning: false,
       providerCatalog: [],
       discoveredModels: [],
       activeModelConfig: null,
@@ -1905,7 +1911,13 @@
     function api(path, options) {
       var opts = Object.assign({ headers: { "Content-Type": "application/json" } }, options || {});
       return fetch(path, opts).then(function (resp) {
-        return resp.json().then(function (data) {
+        return resp.text().then(function (raw) {
+          var data = {};
+          try {
+            data = raw ? JSON.parse(raw) : {};
+          } catch (_err) {
+            data = { detail: raw.slice(0, 160) };
+          }
           if (!resp.ok) throw new Error(data.detail || "HTTP " + resp.status);
           return data;
         });
@@ -2746,7 +2758,13 @@
 
     function settleLiveTaskCard() {
       var liveEl = elStream.querySelector('[data-live-task="true"]');
-      if (liveEl) liveEl.removeAttribute("data-live-task");
+      if (liveEl) {
+        if (!state.liveTaskEvents.length && liveEl.classList.contains("phase-starting")) {
+          liveEl.remove();
+        } else {
+          liveEl.removeAttribute("data-live-task");
+        }
+      }
       state.liveTaskEvents = [];
       state.liveTaskHeadline = "";
     }
@@ -2967,6 +2985,16 @@
       syncAdvancedBadge();
     }
 
+    function clearDrawerPreviews() {
+      state.activeFilePath = "";
+      state.activeFileContent = "";
+      if (elPreviewWrap) elPreviewWrap.hidden = true;
+      if (elPreview) elPreview.innerHTML = "";
+      if (elPreviewName) elPreviewName.textContent = "";
+      if (elFileObsidian) elFileObsidian.hidden = true;
+      closeCitationPreview(false);
+    }
+
     function resetToNewChat() {
       if (state.source) {
         state.source.close();
@@ -2987,7 +3015,8 @@
       btnClearTaint.hidden = true;
       if (elRevisionBar) elRevisionBar.hidden = true;
       if (elSavePrefCheck) elSavePrefCheck.checked = false;
-      closeCitationPreview(false);
+      clearDrawerPreviews();
+      if (elFilesList) elFilesList.innerHTML = '<div class="dots-empty">本次对话还没有生成文件。</div>';
       syncMissionScopeInputs(null);
       elStream.innerHTML = initialWelcomeHtml;
       elMissions.innerHTML = renderMissionList(state.missions, "");
@@ -2996,7 +3025,11 @@
 
     function loadMissionDetail(missionId, keepStream) {
       if (!missionId) return Promise.resolve();
+      var switchingMission = state.activeMissionId && state.activeMissionId !== missionId;
       state.activeMissionId = missionId;
+      if (!keepStream && switchingMission) {
+        clearDrawerPreviews();
+      }
       return api("/api/dots/missions/" + encodeURIComponent(missionId)).then(function (detail) {
         var m = detail.mission;
         shell.dataset.busy = detail.running_in_background ? "true" : "false";
@@ -3090,8 +3123,9 @@
           elPreviewWrap.hidden = false;
           elPreviewName.textContent = data.path + (data.truncated ? " (已截断)" : "");
           if (elFileObsidian) {
-            if (data.obsidian_uri) {
-              elFileObsidian.href = data.obsidian_uri;
+            var safeFileObs = safeObsidianUri(data.obsidian_uri);
+            if (safeFileObs) {
+              elFileObsidian.href = safeFileObs;
               elFileObsidian.hidden = false;
             } else {
               elFileObsidian.hidden = true;
@@ -3103,6 +3137,9 @@
             elPreview.innerHTML = renderMd(data.content || "");
           } else {
             elPreview.innerHTML = '<pre class="wings-step-pre">' + esc(data.content || "") + "</pre>";
+          }
+          if (elPreviewWrap && typeof elPreviewWrap.scrollIntoView === "function") {
+            elPreviewWrap.scrollIntoView({ block: "nearest" });
           }
           refreshWorkspaceFiles(state.activeMissionId);
         })
@@ -3162,6 +3199,7 @@
         if (drawerBadge) drawerBadge.textContent = String(pending);
         elApprovals.innerHTML = renderApprovalCards(list, Boolean(data.signature_enforced));
         if (pending > 0 && shell.dataset.initialOutbox) {
+          shell.dataset.initialOutbox = "";
           setDrawerOpen(true, "approvals");
         }
       });
@@ -3215,7 +3253,10 @@
 
     function updateKillSwitchUI(ks, daemonRunning) {
       var active = Boolean(ks && ks.active);
-      var running = daemonRunning !== false;
+      if (typeof daemonRunning === "boolean") {
+        state.daemonRunning = daemonRunning;
+      }
+      var running = state.daemonRunning;
       state.killSwitchActive = active;
       var dot = document.getElementById("wings-kill-dot");
       var card = document.getElementById("wings-kill-card");
@@ -3294,6 +3335,8 @@
       if (triggerEl && triggerEl.classList) triggerEl.classList.add("is-active-cite");
 
       setDrawerOpen(true, "artifacts");
+      var artifactsPanel = document.querySelector('.dots-tab-panel[data-panel="artifacts"]');
+      if (artifactsPanel) artifactsPanel.scrollTop = 0;
       if (elCiteBox) {
         elCiteBox.hidden = false;
         elCiteBox.classList.remove("is-exact");
@@ -3330,8 +3373,9 @@
             elCiteBody.scrollTop = 0;
           }
           if (elCiteObsidian) {
-            if (snip.obsidian_uri) {
-              elCiteObsidian.href = snip.obsidian_uri;
+            var safeCiteObs = safeObsidianUri(snip.obsidian_uri);
+            if (safeCiteObs) {
+              elCiteObsidian.href = safeCiteObs;
               elCiteObsidian.hidden = false;
             } else {
               elCiteObsidian.hidden = true;
@@ -3690,14 +3734,20 @@
             elComposerStatus.textContent = isSteer
               ? "方向已调整"
               : effortLabel(state.thinkingEffort) + " · 处理中";
-            if (!isSteer) {
-              upsertLiveTaskCard(null, false);
-              maybeFollowStream("user");
-            }
             refreshMissions();
             if (savePref) refreshMemories();
             return loadMissionDetail(mid, true).then(function () {
-              connectStream(mid);
+              if (
+                !isSteer &&
+                shell.dataset.busy === "true" &&
+                !elStream.querySelector('[data-live-task="true"]')
+              ) {
+                upsertLiveTaskCard(null, false);
+              }
+              if (!isSteer) maybeFollowStream("user");
+              if (!state.source || state.source.readyState === 2) {
+                connectStream(mid);
+              }
             });
           });
         });
@@ -3814,6 +3864,11 @@
       if (btn) openWorkspaceFile(btn.dataset.wsFile);
     });
     elPreview.addEventListener("click", function (ev) {
+      var copyCodeBtn = ev.target.closest("[data-md-copy]");
+      if (copyCodeBtn) {
+        copyToClipboard(copyCodeBtn.dataset.mdCopy, copyCodeBtn);
+        return;
+      }
       var citeBtn = ev.target.closest("[data-cite-path]");
       if (citeBtn) {
         openCitationPreview(
@@ -3824,6 +3879,14 @@
         );
       }
     });
+    if (elBriefBody) {
+      elBriefBody.addEventListener("click", function (ev) {
+        var copyCodeBtn = ev.target.closest("[data-md-copy]");
+        if (copyCodeBtn) {
+          copyToClipboard(copyCodeBtn.dataset.mdCopy, copyCodeBtn);
+        }
+      });
+    }
     var briefPanel = document.querySelector('.wings-view[data-view-panel="brief"]');
     if (briefPanel) {
       briefPanel.addEventListener("click", function (ev) {
@@ -4010,6 +4073,12 @@
           elPruneBanner.textContent = "写入失败：" + err.message;
         });
     });
+    function showMemoryActionError(prefix, err) {
+      if (elPruneBanner) {
+        elPruneBanner.hidden = false;
+        elPruneBanner.textContent = prefix + "：" + ((err && err.message) || "操作失败");
+      }
+    }
     if (elMemSuggestions) {
       elMemSuggestions.addEventListener("click", function (ev) {
         var confirmBtn = ev.target.closest("[data-mem-confirm]");
@@ -4020,7 +4089,11 @@
               confirmed_by: "owner",
               pin: confirmBtn.dataset.memPinOnConfirm === "true",
             }),
-          }).then(refreshMemories);
+          })
+            .then(refreshMemories)
+            .catch(function (err) {
+              showMemoryActionError("确认失败", err);
+            });
           return;
         }
         var promoteBtn = ev.target.closest("[data-mem-promote-pin]");
@@ -4028,14 +4101,22 @@
           api("/api/dots/memories/" + encodeURIComponent(promoteBtn.dataset.memPromotePin) + "/confirm", {
             method: "POST",
             body: JSON.stringify({ confirmed_by: "owner", pin: true }),
-          }).then(refreshMemories);
+          })
+            .then(refreshMemories)
+            .catch(function (err) {
+              showMemoryActionError("升格失败", err);
+            });
           return;
         }
         var delBtn = ev.target.closest("[data-mem-delete]");
         if (delBtn) {
           api("/api/dots/memories/" + encodeURIComponent(delBtn.dataset.memDelete), {
             method: "DELETE",
-          }).then(refreshMemories);
+          })
+            .then(refreshMemories)
+            .catch(function (err) {
+              showMemoryActionError("忽略失败", err);
+            });
         }
       });
     }
@@ -4045,7 +4126,11 @@
         api("/api/dots/memories/" + encodeURIComponent(confirmBtn.dataset.memConfirm) + "/confirm", {
           method: "POST",
           body: JSON.stringify({ confirmed_by: "owner" }),
-        }).then(refreshMemories);
+        })
+          .then(refreshMemories)
+          .catch(function (err) {
+            showMemoryActionError("确认失败", err);
+          });
         return;
       }
       var reinBtn = ev.target.closest("[data-mem-reinforce]");
@@ -4053,7 +4138,11 @@
         api("/api/dots/memories/" + encodeURIComponent(reinBtn.dataset.memReinforce) + "/reinforce", {
           method: "POST",
           body: JSON.stringify({ actor: "owner" }),
-        }).then(refreshMemories);
+        })
+          .then(refreshMemories)
+          .catch(function (err) {
+            showMemoryActionError("升温失败", err);
+          });
         return;
       }
       var evOpen = ev.target.closest("[data-mem-evolve-open]");
@@ -4079,14 +4168,22 @@
         api("/api/dots/memories/" + encodeURIComponent(mid) + "/evolve", {
           method: "POST",
           body: JSON.stringify({ new_content: ta.value.trim(), actor: "owner", confirmed_by: "owner" }),
-        }).then(refreshMemories);
+        })
+          .then(refreshMemories)
+          .catch(function (err) {
+            showMemoryActionError("演化失败", err);
+          });
         return;
       }
       var delBtn = ev.target.closest("[data-mem-delete]");
       if (delBtn) {
         api("/api/dots/memories/" + encodeURIComponent(delBtn.dataset.memDelete), {
           method: "DELETE",
-        }).then(refreshMemories);
+        })
+          .then(refreshMemories)
+          .catch(function (err) {
+            showMemoryActionError("遗忘失败", err);
+          });
       }
     });
     function runPrune(dryRun) {

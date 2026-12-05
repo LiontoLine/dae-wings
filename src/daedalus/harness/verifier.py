@@ -380,7 +380,9 @@ class PeriodicVerifier:
 
         memory_bands = {"hot": 0, "warm": 0, "cold": 0, "forgetting_candidates": 0}
         if self.memory is not None:
-            stats = self.memory.evaluate_temperatures(now_iso=f"{day}T23:59:59Z")
+            now_utc = utc_now()
+            eval_now = now_utc if day == now_utc[:10] else f"{day}T23:59:59Z"
+            stats = self.memory.evaluate_temperatures(now_iso=eval_now, persist=False)
             memory_bands = {
                 "hot": int(stats["hot"]),
                 "warm": int(stats["warm"]),
