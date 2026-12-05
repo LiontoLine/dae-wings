@@ -18,14 +18,14 @@
   "use strict";
 
   var LUT_STOPS = [
-    [0.0, 5, 7, 12],       // near-black deep space
-    [0.18, 22, 17, 16],    // dark charcoal-umber molecular dust
-    [0.36, 44, 34, 29],    // smoky dusty umber veil
-    [0.54, 34, 62, 106],   // deep indigo-cobalt scatter
-    [0.72, 92, 148, 206],  // Corona Australis ice-blue reflection
-    [0.88, 198, 224, 246], // pale silver-blue mist
-    [0.95, 238, 212, 168], // warm R CrA amber core edge
-    [1.0, 255, 246, 228],  // rare warm-white peak
+    [0.0, 2, 3, 7],        // pitch obsidian deep space
+    [0.18, 22, 11, 8],     // deep charcoal-espresso molecular dust
+    [0.32, 68, 36, 18],    // rich backlit burnt-umber dust rim
+    [0.48, 14, 52, 152],   // deep royal sapphire-cobalt scatter
+    [0.68, 38, 146, 252],  // Corona Australis electric cerulean-blue
+    [0.82, 168, 228, 255], // luminous glacier ice-blue core mist
+    [0.93, 248, 168, 72],  // vivid R CrA warm amber-gold core edge
+    [1.0, 255, 248, 228],  // incandescent warm-white peak
   ];
 
   function esc(val) {
@@ -433,56 +433,56 @@
       });
       cl.contourShells = contourShells;
 
-      // 1) Broad smoky umber-brown interstellar dust veil wrapping the molecular cloud
-      for (var u = 0; u < 6; u++) {
+      // 1) Rich warm mahogany-umber molecular dust rim tucked behind bright cores (no gray haze!)
+      for (var u = 0; u < 4; u++) {
         var uh1 = hash01(cl.cluster_id + ":u1:" + u);
         var uh2 = hash01(cl.cluster_id + ":u2:" + u);
         var uh3 = hash01(cl.cluster_id + ":u3:" + u);
         var uAng = uh1 * Math.PI * 2;
-        var uRad = cl.spread * (0.45 + uh2 * 0.92);
+        var uRad = cl.spread * (0.42 + uh2 * 0.82);
         cloudVolumes.push({
           cluster_id: cl.cluster_id,
           species: "umber_veil",
           variant: u % 4,
-          x: cl.cx + Math.cos(uAng) * uRad * 1.25,
-          y: cl.cy + (uh3 - 0.5) * cl.spread * 1.15,
-          z: cl.cz + Math.sin(uAng) * uRad * 0.95,
-          radius: 120 + uh2 * 105,
+          x: cl.cx + Math.cos(uAng) * uRad * 1.18,
+          y: cl.cy + (uh3 - 0.5) * cl.spread * 0.98,
+          z: cl.cz + Math.sin(uAng) * uRad * 0.85 - 24,
+          radius: 90 + uh2 * 76,
           rot: (uh3 - 0.5) * Math.PI,
-          alpha: 0.26 + uh1 * 0.16,
+          alpha: 0.28 + uh1 * 0.16,
         });
       }
 
-      // 2) Sweeping dark charcoal/black molecular dust lanes (true 3D occlusion!)
+      // 2) Sweeping pitch-black molecular dust canyons (crisp 3D occlusion & backlit umber rim!)
       for (var d = 0; d < 7; d++) {
         var dh1 = hash01(cl.cluster_id + ":d1:" + d);
         var dh2 = hash01(cl.cluster_id + ":d2:" + d);
         var dh3 = hash01(cl.cluster_id + ":d3:" + d);
         var dAng = dh1 * Math.PI * 2;
-        var dRad = cl.spread * (0.35 + dh2 * 0.85);
+        var dRad = cl.spread * (0.34 + dh2 * 0.82);
         cloudVolumes.push({
           cluster_id: cl.cluster_id,
           species: "dark_dust",
           variant: d % 4,
           x: cl.cx + Math.cos(dAng) * dRad * 1.15,
-          y: cl.cy + (dh3 - 0.5) * cl.spread * 0.95,
-          // Place some dark lanes in front (+z) and some behind (-z) for dramatic 3D parallax!
-          z: cl.cz + Math.sin(dAng) * dRad * 0.95 + (d % 2 === 0 ? 32 : -26),
-          radius: 95 + dh2 * 90,
+          y: cl.cy + (dh3 - 0.5) * cl.spread * 0.92,
+          // Weave dark lanes across foreground (+z) and mid-depth (-z) for dramatic 3D parallax!
+          z: cl.cz + Math.sin(dAng) * dRad * 0.92 + (d % 2 === 0 ? 36 : -28),
+          radius: 84 + dh2 * 84,
           rot: (dh1 - 0.5) * Math.PI,
-          alpha: 0.58 + dh3 * 0.26,
+          alpha: 0.78 + dh3 * 0.18,
         });
       }
 
-      // 3) Luminous Corona Australis ice-blue / cobalt reflection nebula clouds around active cores
-      for (var b = 0; b < 8; b++) {
+      // 3) Vivid Corona Australis electric sapphire / ice-blue reflection nebula veils
+      for (var b = 0; b < 10; b++) {
         var bh1 = hash01(cl.cluster_id + ":b1:" + b);
         var bh2 = hash01(cl.cluster_id + ":b2:" + b);
         var bh3 = hash01(cl.cluster_id + ":b3:" + b);
         var anchorMem = members.length ? members[b % members.length] : null;
-        var bx = anchorMem ? anchorMem.x + (bh1 - 0.5) * 65 : cl.cx + (bh1 - 0.5) * cl.spread;
-        var by = anchorMem ? anchorMem.y + (bh2 - 0.5) * 52 : cl.cy + (bh2 - 0.5) * cl.spread * 0.8;
-        var bz = anchorMem ? anchorMem.z + (bh3 - 0.5) * 60 : cl.cz + (bh3 - 0.5) * cl.spread;
+        var bx = anchorMem ? anchorMem.x + (bh1 - 0.5) * 62 : cl.cx + (bh1 - 0.5) * cl.spread;
+        var by = anchorMem ? anchorMem.y + (bh2 - 0.5) * 48 : cl.cy + (bh2 - 0.5) * cl.spread * 0.78;
+        var bz = anchorMem ? anchorMem.z + (bh3 - 0.5) * 56 : cl.cz + (bh3 - 0.5) * cl.spread;
         cloudVolumes.push({
           cluster_id: cl.cluster_id,
           species: b % 3 === 0 ? "deep_indigo" : "ice_blue",
@@ -490,13 +490,13 @@
           x: bx,
           y: by,
           z: bz,
-          radius: 82 + bh2 * 78,
+          radius: 80 + bh2 * 82,
           rot: (bh3 - 0.5) * Math.PI,
-          alpha: (cl.tone === "smoky_slate" ? 0.24 : 0.36) + bh1 * 0.16,
+          alpha: (cl.tone === "smoky_slate" ? 0.42 : 0.58) + bh1 * 0.24,
         });
       }
 
-      // 4) Warm golden-amber dust illumination pockets around the hottest / pinned memories (R CrA look!)
+      // 4) Vivid warm golden-amber dust illumination pockets around the hottest / pinned memories (R CrA!)
       var hotMembers = members.filter(function (m) {
         return m.kind === "memory" && !m.tainted && (m.pinned || Number(m.temperature || 0) >= 0.72);
       });
@@ -506,12 +506,12 @@
           cluster_id: cl.cluster_id,
           species: "amber_core",
           variant: hi % 4,
-          x: hm.x + (ah - 0.5) * 18,
-          y: hm.y + (hash01(hm.id + ":amby") - 0.5) * 16,
-          z: hm.z - 8,
-          radius: 62 + hm.signalStrength * 52,
+          x: hm.x + (ah - 0.5) * 16,
+          y: hm.y + (hash01(hm.id + ":amby") - 0.5) * 14,
+          z: hm.z - 6,
+          radius: 68 + hm.signalStrength * 58,
           rot: (ah - 0.5) * Math.PI,
-          alpha: 0.34 + hm.signalStrength * 0.18,
+          alpha: 0.56 + hm.signalStrength * 0.26,
         });
       });
     });
@@ -537,9 +537,9 @@
           x: na.x + (nb.x - na.x) * frac + (jh - 0.5) * 44,
           y: na.y + (nb.y - na.y) * frac + (hash01("by" + eIdx + k) - 0.5) * 36,
           z: na.z + (nb.z - na.z) * frac + (hash01("bz" + eIdx + k) - 0.5) * 44,
-          radius: 74 + jh * 52,
+          radius: 72 + jh * 50,
           rot: Math.atan2(nb.y - na.y, nb.x - na.x),
-          alpha: 0.2 + jh * 0.1,
+          alpha: 0.32 + jh * 0.16,
         });
       }
     });
@@ -739,44 +739,44 @@
    * Synthesizes asymmetric domain-warped fBm wisps with frayed dusty edges (never circular balls!) */
   var SPECIES_PALETTES = {
     dark_dust: {
-      // Dense charcoal-black molecular dust core + subtle warm umber illuminated rim
-      inner: [5, 6, 10],
-      mid: [18, 14, 13],
-      outer: [44, 33, 27],
+      // Pitch obsidian-black molecular dust core + rich backlit rust-umber rim
+      inner: [1, 1, 3],
+      mid: [10, 6, 5],
+      outer: [56, 28, 14],
       composite: "source-over",
-      ridgePow: 1.15,
+      ridgePow: 0.92,
     },
     umber_veil: {
-      // Sweeping dusty brown-taupe outer molecular wisps
-      inner: [78, 59, 44],
-      mid: [54, 42, 34],
-      outer: [26, 22, 24],
+      // Rich burnt-mahogany / espresso molecular dust rim (zero muddy gray!)
+      inner: [108, 54, 24],
+      mid: [54, 26, 12],
+      outer: [12, 6, 4],
       composite: "source-over",
-      ridgePow: 1.45,
+      ridgePow: 1.22,
     },
     deep_indigo: {
-      // Deep cobalt-indigo reflection nebula outer skirt
-      inner: [46, 84, 142],
-      mid: [24, 46, 88],
-      outer: [12, 20, 44],
+      // Saturated royal sapphire-cobalt reflection nebula outer veil
+      inner: [34, 118, 248],
+      mid: [12, 54, 174],
+      outer: [4, 14, 62],
       composite: "screen",
-      ridgePow: 1.35,
+      ridgePow: 1.04,
     },
     ice_blue: {
-      // Iconic NGC 6726 / NGC 6727 ice-blue reflection dust scatter
-      inner: [186, 220, 250],
-      mid: [82, 140, 204],
-      outer: [28, 56, 102],
+      // Iconic NGC 6726 / NGC 6727 electric cerulean -> luminous glacier-blue reflection dust
+      inner: [216, 245, 255],
+      mid: [48, 158, 255],
+      outer: [12, 54, 152],
       composite: "screen",
-      ridgePow: 1.3,
+      ridgePow: 0.96,
     },
     amber_core: {
-      // Iconic R Coronae Australis warm golden-amber reflection dust pocket
-      inner: [246, 208, 152],
-      mid: [186, 122, 62],
-      outer: [84, 48, 28],
+      // Iconic R Coronae Australis vivid burnt-amber -> incandescent warm-gold pocket
+      inner: [255, 238, 178],
+      mid: [244, 134, 34],
+      outer: [108, 38, 6],
       composite: "screen",
-      ridgePow: 1.4,
+      ridgePow: 1.02,
     },
   };
 
@@ -809,14 +809,15 @@
         var n1 = fbm2D(wx + warpA, wy + warpB, 4);
         var n2 = fbm2D(wx * 2.3 - warpB * 0.7, wy * 2.3 + warpA * 0.7, 2);
 
-        // Soft irregular envelope that dissolves raggedly into space
-        var env = Math.pow(Math.max(0, 1 - r), 1.45);
-        var wisp = smoothstep(0.24, 0.84, n1 * 0.72 + n2 * 0.28);
-        var density = Math.pow(clamp(env * wisp * 1.48, 0, 1), spec.ridgePow);
+        // High-contrast ridged filament envelope (vivid sweeps next to deep dark rifts)
+        var ridge = 1 - Math.abs(n2 * 2 - 1);
+        var env = Math.pow(Math.max(0, 1 - r), 1.22);
+        var wisp = smoothstep(0.32, 0.74, n1 * 0.64 + ridge * 0.36);
+        var density = Math.pow(clamp(env * wisp * 1.95, 0, 1), spec.ridgePow);
         if (density <= 0.008) continue;
 
         // Subtle grain in faint outer edges only
-        var edgeGrain = (hash2D(px * 2 + variant, py * 2 + 7) - 0.5) * (1 - density) * 0.14;
+        var edgeGrain = (hash2D(px * 2 + variant, py * 2 + 7) - 0.5) * (1 - density) * 0.1;
         var alpha = clamp(density + edgeGrain, 0, 1);
 
         // Color gradient from outer dusty rim -> mid -> bright/dense inner core
@@ -895,7 +896,7 @@
       searchQuery: "",
       navMode: "orbit", // "orbit" (left=rotate, right/Shift=pan) | "pan" (left=pan, right=rotate)
       showContours: true,
-      signalGain: 1.05,
+      signalGain: 1.15,
       reducedMotion: prefersReducedMotion,
       rafId: 0,
       camFlight: null,
@@ -927,22 +928,22 @@
     };
 
     // Deterministic static 3D deep-space starfield + subtle distant globular cluster accent (NGC 6723 nod)
-    var starTints = ["#e8f1ff", "#cfe2ff", "#fff5e4", "#d9e6f6", "#f5d7b0", "#b8cde6"];
+    var starTints = ["#eef6ff", "#98ccff", "#fff0d2", "#cfe6ff", "#ffc882", "#b4d6ff"];
     for (var s = 0; s < 580; s++) {
       var u = hash01("ds_u:" + s);
       var v = hash01("ds_v:" + s);
       var th = u * Math.PI * 2;
       var ph = Math.acos(2 * v - 1);
       var rad = 2200 + hash01("ds_r:" + s) * 1400;
-      var sz = 0.4 + Math.pow(hash01("ds_s:" + s), 2.4) * 1.6;
+      var sz = 0.45 + Math.pow(hash01("ds_s:" + s), 2.3) * 1.85;
       state.deepStars.push({
         x: Math.sin(ph) * Math.cos(th) * rad,
         y: Math.cos(ph) * rad,
         z: Math.sin(ph) * Math.sin(th) * rad,
         r: sz,
-        alpha: 0.28 + hash01("ds_a:" + s) * 0.65,
+        alpha: 0.36 + hash01("ds_a:" + s) * 0.62,
         tint: starTints[s % starTints.length],
-        bright: sz > 1.55,
+        bright: sz > 1.5,
       });
     }
     // Distant quiet globular cluster tucked in far upper-right background sky
@@ -1406,7 +1407,7 @@
       ctx.save();
       ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
 
-      // 1. Deep velvety dark cosmos backdrop
+      // 1. Pitch-black obsidian deep-space backdrop for crisp Corona Australis contrast
       var bgGrad = ctx.createRadialGradient(
         state.width * 0.48,
         state.height * 0.46,
@@ -1415,9 +1416,9 @@
         state.height * 0.5,
         Math.max(state.width, state.height) * 0.85
       );
-      bgGrad.addColorStop(0, "#0a0e18");
-      bgGrad.addColorStop(0.55, "#06080f");
-      bgGrad.addColorStop(1, "#030408");
+      bgGrad.addColorStop(0, "#050812");
+      bgGrad.addColorStop(0.5, "#020308");
+      bgGrad.addColorStop(1, "#000103");
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, state.width, state.height);
 
@@ -1443,7 +1444,7 @@
         ctx.arc(dp.sx, dp.sy, st.r, 0, Math.PI * 2);
         ctx.fill();
         if (st.bright) {
-          drawDelicateGlint(dp.sx, dp.sy, 6.5, "rgba(186,214,248,0.36)", st.alpha * 0.35);
+          drawDelicateGlint(dp.sx, dp.sy, 8.5, "rgba(130,198,255,0.58)", st.alpha * 0.55);
         }
       }
       ctx.globalAlpha = 1;
@@ -1497,8 +1498,10 @@
           var baseAlpha = v.alpha * interiorSoften * (dimmedCluster ? 0.34 : 1.0);
           var finalAlpha =
             v.species === "dark_dust"
-              ? clamp(baseAlpha, 0, 0.92)
-              : clamp(baseAlpha * gain, 0, 0.96);
+              ? clamp(baseAlpha, 0, 0.96)
+              : v.species === "umber_veil"
+                ? clamp(baseAlpha * (0.85 + gain * 0.15), 0, 0.72)
+                : clamp(baseAlpha * gain, 0, 0.98);
 
           ctx.save();
           ctx.globalCompositeOperation = tex.composite;
@@ -1526,27 +1529,28 @@
         ctx.save();
         ctx.globalAlpha = coreAlpha;
 
-        // Soft PSF reflection halo around the embedded core
+        // Vivid optical reflection halo around the embedded core (high-contrast sapphire & amber!)
         var isHotAmber = n.kind === "memory" && !n.tainted && (n.pinned || Number(n.temperature || 0) >= 0.78);
         var haloGrad = ctx.createRadialGradient(p.sx, p.sy, 0, p.sx, p.sy, haloR);
         if (n.kind === "mission") {
-          haloGrad.addColorStop(0, "rgba(218, 236, 255, 0.85)");
-          haloGrad.addColorStop(0.32, "rgba(116, 166, 218, 0.34)");
-          haloGrad.addColorStop(1, "rgba(40, 72, 118, 0)");
+          haloGrad.addColorStop(0, "rgba(226, 245, 255, 0.96)");
+          haloGrad.addColorStop(0.28, "rgba(68, 166, 255, 0.58)");
+          haloGrad.addColorStop(0.65, "rgba(20, 72, 184, 0.22)");
+          haloGrad.addColorStop(1, "rgba(8, 24, 78, 0)");
         } else if (n.tainted) {
-          haloGrad.addColorStop(0, "rgba(214, 152, 146, 0.65)");
-          haloGrad.addColorStop(0.38, "rgba(130, 78, 76, 0.22)");
-          haloGrad.addColorStop(1, "rgba(60, 32, 34, 0)");
+          haloGrad.addColorStop(0, "rgba(242, 146, 138, 0.8)");
+          haloGrad.addColorStop(0.38, "rgba(168, 68, 64, 0.34)");
+          haloGrad.addColorStop(1, "rgba(60, 20, 22, 0)");
         } else if (isHotAmber) {
-          haloGrad.addColorStop(0, "rgba(255, 248, 234, 0.96)");
-          haloGrad.addColorStop(0.28, "rgba(236, 184, 116, 0.52)");
-          haloGrad.addColorStop(0.62, "rgba(112, 152, 206, 0.18)");
-          haloGrad.addColorStop(1, "rgba(20, 40, 76, 0)");
+          haloGrad.addColorStop(0, "rgba(255, 252, 238, 1.0)");
+          haloGrad.addColorStop(0.26, "rgba(255, 164, 52, 0.78)");
+          haloGrad.addColorStop(0.6, "rgba(218, 96, 22, 0.3)");
+          haloGrad.addColorStop(1, "rgba(64, 24, 6, 0)");
         } else {
-          haloGrad.addColorStop(0, "rgba(238, 246, 255, 0.9)");
-          haloGrad.addColorStop(0.3, "rgba(110, 168, 224, 0.44)");
-          haloGrad.addColorStop(0.68, "rgba(44, 82, 138, 0.14)");
-          haloGrad.addColorStop(1, "rgba(14, 28, 56, 0)");
+          haloGrad.addColorStop(0, "rgba(244, 251, 255, 0.98)");
+          haloGrad.addColorStop(0.26, "rgba(56, 168, 255, 0.72)");
+          haloGrad.addColorStop(0.62, "rgba(18, 78, 206, 0.28)");
+          haloGrad.addColorStop(1, "rgba(6, 22, 74, 0)");
         }
         ctx.globalCompositeOperation = "screen";
         ctx.fillStyle = haloGrad;
@@ -1554,22 +1558,24 @@
         ctx.arc(p.sx, p.sy, haloR, 0, Math.PI * 2);
         ctx.fill();
 
-        // Compact luminous core center (soft-edged, proportional to signal strength)
+        // Compact luminous core center (sharp bright jewel point inside reflection halo)
         ctx.globalCompositeOperation = "source-over";
         ctx.fillStyle = n.tainted
-          ? "#cf9690"
+          ? "#e6928a"
           : isHotAmber
-            ? "#fff6e5"
+            ? "#fffbf0"
             : n.kind === "mission"
-              ? "#dcecff"
-              : "#eaf3ff";
+              ? "#e4f4ff"
+              : "#f2f9ff";
         ctx.beginPath();
-        ctx.arc(p.sx, p.sy, Math.max(1.8, rCore * 0.42), 0, Math.PI * 2);
+        ctx.arc(p.sx, p.sy, Math.max(2.0, rCore * 0.44), 0, Math.PI * 2);
         ctx.fill();
 
-        // Ultra-subtle optical glint ONLY on the brightest pinned/hot cores
-        if (isHotAmber && sig >= 0.85 && p.scale > 0.65 && matches) {
-          drawDelicateGlint(p.sx, p.sy, Math.min(20, rCore * 2.4), "rgba(232,196,144,0.5)", 0.55);
+        // Crisp 4-point optical glint on the brightest pinned/hot & key reflection cores
+        if (isHotAmber && sig >= 0.8 && p.scale > 0.55 && matches) {
+          drawDelicateGlint(p.sx, p.sy, Math.min(28, rCore * 3.1), "rgba(255,196,104,0.82)", 0.8);
+        } else if (!n.tainted && sig >= 0.74 && p.scale > 0.6 && matches) {
+          drawDelicateGlint(p.sx, p.sy, Math.min(22, rCore * 2.5), "rgba(118,204,255,0.74)", 0.68);
         }
 
         // Muted dashed ring for tainted/archived records when hovered or zoomed
@@ -1990,7 +1996,7 @@
     });
 
     elGain.addEventListener("input", function () {
-      state.signalGain = clamp(Number(elGain.value || 105) / 100, 0.5, 1.7);
+      state.signalGain = clamp(Number(elGain.value || 115) / 100, 0.5, 1.85);
       syncReadouts();
       requestRender();
     });
@@ -2039,8 +2045,8 @@
       state.searchQuery = "";
       elSearch.value = "";
       state.selectedId = "";
-      state.signalGain = 1.05;
-      elGain.value = "105";
+      state.signalGain = 1.15;
+      elGain.value = "115";
       elInspector.hidden = true;
       if (shell) shell.dataset.inspectorOpen = "false";
       renderCloudDock();

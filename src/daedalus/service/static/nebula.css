@@ -1,7 +1,7 @@
-/* Dae-Wings · 记忆星云（2D Orthographic Radio-Continuum Inspired Data Observatory）
+/* Dae-Wings · 记忆星云（3D Volumetric Corona-Australis-Style Memory Nebula Observatory）
  *
- * Calm, instrument-grade aesthetic: near-black low-noise base, hairline borders,
- * small monospace readouts, zero neon glow, zero cockpit chrome, zero external CDN.
+ * Calm, instrument-grade aesthetic: pitch obsidian deep-space base, hairline borders,
+ * small monospace readouts, zero cockpit chrome, zero external CDN.
  */
 
 @font-face {
@@ -13,20 +13,20 @@
 }
 
 :root {
-  --obs-bg: #05070c;
-  --obs-panel: rgba(8, 11, 18, 0.84);
-  --obs-panel-solid: rgba(9, 13, 21, 0.94);
-  --obs-border: rgba(168, 188, 216, 0.14);
-  --obs-border-strong: rgba(186, 206, 232, 0.28);
-  --obs-ink: #dce4ee;
-  --obs-ink-dim: #92a2b8;
-  --obs-ink-faint: #5f6f85;
-  --obs-accent: #8cb2d8;
-  --obs-accent-soft: rgba(124, 160, 200, 0.14);
-  --obs-warm: #ede3cf;
-  --obs-warn: #d4a66a;
-  --obs-bad: #cf7b7b;
-  --obs-ok: #79b89c;
+  --obs-bg: #020307;
+  --obs-panel: rgba(5, 8, 15, 0.86);
+  --obs-panel-solid: rgba(6, 10, 18, 0.95);
+  --obs-border: rgba(140, 182, 232, 0.16);
+  --obs-border-strong: rgba(154, 202, 255, 0.34);
+  --obs-ink: #e4eef9;
+  --obs-ink-dim: #9ab2ce;
+  --obs-ink-faint: #647b98;
+  --obs-accent: #5cb0ff;
+  --obs-accent-soft: rgba(56, 156, 255, 0.16);
+  --obs-warm: #ffd898;
+  --obs-warn: #f0a852;
+  --obs-bad: #e07b78;
+  --obs-ok: #79c4a4;
   --obs-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }
 
