@@ -44,13 +44,32 @@ def _domain_matches(pattern: str, host: str) -> bool:
     return False
 
 
-def _is_forbidden_ip(ip_str: str, *, allow_loopback: bool) -> str | None:
+#: RFC 2544 benchmark range widely used by desktop TUN Fake-IP proxies (Clash/Mihomo/Surge).
+#: Literal URLs targeting this range remain blocked; DNS results for allowlisted hostnames may
+#: map here on machines using local Fake-IP TUN proxies (not RFC1918, loopback, or cloud metadata).
+_FAKE_IP_TUN_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_forbidden_ip(
+    ip_str: str,
+    *,
+    allow_loopback: bool,
+    allow_fake_ip_tun: bool = False,
+) -> str | None:
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_forbidden_ip(
+            str(ip.ipv4_mapped),
+            allow_loopback=allow_loopback,
+            allow_fake_ip_tun=allow_fake_ip_tun,
+        )
     if ip.is_loopback:
         return None if allow_loopback else f"loopback address blocked: {ip}"
+    if allow_fake_ip_tun and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_TUN_NET:
+        return None
     if ip.is_private:
         return f"private network address blocked: {ip}"
     if ip.is_link_local:
@@ -79,7 +98,7 @@ def check_egress(
     allowed_domains: Iterable[str] = (),
     allowed_methods: Iterable[str] = ("GET",),
     allow_loopback: bool = False,
-    resolve_dns: bool = False,
+    resolve_dns: bool = True,
     resolver: Callable[[str], list[str]] | None = None,
 ) -> EgressDecision:
     """Strictly validate an outbound HTTP URL and method before opening a socket."""
@@ -166,7 +185,11 @@ def check_egress(
     if resolve_dns or resolver is not None:
         fn = resolver or _default_resolve
         for resolved_ip in fn(host):
-            resolved_violation = _is_forbidden_ip(resolved_ip, allow_loopback=allow_loopback)
+            resolved_violation = _is_forbidden_ip(
+                resolved_ip,
+                allow_loopback=allow_loopback,
+                allow_fake_ip_tun=True,
+            )
             if resolved_violation is not None:
                 return EgressDecision(
                     allowed=False,

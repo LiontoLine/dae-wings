@@ -39,6 +39,7 @@ def register_coding_repo_tool(
     worker_provider: WorkerProvider,
     allowed_repo_roots: tuple[Path, ...] = (),
     isolation: str = "auto",
+    identity: OwnerRegistry | None = None,
 ) -> None:
     """Register `coding_repo`, exposing Daedalus's verified coding loop as a Dots tool."""
     resolved_roots = tuple(Path(r).resolve() for r in allowed_repo_roots)
@@ -99,7 +100,7 @@ def register_coding_repo_tool(
             worker = worker_provider(repo, goal)
             orchestrator = RunOrchestrator(
                 store=store,
-                identity=OwnerRegistry(store),
+                identity=identity or OwnerRegistry(store),
                 repo_path=repo,
                 run_root=ephemeral_wt_root,
                 bundle=bundle,

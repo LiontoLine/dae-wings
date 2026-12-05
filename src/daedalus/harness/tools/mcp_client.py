@@ -16,7 +16,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -136,6 +136,23 @@ class StdioMcpTransport:
                 self._proc.wait(timeout=2)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so MCP HTTP calls cannot pivot to internal/SSRF targets."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP MCP {code} redirect refused by egress policy",
+            headers,
+            fp,
+        )
+
+
+def _open_no_redirect(req: urllib.request.Request, *, timeout: float):
+    return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+
+
 class HttpMcpTransport:
     """Egress-checked JSON-RPC 2.0 client over HTTP POST using stdlib urllib."""
 
@@ -148,13 +165,19 @@ class HttpMcpTransport:
         headers: Mapping[str, str] | None = None,
         timeout_sec: float = 15.0,
         max_response_bytes: int = 1_000_000,
+        dns_resolver: Callable[[str], list[str]] | None = None,
     ) -> None:
+        self._allowed_domains = tuple(allowed_domains)
+        self._allow_loopback = allow_loopback
+        self._dns_resolver = dns_resolver
         decision = check_egress(
             url,
             method="POST",
-            allowed_domains=allowed_domains,
+            allowed_domains=self._allowed_domains,
             allowed_methods=("POST",),
-            allow_loopback=allow_loopback,
+            allow_loopback=self._allow_loopback,
+            resolve_dns=True,
+            resolver=self._dns_resolver,
         )
         if not decision.allowed:
             raise McpError(f"HTTP MCP endpoint refused by egress policy: {decision.reason}")
@@ -165,6 +188,17 @@ class HttpMcpTransport:
         self._next_id = 0
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        decision = check_egress(
+            self.url,
+            method="POST",
+            allowed_domains=self._allowed_domains,
+            allowed_methods=("POST",),
+            allow_loopback=self._allow_loopback,
+            resolve_dns=True,
+            resolver=self._dns_resolver,
+        )
+        if not decision.allowed:
+            raise McpError(f"HTTP MCP endpoint refused by egress policy: {decision.reason}")
         self._next_id += 1
         req_id = self._next_id
         body = json.dumps(
@@ -174,7 +208,7 @@ class HttpMcpTransport:
         req_headers = {"Content-Type": "application/json", **self.headers}
         req = urllib.request.Request(self.url, data=body, headers=req_headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with _open_no_redirect(req, timeout=self.timeout_sec) as resp:
                 raw = resp.read(self.max_response_bytes + 1)
         except (urllib.error.URLError, OSError) as error:
             raise McpError(f"HTTP MCP transport failed on {method}: {error}") from error

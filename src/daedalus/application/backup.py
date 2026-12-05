@@ -18,6 +18,7 @@ history" rule that governs everything else.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 from dataclasses import dataclass, field
@@ -214,9 +215,20 @@ def create_backup(
                     )
             break
 
+    safe_label = ""
+    if label:
+        raw_label = str(label).strip()
+        if "\x00" in raw_label or "/" in raw_label or "\\" in raw_label or ".." in raw_label:
+            raise BackupError(f"backup label contains forbidden path characters: {label!r}")
+        safe_label = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_label).strip(".-")
+        if not safe_label:
+            raise BackupError(f"backup label is invalid after sanitization: {label!r}")
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
-    name = f"{stamp}{'-' + label if label else ''}"
-    target_dir = workspace.backups_path / name
+    name = f"{stamp}{'-' + safe_label if safe_label else ''}"
+    backups_root = workspace.backups_path.resolve()
+    target_dir = (backups_root / name).resolve()
+    if not target_dir.is_relative_to(backups_root) or target_dir == backups_root:
+        raise BackupError(f"backup target escapes backups directory: {label!r}")
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / "daedalus.db"
 

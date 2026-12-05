@@ -73,6 +73,8 @@ ALWAYS_DENIED_PATHS: tuple[str, ...] = (
     "/var/**",
     "/usr/**",
     "**/id_rsa*",
+    "**/id_ed25519*",
+    "**/id_ecdsa*",
 )
 
 #: Network-shaped imports, used as an advisory check when network_policy=deny.

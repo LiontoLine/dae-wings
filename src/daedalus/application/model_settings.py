@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
+import socket
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -21,7 +22,47 @@ from daedalus.domain.ids import utc_now
 from daedalus.errors import DaedalusError
 
 #: Hosts for which a model call does not leave the machine.
-LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"})
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+
+def _forbidden_model_ip_reason(ip_str: str) -> str | None:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _forbidden_model_ip_reason(str(ip.ipv4_mapped))
+    if ip.is_loopback:
+        return None
+    if ip.is_link_local:
+        return f"拒绝指向链路本地或云元数据地址：{ip}"
+    if ip.is_unspecified:
+        return f"拒绝指向未指定地址：{ip}"
+    if ip.is_multicast or ip.is_reserved:
+        return f"拒绝指向保留或组播地址：{ip}"
+    return None
+
+
+def _validate_model_host_safety(host: str) -> None:
+    reason = _forbidden_model_ip_reason(host)
+    if reason:
+        raise ModelOverrideRejected(reason)
+    try:
+        ipaddress.ip_address(host)
+        return
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        if sockaddr and isinstance(sockaddr[0], str):
+            resolved_reason = _forbidden_model_ip_reason(sockaddr[0])
+            if resolved_reason:
+                raise ModelOverrideRejected(
+                    f"主机 {host!r} 解析到了受禁地址：{resolved_reason}"
+                )
 
 
 def is_loopback_host(host: str) -> bool:
@@ -162,6 +203,7 @@ def build(
     parsed = urlparse(cleaned_url)
     if not parsed.hostname:
         raise ModelOverrideRejected("模型接口地址缺少有效主机名")
+    _validate_model_host_safety(parsed.hostname.lower())
     if (
         parsed.username is not None
         or parsed.password is not None

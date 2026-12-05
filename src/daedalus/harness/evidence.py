@@ -428,6 +428,11 @@ def extract_source_snippet(
         raise BoundaryViolation(f"resolved source path denied by platform policy: {norm_rel}")
     if not resolved.is_file():
         raise FileNotFoundError(f"source file not found: {clean!r}")
+    max_preview_bytes = MAX_SOURCE_UPLOAD_BYTES * 2
+    if resolved.stat().st_size > max_preview_bytes:
+        raise SourceEvidenceError(
+            f"source file exceeds preview limit ({max_preview_bytes // 1024} KB): {clean!r}"
+        )
 
     raw = resolved.read_bytes()
     if b"\x00" in raw:

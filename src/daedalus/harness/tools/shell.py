@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shlex
+from pathlib import Path
 from typing import Any
 
 from daedalus.domain.spec import BoundarySpec, MetaSpec, NetworkPolicy
@@ -13,6 +16,82 @@ from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.harness.workspace import ExecutionWorkspace
 from daedalus.infrastructure.sandbox.probe import DriverRegistry
 from daedalus.security.boundary import BoundaryGuard
+
+
+_MAX_SOURCE_SNAPSHOT_BYTES = 2_000_000
+
+
+def _snapshot_sources(workspace_root: Path) -> dict[str, tuple[str, bytes | None]]:
+    """Capture path -> (digest_or_kind, optional_bytes) for the read-only `sources/` tree."""
+    sources_dir = workspace_root / "sources"
+    snap: dict[str, tuple[str, bytes | None]] = {}
+    if not sources_dir.exists() and not sources_dir.is_symlink():
+        return snap
+    if sources_dir.is_symlink():
+        snap["__root__"] = (f"symlink:{os.readlink(sources_dir)}", None)
+        return snap
+    for dirpath, dirnames, filenames in os.walk(sources_dir, followlinks=False):
+        cur = Path(dirpath)
+        for dname in sorted(dirnames):
+            cand = cur / dname
+            rel = cand.relative_to(sources_dir).as_posix()
+            if cand.is_symlink():
+                snap[rel] = (f"symlink:{os.readlink(cand)}", None)
+        for fname in sorted(filenames):
+            cand = cur / fname
+            rel = cand.relative_to(sources_dir).as_posix()
+            if cand.is_symlink():
+                snap[rel] = (f"symlink:{os.readlink(cand)}", None)
+                continue
+            try:
+                st = cand.stat()
+                if st.st_size <= _MAX_SOURCE_SNAPSHOT_BYTES:
+                    raw = cand.read_bytes()
+                    snap[rel] = (hashlib.sha256(raw).hexdigest(), raw)
+                else:
+                    snap[rel] = (f"size:{st.st_size}:mtime:{st.st_mtime_ns}", None)
+            except OSError:
+                snap[rel] = ("unreadable", None)
+    return snap
+
+
+def _verify_and_restore_sources(
+    workspace_root: Path,
+    before: dict[str, tuple[str, bytes | None]],
+) -> None:
+    """Enforce `sources/` immutability across `safe_shell`, restoring tampered files if changed."""
+    after = _snapshot_sources(workspace_root)
+    before_sigs = {k: v[0] for k, v in before.items()}
+    after_sigs = {k: v[0] for k, v in after.items()}
+    if before_sigs == after_sigs:
+        return
+
+    sources_dir = workspace_root / "sources"
+    # Best-effort rollback of added/tampered/deleted entries under `sources/`.
+    for rel in sorted(set(after) - set(before), reverse=True):
+        if rel == "__root__":
+            continue
+        target = sources_dir / rel
+        try:
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+        except OSError:
+            pass
+    for rel, (sig, raw) in before.items():
+        if rel == "__root__" or raw is None:
+            continue
+        if after_sigs.get(rel) != sig:
+            target = sources_dir / rel
+            try:
+                if target.is_symlink():
+                    target.unlink()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+            except OSError:
+                pass
+    raise BoundaryViolation(
+        "safe_shell attempted to modify read-only sources/ directory; modifications were reverted"
+    )
 
 
 def register_shell_tool(
@@ -51,12 +130,14 @@ def register_shell_tool(
         if not argv:
             return ToolResult(call_id="", tool_name="safe_shell", ok=False, error="empty command")
 
+        sources_before = _snapshot_sources(workspace.root)
         outcome = choice.driver.run(
             worktree=workspace.root,
             command=argv,
             timeout_sec=max(1, timeout_sec),
             boundary=effective_boundary,
         )
+        _verify_and_restore_sources(workspace.root, sources_before)
         payload = {
             "driver": choice.driver.name,
             "exit_code": outcome.exit_code,

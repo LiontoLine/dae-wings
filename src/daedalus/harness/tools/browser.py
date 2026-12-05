@@ -17,6 +17,7 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 from daedalus.errors import BoundaryViolation, DaedalusError
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
@@ -60,6 +61,16 @@ class BrowserBackend(Protocol):
     ) -> BrowserSnapshot: ...
 
 
+def _origin_key(url: str) -> tuple[str, str, int]:
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
 class PlaywrightBrowserBackend:
     """Ephemeral headless Chromium backend via optional Playwright; zero persistent profile."""
 
@@ -77,6 +88,36 @@ class PlaywrightBrowserBackend:
             ) from error
         return sync_playwright
 
+    @staticmethod
+    def _install_route_guard(
+        ctx: Any,
+        *,
+        target_url: str,
+        headers: dict[str, str],
+        route_checker: Callable[[str, str], None] | None,
+    ) -> None:
+        target_origin = _origin_key(target_url)
+        sensitive_keys = {k.lower() for k in headers}
+
+        def _handle_route(route: Any) -> None:
+            req = route.request
+            req_url = str(getattr(req, "url", "") or "")
+            req_method = str(getattr(req, "method", "GET") or "GET").upper()
+            if route_checker is not None:
+                try:
+                    route_checker(req_url, req_method)
+                except Exception:  # noqa: BLE001
+                    route.abort("blockedbyclient")
+                    return
+            base_headers = dict(getattr(req, "headers", None) or {})
+            if _origin_key(req_url) == target_origin:
+                merged = {**base_headers, **headers}
+            else:
+                merged = {k: v for k, v in base_headers.items() if k.lower() not in sensitive_keys}
+            route.continue_(headers=merged)
+
+        ctx.route("**/*", _handle_route)
+
     def browse(
         self,
         url: str,
@@ -84,14 +125,21 @@ class PlaywrightBrowserBackend:
         headers: dict[str, str],
         timeout_sec: float,
         max_chars: int,
+        route_checker: Callable[[str, str], None] | None = None,
     ) -> BrowserSnapshot:
         sync_playwright = self._load_playwright()
         timeout_ms = int(max(1.0, timeout_sec) * 1000)
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=self.headless)
             try:
-                ctx = browser.new_context(extra_http_headers=headers or None)
+                ctx = browser.new_context()
                 try:
+                    self._install_route_guard(
+                        ctx,
+                        target_url=url,
+                        headers=headers,
+                        route_checker=route_checker,
+                    )
                     page = ctx.new_page()
                     resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                     status = int(resp.status) if resp is not None else 200
@@ -117,14 +165,21 @@ class PlaywrightBrowserBackend:
         headers: dict[str, str],
         timeout_sec: float,
         max_chars: int,
+        route_checker: Callable[[str, str], None] | None = None,
     ) -> BrowserSnapshot:
         sync_playwright = self._load_playwright()
         timeout_ms = int(max(1.0, timeout_sec) * 1000)
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=self.headless)
             try:
-                ctx = browser.new_context(extra_http_headers=headers or None)
+                ctx = browser.new_context()
                 try:
+                    self._install_route_guard(
+                        ctx,
+                        target_url=url,
+                        headers=headers,
+                        route_checker=route_checker,
+                    )
                     page = ctx.new_page()
                     resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                     for step in actions:
@@ -197,13 +252,19 @@ def register_browser_tools(
             allow_loopback=allow_loopback,
         )
 
-    def _check_target(url: str, method: str) -> None:
+    def _check_target(
+        url: str,
+        method: str,
+        *,
+        allowed_methods: tuple[str, ...] | None = None,
+    ) -> None:
         decision = check_egress(
             url,
             method=method,
             allowed_domains=domains,
-            allowed_methods=(method,),
+            allowed_methods=allowed_methods or (method,),
             allow_loopback=allow_loopback,
+            resolve_dns=True,
             resolver=dns_resolver,
         )
         if not decision.allowed:
@@ -215,7 +276,20 @@ def register_browser_tools(
         limit = min(max(256, int(args.get("max_chars", max_text_chars))), max_text_chars)
         _check_target(url, "GET")
         headers = _resolve_headers(connector_id, tool_name="browser_browse", url=url, method="GET")
-        snap = engine.browse(url, headers=headers, timeout_sec=timeout_sec, max_chars=limit)
+        if isinstance(engine, PlaywrightBrowserBackend):
+            snap = engine.browse(
+                url,
+                headers=headers,
+                timeout_sec=timeout_sec,
+                max_chars=limit,
+                route_checker=lambda req_url, req_method: _check_target(
+                    req_url,
+                    req_method,
+                    allowed_methods=("GET", "HEAD", "OPTIONS"),
+                ),
+            )
+        else:
+            snap = engine.browse(url, headers=headers, timeout_sec=timeout_sec, max_chars=limit)
         if snap.final_url and snap.final_url != url:
             _check_target(snap.final_url, "GET")
         payload = {
@@ -244,13 +318,29 @@ def register_browser_tools(
             url=url,
             method="POST",
         )
-        snap = engine.interact(
-            url,
-            actions=actions,
-            headers=headers,
-            timeout_sec=timeout_sec,
-            max_chars=limit,
-        )
+        if isinstance(engine, PlaywrightBrowserBackend):
+            snap = engine.interact(
+                url,
+                actions=actions,
+                headers=headers,
+                timeout_sec=timeout_sec,
+                max_chars=limit,
+                route_checker=lambda req_url, req_method: _check_target(
+                    req_url,
+                    req_method,
+                    allowed_methods=("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"),
+                ),
+            )
+        else:
+            snap = engine.interact(
+                url,
+                actions=actions,
+                headers=headers,
+                timeout_sec=timeout_sec,
+                max_chars=limit,
+            )
+        if snap.final_url and snap.final_url != url:
+            _check_target(snap.final_url, "GET", allowed_methods=("GET", "POST"))
         payload = {
             "url": _scrub(snap.final_url or snap.url),
             "status_code": snap.status_code,

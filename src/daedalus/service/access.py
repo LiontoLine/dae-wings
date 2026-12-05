@@ -180,6 +180,9 @@ class AccessControl:
 
     @staticmethod
     def same_origin(request):
+        sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch == "cross-site":
+            return False
         origin = request.headers.get("origin")
         return origin is None or origin == str(request.base_url).rstrip("/")
 
@@ -255,6 +258,13 @@ def install_access(app, settings):
 
     @app.middleware("http")
     async def authenticate(request, call_next):
+        if loopback(settings.service.host):
+            req_host = (request.url.hostname or "").strip().lower()
+            if req_host != "testserver" and not loopback(req_host):
+                return JSONResponse(
+                    {"detail": "拒绝非本机 Host 头访问（DNS Rebinding 防护）"},
+                    status_code=403,
+                )
         if settings.service.auth_required:
             if not request.client or not _allowed_peer(request.client.host):
                 return JSONResponse({"detail": "当前仅允许本机和私有局域网访问"}, status_code=403)
@@ -267,9 +277,16 @@ def install_access(app, settings):
                 if request.method == "GET" and "text/html" in request.headers.get("accept", ""):
                     return RedirectResponse("/auth/login", status_code=303)
                 return JSONResponse({"detail": "authentication_required"}, status_code=401)
-            if request.method not in {"GET", "HEAD", "OPTIONS"} and not guard.same_origin(request):
-                return JSONResponse({"detail": "拒绝跨站操作"}, status_code=403)
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and not guard.same_origin(request):
+            return JSONResponse({"detail": "拒绝跨站操作"}, status_code=403)
         response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        if "text/html" in response.headers.get("content-type", "").lower():
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+            )
         if settings.service.auth_required and not request.url.path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-store"
         return response

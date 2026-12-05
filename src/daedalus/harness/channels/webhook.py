@@ -31,6 +31,23 @@ def compute_webhook_signature(secret: str, timestamp: str, body: bytes) -> str:
     return "sha256=" + mac.hexdigest()
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so webhook egress cannot pivot to internal/SSRF hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"webhook HTTP {code} redirect refused by egress policy",
+            headers,
+            fp,
+        )
+
+
+def _open_no_redirect(req: urllib.request.Request, *, timeout: float):
+    return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+
+
 class WebhookChannel:
     """Zero-dependency HTTP POST webhook channel with egress allowlist & HMAC signing."""
 
@@ -81,6 +98,7 @@ class WebhookChannel:
             allowed_domains=self.allowed_domains,
             allowed_methods=("POST",),
             allow_loopback=self.allow_loopback,
+            resolve_dns=True,
             resolver=self._dns_resolver,
         )
         if not decision.allowed:
@@ -111,7 +129,7 @@ class WebhookChannel:
         req = urllib.request.Request(self.url, data=payload_bytes, headers=headers, method="POST")
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with _open_no_redirect(req, timeout=self.timeout_sec) as resp:
                 status = int(getattr(resp, "status", 200))
                 resp.read(1024)
         except (urllib.error.URLError, OSError, TimeoutError) as error:

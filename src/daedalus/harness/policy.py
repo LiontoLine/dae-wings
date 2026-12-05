@@ -81,7 +81,7 @@ class ActionPolicyEngine:
         self,
         *,
         allow_loopback_egress: bool = False,
-        resolve_dns: bool = False,
+        resolve_dns: bool = True,
         dns_resolver: Callable[[str], list[str]] | None = None,
     ) -> None:
         self.allow_loopback_egress = allow_loopback_egress
@@ -141,6 +141,17 @@ class ActionPolicyEngine:
             )
 
         if risk is ActionRiskLevel.REVERSIBLE_LOCAL:
+            if session_tainted and spec.name in {"safe_shell", "coding_repo"}:
+                return PolicyDecision(
+                    verdict=PolicyVerdict.REQUIRE_APPROVAL,
+                    reason=(
+                        "tainted session context cannot autonomously execute code/shell "
+                        f"tool {spec.name!r}; explicit human approval required"
+                    ),
+                    risk_level=risk,
+                    tainted_context=True,
+                    requires_outbox=True,
+                )
             return PolicyDecision(
                 verdict=PolicyVerdict.ALLOW,
                 reason="L1 reversible local workspace tool admitted (snapshot/boundary enforced)",

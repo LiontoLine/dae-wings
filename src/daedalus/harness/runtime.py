@@ -23,7 +23,7 @@ from daedalus.application.identity import ApprovalOutcome, OwnerRegistry
 from daedalus.application.worker import CodingWorker
 from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
-from daedalus.domain.spec import RiskLevel
+from daedalus.domain.spec import BoundarySpec, NetworkPolicy, RiskLevel
 from daedalus.errors import BoundaryViolation, DaedalusError, ModelResponseIncomplete
 from daedalus.harness.channels import (
     ChannelDispatcher,
@@ -82,6 +82,7 @@ from daedalus.infrastructure.knowledge import atomic_json
 from daedalus.infrastructure.redact import redact, redact_text
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import ModelClient
+from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
 from daedalus.security.connectors import ConnectorVault
 
 ModelFactory = Callable[[], ModelClient]
@@ -678,6 +679,58 @@ class DotsRuntime:
             fut = self._active_futures.get(mission_id)
             return fut is not None and not fut.done()
 
+    def _validate_mission_workspace_root(self, raw_path: str) -> Path:
+        raw = str(raw_path or "").strip()
+        if not raw or "\x00" in raw:
+            raise DotsRuntimeError("workspace_root contains invalid characters")
+        resolved = Path(raw).expanduser().resolve()
+        if resolved == resolved.parent:
+            raise DotsRuntimeError("refusing filesystem root as mission workspace_root")
+        system_denied = (
+            "/etc",
+            "/private/etc",
+            "/System",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/Library",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/boot",
+            "/root",
+            "/var/db",
+            "/private/var/db",
+            "/var/run",
+            "/private/var/run",
+            "/var/log",
+            "/private/var/log",
+            "/var/root",
+            "/private/var/root",
+        )
+        for prefix in system_denied:
+            blocked = Path(prefix)
+            if resolved == blocked or resolved.is_relative_to(blocked):
+                raise DotsRuntimeError(
+                    f"workspace_root points to protected system directory: {resolved}"
+                )
+        home = Path.home().resolve()
+        for cred_rel in (".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud"):
+            blocked = (home / cred_rel).resolve()
+            if resolved == blocked or resolved.is_relative_to(blocked):
+                raise DotsRuntimeError(
+                    f"workspace_root points to protected credential directory: {resolved}"
+                )
+        daedalus_root = self.workspace_root.resolve()
+        missions_root = self._missions_ws_root.resolve()
+        if (resolved == daedalus_root or resolved.is_relative_to(daedalus_root)) and not (
+            resolved == missions_root or resolved.is_relative_to(missions_root)
+        ):
+            raise DotsRuntimeError(
+                "workspace_root cannot point inside Daedalus internal state directory"
+            )
+        return resolved
+
     def create_mission(
         self,
         *,
@@ -690,7 +743,7 @@ class DotsRuntime:
     ) -> MissionRecord:
         mission_id = new_id("mission")
         if workspace_root.strip():
-            resolved_ws = str(Path(workspace_root).expanduser().resolve())
+            resolved_ws = str(self._validate_mission_workspace_root(workspace_root))
         elif workspace_kind is WorkspaceKind.EPHEMERAL:
             resolved_ws = ""
         else:
@@ -798,7 +851,15 @@ class DotsRuntime:
         registry = ToolRegistry()
         register_filesystem_tools(registry, workspace)
         register_source_tools(registry, workspace)
-        register_shell_tool(registry, workspace)
+        shell_boundary = BoundarySpec(
+            boundary_id="dots-shell-boundary",
+            goal_id="dots-shell",
+            fs_whitelist=writable_globs,
+            network_policy=NetworkPolicy.DENY,
+            max_runtime_sec=60,
+            isolation="auto",
+        )
+        register_shell_tool(registry, workspace, boundary=shell_boundary)
         register_web_fetch_tool(
             registry,
             allowed_domains=mission.constraints.allowed_egress_domains,
@@ -820,7 +881,9 @@ class DotsRuntime:
                 store=self.store,
                 blob_store=self.blob_store,
                 worker_provider=self._coding_worker_factory,
-                isolation="host-process",
+                allowed_repo_roots=(ws_path,),
+                isolation="auto",
+                identity=self.identity,
             )
 
         with self._lock:
@@ -1562,6 +1625,8 @@ class DotsRuntime:
                         continue
                     st = resolved.stat()
                     rel = resolved.relative_to(root).as_posix()
+                    if matches_any(ALWAYS_DENIED_PATHS, normalize_path(rel)):
+                        continue
                 except OSError:
                     continue
                 suffix = resolved.suffix.lower()
@@ -1608,6 +1673,9 @@ class DotsRuntime:
         resolved = candidate.resolve()
         if not resolved.is_relative_to(root):
             raise DotsRuntimeError(f"workspace path escape refused: {rel_path!r}")
+        rel_posix = resolved.relative_to(root).as_posix()
+        if matches_any(ALWAYS_DENIED_PATHS, normalize_path(rel_posix)):
+            raise DotsRuntimeError(f"workspace path denied by security policy: {rel_posix!r}")
         if not resolved.exists() or not resolved.is_file():
             raise DotsFileNotFound(f"workspace file not found: {clean!r}")
         st = resolved.stat()
@@ -1652,6 +1720,8 @@ class DotsRuntime:
             clean_content = validate_source_content(safe_name, str(item.get("content") or ""))
             existing_target = root / "sources" / safe_name
             previous_sha = ""
+            if existing_target.is_symlink():
+                raise SourceEvidenceError(f"拒绝通过符号链接读取或覆盖素材：{safe_name!r}")
             if existing_target.is_file():
                 try:
                     prev_bytes = existing_target.read_bytes()

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +20,22 @@ from daedalus.model.base import Message
 from daedalus.security.secrets import SecretBroker
 
 logger = get_logger("service")
+
+_FORBIDDEN_MODEL_ENV_RE = re.compile(
+    r"^(?:AWS_|GITHUB_|GITLAB_|GH_|SSH_|GPG_|PG|DATABASE_|DB_|NPM_|PYPI_|DOCKER_|"
+    r"KUBE|AZURE_CLIENT_|AZURE_TENANT_|GCP_|GOOGLE_APPLICATION_CREDENTIALS|"
+    r"SLACK_|STRIPE_|TWILIO_|SENDGRID_|DAEDALUS_OWNER_|DAEDALUS_WEBHOOK_|DAEDALUS_ACCESS_)"
+    r"|(?:_SECRET(?:_KEY)?|_PASSWORD|_PASSWD|_PRIVATE_KEY|_ACCESS_KEY|_SESSION_KEY)$",
+    re.IGNORECASE,
+)
+_SAFE_MODEL_KEY_ENV_RE = re.compile(
+    r"^(?:DAEDALUS_MODEL_|OPENAI_|ANTHROPIC_|GEMINI_|GOOGLE_AI_|DEEPSEEK_|DASHSCOPE_|"
+    r"QWEN_|ZHIPU_|GLM_|MINIMAX_|MOONSHOT_|KIMI_|OPENROUTER_|SILICONFLOW_|GROQ_|XAI_|"
+    r"OLLAMA_|VLLM_|LMSTUDIO_|MISTRAL_|TOGETHER_|COHERE_|FIREWORKS_|PERPLEXITY_|ARK_|"
+    r"VOLC_|VOLCENGINE_|HUNYUAN_|BAICHUAN_|STEPFUN_|YI_|AZURE_OPENAI_|BEDROCK_)"
+    r"[A-Z0-9_]*_(?:API_)?(?:KEY|TOKEN)$"
+    r"|^[A-Z0-9_]+_LLM_API_KEY$"
+)
 
 
 class ModelOverrideRequest(BaseModel):
@@ -98,19 +115,56 @@ def model_router(state: Any) -> APIRouter:
             )
             return result
 
+    def _validate_api_key_env(api_key_env: str) -> None:
+        clean_env = api_key_env.strip()
+        if not clean_env:
+            return
+        try:
+            owner_envs = {o.secret_env for o in state.identity.list_owners() if o.secret_env}
+        except Exception:  # noqa: BLE001
+            owner_envs = set()
+        if clean_env in owner_envs:
+            raise model_settings.ModelOverrideRejected(
+                f"拒绝将系统审批凭据环境变量 {clean_env} 用作模型 API Key"
+            )
+        configured_envs = {
+            p.api_key_env for p in state.settings.providers.values() if p.api_key_env
+        }
+        with state.model_config_lock:
+            if state.model_override and state.model_override.api_key_env:
+                configured_envs.add(state.model_override.api_key_env)
+            for ov in state.model_overrides.values():
+                if ov.api_key_env:
+                    configured_envs.add(ov.api_key_env)
+        if clean_env in configured_envs:
+            return
+        if _FORBIDDEN_MODEL_ENV_RE.search(clean_env) or not _SAFE_MODEL_KEY_ENV_RE.match(
+            clean_env
+        ):
+            raise model_settings.ModelOverrideRejected(
+                f"为防止主机环境变量外泄，拒绝使用非模型专用密钥变量名 {clean_env!r}；"
+                "请使用标准模型变量名（如 OPENAI_API_KEY / DEEPSEEK_API_KEY）或直接填写 API Key。"
+            )
+
     def make_candidate(
         request: ModelOverrideRequest | ModelTestRequest,
         *,
         probe: bool = False,
         require_model: bool = True,
     ):
+        _validate_api_key_env(request.api_key_env)
+        ack_remote = (
+            request.acknowledge_remote
+            if (not probe or bool(request.api_key_env.strip()))
+            else True
+        )
         candidate = model_settings.build(
             base_url=request.base_url,
             model=request.model or ("model-list" if not require_model else ""),
             api_key=request.api_key,
             timeout_sec=min(request.timeout_sec, 120) if probe else request.timeout_sec,
             role=request.role,
-            acknowledged_remote=True if probe else request.acknowledge_remote,
+            acknowledged_remote=ack_remote,
             api_format=request.api_format,
             provider=request.provider,
             api_key_env=request.api_key_env,
@@ -179,6 +233,8 @@ def model_router(state: Any) -> APIRouter:
         )
 
     def apply_candidates(candidates: dict[str, Any], *, persist: bool = False) -> None:
+        for value in candidates.values():
+            _validate_api_key_env(value.api_key_env)
         with state.model_config_lock:
             known = {"planner", "coder", "reviewer", *state.settings.providers}
             if any(role and role not in known for role in candidates):
