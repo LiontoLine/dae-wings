@@ -13,20 +13,20 @@
 }
 
 :root {
-  --obs-bg: #020307;
-  --obs-panel: rgba(5, 8, 15, 0.86);
-  --obs-panel-solid: rgba(6, 10, 18, 0.95);
-  --obs-border: rgba(140, 182, 232, 0.16);
-  --obs-border-strong: rgba(154, 202, 255, 0.34);
-  --obs-ink: #e4eef9;
-  --obs-ink-dim: #9ab2ce;
-  --obs-ink-faint: #647b98;
-  --obs-accent: #5cb0ff;
-  --obs-accent-soft: rgba(56, 156, 255, 0.16);
-  --obs-warm: #ffd898;
-  --obs-warn: #f0a852;
-  --obs-bad: #e07b78;
-  --obs-ok: #79c4a4;
+  --obs-bg: #010205;
+  --obs-panel: rgba(5, 8, 14, 0.86);
+  --obs-panel-solid: rgba(6, 10, 17, 0.95);
+  --obs-border: rgba(154, 180, 214, 0.14);
+  --obs-border-strong: rgba(172, 198, 232, 0.28);
+  --obs-ink: #dfe8f3;
+  --obs-ink-dim: #92a6c0;
+  --obs-ink-faint: #5c6e86;
+  --obs-accent: #74a8dc;
+  --obs-accent-soft: rgba(96, 148, 204, 0.14);
+  --obs-warm: #e8d8bc;
+  --obs-warn: #d8a25e;
+  --obs-bad: #cf7b7b;
+  --obs-ok: #79b89c;
   --obs-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }
 
