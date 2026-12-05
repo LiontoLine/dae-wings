@@ -59,6 +59,7 @@ from daedalus.harness.loop import AgentLoop, LoopConfig, LoopResult, build_effor
 from daedalus.harness.memory import PersonalMemoryStore, register_memory_tools
 from daedalus.harness.memory_auto import run_auto_memory_maintenance
 from daedalus.harness.memory_nebula import (
+    DEMO_MEMORY_SCOPE,
     build_memory_nebula,
     clear_demo_nebula,
     seed_demo_nebula,
@@ -429,13 +430,17 @@ class MissionEventBus:
         """Collect all `blob_sha256 -> tainted` handles created by this mission across sessions."""
         authorized: dict[str, bool] = {}
         for evt in self.events_after(mission_id, 0):
-            if evt.event_type != "tool_result":
-                continue
             p = evt.payload
-            digest = str(p.get("blob_sha256") or "").strip().lower()
-            if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
-                tainted = bool(p.get("tainted", False))
-                authorized[digest] = bool(authorized.get(digest, False) or tainted)
+            if evt.event_type == "tool_result":
+                digest = str(p.get("blob_sha256") or "").strip().lower()
+                if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+                    tainted = bool(p.get("tainted", False))
+                    authorized[digest] = bool(authorized.get(digest, False) or tainted)
+            elif evt.event_type == "session_finished":
+                digest = str(p.get("answer_blob_sha256") or "").strip().lower()
+                if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+                    tainted = bool(p.get("tainted", False))
+                    authorized[digest] = bool(authorized.get(digest, False) or tainted)
         return authorized
 
 
@@ -521,6 +526,7 @@ class DotsRuntime:
         self._tool_plugins: list[ToolPluginRegistrar] = []
         self._linked_runs: dict[str, list[str]] = {}
         self._active_futures: dict[str, Future[LoopResult | None]] = {}
+        self._reserved_missions: set[str] = set()
         self._lock = threading.RLock()
         self._pool = ThreadPoolExecutor(
             max_workers=max(1, int(max_workers)),
@@ -593,33 +599,48 @@ class DotsRuntime:
         safe_id = "".join(ch for ch in outbox_id if ch.isalnum() or ch in "_-")
         return self._pending_calls_dir / f"{safe_id}.json"
 
-    def _save_pending_call(self, outbox_id: str, call: ToolCall) -> None:
-        atomic_json(
-            self._pending_call_path(outbox_id),
-            {
-                "outbox_id": outbox_id,
-                "call_id": call.call_id,
-                "tool_name": call.tool_name,
-                "arguments": dict(call.arguments),
-                "idempotency_key": call.idempotency_key,
-                "args_digest": call.args_digest(),
-            },
-        )
+    def _save_pending_call(
+        self,
+        outbox_id: str,
+        call: ToolCall,
+        *,
+        auth_snapshot: dict[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "outbox_id": outbox_id,
+            "call_id": call.call_id,
+            "tool_name": call.tool_name,
+            "arguments": dict(call.arguments),
+            "idempotency_key": call.idempotency_key,
+            "args_digest": call.args_digest(),
+        }
+        if auth_snapshot is not None:
+            payload["auth_snapshot"] = dict(auth_snapshot)
+        atomic_json(self._pending_call_path(outbox_id), payload)
 
-    def _load_pending_call(self, outbox_id: str) -> ToolCall | None:
+    def _load_pending_envelope(
+        self,
+        outbox_id: str,
+    ) -> tuple[ToolCall | None, dict[str, Any] | None]:
         path = self._pending_call_path(outbox_id)
         if not path.exists():
-            return None
+            return None, None
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return None
-        return ToolCall(
+            return None, None
+        call = ToolCall(
             call_id=str(raw.get("call_id") or new_id("call")),
             tool_name=str(raw["tool_name"]),
             arguments=dict(raw.get("arguments") or {}),
             idempotency_key=str(raw.get("idempotency_key") or ""),
         )
+        raw_snap = raw.get("auth_snapshot")
+        snap = dict(raw_snap) if isinstance(raw_snap, dict) else None
+        return call, snap
+
+    def _load_pending_call(self, outbox_id: str) -> ToolCall | None:
+        return self._load_pending_envelope(outbox_id)[0]
 
     def _delete_pending_call(self, outbox_id: str) -> None:
         self._pending_call_path(outbox_id).unlink(missing_ok=True)
@@ -652,6 +673,8 @@ class DotsRuntime:
 
     def is_mission_busy(self, mission_id: str) -> bool:
         with self._lock:
+            if mission_id in self._reserved_missions:
+                return True
             fut = self._active_futures.get(mission_id)
             return fut is not None and not fut.done()
 
@@ -752,6 +775,8 @@ class DotsRuntime:
         *,
         config: LoopConfig | None = None,
         allowed_tools_override: tuple[str, ...] | None = None,
+        auth_snapshot: dict[str, Any] | None = None,
+        on_session_started: Callable[[str], None] | None = None,
     ) -> AgentLoop:
         ws_path = (
             Path(mission.workspace_root)
@@ -817,7 +842,11 @@ class DotsRuntime:
         def _on_loop_event(evt: dict[str, Any]) -> None:
             etype = str(evt.get("type") or "loop_event")
             cleaned = {k: v for k, v in evt.items() if k != "type"}
-            if etype == "approval_parked":
+            if etype == "session_started":
+                sid = str(cleaned.get("session_id") or "")
+                if sid and on_session_started is not None:
+                    on_session_started(sid)
+            elif etype == "approval_parked":
                 raw_args = cleaned.pop("call_arguments", None)
                 outbox_id = str(cleaned.get("outbox_id") or "")
                 if outbox_id and isinstance(raw_args, dict):
@@ -827,7 +856,11 @@ class DotsRuntime:
                         arguments=raw_args,
                         idempotency_key=str(cleaned.get("idempotency_key") or ""),
                     )
-                    self._save_pending_call(outbox_id, call)
+                    self._save_pending_call(
+                        outbox_id,
+                        call,
+                        auth_snapshot=auth_snapshot,
+                    )
                     cleaned["arguments_preview"] = redact(raw_args)
                 self._notify_approval_required(
                     mission=mission,
@@ -914,6 +947,7 @@ class DotsRuntime:
         mission_id: str,
         *,
         message: str = "",
+        user_text: str | None = None,
         approved_calls: list[tuple[str, ToolCall]] | None = None,
         wait: bool = False,
         actor: str = "user",
@@ -926,234 +960,276 @@ class DotsRuntime:
         save_preference: bool = False,
         preference_rule: str = "",
     ) -> dict[str, Any]:
-        mission = self.missions.get_mission(mission_id)
-        if mission is None:
-            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
-        if self.is_mission_busy(mission_id):
-            raise DotsRuntimeError(f"mission {mission_id!r} already has a running session")
-        if mission.status is RunState.COMPLETED:
-            if allow_reopen and not str(actor).startswith("trigger:"):
-                mission = self.missions.reopen_mission(
-                    mission_id,
-                    actor=actor,
-                    reason="user_followup",
-                )
-                self.events.publish(
-                    mission_id,
-                    "mission_reopened",
-                    {
-                        "actor": actor,
-                        "reason": "user_followup",
-                        "status": mission.status.value,
-                    },
-                    actor=actor,
-                )
-            else:
+        with self._lock:
+            fut = self._active_futures.get(mission_id)
+            if mission_id in self._reserved_missions or (fut is not None and not fut.done()):
+                raise DotsRuntimeError(f"mission {mission_id!r} already has a running session")
+            self._reserved_missions.add(mission_id)
+
+        submitted_bg = False
+        try:
+            mission = self.missions.get_mission(mission_id)
+            if mission is None:
+                raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+            if mission.status in {RunState.COMPLETED, RunState.FAILED}:
+                if allow_reopen and not str(actor).startswith("trigger:"):
+                    reopen_reason = (
+                        "user_retry_after_failure"
+                        if mission.status is RunState.FAILED
+                        else "user_followup"
+                    )
+                    mission = self.missions.reopen_mission(
+                        mission_id,
+                        actor=actor,
+                        reason=reopen_reason,
+                    )
+                    self.events.publish(
+                        mission_id,
+                        "mission_reopened",
+                        {
+                            "actor": actor,
+                            "reason": reopen_reason,
+                            "status": mission.status.value,
+                        },
+                        actor=actor,
+                    )
+                else:
+                    raise DotsRuntimeError(
+                        f"mission {mission_id!r} is terminal ({mission.status.value})"
+                    )
+            elif mission.status in RUN_TERMINAL:
                 raise DotsRuntimeError(
                     f"mission {mission_id!r} is terminal ({mission.status.value})"
                 )
-        elif mission.status in RUN_TERMINAL:
-            raise DotsRuntimeError(
-                f"mission {mission_id!r} is terminal ({mission.status.value})"
+
+            eff_config = config or build_effort_loop_config(
+                thinking_effort=thinking_effort,
+                role_preset=role_preset,
             )
-
-        eff_config = config or build_effort_loop_config(
-            thinking_effort=thinking_effort,
-            role_preset=role_preset,
-        )
-        auto_recall = eff_config.auto_recall_memory
-        auto_record = eff_config.auto_record_episodic
-        if enabled_capabilities is not None:
-            normalized_caps = [
-                str(c).strip().lower() for c in enabled_capabilities if str(c).strip()
-            ]
-            if "memory" not in normalized_caps:
-                auto_recall = False
-                auto_record = False
-        else:
-            normalized_caps = None
-        if record_memory is not None:
-            auto_record = bool(record_memory)
-        if (
-            auto_recall != eff_config.auto_recall_memory
-            or auto_record != eff_config.auto_record_episodic
-        ):
-            eff_config = LoopConfig(
-                max_turns=eff_config.max_turns,
-                max_tokens=eff_config.max_tokens,
-                max_wall_sec=eff_config.max_wall_sec,
-                max_tool_calls_per_turn=eff_config.max_tool_calls_per_turn,
-                max_identical_failures=eff_config.max_identical_failures,
-                max_consecutive_error_turns=eff_config.max_consecutive_error_turns,
-                max_history_messages=eff_config.max_history_messages,
-                max_history_chars=eff_config.max_history_chars,
-                max_input_tokens=eff_config.max_input_tokens,
-                max_observation_chars=eff_config.max_observation_chars,
-                temperature=eff_config.temperature,
-                max_completion_tokens=eff_config.max_completion_tokens,
-                max_adaptive_completion_tokens=eff_config.max_adaptive_completion_tokens,
-                thinking_effort=eff_config.thinking_effort,
-                role_preset=eff_config.role_preset,
-                auto_recall_memory=auto_recall,
-                auto_record_episodic=auto_record,
-                auto_clear_working_memory=eff_config.auto_clear_working_memory,
-            )
-
-        prior_history = self.events.conversation_history(mission_id)
-
-        saved_preference: dict[str, Any] | None = None
-        if save_preference:
-            rule_text = (preference_rule.strip() or message.strip())[:600]
-            if rule_text:
-                outcome = self.memory.remember(
-                    layer=MemoryLayer.SEMANTIC,
-                    scope="global",
-                    memory_key=f"pref.rule.{sha256_text(rule_text)[:10]}",
-                    content=rule_text,
-                    importance=0.8,
-                    pinned=False,
-                    confirmed_by=actor,
-                    tainted=False,
-                    source_ref=f"revision_rule:{mission_id}",
-                    actor=actor,
-                )
-                saved_preference = outcome.record.to_dict()
-                self.events.publish(
-                    mission_id,
-                    "preference_saved",
-                    {
-                        "memory_id": outcome.record.memory_id,
-                        "memory_key": outcome.record.memory_key,
-                        "content": outcome.record.content,
-                        "actor": actor,
-                    },
-                    actor=actor,
+            auto_recall = eff_config.auto_recall_memory
+            auto_record = eff_config.auto_record_episodic
+            if enabled_capabilities is not None:
+                normalized_caps = [
+                    str(c).strip().lower() for c in enabled_capabilities if str(c).strip()
+                ]
+                if "memory" not in normalized_caps:
+                    auto_recall = False
+                    auto_record = False
+            else:
+                normalized_caps = None
+            if record_memory is not None:
+                auto_record = bool(record_memory)
+            if (
+                auto_recall != eff_config.auto_recall_memory
+                or auto_record != eff_config.auto_record_episodic
+            ):
+                eff_config = LoopConfig(
+                    max_turns=eff_config.max_turns,
+                    max_tokens=eff_config.max_tokens,
+                    max_wall_sec=eff_config.max_wall_sec,
+                    max_tool_calls_per_turn=eff_config.max_tool_calls_per_turn,
+                    max_identical_failures=eff_config.max_identical_failures,
+                    max_consecutive_error_turns=eff_config.max_consecutive_error_turns,
+                    max_history_messages=eff_config.max_history_messages,
+                    max_history_chars=eff_config.max_history_chars,
+                    max_input_tokens=eff_config.max_input_tokens,
+                    max_observation_chars=eff_config.max_observation_chars,
+                    temperature=eff_config.temperature,
+                    max_completion_tokens=eff_config.max_completion_tokens,
+                    max_adaptive_completion_tokens=eff_config.max_adaptive_completion_tokens,
+                    thinking_effort=eff_config.thinking_effort,
+                    role_preset=eff_config.role_preset,
+                    auto_recall_memory=auto_recall,
+                    auto_record_episodic=auto_record,
+                    auto_clear_working_memory=eff_config.auto_clear_working_memory,
                 )
 
-        if message.strip():
-            msg_payload: dict[str, Any] = {
-                "actor": actor,
-                "message": redact_text(message.strip())[:4000],
+            auth_snapshot: dict[str, Any] = {
+                "enabled_capabilities": list(normalized_caps) if normalized_caps is not None else None,
                 "thinking_effort": eff_config.thinking_effort,
                 "role_preset": eff_config.role_preset,
+                "record_memory": auto_record,
+                "auto_recall_memory": auto_recall,
             }
-            if normalized_caps is not None:
-                msg_payload["enabled_capabilities"] = normalized_caps
-            if saved_preference is not None:
-                msg_payload["saved_preference_id"] = saved_preference["memory_id"]
-            self.events.publish(mission_id, "user_message", msg_payload, actor=actor)
+            memory_input_text = user_text if user_text is not None else message
+            prior_history = self.events.conversation_history(mission_id)
 
-        def _execute() -> LoopResult:
-            latest = self.missions.get_mission(mission_id) or mission
-            tools_override = (
-                resolve_capability_tools(
-                    normalized_caps,
-                    fallback=latest.constraints.allowed_tools,
-                )
-                if normalized_caps is not None
-                else None
-            )
-            loop = self._build_loop_for_mission(
-                latest,
-                config=eff_config,
-                allowed_tools_override=tools_override,
-            )
-            result = loop.run_mission_session(
-                mission_id,
-                user_message=message,
-                approved_calls=approved_calls or (),
-                conversation_history=prior_history,
-                initial_authorized_blobs=self.events.mission_authorized_blobs(mission_id),
-                actor=actor,
-            )
-            for trace in result.traces:
-                for tres in trace.tool_results:
-                    if tres.get("tool_name") == "coding_repo" and tres.get("ok"):
-                        try:
-                            parsed = json.loads(str(tres.get("output") or "{}"))
-                        except json.JSONDecodeError:
-                            parsed = {}
-                        rid = str(parsed.get("run_id") or "")
-                        if rid:
-                            with self._lock:
-                                bucket = self._linked_runs.setdefault(mission_id, [])
-                                if rid not in bucket:
-                                    bucket.append(rid)
-            if eff_config.auto_record_episodic and not save_preference:
-                mem_summary = run_auto_memory_maintenance(
-                    self.memory,
-                    user_message=message,
-                    mission_id=mission_id,
-                    session_tainted=result.tainted,
-                    actor=actor,
-                )
-                if (
-                    mem_summary["learned"]
-                    or mem_summary["evolved"]
-                    or mem_summary["proposed"]
-                    or mem_summary["auto_pruned_count"] > 0
-                ):
+            saved_preference: dict[str, Any] | None = None
+            if save_preference:
+                rule_text = (preference_rule.strip() or memory_input_text.strip())[:600]
+                if rule_text:
+                    outcome = self.memory.remember(
+                        layer=MemoryLayer.SEMANTIC,
+                        scope="global",
+                        memory_key=f"pref.rule.{sha256_text(rule_text)[:10]}",
+                        content=rule_text,
+                        importance=0.8,
+                        pinned=False,
+                        confirmed_by=actor,
+                        tainted=False,
+                        source_ref=f"revision_rule:{mission_id}",
+                        actor=actor,
+                    )
+                    saved_preference = outcome.record.to_dict()
                     self.events.publish(
                         mission_id,
-                        "memory_auto_updated",
-                        mem_summary,
-                        actor="auto_memory",
+                        "preference_saved",
+                        {
+                            "memory_id": outcome.record.memory_id,
+                            "memory_key": outcome.record.memory_key,
+                            "content": outcome.record.content,
+                            "actor": actor,
+                        },
+                        actor=actor,
                     )
-            return result
 
-        def _handle_failure(error: Exception) -> None:
-            current = self.missions.get_mission(mission_id)
-            if current is not None and current.status is RunState.RUNNING:
+            if message.strip():
+                msg_payload: dict[str, Any] = {
+                    "actor": actor,
+                    "message": redact_text(message.strip())[:4000],
+                    "thinking_effort": eff_config.thinking_effort,
+                    "role_preset": eff_config.role_preset,
+                }
+                if normalized_caps is not None:
+                    msg_payload["enabled_capabilities"] = normalized_caps
+                if saved_preference is not None:
+                    msg_payload["saved_preference_id"] = saved_preference["memory_id"]
+                self.events.publish(mission_id, "user_message", msg_payload, actor=actor)
+
+            owned_session_id = [""]
+
+            def _execute() -> LoopResult:
+                latest = self.missions.get_mission(mission_id) or mission
+                tools_override = (
+                    resolve_capability_tools(
+                        normalized_caps,
+                        fallback=latest.constraints.allowed_tools,
+                    )
+                    if normalized_caps is not None
+                    else None
+                )
+                loop = self._build_loop_for_mission(
+                    latest,
+                    config=eff_config,
+                    allowed_tools_override=tools_override,
+                    auth_snapshot=auth_snapshot,
+                    on_session_started=lambda sid: owned_session_id.__setitem__(0, sid),
+                )
+                result = loop.run_mission_session(
+                    mission_id,
+                    user_message=message,
+                    approved_calls=approved_calls or (),
+                    conversation_history=prior_history,
+                    initial_authorized_blobs=self.events.mission_authorized_blobs(mission_id),
+                    actor=actor,
+                )
+                for trace in result.traces:
+                    for tres in trace.tool_results:
+                        if tres.get("tool_name") == "coding_repo" and tres.get("ok"):
+                            try:
+                                parsed = json.loads(str(tres.get("output") or "{}"))
+                            except json.JSONDecodeError:
+                                parsed = {}
+                            rid = str(parsed.get("run_id") or "")
+                            if rid:
+                                with self._lock:
+                                    bucket = self._linked_runs.setdefault(mission_id, [])
+                                    if rid not in bucket:
+                                        bucket.append(rid)
+                if eff_config.auto_record_episodic and not save_preference:
+                    mem_summary = run_auto_memory_maintenance(
+                        self.memory,
+                        user_message=memory_input_text,
+                        mission_id=mission_id,
+                        session_tainted=result.tainted,
+                        actor=actor,
+                    )
+                    if (
+                        mem_summary["learned"]
+                        or mem_summary["evolved"]
+                        or mem_summary["proposed"]
+                        or mem_summary["auto_pruned_count"] > 0
+                    ):
+                        self.events.publish(
+                            mission_id,
+                            "memory_auto_updated",
+                            mem_summary,
+                            actor="auto_memory",
+                        )
+                return result
+
+            def _handle_failure(error: Exception) -> None:
+                sid = owned_session_id[0]
+                if sid:
+                    current = self.missions.get_mission(mission_id)
+                    if (
+                        current is not None
+                        and current.status is RunState.RUNNING
+                        and current.active_session_id == sid
+                    ):
+                        try:
+                            self.missions.recover_crashed_session(
+                                mission_id,
+                                actor="runtime_error_recovery",
+                                reason=f"session_error:{type(error).__name__}",
+                                expected_session_id=sid,
+                            )
+                        except Exception:  # noqa: BLE001 - best-effort recovery
+                            pass
+                self.events.publish(
+                    mission_id,
+                    "session_failed",
+                    {
+                        "error": redact_text(str(error))[:1500],
+                        "error_type": type(error).__name__,
+                        "error_code": str(getattr(error, "code", "session_error")),
+                        "hint": _session_error_hint(error),
+                    },
+                    actor="runtime",
+                )
+
+            if wait:
                 try:
-                    self.missions.recover_crashed_session(
-                        mission_id,
-                        actor="runtime_error_recovery",
-                        reason=f"session_error:{type(error).__name__}",
-                    )
-                except Exception:  # noqa: BLE001 - best-effort recovery
-                    pass
-            self.events.publish(
-                mission_id,
-                "session_failed",
-                {
-                    "error": redact_text(str(error))[:1500],
-                    "error_type": type(error).__name__,
-                    "error_code": str(getattr(error, "code", "session_error")),
-                    "hint": _session_error_hint(error),
-                },
-                actor="runtime",
-            )
+                    result = _execute()
+                except Exception as error:
+                    _handle_failure(error)
+                    raise
+                out: dict[str, Any] = {
+                    "accepted": True,
+                    "completed": True,
+                    "result": result.to_dict(),
+                }
+                if saved_preference is not None:
+                    out["saved_preference"] = saved_preference
+                return out
 
-        if wait:
-            try:
-                result = _execute()
-            except Exception as error:
-                _handle_failure(error)
-                raise
-            out: dict[str, Any] = {"accepted": True, "completed": True, "result": result.to_dict()}
+            def _execute_bg() -> LoopResult | None:
+                try:
+                    return _execute()
+                except Exception as error:  # noqa: BLE001 - surface error over SSE instead of silent drop
+                    _handle_failure(error)
+                    return None
+                finally:
+                    with self._lock:
+                        self._reserved_missions.discard(mission_id)
+
+            future = self._pool.submit(_execute_bg)
+            with self._lock:
+                self._active_futures[mission_id] = future
+            submitted_bg = True
+            bg_out: dict[str, Any] = {
+                "accepted": True,
+                "completed": False,
+                "mission_id": mission_id,
+                "message": "session started in background; subscribe to SSE stream for live updates",
+            }
             if saved_preference is not None:
-                out["saved_preference"] = saved_preference
-            return out
-
-        def _execute_bg() -> LoopResult | None:
-            try:
-                return _execute()
-            except Exception as error:  # noqa: BLE001 - surface error over SSE instead of silent drop
-                _handle_failure(error)
-                return None
-
-        future = self._pool.submit(_execute_bg)
-        with self._lock:
-            self._active_futures[mission_id] = future
-        bg_out: dict[str, Any] = {
-            "accepted": True,
-            "completed": False,
-            "mission_id": mission_id,
-            "message": "session started in background; subscribe to SSE stream for live updates",
-        }
-        if saved_preference is not None:
-            bg_out["saved_preference"] = saved_preference
-        return bg_out
+                bg_out["saved_preference"] = saved_preference
+            return bg_out
+        finally:
+            if not submitted_bg:
+                with self._lock:
+                    self._reserved_missions.discard(mission_id)
 
     def steer_mission(
         self,
@@ -1214,7 +1290,7 @@ class DotsRuntime:
 
     # -------------------------------------------------------- asynchronous signed approvals
     def _describe_outbox_record(self, rec: OutboxRecord) -> dict[str, Any]:
-        pending_call = self._load_pending_call(rec.outbox_id)
+        pending_call, auth_snapshot = self._load_pending_envelope(rec.outbox_id)
         preview = redact(pending_call.arguments) if pending_call is not None else {}
         return {
             "outbox_id": rec.outbox_id,
@@ -1229,6 +1305,7 @@ class DotsRuntime:
             "status": rec.status.value,
             "approval_id": rec.approval_id,
             "arguments_preview": preview,
+            "auth_snapshot": auth_snapshot,
             "error": rec.error,
             "created_at": rec.created_at,
             "executed_at": rec.executed_at,
@@ -1280,6 +1357,11 @@ class DotsRuntime:
                 f"args_digest mismatch for {outbox_id!r}; refusing tampered approval"
             )
 
+        if auto_resume and record.mission_id and self.is_mission_busy(record.mission_id):
+            raise DotsRuntimeError(
+                f"mission {record.mission_id!r} already has a running session"
+            )
+
         risk = _RISK_MAP.get(record.risk_level, RiskLevel.CRITICAL)
         subject = approval_sign_subject(outbox_id, record.args_digest)
         outcome: ApprovalOutcome = self.identity.authorise(
@@ -1288,6 +1370,7 @@ class DotsRuntime:
             spec_digest=subject,
             signature=signature,
         )
+        frozen_call, auth_snapshot = self._load_pending_envelope(outbox_id)
         approval_id = new_id("appr")
         claimed = self.outbox.approve_and_claim(
             outbox_id,
@@ -1295,8 +1378,6 @@ class DotsRuntime:
             expected_args_digest=record.args_digest,
             actor=outcome.owner_id,
         )
-        frozen_call = self._load_pending_call(outbox_id)
-        self._delete_pending_call(outbox_id)
 
         if claimed.mission_id:
             self.events.publish(
@@ -1308,18 +1389,51 @@ class DotsRuntime:
                     "approved_by": outcome.owner_id,
                     "verified": outcome.verified,
                     "approval_id": approval_id,
+                    "inherited_capabilities": (
+                        auth_snapshot.get("enabled_capabilities")
+                        if isinstance(auth_snapshot, dict)
+                        else None
+                    ),
                 },
             )
 
         resume_payload: dict[str, Any] | None = None
         if auto_resume and claimed.mission_id and frozen_call is not None:
+            snap_caps = (
+                auth_snapshot.get("enabled_capabilities")
+                if isinstance(auth_snapshot, dict)
+                else None
+            )
+            snap_effort = (
+                str(auth_snapshot.get("thinking_effort") or "medium")
+                if isinstance(auth_snapshot, dict)
+                else "medium"
+            )
+            snap_role = (
+                str(auth_snapshot.get("role_preset") or "general")
+                if isinstance(auth_snapshot, dict)
+                else "general"
+            )
+            snap_record = (
+                auth_snapshot.get("record_memory")
+                if isinstance(auth_snapshot, dict)
+                and "record_memory" in auth_snapshot
+                else None
+            )
             resume_payload = self.run_chat(
                 claimed.mission_id,
                 message="",
                 approved_calls=[(outbox_id, frozen_call)],
                 wait=wait,
                 actor=outcome.owner_id,
+                thinking_effort=snap_effort,
+                role_preset=snap_role,
+                enabled_capabilities=snap_caps,
+                record_memory=snap_record,
             )
+            self._delete_pending_call(outbox_id)
+        elif not auto_resume:
+            self._delete_pending_call(outbox_id)
 
         return {
             "approval": self._describe_outbox_record(claimed),
@@ -1381,6 +1495,8 @@ class DotsRuntime:
             include_superseded=include_superseded,
             limit=limit,
         )
+        if not scopes:
+            records = [rec for rec in records if rec.scope != DEMO_MEMORY_SCOPE]
         now = utc_now()
         core = self.memory.core_memories(scopes=scopes or ("global",), now_iso=now)
         promos = self.memory.promotion_candidates(scopes=scopes or ("global",), now_iso=now)
@@ -1534,6 +1650,17 @@ class DotsRuntime:
         for item in files:
             safe_name = sanitize_source_filename(str(item.get("name") or ""))
             clean_content = validate_source_content(safe_name, str(item.get("content") or ""))
+            existing_target = root / "sources" / safe_name
+            previous_sha = ""
+            if existing_target.is_file():
+                try:
+                    prev_bytes = existing_target.read_bytes()
+                    previous_sha = self.blob_store.put_bytes(
+                        prev_bytes,
+                        media_type="text/plain; charset=utf-8",
+                    ).sha256
+                except OSError:
+                    previous_sha = ""
             rel, target = ws.ingest_source(safe_name, clean_content)
             full_sha = sha256_text(clean_content)
             parsed = parse_markdown_document(clean_content)
@@ -1544,6 +1671,7 @@ class DotsRuntime:
                     "size_bytes": len(clean_content.encode("utf-8")),
                     "sha256": full_sha,
                     "short_hash": short_hash(full_sha),
+                    "previous_sha256": previous_sha,
                     "readonly_protected": True,
                     "headings": parsed["headings"][:20],
                     "tags": parsed["tags"][:15],
@@ -1560,6 +1688,8 @@ class DotsRuntime:
                 "sources": [
                     {
                         "path": s["path"],
+                        "sha256": s["sha256"],
+                        "previous_sha256": s["previous_sha256"],
                         "short_hash": s["short_hash"],
                         "size_bytes": s["size_bytes"],
                         "headings": [h["text"] for h in s["headings"][:6]],
@@ -1581,6 +1711,39 @@ class DotsRuntime:
         report = index_workspace_sources(root, include_drafts=False, max_files=max_files)
         return {"mission_id": mission_id, **report}
 
+    def _resolve_historical_source_text(
+        self,
+        mission_id: str,
+        rel_path: str,
+        expected_hash: str,
+    ) -> str:
+        prefix = expected_hash.strip().lower()
+        if len(prefix) < 6 or any(c not in "0123456789abcdef" for c in prefix):
+            return ""
+        norm_rel = rel_path.strip().replace("\\", "/").lstrip("/")
+        preferred: list[str] = []
+        fallback: list[str] = []
+        for evt in self.events.events_after(mission_id, 0):
+            if evt.event_type != "sources_ingested":
+                continue
+            for src in evt.payload.get("sources") or ():
+                if not isinstance(src, dict):
+                    continue
+                src_path = str(src.get("path") or "").strip().replace("\\", "/").lstrip("/")
+                for key in ("sha256", "previous_sha256"):
+                    cand = str(src.get(key) or "").strip().lower()
+                    if len(cand) == 64 and cand.startswith(prefix):
+                        if src_path == norm_rel:
+                            preferred.append(cand)
+                        else:
+                            fallback.append(cand)
+        for full_sha in (*preferred, *fallback):
+            try:
+                return self.blob_store.get_text(full_sha)
+            except (FileNotFoundError, ValueError, OSError):
+                continue
+        return ""
+
     def get_source_snippet(
         self,
         mission_id: str,
@@ -1590,18 +1753,63 @@ class DotsRuntime:
         expected_hash: str = "",
     ) -> dict[str, Any]:
         root = self._mission_workspace_dir(mission_id)
+        historical_text = (
+            self._resolve_historical_source_text(mission_id, rel_path, expected_hash)
+            if expected_hash.strip()
+            else ""
+        )
         try:
             snip = extract_source_snippet(
                 root,
                 rel_path,
                 heading=heading,
                 expected_hash=expected_hash,
+                historical_text=historical_text,
             )
         except FileNotFoundError as error:
             raise DotsFileNotFound(str(error)) from error
         except BoundaryViolation as error:
             raise DotsRuntimeError(str(error)) from error
         return {"mission_id": mission_id, **snip}
+
+    def read_authorized_blob(
+        self,
+        mission_id: str,
+        digest: str,
+        *,
+        offset: int = 0,
+        limit: int = 128_000,
+    ) -> dict[str, Any]:
+        """Read a mission-authorized blob (e.g. full >32K answer or archived tool payload)."""
+        mission = self.missions.get_mission(mission_id)
+        if mission is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+        raw = digest.strip().lower()
+        if not (8 <= len(raw) <= 64) or any(c not in "0123456789abcdef" for c in raw):
+            raise DotsRuntimeError("invalid blob digest")
+        authorized = self.events.mission_authorized_blobs(mission_id)
+        matches = [full for full in authorized if full.startswith(raw)]
+        if not matches:
+            raise DotsFileNotFound(f"blob {raw!r} is not authorized for mission {mission_id!r}")
+        if len(matches) > 1:
+            raise DotsRuntimeError(f"ambiguous blob prefix {raw!r}")
+        full_sha = matches[0]
+        try:
+            text = self.blob_store.get_text(full_sha)
+        except (FileNotFoundError, ValueError, OSError) as error:
+            raise DotsFileNotFound(f"blob not found: {full_sha}") from error
+        start = max(0, int(offset))
+        cap = max(256, min(int(limit), 256_000))
+        chunk = redact_text(text[start : start + cap])
+        return {
+            "mission_id": mission_id,
+            "sha256": full_sha,
+            "tainted": bool(authorized[full_sha]),
+            "offset": start,
+            "total_chars": len(text),
+            "truncated": (start + len(chunk)) < len(text),
+            "content": chunk,
+        }
 
     # ------------------------------------------------- business-oriented daily work brief
     def build_work_brief(self, *, day_iso: str = "") -> dict[str, Any]:
@@ -1689,10 +1897,15 @@ class DotsRuntime:
                         "cited_claims": audit["cited_claims"],
                         "uncited_claims_count": audit["uncited_claims_count"],
                         "coverage_ratio": audit["coverage_ratio"],
+                        "evaluated": audit["evaluated"],
+                        "version_verified_count": audit["version_verified_count"],
+                        "heading_verified_count": audit["heading_verified_count"],
+                        "human_verified": audit["human_verified"],
                         "conflicts_count": len(audit["conflicts"]),
                         "unresolved_count": len(audit["unresolved_items"]),
                         "broken_citations_count": len(audit["broken_citations"]),
                         "stale_citations_count": len(audit["stale_citations"]),
+                        "missing_heading_citations_count": len(audit["missing_heading_citations"]),
                     }
                 )
                 for conflict in audit["conflicts"]:
@@ -1717,7 +1930,7 @@ class DotsRuntime:
                             "heading": gap["heading"],
                             "line": gap["line"],
                             "text": gap["text"],
-                            "reason": "缺少 [来源: ...] 出处标注",
+                            "reason": "缺少 [来源: ...] 出处标注（或引用已过期/小节未命中）",
                         }
                     )
                 for stale in audit["stale_citations"]:
@@ -1731,6 +1944,19 @@ class DotsRuntime:
                             "line": stale["line"],
                             "text": stale["raw"],
                             "reason": f"源文档已更新（引用 @{stale['short_hash']} → 当前 @{stale['current_hash']}）",
+                        }
+                    )
+                for missing_h in audit["missing_heading_citations"]:
+                    evidence_gaps.append(
+                        {
+                            "kind": "missing_heading",
+                            "mission_id": mid,
+                            "mission_title": m_title,
+                            "draft_path": item["path"],
+                            "heading": missing_h.get("heading", ""),
+                            "line": missing_h["line"],
+                            "text": missing_h["raw"],
+                            "reason": f"源文档中未找到引用小节「{missing_h.get('heading', '')}」",
                         }
                     )
                 for broken in audit["broken_citations"]:
@@ -1787,6 +2013,57 @@ class DotsRuntime:
             record_event=False,
         ).to_dict()
 
+        md_lines = [
+            f"# Dae-Wings 工作简报 · {target_day}",
+            "",
+            f"- 近期草稿：{len(recent_drafts)} 份",
+            f"- 待决策/审批/冲突：{len(pending_decisions)} 项",
+            f"- 证据缺口（缺出处/版本过期/小节失配/待确认）：{len(evidence_gaps)} 项",
+            f"- 关联素材：{len(changed_sources)} 份",
+            "",
+            "> 注：机器核验仅覆盖「源文件版本一致」与「引用小节精确命中」，事实正确性仍需人工核对。",
+        ]
+        if recent_drafts:
+            md_lines.extend(["", "## 近期草稿与出处核验"])
+            for d in recent_drafts[:12]:
+                cov = (
+                    f"{round(float(d['coverage_ratio']) * 100)}%"
+                    if d.get("evaluated") and d.get("coverage_ratio") is not None
+                    else "未评估"
+                )
+                md_lines.append(
+                    f"- `{d['path']}`（出处定位覆盖：{cov} · 有效 {d['cited_claims']} / 缺口 {d['uncited_claims_count']}"
+                    + (
+                        f" · 过期 {d['stale_citations_count']}"
+                        if d.get("stale_citations_count")
+                        else ""
+                    )
+                    + (
+                        f" · 小节未命中 {d['missing_heading_citations_count']}"
+                        if d.get("missing_heading_citations_count")
+                        else ""
+                    )
+                    + " · 待人核对）"
+                )
+        if pending_decisions:
+            md_lines.extend(["", "## 待决策与审批事项"])
+            for p in pending_decisions[:12]:
+                md_lines.append(f"- {p['title']}：{p.get('detail', '')}")
+        if evidence_gaps:
+            md_lines.extend(["", "## 证据缺口与版本漂移"])
+            for g in evidence_gaps[:15]:
+                md_lines.append(
+                    f"- `{g.get('draft_path', '')}` L{g.get('line', '?')} · {g['reason']}：{g.get('text', '')[:120]}"
+                )
+        if changed_sources:
+            md_lines.extend(["", "## 关联素材动态"])
+            for s in changed_sources[:12]:
+                tag = "今日更新" if s.get("changed_today") else "历史素材"
+                md_lines.append(
+                    f"- [{tag}] `{s['path']}` @{s['short_hash']}（待办 {s.get('open_tasks_count', 0)}）"
+                )
+        rendered_markdown = "\n".join(md_lines)
+
         return {
             "day": target_day,
             "summary": {
@@ -1799,5 +2076,40 @@ class DotsRuntime:
             "recent_drafts": recent_drafts[:20],
             "pending_decisions": pending_decisions[:20],
             "evidence_gaps": evidence_gaps[:30],
+            "rendered_markdown": rendered_markdown,
             "diagnostics": diagnostics,
+        }
+
+    def push_work_brief(self, *, day_iso: str = "") -> dict[str, Any]:
+        """Build the business work brief and push its business summary via enabled channels."""
+        brief = self.build_work_brief(day_iso=day_iso)
+        s = brief["summary"]
+        headline = (
+            f"草稿 {s['recent_drafts_count']} 份 · 待决策 {s['pending_decisions_count']} 项 · "
+            f"证据缺口 {s['evidence_gaps_count']} 项 · 素材 {s['changed_sources_count']} 份"
+        )
+        top_drafts = [d["name"] for d in brief["recent_drafts"][:3]]
+        if top_drafts:
+            headline += "｜近期草稿：" + "、".join(top_drafts)
+        receipts = self.channels.notify(
+            NotificationMessage(
+                severity=NotificationSeverity.INFO,
+                title=f"Dae-Wings 工作简报 · {brief['day']}",
+                summary=headline,
+                action_url=(
+                    f"{self.console_base_url}/wings"
+                    if self.console_base_url
+                    else "/wings"
+                ),
+            )
+        )
+        delivered = [r for r in receipts if r.ok and not r.skipped]
+        failed = [r for r in receipts if not r.ok and not r.skipped]
+        push_ok = len(delivered) > 0 and len(failed) == 0
+        push_status = "sent" if push_ok else ("failed" if failed else "no_enabled_channel")
+        return {
+            **brief,
+            "push_ok": push_ok,
+            "push_status": push_status,
+            "push_receipts": [r.to_dict() for r in receipts],
         }

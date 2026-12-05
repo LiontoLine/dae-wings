@@ -280,9 +280,10 @@ RUN_TRANSITIONS: dict[tuple[RunState, str], RunState] = {
     (RunState.RUNNING, "RunRolledBack"): RunState.CANCELLED,
     (RunState.PENDING, "RunRolledBack"): RunState.CANCELLED,
     (RunState.COMPLETED, "RunRolledBack"): RunState.CANCELLED,
-    # Interactive personal-agent follow-up explicitly reopens a completed thread into PAUSED
-    # so the user can continue revising drafts without losing prior sessions or handoffs.
+    # Interactive personal-agent follow-up explicitly reopens a completed or failed thread
+    # into PAUSED so the user can continue revising drafts or retry without losing history.
     (RunState.COMPLETED, "MissionReopened"): RunState.PAUSED,
+    (RunState.FAILED, "MissionReopened"): RunState.PAUSED,
     (RunState.PARTIAL_FAILURE, "RunRolledBack"): RunState.CANCELLED,
     (RunState.FAILED, "RunRolledBack"): RunState.CANCELLED,
     (RunState.PARTIAL_FAILURE, "RunCompleted"): RunState.COMPLETED,

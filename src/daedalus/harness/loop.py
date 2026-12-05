@@ -817,6 +817,7 @@ class AgentLoop:
                 max_cap = max(active_max_tokens, self.config.max_adaptive_completion_tokens)
                 call_messages = list(bounded_messages)
                 completion: Completion | None = None
+                budget_exhausted_in_retry = False
                 for expand_attempt in range(3):
                     try:
                         candidate_completion = self.model.complete(
@@ -844,13 +845,30 @@ class AgentLoop:
                     except ModelResponseIncomplete as inc_error:
                         usage_ctx = inc_error.context.get("usage")
                         if isinstance(usage_ctx, dict):
-                            spent = int(usage_ctx.get("prompt_tokens", 0) or 0) + int(
-                                usage_ctx.get("completion_tokens", 0) or 0
-                            )
+                            p_tok = int(usage_ctx.get("prompt_tokens", 0) or 0)
+                            c_tok = int(usage_ctx.get("completion_tokens", 0) or 0)
+                            spent = p_tok + c_tok
                             if spent > 0:
                                 total_tokens += spent
-                        next_max = min(max_cap, active_max_tokens * 2)
+                                try:
+                                    budget.record(
+                                        Completion(
+                                            text="",
+                                            model=str(inc_error.context.get("model") or ""),
+                                            prompt_tokens=p_tok,
+                                            completion_tokens=c_tok,
+                                        )
+                                    )
+                                except ModelBudgetExceeded:
+                                    budget_exhausted_in_retry = True
+                        if budget_exhausted_in_retry:
+                            break
+                        remaining_session_budget = max(0, effective_max_tokens - total_tokens)
+                        next_max = min(max_cap, active_max_tokens * 2, remaining_session_budget)
                         if expand_attempt >= 2 or next_max <= active_max_tokens:
+                            if remaining_session_budget <= active_max_tokens:
+                                budget_exhausted_in_retry = True
+                                break
                             raise
                         self._emit(
                             "output_budget_expanded",
@@ -872,6 +890,10 @@ class AgentLoop:
                                     ),
                                 ),
                             ]
+                if budget_exhausted_in_retry:
+                    target_status = RunState.PAUSED
+                    stop_reason = "token_budget_exceeded"
+                    break
                 assert completion is not None
                 turn_tokens = (
                     completion.total_tokens
@@ -1240,13 +1262,27 @@ class AgentLoop:
                     execution_id=session.session_id,
                 )
 
+        redacted_answer = redact_text(final_answer)
+        answer_truncated = len(redacted_answer) > 32_000
+        answer_blob_sha256 = ""
+        if answer_truncated and getattr(self.executor, "blob_store", None) is not None:
+            ans_ref = self.executor.blob_store.put_text(
+                redacted_answer,
+                media_type="text/markdown; charset=utf-8",
+                redact_secrets=False,
+            )
+            answer_blob_sha256 = ans_ref.sha256
+
         self._emit(
             "session_finished",
             mission_id=mission_id,
             session_id=session.session_id,
             status=target_status.value,
             stop_reason=stop_reason,
-            answer=redact_text(final_answer)[:32_000],
+            answer=redacted_answer[:32_000],
+            answer_truncated=answer_truncated,
+            answer_total_chars=len(redacted_answer),
+            answer_blob_sha256=answer_blob_sha256,
             artifacts_written=list(artifacts_written),
             turns=turns_executed,
             tokens_used=total_tokens,

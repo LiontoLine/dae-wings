@@ -494,7 +494,7 @@ class WorkingTurnRecord:
             name = str(obs.get("tool_name") or "tool")
             ok_str = "ok" if obs.get("ok", True) else "failed"
             sha = str(obs.get("blob_sha256") or "")
-            sha_part = f" blob:{sha[:10]}" if sha else ""
+            sha_part = f" blob:{sha[:12]}" if sha else ""
             statuses.append(f"{name}({ok_str}{sha_part})")
         thought_snip = _compact_one_line(self.thought, 90)
         return f"- Turn {self.turn}: {', '.join(statuses) or 'step'}" + (
@@ -515,6 +515,7 @@ class AssembledContext:
     folded_history_count: int
     evidence_count: int
     slot_tokens: dict[str, int]
+    budget_exceeded: bool = False
 
 
 def _trim_relevant_memories_section(system_prompt: str) -> str:
@@ -893,8 +894,13 @@ class ContextAssembler:
             compaction_stage = 4
             if prior_items:
                 folded_history_count += len(prior_items)
-                prior_summary = _fold_prior_history(clean_prior)
+                prior_summary = _fold_prior_history(clean_prior)[:1200]
                 prior_items = []
+            if folded_turns:
+                folded_turns_summary = (
+                    "[CONTEXT_COMPACTED] Earlier turns folded:\n"
+                    + "\n".join(r.folded_one_line() for r in folded_turns[-4:])
+                )
             sys_text = _trim_relevant_memories_section(sys_text)
             anchor_ev_tokens = min(anchor_ev_tokens, 420)
             anchor_ev_items = 5
@@ -911,9 +917,10 @@ class ContextAssembler:
                 anchor_evidence_items=anchor_ev_items,
             )
 
+        final_est = estimate_messages_tokens(msgs)
         return AssembledContext(
             messages=msgs,
-            estimated_input_tokens=estimate_messages_tokens(msgs),
+            estimated_input_tokens=final_est,
             input_token_budget=effective_input_budget,
             compaction_stage=compaction_stage,
             dropped_turns=len(folded_turns),
@@ -921,4 +928,5 @@ class ContextAssembler:
             folded_history_count=folded_history_count,
             evidence_count=len(ledger.entries),
             slot_tokens=slots,
+            budget_exceeded=final_est > effective_input_budget,
         )

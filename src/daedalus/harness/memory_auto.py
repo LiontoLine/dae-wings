@@ -90,15 +90,26 @@ class AutoMemoryCandidate:
     reason: str
 
 
+_SOURCE_REF_BLOCK_RE = re.compile(r"\[已挂载只读素材:[^\]]*\]", re.DOTALL)
+
+
+def _strip_attached_source_metadata(raw: str) -> str:
+    """Remove host-appended source attachment metadata blocks BEFORE sentence splitting.
+
+    Prevents first-person statements inside uploaded filenames or Markdown headings
+    from ever being misattributed as the user's own profile/preferences.
+    """
+    return _SOURCE_REF_BLOCK_RE.sub(" ", str(raw or "")).strip()
+
+
 def _clean_clause(raw: str) -> str:
-    text = " ".join(str(raw or "").strip().split())
-    text = re.sub(r"^\[已挂载只读素材:[^\]]+\]\s*", "", text).strip()
+    text = " ".join(_strip_attached_source_metadata(raw).split())
     return text
 
 
 def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandidate]:
     """Deterministically classify durable background facts vs standing preference rules."""
-    raw = str(user_message or "").strip()
+    raw = _strip_attached_source_metadata(user_message)
     if not raw or raw.startswith("[TRIGGER:") or len(raw) > 2000:
         return []
     if scan_text(raw):

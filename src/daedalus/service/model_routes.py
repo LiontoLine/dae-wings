@@ -117,7 +117,16 @@ def model_router(state: Any) -> APIRouter:
             request_options=request.request_options,
         )
         with state.model_config_lock:
-            existing = state.model_overrides.get(request.role) or state.model_override
+            existing = (
+                state.model_overrides.get(request.role)
+                or state.model_override
+                or (
+                    state.model_overrides.get(state.settings.default_role)
+                    if not request.role
+                    else None
+                )
+                or (state.model_overrides.get("coder") if not request.role else None)
+            )
             if (
                 request.reuse_existing_key
                 and not candidate.api_key
@@ -125,7 +134,10 @@ def model_router(state: Any) -> APIRouter:
                 and existing
                 and existing.base_url == candidate.base_url
                 and existing.api_format == candidate.api_format
-                and existing.applies_to(request.role or state.settings.default_role)
+                and (
+                    existing.applies_to(request.role or state.settings.default_role)
+                    or (not request.role and existing.role == "coder")
+                )
             ):
                 key = (
                     state.saved_models.resolve(existing)
@@ -133,6 +145,21 @@ def model_router(state: Any) -> APIRouter:
                     else existing.api_key
                 )
                 candidate = replace(candidate, api_key=key, api_key_env=existing.api_key_env)
+            elif (
+                request.reuse_existing_key
+                and not candidate.api_key
+                and not candidate.api_key_env
+            ):
+                base_cfg = state.settings.providers.get(
+                    request.role or state.settings.default_role
+                ) or state.settings.providers.get("coder")
+                if (
+                    base_cfg is not None
+                    and base_cfg.base_url.rstrip("/") == candidate.base_url.rstrip("/")
+                    and base_cfg.api_format == candidate.api_format
+                    and base_cfg.api_key_env
+                ):
+                    candidate = replace(candidate, api_key_env=base_cfg.api_key_env)
         return candidate
 
     def candidate_client(candidate):

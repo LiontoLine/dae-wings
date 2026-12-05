@@ -30,23 +30,47 @@ def register_blob_read_tool(
     """
 
     def _handle_blob_read(args: dict[str, Any]) -> ToolResult:
-        digest = str(args.get("blob_sha256") or "").strip().lower()
-        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raw_digest = str(args.get("blob_sha256") or "").strip().lower()
+        if not (8 <= len(raw_digest) <= 64) or any(
+            c not in "0123456789abcdef" for c in raw_digest
+        ):
             return ToolResult(
                 call_id="",
                 tool_name="blob_read",
                 ok=False,
-                error="blob_sha256 must be a valid 64-character lowercase SHA-256 hex digest",
+                error="blob_sha256 must be an 8-64 character lowercase SHA-256 hex digest or prefix",
             )
 
         authorized = authorized_blobs_provider() or {}
-        if digest not in authorized:
-            return ToolResult(
-                call_id="",
-                tool_name="blob_read",
-                ok=False,
-                error=f"blob_sha256 {digest[:16]}... is not authorized for this mission",
-            )
+        if len(raw_digest) == 64:
+            if raw_digest not in authorized:
+                return ToolResult(
+                    call_id="",
+                    tool_name="blob_read",
+                    ok=False,
+                    error=f"blob_sha256 {raw_digest[:16]}... is not authorized for this mission",
+                )
+            digest = raw_digest
+        else:
+            matches = [full for full in authorized if full.startswith(raw_digest)]
+            if not matches:
+                return ToolResult(
+                    call_id="",
+                    tool_name="blob_read",
+                    ok=False,
+                    error=f"blob_sha256 prefix {raw_digest!r} is not authorized for this mission",
+                )
+            if len(matches) > 1:
+                return ToolResult(
+                    call_id="",
+                    tool_name="blob_read",
+                    ok=False,
+                    error=(
+                        f"blob_sha256 prefix {raw_digest!r} matched {len(matches)} mission blobs; "
+                        "provide more hex characters"
+                    ),
+                )
+            digest = matches[0]
 
         source_tainted = bool(authorized[digest])
         try:
@@ -125,7 +149,8 @@ def register_blob_read_tool(
             name="blob_read",
             description=(
                 "Read a bounded slice or search inside a previously truncated/distilled tool "
-                "output blob belonging to this mission using its 64-char `blob_sha256`."
+                "output blob belonging to this mission using its 64-char `blob_sha256` or "
+                "unique 8-64 char hex prefix."
             ),
             risk_level=ActionRiskLevel.READ_ONLY,
             input_schema={
@@ -134,7 +159,10 @@ def register_blob_read_tool(
                 "properties": {
                     "blob_sha256": {
                         "type": "string",
-                        "description": "Exact 64-char SHA-256 blob handle from an earlier tool result.",
+                        "description": (
+                            "64-char SHA-256 blob handle or unique 8-64 char hex prefix "
+                            "from an earlier tool result or context anchor."
+                        ),
                     },
                     "offset": {
                         "type": "integer",

@@ -103,7 +103,7 @@ class LocalDirWorkspace:
         return candidate
 
     def ingest_source(self, safe_filename: str, content: str) -> tuple[str, Path]:
-        """Host-controlled write into the agent-immutable `sources/` folder."""
+        """Host-controlled write into the agent-immutable `sources/` folder with immutable version archiving."""
         rel = normalize_path(f"sources/{safe_filename}")
         if not rel.startswith("sources/") or "/" in rel[len("sources/") :]:
             raise BoundaryViolation(f"invalid source filename: {safe_filename!r}")
@@ -118,7 +118,14 @@ class LocalDirWorkspace:
             raise BoundaryViolation(f"source target escapes sources/: {safe_filename!r}")
         if target.exists() and target.is_symlink():
             raise BoundaryViolation(f"symlink source refused: {safe_filename!r}")
-        target.write_text(content, encoding="utf-8")
+        # Archive previous version immutably in ContentAddressedBlobStore before overwriting
+        # so historical citations (`@short_hash`) can always retrieve the exact original text.
+        if target.is_file():
+            prev_bytes = target.read_bytes()
+            self.blob_store.put_bytes(prev_bytes, media_type="text/plain; charset=utf-8")
+        new_bytes = content.encode("utf-8")
+        self.blob_store.put_bytes(new_bytes, media_type="text/plain; charset=utf-8")
+        target.write_bytes(new_bytes)
         return rel, target
 
     def read_text(self, relative_path: str, *, max_bytes: int = 256_000) -> str:

@@ -314,8 +314,16 @@
 
     if (type === "session_finished") {
       var answer = String(payload.answer || "").trim();
-      var statusText = statusLabel(payload.status || "COMPLETED");
+      var rawStatus = String(payload.status || "COMPLETED");
+      var isFailed = rawStatus === "FAILED" || rawStatus === "PARTIAL_FAILURE";
+      var statusText = statusLabel(rawStatus);
       var written = Array.isArray(payload.artifacts_written) ? payload.artifacts_written : [];
+      var truncBanner =
+        payload.answer_truncated && payload.answer_blob_sha256
+          ? '<div class="dots-event-hint">⚠️ 完整回答共 ' +
+            esc(payload.answer_total_chars || 0) +
+            " 字，界面仅展示前 32,000 字；完整正文已归档，可点击下方按钮下载。</div>"
+          : "";
       var bodyHtml = answer
         ? renderMd(answer)
         : '<div class="dots-event-body">' +
@@ -344,22 +352,32 @@
           '<button type="button" class="wings-btn ghost small" data-export-md="' +
           esc(answer) +
           '" data-export-name="dae-wings-report.md">导出 .md</button>' +
+          (payload.answer_truncated && payload.answer_blob_sha256
+            ? '<button type="button" class="wings-btn primary small" data-download-blob="' +
+              esc(payload.answer_blob_sha256) +
+              '">下载完整归档 .md</button>'
+            : "") +
           "</div>"
         : "";
       return (
-        '<article class="dots-event assistant' +
+        '<article class="dots-event ' +
+        (isFailed ? "error" : "assistant") +
         (payload.tainted ? " tainted" : "") +
         '" data-seq="' +
         esc(evt.seq || "") +
         '">' +
-        '<div class="dots-event-head"><strong>Dae-Wings · ' +
+        '<div class="dots-event-head"><strong>' +
+        (isFailed ? "❌ " : "") +
+        "Dae-Wings · " +
         esc(statusText) +
+        (isFailed && payload.stop_reason ? "（" + esc(payload.stop_reason) + "）" : "") +
         "</strong><div>" +
         taintedPill +
         ' <span class="mono">' +
         seq +
         "</span></div></div>" +
         bodyHtml +
+        truncBanner +
         artifactChips +
         actions +
         "</article>"
@@ -1048,19 +1066,31 @@
     }
     return drafts
       .map(function (d) {
-        var pct = Math.round(Number(d.coverage_ratio || 0) * 100);
-        var tone = pct >= 80 && !d.broken_citations_count ? "ok" : "warn";
+        var evaluated = d.evaluated !== false && d.coverage_ratio !== null && d.coverage_ratio !== undefined;
+        var pct = evaluated ? Math.round(Number(d.coverage_ratio) * 100) : null;
+        var hasCiteIssues = Boolean(
+          d.broken_citations_count || d.stale_citations_count || d.missing_heading_citations_count
+        );
+        var tone = !evaluated ? "neutral" : pct >= 80 && !hasCiteIssues ? "ok" : "warn";
+        var covText = !evaluated
+          ? "出处覆盖：未评估"
+          : "出处覆盖 " +
+            pct +
+            "%（有效 " +
+            (d.cited_claims || 0) +
+            " 项" +
+            (d.stale_citations_count ? " · 过期 " + d.stale_citations_count : "") +
+            (d.missing_heading_citations_count ? " · 小节失配 " + d.missing_heading_citations_count : "") +
+            "）";
         return (
           '<article class="dots-card wings-brief-item">' +
           '<div class="dots-card-head"><strong>📝 ' +
           esc(d.path) +
-          '</strong><span class="dots-pill ' +
+          '</strong><div class="dots-badges"><span class="dots-pill ' +
           tone +
-          '">出处覆盖 ' +
-          esc(pct) +
-          "%（" +
-          esc(d.citations_count || 0) +
-          " 处）</span></div>" +
+          '">' +
+          esc(covText) +
+          '</span><span class="dots-pill neutral" title="机器仅核验源文件版本与小节命中，事实正确性仍需人工确认">待人核对</span></div></div>' +
           '<div class="dots-kv"><span>所属会话：' +
           esc(d.mission_title || d.mission_id) +
           "</span><span>更新：" +
@@ -1190,6 +1220,14 @@
         esc(snip.short_hash || "") +
         "）</span>"
       : '<span class="dots-pill ok">✅ 版本一致 @' + esc(snip.short_hash || "") + "</span>";
+    var headingWarn =
+      snip.heading && snip.heading_found === false
+        ? '<span class="dots-pill warn">⚠️ 未找到小节「#' + esc(snip.heading) + "」，已回退文件开头</span>"
+        : "";
+    var histBadge =
+      snip.version_changed && snip.historical_version_available
+        ? '<span class="dots-pill accent">🕘 已附引用当时归档原文</span>'
+        : "";
     return (
       '<span class="dots-pill">' +
       esc(snip.path || "") +
@@ -1200,7 +1238,9 @@
       "–L" +
       esc(snip.line_end || 1) +
       "</span>" +
-      verBadge
+      verBadge +
+      headingWarn +
+      histBadge
     );
   }
 
@@ -1353,6 +1393,7 @@
       activeFilePath: "",
       activeFileContent: "",
       lastDigest: null,
+      lastWorkBrief: null,
       allMemories: [],
       promotionCandidates: [],
       memBand: "",
@@ -1361,6 +1402,10 @@
       providerCatalog: [],
       discoveredModels: [],
       activeModelConfig: null,
+      activeModelRole: "",
+      activeModelApiKeyEnv: "",
+      activeModelBaseUrl: "",
+      activeModelFormat: "",
       source: null,
       lastSeq: 0,
       missions: [],
@@ -1729,6 +1774,16 @@
             (data && data.override) ||
             null;
           state.activeModelConfig = picked;
+          var hasPerRoleOverrides = Boolean(
+            data &&
+              data.overrides &&
+              Object.keys(data.overrides).length > 0 &&
+              !data.override
+          );
+          state.activeModelRole = hasPerRoleOverrides && picked && picked.role ? picked.role : "";
+          state.activeModelApiKeyEnv = (picked && picked.api_key_env) || "";
+          state.activeModelBaseUrl = (picked && picked.base_url) || "";
+          state.activeModelFormat = (picked && picked.api_format) || "";
           var hasModel = Boolean(picked && picked.model);
           var isReady = Boolean(hasModel && (picked.key_set || picked.loopback));
           if (dot) dot.className = "wings-model-dot" + (isReady ? " ready" : "");
@@ -1894,10 +1949,17 @@
         return (p.id || p.provider) === providerId;
       });
       var keyVal = document.getElementById("wings-m-key").value.trim();
-      return {
+      var baseUrl = document.getElementById("wings-m-base-url").value.trim();
+      var apiFormat = document.getElementById("wings-m-format").value || "openai_chat";
+      var keepEnv =
+        !keyVal &&
+        state.activeModelApiKeyEnv &&
+        baseUrl.replace(/\/+$/, "") === String(state.activeModelBaseUrl || "").replace(/\/+$/, "") &&
+        apiFormat === state.activeModelFormat;
+      var payload = {
         provider: providerId,
-        api_format: document.getElementById("wings-m-format").value || "openai_chat",
-        base_url: document.getElementById("wings-m-base-url").value.trim(),
+        api_format: apiFormat,
+        base_url: baseUrl,
         model: document.getElementById("wings-m-model").value.trim(),
         api_key: keyVal,
         reuse_existing_key: !keyVal,
@@ -1906,6 +1968,9 @@
         persist: document.getElementById("wings-m-persist").checked,
         acknowledge_remote: document.getElementById("wings-m-ack").checked,
       };
+      if (keepEnv) payload.api_key_env = state.activeModelApiKeyEnv;
+      if (state.activeModelRole) payload.role = state.activeModelRole;
+      return payload;
     }
 
     var modelFb = document.getElementById("wings-model-feedback");
@@ -2112,8 +2177,18 @@
             ) {
               shell.dataset.busy = "false";
               if (evName === "session_finished") {
-                elComposerStatus.textContent = "已完成回复（可直接追问或要求修订）";
-                if (elRevisionBar) elRevisionBar.hidden = false;
+                var finStatus = String(data.status || "COMPLETED");
+                if (finStatus === "FAILED" || finStatus === "PARTIAL_FAILURE") {
+                  elComposerStatus.textContent =
+                    "本轮执行失败（" + (data.stop_reason || "请查看原因") + "），可直接发送指令重试";
+                  if (elRevisionBar) elRevisionBar.hidden = true;
+                } else if (finStatus === "PAUSED") {
+                  elComposerStatus.textContent =
+                    "本轮已暂停（" + (data.stop_reason || "可继续推进") + "）";
+                } else {
+                  elComposerStatus.textContent = "已完成回复（可直接追问或要求修订）";
+                  if (elRevisionBar) elRevisionBar.hidden = false;
+                }
               } else if (evName === "session_failed") {
                 elComposerStatus.textContent = "本轮执行出错，请查看上方原因后重试";
               } else if (evName === "approval_parked") {
@@ -2149,6 +2224,50 @@
       });
     }
 
+    function syncMissionScopeInputs(mission) {
+      var wsEl = document.getElementById("wings-quick-workspace");
+      var wrEl = document.getElementById("wings-quick-writable");
+      var lockNote = document.getElementById("wings-scope-lock-note");
+      if (mission) {
+        var writableList = (mission.constraints && mission.constraints.writable_paths) || [];
+        if (wsEl) {
+          wsEl.value = mission.workspace_root || "";
+          wsEl.disabled = true;
+          wsEl.title = "当前会话工作目录已在创建时锁定";
+        }
+        if (wrEl) {
+          wrEl.value = writableList.join(", ");
+          wrEl.disabled = true;
+          wrEl.title = "当前会话服务端生效的限写范围已锁定；如需修改请新建会话";
+        }
+        if (lockNote) {
+          lockNote.textContent =
+            "🔒 当前会话服务端生效范围：" +
+            (writableList.length
+              ? "仅允许写入 " + writableList.join(", ")
+              : "默认整个工作目录（sources/ 始终只读）") +
+            "；如需修改范围请点左上角「+ 新对话」。";
+          lockNote.hidden = false;
+        }
+      } else {
+        if (wsEl) {
+          wsEl.disabled = false;
+          wsEl.value = "";
+          wsEl.title = "";
+        }
+        if (wrEl) {
+          wrEl.disabled = false;
+          wrEl.value = "";
+          wrEl.title = "";
+        }
+        if (lockNote) {
+          lockNote.textContent = "";
+          lockNote.hidden = true;
+        }
+      }
+      syncAdvancedBadge();
+    }
+
     function resetToNewChat() {
       if (state.source) {
         state.source.close();
@@ -2165,6 +2284,7 @@
       if (elRevisionBar) elRevisionBar.hidden = true;
       if (elSavePrefCheck) elSavePrefCheck.checked = false;
       if (elCiteBox) elCiteBox.hidden = true;
+      syncMissionScopeInputs(null);
       elStream.innerHTML = initialWelcomeHtml;
       elMissions.innerHTML = renderMissionList(state.missions, "");
       if (inputBox) inputBox.focus();
@@ -2183,6 +2303,7 @@
           : "";
         btnPause.hidden = m.status !== "RUNNING" && m.status !== "WAITING_EVENT";
         btnClearTaint.hidden = !detail.tainted;
+        syncMissionScopeInputs(m);
 
         elProgress.innerHTML = renderProgressCard(detail);
         var evs = detail.events || [];
@@ -2214,10 +2335,15 @@
           }
         }
         if (!detail.running_in_background && elComposerStatus.textContent.indexOf("思考中") !== -1) {
-          elComposerStatus.textContent = m.status === "COMPLETED" ? "已完成回复（可直接追问）" : "";
+          elComposerStatus.textContent =
+            m.status === "COMPLETED"
+              ? "已完成回复（可直接追问）"
+              : m.status === "FAILED"
+                ? "本轮执行失败（可直接发送指令重试）"
+                : "";
         }
         var hasReplies = evs.some(function (e) {
-          return e.type === "session_finished";
+          return e.type === "session_finished" && String((e.payload && e.payload.status) || "COMPLETED") === "COMPLETED";
         });
         if (elRevisionBar) elRevisionBar.hidden = !hasReplies;
         elMissions.innerHTML = renderMissionList(state.missions, state.activeMissionId);
@@ -2437,7 +2563,21 @@
         .then(function (snip) {
           if (elCiteTitle) elCiteTitle.textContent = "📎 原文出处对照";
           if (elCiteMeta) elCiteMeta.innerHTML = renderSourceSnippetMeta(snip);
-          if (elCiteBody) elCiteBody.textContent = snip.snippet || "";
+          if (elCiteBody) {
+            if (snip.version_changed && snip.historical_version_available && snip.historical_snippet) {
+              elCiteBody.textContent =
+                "=== 引用当时原文（@" +
+                (snip.expected_hash || "") +
+                "） ===\n" +
+                snip.historical_snippet +
+                "\n\n=== 当前最新版本（@" +
+                (snip.short_hash || "") +
+                "） ===\n" +
+                (snip.snippet || "");
+            } else {
+              elCiteBody.textContent = snip.snippet || "";
+            }
+          }
           if (elCiteObsidian) {
             if (snip.obsidian_uri) {
               elCiteObsidian.href = snip.obsidian_uri;
@@ -2459,12 +2599,11 @@
     });
 
     function refreshBrief(push) {
-      var workReq = api("/api/dots/work-brief");
-      var pushReq = push ? api("/api/dots/digest?push=true") : Promise.resolve(null);
-      return Promise.all([workReq, pushReq]).then(function (results) {
-        var brief = results[0] && results[0].brief;
-        var pushedDigest = results[1] && results[1].digest;
-        var diag = pushedDigest || (brief && brief.diagnostics) || null;
+      var url = push ? "/api/dots/work-brief?push=true" : "/api/dots/work-brief";
+      return api(url).then(function (res) {
+        var brief = res && res.brief;
+        var diag = (brief && brief.diagnostics) || null;
+        state.lastWorkBrief = brief || null;
         state.lastDigest = diag;
         elBriefKpis.innerHTML = renderWorkBriefKpis(brief);
         if (elBriefDrafts) elBriefDrafts.innerHTML = renderWorkBriefDrafts(brief && brief.recent_drafts);
@@ -2472,9 +2611,17 @@
         if (elBriefGaps) elBriefGaps.innerHTML = renderWorkBriefGaps(brief && brief.evidence_gaps);
         if (elBriefSources) elBriefSources.innerHTML = renderWorkBriefSources(brief && brief.changed_sources);
         if (elBriefDiagKpis) elBriefDiagKpis.innerHTML = renderBriefKpis(diag);
-        elBriefMeta.textContent = diag
-          ? diag.day + (push ? " · 已推送通知" : " · 点击展开运行指标")
-          : "";
+        var pushNote = " · 点击展开运行指标";
+        if (push && brief) {
+          if (brief.push_status === "sent") {
+            pushNote = " · 已推送工作简报通知";
+          } else if (brief.push_status === "failed") {
+            pushNote = " · 通知推送失败，请检查渠道配置";
+          } else {
+            pushNote = " · 未启用通知渠道（未外发）";
+          }
+        }
+        elBriefMeta.textContent = brief ? (brief.day || (diag && diag.day) || "") + pushNote : "";
         elBriefBody.innerHTML = diag ? renderMd(diag.rendered_summary || "") : '<div class="dots-empty">暂无诊断摘要。</div>';
       });
     }
@@ -2511,6 +2658,27 @@
       var exportBtn = ev.target.closest("[data-export-md]");
       if (exportBtn) {
         triggerDownload(exportBtn.dataset.exportName || "dae-wings-report.md", exportBtn.dataset.exportMd);
+        return;
+      }
+      var dlBlobBtn = ev.target.closest("[data-download-blob]");
+      if (dlBlobBtn && state.activeMissionId) {
+        var blobSha = dlBlobBtn.dataset.downloadBlob;
+        dlBlobBtn.disabled = true;
+        api(
+          "/api/dots/missions/" +
+            encodeURIComponent(state.activeMissionId) +
+            "/blobs/" +
+            encodeURIComponent(blobSha)
+        )
+          .then(function (res) {
+            triggerDownload("dae-wings-full-answer-" + blobSha.slice(0, 8) + ".md", res.content || "");
+          })
+          .catch(function (err) {
+            elComposerStatus.textContent = "下载完整归档失败：" + err.message;
+          })
+          .finally(function () {
+            dlBlobBtn.disabled = false;
+          });
         return;
       }
       var citeBtn = ev.target.closest("[data-cite-path]");
@@ -2702,6 +2870,7 @@
             : {
                 actor: "user",
                 message: finalMessage,
+                user_text: baseText,
                 wait: false,
                 thinking_effort: state.thinkingEffort,
                 role_preset: state.activeRole,
@@ -2912,11 +3081,16 @@
       refreshBrief(true);
     });
     document.getElementById("wings-brief-export").addEventListener("click", function () {
-      if (!state.lastDigest) return;
-      triggerDownload(
-        "dae-wings-brief-" + (state.lastDigest.day || "today") + ".md",
-        state.lastDigest.rendered_summary || ""
-      );
+      var md =
+        (state.lastWorkBrief && state.lastWorkBrief.rendered_markdown) ||
+        (state.lastDigest && state.lastDigest.rendered_summary) ||
+        "";
+      if (!md) return;
+      var day =
+        (state.lastWorkBrief && state.lastWorkBrief.day) ||
+        (state.lastDigest && state.lastDigest.day) ||
+        "today";
+      triggerDownload("dae-wings-work-brief-" + day + ".md", md);
     });
 
     // Followups / Triggers / Kill Switch

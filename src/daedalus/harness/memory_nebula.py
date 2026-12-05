@@ -28,6 +28,7 @@ from daedalus.harness.memory import MemoryRecord, PersonalMemoryStore, classify_
 from daedalus.infrastructure.store.event_store import EventStore
 
 DEMO_SOURCE_PREFIX = "demo_nebula:"
+DEMO_MEMORY_SCOPE = "demo_nebula"
 
 _MISSION_ID_RE = re.compile(r"\b(mission_[A-Za-z0-9_]+|msn_[A-Za-z0-9_]+)\b")
 _SESSION_REF_RE = re.compile(r"session:([A-Za-z0-9_-]+)")
@@ -334,7 +335,10 @@ def build_memory_nebula(
             cold_count += 1
         temp_sum += live_temp
 
-        is_demo = str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX)
+        is_demo = (
+            rec.scope == DEMO_MEMORY_SCOPE
+            or str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX)
+        )
         if is_demo:
             demo_count += 1
 
@@ -581,7 +585,7 @@ def build_memory_nebula(
 
 
 def clear_demo_nebula(memory: PersonalMemoryStore, *, actor: str = "owner") -> dict[str, Any]:
-    """Surgically delete ONLY reversible `demo_nebula:*` memories, leaving real memories untouched."""
+    """Surgically delete ONLY reversible `demo_nebula` memories, leaving real memories untouched."""
     records = memory.list_memories(
         scopes=(),
         include_unverified=True,
@@ -591,7 +595,7 @@ def clear_demo_nebula(memory: PersonalMemoryStore, *, actor: str = "owner") -> d
     )
     removed_ids: list[str] = []
     for rec in records:
-        if str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX):
+        if rec.scope == DEMO_MEMORY_SCOPE or str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX):
             if memory.forget(rec.memory_id, actor=actor):
                 removed_ids.append(rec.memory_id)
     return {"cleared": True, "removed_count": len(removed_ids), "removed_ids": removed_ids}
@@ -603,7 +607,12 @@ def seed_demo_nebula(
     reset: bool = False,
     actor: str = "demo_seeder",
 ) -> dict[str, Any]:
-    """Populate a rich, reversible demo constellation across 4 task origins & 6 nebula clouds."""
+    """Populate a rich, reversible demo constellation strictly inside `scope='demo_nebula'`.
+
+    Keeping demo records inside `scope='demo_nebula'` guarantees real conversations
+    (which recall only `global` + `mission:<id>`) NEVER absorb synthetic demo facts
+    or preferences.
+    """
     existing_demo = [
         r
         for r in memory.list_memories(
@@ -613,15 +622,19 @@ def seed_demo_nebula(
             include_superseded=True,
             limit=500,
         )
-        if str(r.source_ref or "").startswith(DEMO_SOURCE_PREFIX)
+        if r.scope == DEMO_MEMORY_SCOPE or str(r.source_ref or "").startswith(DEMO_SOURCE_PREFIX)
     ]
     if existing_demo and not reset:
-        return {
-            "seeded": False,
-            "already_present": True,
-            "demo_count": len(existing_demo),
-            "created_count": 0,
-        }
+        # Migrate any legacy global-scoped demo memories into the isolated demo_nebula scope cleanly.
+        if any(r.scope != DEMO_MEMORY_SCOPE for r in existing_demo):
+            reset = True
+        else:
+            return {
+                "seeded": False,
+                "already_present": True,
+                "demo_count": len(existing_demo),
+                "created_count": 0,
+            }
     if existing_demo and reset:
         clear_demo_nebula(memory, actor=actor)
 
@@ -655,7 +668,7 @@ def seed_demo_nebula(
         nonlocal created
         outcome = memory.remember(
             layer=layer,
-            scope="global",
+            scope=DEMO_MEMORY_SCOPE,
             memory_key=memory_key,
             content=content,
             importance=importance,
@@ -749,11 +762,11 @@ def seed_demo_nebula(
         hits=1,
         now_iso=ts_warm_7d,
     )
-    # Pending procedural proposal (shows amber unverified star in Nebula & Suggestions!)
+    # Pending procedural proposal (shows amber unverified star in Nebula!)
     prop = memory.propose_preference(
         memory_key="pref.exec_brief",
         content="向管理层汇报时控制在一页以内，先讲业务收益与风险敞口再附技术细节",
-        scope="global",
+        scope=DEMO_MEMORY_SCOPE,
         source_ref=origin_profile,
         actor=actor,
     )

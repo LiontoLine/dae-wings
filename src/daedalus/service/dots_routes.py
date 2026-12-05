@@ -76,6 +76,7 @@ class CreateMissionRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = Field(default="", max_length=8000)
+    user_text: str | None = Field(default=None, max_length=8000)
     wait: bool = False
     actor: str = Field(default="user", min_length=1, max_length=80)
     thinking_effort: Literal["low", "medium", "high"] = "medium"
@@ -316,12 +317,31 @@ def dots_router(state: Any) -> APIRouter:
             _raise_http(error)
             raise
 
+    @router.get("/missions/{mission_id}/blobs/{digest}")
+    def read_mission_blob(
+        mission_id: str,
+        digest: str,
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=128_000, ge=256, le=256_000),
+    ) -> dict[str, Any]:
+        try:
+            return _dots().read_authorized_blob(
+                mission_id,
+                digest,
+                offset=offset,
+                limit=limit,
+            )
+        except Exception as error:
+            _raise_http(error)
+            raise
+
     @router.post("/missions/{mission_id}/chat")
     def chat_mission(mission_id: str, body: ChatRequest) -> JSONResponse:
         try:
             payload = _dots().run_chat(
                 mission_id,
                 message=body.message,
+                user_text=body.user_text,
                 wait=body.wait,
                 actor=body.actor,
                 thinking_effort=body.thinking_effort,
@@ -745,8 +765,13 @@ def dots_router(state: Any) -> APIRouter:
         return {"digest": digest.to_dict()}
 
     @router.get("/work-brief")
-    def daily_work_brief(day: str = Query(default="")) -> dict[str, Any]:
-        return {"brief": _dots().build_work_brief(day_iso=day)}
+    def daily_work_brief(
+        day: str = Query(default=""),
+        push: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        dots = _dots()
+        brief = dots.push_work_brief(day_iso=day) if push else dots.build_work_brief(day_iso=day)
+        return {"brief": brief}
 
     @router.get("/connectors")
     def list_connectors() -> dict[str, Any]:

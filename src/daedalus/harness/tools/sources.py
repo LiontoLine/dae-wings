@@ -8,6 +8,7 @@ from typing import Any
 
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
 from daedalus.harness.evidence import (
+    MAX_SOURCE_UPLOAD_BYTES,
     extract_source_snippet,
     index_workspace_sources,
     parse_markdown_document,
@@ -95,7 +96,7 @@ def register_source_tools(
             tasks: list[dict[str, Any]] = []
             for item in idx["sources"]:
                 try:
-                    text = workspace.read_text(item["path"])
+                    text = workspace.read_text(item["path"], max_bytes=MAX_SOURCE_UPLOAD_BYTES)
                 except Exception:  # noqa: BLE001
                     continue
                 parsed = parse_markdown_document(text)
@@ -135,10 +136,10 @@ def register_source_tools(
             hits: list[dict[str, Any]] = []
             for item in idx["sources"]:
                 try:
-                    text = workspace.read_text(item["path"])
+                    text = workspace.read_text(item["path"], max_bytes=MAX_SOURCE_UPLOAD_BYTES)
                 except Exception:  # noqa: BLE001
                     continue
-                sh = short_hash(sha256_text(text))
+                sh = str(item.get("short_hash") or short_hash(sha256_text(text)))
                 parsed = parse_markdown_document(text)
                 headings = parsed["headings"]
                 lines = text.replace("\r\n", "\n").split("\n")

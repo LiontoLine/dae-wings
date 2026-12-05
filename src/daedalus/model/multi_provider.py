@@ -339,7 +339,34 @@ class MultiProviderClient(OpenAICompatibleClient):
                 prompt, output = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
                 stop = choice.get("finish_reason", "")
             elif self.api_format == "openai_responses":
-                if payload.get("status") not in {None, "completed"} or payload.get("error"):
+                if payload.get("error"):
+                    raise ValueError("provider error")
+                resp_status = payload.get("status")
+                if resp_status == "incomplete":
+                    usage = payload.get("usage") or {}
+                    prompt = usage.get("input_tokens", 0)
+                    output = usage.get("output_tokens", 0)
+                    inc_details = payload.get("incomplete_details") or {}
+                    inc_reason = (
+                        str(inc_details.get("reason") or "length")
+                        if isinstance(inc_details, dict)
+                        else "length"
+                    )
+                    raise ModelResponseIncomplete(
+                        "模型输出未完成或达到长度上限，请增加输出预算后重试",
+                        finish_reason="length"
+                        if inc_reason in {"max_output_tokens", "length"}
+                        else inc_reason,
+                        usage={
+                            **token_usage_details(usage),
+                            "prompt_tokens": int(prompt or 0),
+                            "completion_tokens": int(output or 0),
+                        }
+                        if usage
+                        else None,
+                        model=safe(payload.get("model", self.model)),
+                    )
+                if resp_status not in {None, "completed"}:
                     raise ValueError("incomplete response")
                 messages_out = [item for item in payload["output"] if item.get("type") == "message"]
                 if any(item.get("type", "").endswith("_call") for item in payload["output"]):

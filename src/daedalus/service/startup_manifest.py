@@ -59,6 +59,10 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "harness/policy.py",
     "harness/outbox.py",
     "harness/memory.py",
+    "harness/memory_auto.py",
+    "harness/memory_nebula.py",
+    "harness/context_engine.py",
+    "harness/evidence.py",
     "harness/handoff.py",
     "harness/loop.py",
     "harness/runtime.py",
@@ -70,6 +74,8 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "harness/tools/registry.py",
     "harness/tools/mcp_client.py",
     "harness/tools/filesystem.py",
+    "harness/tools/blobs.py",
+    "harness/tools/sources.py",
     "harness/tools/shell.py",
     "harness/tools/web.py",
     "harness/tools/browser.py",
@@ -90,10 +96,13 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "service/startup_manifest.py",
     "service/static/dots.js",
     "service/static/dots.css",
+    "service/static/nebula.js",
+    "service/static/nebula.css",
     "service/static/wings-md.js",
     "service/static/wings-icon.svg",
     "service/static/access-handoff.js",
     "service/templates/dots.html",
+    "service/templates/nebula.html",
 )
 
 OPTIONAL_COMPONENT_FILES: dict[str, tuple[str, ...]] = {}

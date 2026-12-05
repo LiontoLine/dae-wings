@@ -1032,6 +1032,7 @@ class MissionManager:
         *,
         actor: str = "recovery",
         reason: str = "process_interrupted",
+        expected_session_id: str = "",
     ) -> tuple[SessionRecord, MissionRecord]:
         """Reconcile an abruptly crashed RUNNING session back to PAUSED for clean cold restart."""
         now = utc_now()
@@ -1046,6 +1047,11 @@ class MissionManager:
             if mission.status is not RunState.RUNNING or not mission.active_session_id:
                 raise HandoffError(
                     f"mission {mission_id!r} is not RUNNING (status={mission.status.value})"
+                )
+            if expected_session_id and mission.active_session_id != expected_session_id:
+                raise HandoffError(
+                    f"mission {mission_id!r} active_session_id={mission.active_session_id!r} "
+                    f"does not match expected_session_id={expected_session_id!r}"
                 )
             s_row = conn.execute(
                 "SELECT * FROM sessions WHERE session_id = ?",
@@ -1195,7 +1201,7 @@ class MissionManager:
         actor: str = "user",
         reason: str = "user_followup",
     ) -> MissionRecord:
-        """Reopen a COMPLETED conversation thread into PAUSED for multi-turn follow-ups."""
+        """Reopen a COMPLETED or FAILED conversation thread into PAUSED for follow-up/retry."""
         now = utc_now()
         with self.store.transaction() as conn:
             m_row = conn.execute(

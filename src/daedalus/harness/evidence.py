@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 from daedalus.errors import BoundaryViolation, DaedalusError
 from daedalus.infrastructure.redact import redact_text
+from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
 from daedalus.security.outbound import SecretInPayload, scan_text
 
 MAX_SOURCE_UPLOAD_BYTES = 512_000
@@ -262,7 +263,9 @@ def index_workspace_sources(
         }
 
     cap = max(1, min(int(max_files), 400))
-    items: list[tuple[int, float, dict[str, Any]]] = []
+    # Phase 1: Collect lightweight metadata only (enforcing ALWAYS_DENIED_PATHS) before reading content,
+    # so large Obsidian vaults never read/hash thousands of files just to display `cap` items.
+    raw_candidates: list[tuple[int, float, str, Path, int, bool, bool, str]] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = sorted(
             d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith(".")
@@ -278,7 +281,9 @@ def index_workspace_sources(
                 resolved = candidate.resolve()
                 if not resolved.is_relative_to(root) or not resolved.is_file():
                     continue
-                rel = resolved.relative_to(root).as_posix()
+                rel = normalize_path(resolved.relative_to(root).as_posix())
+                if not rel or matches_any(ALWAYS_DENIED_PATHS, rel):
+                    continue
                 suffix = resolved.suffix.lower()
                 if suffix not in _SOURCE_SUFFIXES:
                     continue
@@ -288,25 +293,37 @@ def index_workspace_sources(
                 st = resolved.stat()
                 if st.st_size > MAX_SOURCE_UPLOAD_BYTES:
                     continue
-                raw = resolved.read_bytes()
-                if b"\x00" in raw:
-                    continue
-                text = raw.decode("utf-8", errors="replace")
             except OSError:
                 continue
-
-            full_sha = sha256_text(text)
-            parsed = parse_markdown_document(text)
             in_sources_dir = rel.startswith("sources/")
-            entry = {
+            priority = 0 if in_sources_dir else 1
+            raw_candidates.append(
+                (priority, -st.st_mtime, rel, resolved, int(st.st_size), is_draft, in_sources_dir, fname)
+            )
+
+    raw_candidates.sort(key=lambda row: (row[0], row[1], row[2]))
+    truncated = len(raw_candidates) > cap
+    entries: list[dict[str, Any]] = []
+    for _prio, neg_mtime, rel, resolved, size_bytes, is_draft, in_sources_dir, fname in raw_candidates[:cap]:
+        try:
+            raw = resolved.read_bytes()
+            if b"\x00" in raw:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        full_sha = sha256_text(text)
+        parsed = parse_markdown_document(text)
+        entries.append(
+            {
                 "path": rel,
                 "name": fname,
                 "role": "draft" if is_draft else ("uploaded_source" if in_sources_dir else "workspace_note"),
                 "readonly_protected": in_sources_dir,
-                "size_bytes": int(st.st_size),
+                "size_bytes": size_bytes,
                 "sha256": full_sha,
                 "short_hash": short_hash(full_sha),
-                "modified_at": datetime.fromtimestamp(st.st_mtime, tz=UTC).strftime(
+                "modified_at": datetime.fromtimestamp(-neg_mtime, tz=UTC).strftime(
                     "%Y-%m-%dT%H:%M:%SZ"
                 ),
                 "headings": parsed["headings"][:20],
@@ -314,62 +331,27 @@ def index_workspace_sources(
                 "open_tasks_count": len(parsed["open_tasks"]),
                 "obsidian_uri": build_obsidian_uri(root, rel),
             }
-            # Sort uploaded sources first, then newest modified first.
-            priority = 0 if in_sources_dir else 1
-            items.append((priority, -st.st_mtime, entry))
+        )
 
-    items.sort(key=lambda row: (row[0], row[1], row[2]["path"]))
     return {
         "workspace_root": str(root),
         "obsidian_vault": vault_info[1] if vault_info else "",
-        "sources": [row[2] for row in items[:cap]],
-        "truncated": len(items) > cap,
+        "sources": entries,
+        "truncated": truncated,
     }
 
 
-def extract_source_snippet(
-    workspace_root: Path,
-    rel_path: str,
+def _slice_heading_snippet(
+    text: str,
     *,
     heading: str = "",
-    expected_hash: str = "",
     max_chars: int = 6000,
-) -> dict[str, Any]:
-    """Resolve a cited source path + optional heading into verified snippet lines and URI."""
-    root = workspace_root.resolve()
-    clean = str(rel_path or "").strip().replace("\\", "/")
-    if not clean or "\x00" in clean or clean.startswith("/") or clean.startswith("~"):
-        raise BoundaryViolation(f"invalid source path: {rel_path!r}")
-    parts = [p for p in clean.split("/") if p]
-    if not parts or any(p in {".", ".."} for p in parts):
-        raise BoundaryViolation(f"source path traversal refused: {rel_path!r}")
-
-    candidate = root.joinpath(*parts)
-    # Allow shorthand filename lookup inside sources/ when model cited `meeting.md` directly.
-    if not candidate.exists() and len(parts) == 1:
-        alt = root / "sources" / parts[0]
-        if alt.is_file() and not alt.is_symlink():
-            candidate = alt
-
-    if candidate.is_symlink():
-        raise BoundaryViolation(f"symlink source refused: {rel_path!r}")
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(root):
-        raise BoundaryViolation(f"source path escapes workspace: {rel_path!r}")
-    if not resolved.is_file():
-        raise FileNotFoundError(f"source file not found: {clean!r}")
-
-    raw = resolved.read_bytes()
-    if b"\x00" in raw:
-        raise SourceEvidenceError(f"binary file cannot be previewed as source snippet: {clean!r}")
-    text = raw.decode("utf-8", errors="replace")
-    full_sha = sha256_text(text)
-    cur_short = short_hash(full_sha)
-    norm_rel = resolved.relative_to(root).as_posix()
+) -> tuple[str, bool, bool, int, int, str, bool]:
+    """Slice snippet lines by heading; returns `(matched_heading, exact, found, start, end, snippet, truncated)`."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     parsed = parse_markdown_document(text)
-
     matched_heading = ""
+    heading_exact = False
     line_start = 1
     line_end = min(len(lines), 80)
 
@@ -380,7 +362,9 @@ def extract_source_snippet(
             (h for h in parsed["headings"] if h["text"].strip().lower() == lower_target),
             None,
         )
-        if found is None:
+        if found is not None:
+            heading_exact = True
+        else:
             found = next(
                 (h for h in parsed["headings"] if lower_target in h["text"].strip().lower()),
                 None,
@@ -394,22 +378,104 @@ def extract_source_snippet(
     truncated = len(snippet_raw) > max_chars
     if truncated:
         snippet_raw = snippet_raw[:max_chars] + "\n...[已截断]"
+    heading_found = bool(matched_heading) if target_heading else True
+    return (
+        matched_heading,
+        heading_exact if target_heading else True,
+        heading_found,
+        line_start,
+        line_end,
+        redact_text(snippet_raw),
+        truncated,
+    )
 
+
+def extract_source_snippet(
+    workspace_root: Path,
+    rel_path: str,
+    *,
+    heading: str = "",
+    expected_hash: str = "",
+    max_chars: int = 6000,
+    historical_text: str = "",
+) -> dict[str, Any]:
+    """Resolve a cited source path + optional heading using the exact platform read boundary."""
+    root = workspace_root.resolve()
+    clean = str(rel_path or "").strip().replace("\\", "/")
+    if not clean or "\x00" in clean or clean.startswith("/") or clean.startswith("~"):
+        raise BoundaryViolation(f"invalid source path: {rel_path!r}")
+    parts = [p for p in clean.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        raise BoundaryViolation(f"source path traversal refused: {rel_path!r}")
+    norm_input = normalize_path(clean)
+    if not norm_input or matches_any(ALWAYS_DENIED_PATHS, norm_input):
+        raise BoundaryViolation(f"source path denied by platform policy: {norm_input or clean}")
+
+    candidate = root.joinpath(*parts)
+    # Allow shorthand filename lookup inside sources/ when model cited `meeting.md` directly.
+    if not candidate.exists() and len(parts) == 1:
+        alt = root / "sources" / parts[0]
+        if alt.is_file() and not alt.is_symlink():
+            candidate = alt
+
+    if candidate.is_symlink():
+        raise BoundaryViolation(f"symlink source refused: {rel_path!r}")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        raise BoundaryViolation(f"source path escapes workspace: {rel_path!r}")
+    norm_rel = normalize_path(resolved.relative_to(root).as_posix())
+    if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
+        raise BoundaryViolation(f"resolved source path denied by platform policy: {norm_rel}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"source file not found: {clean!r}")
+
+    raw = resolved.read_bytes()
+    if b"\x00" in raw:
+        raise SourceEvidenceError(f"binary file cannot be previewed as source snippet: {clean!r}")
+    text = raw.decode("utf-8", errors="replace")
+    full_sha = sha256_text(text)
+    cur_short = short_hash(full_sha)
+    (
+        matched_heading,
+        heading_exact,
+        heading_found,
+        line_start,
+        line_end,
+        snippet_text,
+        truncated,
+    ) = _slice_heading_snippet(text, heading=heading, max_chars=max_chars)
+
+    target_heading = heading.strip().lstrip("#").strip()
     clean_expected = expected_hash.strip().lstrip("@").lower()
     version_changed = bool(clean_expected and not full_sha.lower().startswith(clean_expected))
+
+    historical_snippet = ""
+    historical_available = False
+    if version_changed and historical_text:
+        hist_sha = sha256_text(historical_text)
+        if not clean_expected or hist_sha.lower().startswith(clean_expected):
+            _, _, _, _, _, historical_snippet, _ = _slice_heading_snippet(
+                historical_text,
+                heading=heading,
+                max_chars=max_chars,
+            )
+            historical_available = True
 
     return {
         "path": norm_rel,
         "heading": matched_heading or target_heading,
-        "heading_found": bool(matched_heading) if target_heading else True,
+        "heading_found": heading_found,
+        "heading_exact": heading_exact,
         "line_start": line_start,
         "line_end": line_end,
         "sha256": full_sha,
         "short_hash": cur_short,
         "expected_hash": clean_expected,
         "version_changed": version_changed,
+        "historical_version_available": historical_available,
+        "historical_snippet": historical_snippet,
         "truncated": truncated,
-        "snippet": redact_text(snippet_raw),
+        "snippet": snippet_text,
         "obsidian_uri": build_obsidian_uri(root, norm_rel, heading=matched_heading),
     }
 
@@ -432,50 +498,86 @@ def parse_citation_spec(raw_spec: str) -> dict[str, str]:
     return {"path": path_part, "heading": heading, "short_hash": short_h}
 
 
+_TABLE_SEP_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?$")
+
+
 def audit_draft_evidence(
     workspace_root: Path,
     draft_rel_path: str,
     draft_text: str,
 ) -> dict[str, Any]:
-    """Deterministically inspect citation coverage, version drift, conflicts, and evidence gaps."""
+    """Deterministically inspect citation validity (version + heading), tables, prose & gaps.
+
+    Honesty invariants:
+    - Stale-hash citations and missing-heading citations NEVER count toward valid coverage.
+    - Markdown table data rows and fact-section prose are audited in addition to bullets.
+    - When `total_checked == 0`, returns `coverage_ratio=None` (`evaluated=False`) rather than 100%.
+    - Separates machine-verifiable checks (`version_verified`, `heading_verified`) from
+      human fact sign-off (`human_verified=False`).
+    """
     root = workspace_root.resolve()
     lines = draft_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     citations: list[dict[str, Any]] = []
     broken_citations: list[dict[str, Any]] = []
     stale_citations: list[dict[str, Any]] = []
+    missing_heading_citations: list[dict[str, Any]] = []
     uncited_claims: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
     unresolved_items: list[dict[str, Any]] = []
 
-    hash_cache: dict[str, str | None] = {}
+    file_meta_cache: dict[str, tuple[str, list[str]] | None] = {}
 
-    def _resolve_file_sha(path_str: str) -> str | None:
-        if path_str in hash_cache:
-            return hash_cache[path_str]
+    def _resolve_file_meta(path_str: str) -> tuple[str, list[str]] | None:
+        if path_str in file_meta_cache:
+            return file_meta_cache[path_str]
         try:
             info = extract_source_snippet(root, path_str, max_chars=64)
-            hash_cache[path_str] = str(info["sha256"])
+            resolved = (root / info["path"]).resolve()
+            full_text = resolved.read_text(encoding="utf-8", errors="replace")
+            parsed_doc = parse_markdown_document(full_text)
+            headings = [str(h["text"]).strip().lower() for h in parsed_doc["headings"]]
+            file_meta_cache[path_str] = (str(info["sha256"]), headings)
         except Exception:  # noqa: BLE001
-            hash_cache[path_str] = None
-        return hash_cache[path_str]
+            file_meta_cache[path_str] = None
+        return file_meta_cache[path_str]
+
+    def _heading_matches(target: str, headings_lower: list[str]) -> bool:
+        clean_t = target.strip().lstrip("#").strip().lower()
+        if not clean_t:
+            return True
+        return any(h == clean_t or clean_t in h for h in headings_lower)
 
     in_fence = False
+    in_table_body = False
     current_heading = ""
     cited_claim_count = 0
+    version_verified_count = 0
+    heading_verified_count = 0
 
     for idx, line in enumerate(lines):
         line_no = idx + 1
         stripped = line.strip()
         if stripped.startswith("```"):
             in_fence = not in_fence
+            in_table_body = False
             continue
         if in_fence or not stripped:
+            in_table_body = False
             continue
 
         h_match = _HEADING_RE.match(line)
         if h_match:
             current_heading = h_match.group(2).strip()
+            in_table_body = False
             continue
+
+        if _TABLE_SEP_RE.match(stripped) and "|" in stripped:
+            in_table_body = True
+            continue
+
+        is_table_row = in_table_body and stripped.startswith("|") and stripped.count("|") >= 2
+        if not stripped.startswith("|"):
+            in_table_body = False
 
         line_cites = list(_CITE_RE.finditer(line))
         line_valid_cites = 0
@@ -483,13 +585,23 @@ def audit_draft_evidence(
             parsed = parse_citation_spec(m.group(1))
             rec = {"line": line_no, "raw": m.group(0), **parsed}
             citations.append(rec)
-            actual_sha = _resolve_file_sha(parsed["path"])
-            if actual_sha is None:
+            meta = _resolve_file_meta(parsed["path"])
+            if meta is None:
                 broken_citations.append(rec)
+                continue
+            actual_sha, headings_lower = meta
+            is_stale = bool(parsed["short_hash"] and not actual_sha.startswith(parsed["short_hash"]))
+            heading_ok = _heading_matches(parsed["heading"], headings_lower)
+            if not is_stale:
+                version_verified_count += 1
             else:
+                stale_citations.append({**rec, "current_hash": short_hash(actual_sha)})
+            if heading_ok:
+                heading_verified_count += 1
+            else:
+                missing_heading_citations.append(rec)
+            if not is_stale and heading_ok:
                 line_valid_cites += 1
-                if parsed["short_hash"] and not actual_sha.startswith(parsed["short_hash"]):
-                    stale_citations.append({**rec, "current_hash": short_hash(actual_sha)})
 
         if "冲突" in stripped:
             conflicts.append({"line": line_no, "heading": current_heading, "text": stripped[:220]})
@@ -500,32 +612,61 @@ def audit_draft_evidence(
                 {"line": line_no, "heading": current_heading, "text": stripped[:220]}
             )
 
+        heading_lower = current_heading.lower()
+        is_fact_section = any(h in heading_lower for h in _FACT_HEADING_HINTS)
+
         bullet_match = _BULLET_RE.match(line)
         if bullet_match:
             claim_text = bullet_match.group(1).strip()
-            heading_lower = current_heading.lower()
-            is_fact_section = any(h in heading_lower for h in _FACT_HEADING_HINTS)
             if line_valid_cites > 0:
                 cited_claim_count += 1
-            elif not line_cites and is_fact_section and len(claim_text) >= 6:
+            elif is_fact_section and len(claim_text) >= 6:
                 uncited_claims.append(
-                    {
-                        "line": line_no,
-                        "heading": current_heading,
-                        "text": claim_text[:200],
-                    }
+                    {"line": line_no, "heading": current_heading, "text": claim_text[:200]}
+                )
+            elif line_cites and line_valid_cites == 0 and len(claim_text) >= 6:
+                uncited_claims.append(
+                    {"line": line_no, "heading": current_heading, "text": claim_text[:200]}
+                )
+        elif is_table_row:
+            cells = [c.strip() for c in stripped.strip("|").split("|") if c.strip()]
+            substantive = " ".join(cells)
+            if len(substantive) >= 6:
+                if line_valid_cites > 0:
+                    cited_claim_count += 1
+                else:
+                    uncited_claims.append(
+                        {"line": line_no, "heading": current_heading, "text": substantive[:200]}
+                    )
+        elif (
+            is_fact_section
+            and not stripped.startswith((">", "|", "#"))
+            and len(stripped) >= 24
+        ):
+            if line_valid_cites > 0:
+                cited_claim_count += 1
+            else:
+                uncited_claims.append(
+                    {"line": line_no, "heading": current_heading, "text": stripped[:200]}
                 )
 
     total_checked = cited_claim_count + len(uncited_claims)
+    evaluated = total_checked > 0
     return {
         "draft_path": draft_rel_path,
         "citations_count": len(citations),
         "cited_claims": cited_claim_count,
+        "total_checked_claims": total_checked,
+        "evaluated": evaluated,
+        "version_verified_count": version_verified_count,
+        "heading_verified_count": heading_verified_count,
+        "human_verified": False,
         "uncited_claims_count": len(uncited_claims),
         "uncited_claims": uncited_claims[:10],
         "broken_citations": broken_citations[:10],
         "stale_citations": stale_citations[:10],
+        "missing_heading_citations": missing_heading_citations[:10],
         "conflicts": conflicts[:10],
         "unresolved_items": unresolved_items[:10],
-        "coverage_ratio": round(cited_claim_count / total_checked, 2) if total_checked else 1.0,
+        "coverage_ratio": round(cited_claim_count / total_checked, 2) if evaluated else None,
     }

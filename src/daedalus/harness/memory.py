@@ -1037,7 +1037,8 @@ class PersonalMemoryStore:
             return True
 
     def forget(self, memory_id: str, *, actor: str = "user", execution_id: str = "") -> bool:
-        """Delete a memory record and audit its removal."""
+        """Delete a memory record, restoring any predecessor superseded by it."""
+        now = utc_now()
         with self.store.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM memories WHERE memory_id = ?",
@@ -1046,7 +1047,35 @@ class PersonalMemoryStore:
             if row is None:
                 return False
             record = MemoryRecord.from_row(row)
+            predecessor_rows = conn.execute(
+                "SELECT * FROM memories WHERE superseded_by = ?",
+                (memory_id,),
+            ).fetchall()
             conn.execute("DELETE FROM memories WHERE memory_id = ?", (memory_id,))
+            restored_ids: list[str] = []
+            for pred_row in predecessor_rows:
+                pred = MemoryRecord.from_row(pred_row)
+                restored_temp = compute_memory_temperature(
+                    layer=pred.layer,
+                    importance=pred.importance,
+                    stability_hours=pred.stability_hours,
+                    access_count=pred.access_count,
+                    last_accessed_at=now,
+                    verified=pred.verified,
+                    tainted=pred.tainted,
+                    pinned=pred.pinned,
+                    superseded_by="",
+                    now_iso=now,
+                )
+                conn.execute(
+                    """
+                    UPDATE memories
+                    SET superseded_by = '', temperature = ?, last_accessed_at = ?, updated_at = ?
+                    WHERE memory_id = ?
+                    """,
+                    (restored_temp, now, now, pred.memory_id),
+                )
+                restored_ids.append(pred.memory_id)
             self._audit(
                 scope=record.scope,
                 event_type="MemoryDeleted",
@@ -1056,6 +1085,7 @@ class PersonalMemoryStore:
                     "memory_id": memory_id,
                     "layer": record.layer.value,
                     "memory_key": record.memory_key,
+                    "restored_predecessor_ids": restored_ids,
                 },
             )
             return True
