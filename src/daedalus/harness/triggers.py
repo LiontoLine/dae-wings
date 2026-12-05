@@ -25,12 +25,13 @@ import json
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from daedalus.domain.canonical import digest_of, sha256_hex
-from daedalus.domain.fsm import RUN_TERMINAL
+from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import DaedalusError
 from daedalus.harness.channels import (
@@ -132,17 +133,19 @@ def validate_cron_expression(expr: str) -> tuple[frozenset[int], ...]:
     return (minutes, hours, dom, months, dow)
 
 
-def cron_matches(expr: str, dt: datetime) -> bool:
-    """Return True when UTC datetime `dt` matches 5-field cron `expr`."""
+def cron_matches(expr: str, dt: datetime, *, tz: tzinfo | None = None) -> bool:
+    """Return True when datetime `dt` (in `tz`, defaulting to UTC) matches 5-field cron `expr`."""
     minutes, hours, dom, months, dow = validate_cron_expression(expr)
-    utc_dt = dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+    target_tz = tz or UTC
+    base_dt = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+    local_dt = base_dt.astimezone(target_tz)
     # Python weekday(): Monday=0..Sunday=6; standard cron dow: Sunday=0, Monday=1..Saturday=6
-    cron_dow = (utc_dt.weekday() + 1) % 7
+    cron_dow = (local_dt.weekday() + 1) % 7
     return (
-        utc_dt.minute in minutes
-        and utc_dt.hour in hours
-        and utc_dt.day in dom
-        and utc_dt.month in months
+        local_dt.minute in minutes
+        and local_dt.hour in hours
+        and local_dt.day in dom
+        and local_dt.month in months
         and cron_dow in dow
     )
 
@@ -260,6 +263,8 @@ class TriggerDaemon:
         channels: ChannelDispatcher | None = None,
         weekly_token_limit: int = 0,
         poll_interval_sec: float = 5.0,
+        blocked_cooldown_sec: float = 300.0,
+        timezone: str = "UTC",
     ) -> None:
         self.store = store
         self.missions = missions
@@ -268,10 +273,15 @@ class TriggerDaemon:
         self.channels = channels
         self.weekly_token_limit = max(0, int(weekly_token_limit))
         self.poll_interval_sec = max(0.2, float(poll_interval_sec))
+        self._blocked_cooldown_sec = max(0.0, float(blocked_cooldown_sec))
+        tz_name = str(timezone or "UTC").strip() or "UTC"
+        self._tz: tzinfo = UTC if tz_name.upper() == "UTC" else ZoneInfo(tz_name)
         self._kill_switch_path = self.workspace_root / ".service" / "dots_kill_switch.json"
         self._lock = threading.RLock()
+        self._fire_lock = threading.RLock()
         self._consecutive_failures: dict[str, int] = {}
         self._last_failure_at: dict[str, datetime] = {}
+        self._blocked_cooldown: dict[tuple[str, str], datetime] = {}
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -492,21 +502,37 @@ class TriggerDaemon:
         reason: str,
         dedup_key: str,
         alert: bool = False,
+        now_dt: datetime | None = None,
+        suppress_repeat_event: bool = False,
     ) -> FireDecision:
-        with self.store.transaction():
-            self.store.append_in_transaction(
-                aggregate_id=f"trigger:{trigger.trigger_id}",
-                execution_id=trigger.mission_id,
-                event_type="TriggerBlocked",
-                actor="trigger_daemon",
-                payload={
-                    "trigger_id": trigger.trigger_id,
-                    "mission_id": trigger.mission_id,
-                    "reason": reason,
-                    "dedup_key": dedup_key[:64],
-                },
-            )
-        if alert and self.channels is not None:
+        effective_now = now_dt or datetime.now(UTC)
+        in_cooldown = False
+        if self._blocked_cooldown_sec > 0:
+            key = (trigger.trigger_id, reason)
+            with self._lock:
+                prev = self._blocked_cooldown.get(key)
+                if (
+                    prev is not None
+                    and (effective_now - prev).total_seconds() < self._blocked_cooldown_sec
+                ):
+                    in_cooldown = True
+                else:
+                    self._blocked_cooldown[key] = effective_now
+        if not (suppress_repeat_event and in_cooldown):
+            with self.store.transaction():
+                self.store.append_in_transaction(
+                    aggregate_id=f"trigger:{trigger.trigger_id}",
+                    execution_id=trigger.mission_id,
+                    event_type="TriggerBlocked",
+                    actor="trigger_daemon",
+                    payload={
+                        "trigger_id": trigger.trigger_id,
+                        "mission_id": trigger.mission_id,
+                        "reason": reason,
+                        "dedup_key": dedup_key[:64],
+                    },
+                )
+        if alert and not in_cooldown and self.channels is not None:
             self.channels.notify(
                 NotificationMessage(
                     severity=NotificationSeverity.ALERT,
@@ -531,120 +557,194 @@ class TriggerDaemon:
         dedup_key: str,
         event_payload: dict[str, Any],
         now_dt: datetime,
+        suppress_repeat_event: bool = False,
     ) -> FireDecision:
         now_iso = now_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         today = now_iso[:10]
 
-        if self.kill_switch_active:
-            return self._record_blocked(trigger, reason="kill_switch_active", dedup_key=dedup_key)
-        if not trigger.enabled:
-            return FireDecision(
-                trigger_id=trigger.trigger_id,
-                mission_id=trigger.mission_id,
-                fired=False,
-                reason="trigger_disabled",
-                dedup_key=dedup_key,
-                fires_today=trigger.fires_today,
-            )
+        with self._fire_lock:
+            fresh = self.get_trigger(trigger.trigger_id)
+            if fresh is None:
+                return FireDecision(
+                    trigger_id=trigger.trigger_id,
+                    mission_id=trigger.mission_id,
+                    fired=False,
+                    reason="trigger_missing",
+                    dedup_key=dedup_key,
+                    fires_today=trigger.fires_today,
+                )
+            trigger = fresh
 
-        mission = self.missions.get_mission(trigger.mission_id)
-        if mission is None or mission.status in RUN_TERMINAL:
-            return self._record_blocked(
-                trigger,
-                reason="mission_terminal_or_missing",
-                dedup_key=dedup_key,
-            )
-
-        # Dedup check (repeated webhook or unchanged file snapshot).
-        if dedup_key and dedup_key == trigger.last_dedup_key:
-            return self._record_blocked(trigger, reason="duplicate_event", dedup_key=dedup_key)
-
-        # Exponential failure backoff.
-        with self._lock:
-            failures = self._consecutive_failures.get(trigger.trigger_id, 0)
-            last_fail = self._last_failure_at.get(trigger.trigger_id)
-        if failures > 0 and last_fail is not None:
-            backoff_sec = max(1, trigger.min_interval_sec) * (2 ** min(failures, 6))
-            if (now_dt - last_fail).total_seconds() < backoff_sec:
+            if self.kill_switch_active:
                 return self._record_blocked(
                     trigger,
-                    reason="backoff_cooling",
+                    reason="kill_switch_active",
                     dedup_key=dedup_key,
+                    now_dt=now_dt,
+                    suppress_repeat_event=suppress_repeat_event,
+                )
+            if not trigger.enabled:
+                return FireDecision(
+                    trigger_id=trigger.trigger_id,
+                    mission_id=trigger.mission_id,
+                    fired=False,
+                    reason="trigger_disabled",
+                    dedup_key=dedup_key,
+                    fires_today=trigger.fires_today,
                 )
 
-        # Minimum interval rate limiting.
-        if trigger.last_fired_at and trigger.min_interval_sec > 0:
-            last_dt = _parse_iso(trigger.last_fired_at)
-            if (
-                last_dt is not None
-                and (now_dt - last_dt).total_seconds() < trigger.min_interval_sec
+            mission = self.missions.get_mission(trigger.mission_id)
+            if mission is None or (
+                mission.status in RUN_TERMINAL and mission.status is not RunState.COMPLETED
             ):
                 return self._record_blocked(
                     trigger,
-                    reason="rate_limited_min_interval",
+                    reason="mission_terminal_or_missing",
                     dedup_key=dedup_key,
+                    now_dt=now_dt,
+                    suppress_repeat_event=suppress_repeat_event,
                 )
 
-        # Daily fire ceiling (UTC day rollover).
-        fires_today = trigger.fires_today if trigger.budget_day == today else 0
-        if fires_today >= trigger.max_fires_per_day:
-            return self._record_blocked(
-                trigger,
-                reason="max_fires_per_day_exceeded",
-                dedup_key=dedup_key,
-                alert=True,
-            )
-
-        # Daily & weekly mission token budget circuit breakers.
-        tokens_today = mission.tokens_used_today if mission.budget_day == today else 0
-        if mission.daily_token_limit > 0 and tokens_today >= mission.daily_token_limit:
-            return self._record_blocked(
-                trigger,
-                reason="daily_budget_exceeded",
-                dedup_key=dedup_key,
-                alert=True,
-            )
-        if self.weekly_token_limit > 0:
-            weekly_used = self._weekly_tokens_for_mission(mission.mission_id, now_dt)
-            if weekly_used >= self.weekly_token_limit:
+            # Dedup check (repeated webhook or unchanged file snapshot).
+            if dedup_key and dedup_key == trigger.last_dedup_key:
                 return self._record_blocked(
                     trigger,
-                    reason="weekly_budget_exceeded",
+                    reason="duplicate_event",
                     dedup_key=dedup_key,
-                    alert=True,
+                    now_dt=now_dt,
+                    suppress_repeat_event=suppress_repeat_event,
                 )
 
-        # Persist fire accounting BEFORE running callback so replays never double-fire.
-        new_fires = fires_today + 1
-        with self.store.transaction() as conn:
-            conn.execute(
-                """
-                UPDATE triggers
-                SET fires_today = ?, budget_day = ?, last_fired_at = ?,
-                    last_dedup_key = ?, updated_at = ?
-                WHERE trigger_id = ?
-                """,
-                (new_fires, today, now_iso, dedup_key, now_iso, trigger.trigger_id),
-            )
-            self.store.append_in_transaction(
-                aggregate_id=f"trigger:{trigger.trigger_id}",
-                execution_id=trigger.mission_id,
-                event_type="TriggerFired",
-                actor="trigger_daemon",
-                payload={
-                    "trigger_id": trigger.trigger_id,
-                    "mission_id": trigger.mission_id,
-                    "kind": trigger.kind.value,
-                    "dedup_key": dedup_key[:64],
-                    "fires_today": new_fires,
-                },
-            )
-            updated_trigger = TriggerRecord.from_row(
-                conn.execute(
+            # Exponential failure backoff.
+            with self._lock:
+                failures = self._consecutive_failures.get(trigger.trigger_id, 0)
+                last_fail = self._last_failure_at.get(trigger.trigger_id)
+            if failures > 0 and last_fail is not None:
+                backoff_sec = max(1, trigger.min_interval_sec) * (2 ** min(failures, 6))
+                if (now_dt - last_fail).total_seconds() < backoff_sec:
+                    return self._record_blocked(
+                        trigger,
+                        reason="backoff_cooling",
+                        dedup_key=dedup_key,
+                        now_dt=now_dt,
+                        suppress_repeat_event=suppress_repeat_event,
+                    )
+
+            # Minimum interval rate limiting.
+            if trigger.last_fired_at and trigger.min_interval_sec > 0:
+                last_dt = _parse_iso(trigger.last_fired_at)
+                if (
+                    last_dt is not None
+                    and (now_dt - last_dt).total_seconds() < trigger.min_interval_sec
+                ):
+                    return self._record_blocked(
+                        trigger,
+                        reason="rate_limited_min_interval",
+                        dedup_key=dedup_key,
+                        now_dt=now_dt,
+                        suppress_repeat_event=suppress_repeat_event,
+                    )
+
+            # Daily fire ceiling (UTC day rollover).
+            fires_today = trigger.fires_today if trigger.budget_day == today else 0
+            if fires_today >= trigger.max_fires_per_day:
+                return self._record_blocked(
+                    trigger,
+                    reason="max_fires_per_day_exceeded",
+                    dedup_key=dedup_key,
+                    alert=True,
+                    now_dt=now_dt,
+                    suppress_repeat_event=suppress_repeat_event,
+                )
+
+            # Daily & weekly mission token budget circuit breakers.
+            tokens_today = mission.tokens_used_today if mission.budget_day == today else 0
+            if mission.daily_token_limit > 0 and tokens_today >= mission.daily_token_limit:
+                return self._record_blocked(
+                    trigger,
+                    reason="daily_budget_exceeded",
+                    dedup_key=dedup_key,
+                    alert=True,
+                    now_dt=now_dt,
+                    suppress_repeat_event=suppress_repeat_event,
+                )
+            if self.weekly_token_limit > 0:
+                weekly_used = self._weekly_tokens_for_mission(mission.mission_id, now_dt)
+                if weekly_used >= self.weekly_token_limit:
+                    return self._record_blocked(
+                        trigger,
+                        reason="weekly_budget_exceeded",
+                        dedup_key=dedup_key,
+                        alert=True,
+                        now_dt=now_dt,
+                        suppress_repeat_event=suppress_repeat_event,
+                    )
+
+            # Persist fire accounting atomically BEFORE running callback so concurrent
+            # ticks/webhooks or replays can never double-fire.
+            with self.store.transaction() as conn:
+                live_row = conn.execute(
                     "SELECT * FROM triggers WHERE trigger_id = ?",
                     (trigger.trigger_id,),
                 ).fetchone()
-            )
+                if live_row is None:
+                    return FireDecision(
+                        trigger_id=trigger.trigger_id,
+                        mission_id=trigger.mission_id,
+                        fired=False,
+                        reason="trigger_missing",
+                        dedup_key=dedup_key,
+                        fires_today=trigger.fires_today,
+                    )
+                live = TriggerRecord.from_row(live_row)
+                if dedup_key and dedup_key == live.last_dedup_key:
+                    return FireDecision(
+                        trigger_id=live.trigger_id,
+                        mission_id=live.mission_id,
+                        fired=False,
+                        reason="duplicate_event",
+                        dedup_key=dedup_key,
+                        fires_today=live.fires_today,
+                    )
+                live_fires = live.fires_today if live.budget_day == today else 0
+                if live_fires >= live.max_fires_per_day:
+                    return FireDecision(
+                        trigger_id=live.trigger_id,
+                        mission_id=live.mission_id,
+                        fired=False,
+                        reason="max_fires_per_day_exceeded",
+                        dedup_key=dedup_key,
+                        fires_today=live_fires,
+                    )
+                new_fires = live_fires + 1
+                conn.execute(
+                    """
+                    UPDATE triggers
+                    SET fires_today = ?, budget_day = ?, last_fired_at = ?,
+                        last_dedup_key = ?, updated_at = ?
+                    WHERE trigger_id = ?
+                    """,
+                    (new_fires, today, now_iso, dedup_key, now_iso, live.trigger_id),
+                )
+                self.store.append_in_transaction(
+                    aggregate_id=f"trigger:{live.trigger_id}",
+                    execution_id=live.mission_id,
+                    event_type="TriggerFired",
+                    actor="trigger_daemon",
+                    payload={
+                        "trigger_id": live.trigger_id,
+                        "mission_id": live.mission_id,
+                        "kind": live.kind.value,
+                        "dedup_key": dedup_key[:64],
+                        "fires_today": new_fires,
+                    },
+                )
+                updated_trigger = TriggerRecord.from_row(
+                    conn.execute(
+                        "SELECT * FROM triggers WHERE trigger_id = ?",
+                        (live.trigger_id,),
+                    ).fetchone()
+                )
 
         try:
             self._on_fire(updated_trigger, dedup_key, event_payload)
@@ -664,6 +764,8 @@ class TriggerDaemon:
         with self._lock:
             self._consecutive_failures.pop(trigger.trigger_id, None)
             self._last_failure_at.pop(trigger.trigger_id, None)
+            for k in [k for k in self._blocked_cooldown if k[0] == trigger.trigger_id]:
+                self._blocked_cooldown.pop(k, None)
         return FireDecision(
             trigger_id=trigger.trigger_id,
             mission_id=trigger.mission_id,
@@ -705,15 +807,16 @@ class TriggerDaemon:
             if not trigger.enabled or trigger.kind is TriggerKind.WEBHOOK:
                 continue
             if trigger.kind is TriggerKind.CRON:
-                if not cron_matches(trigger.schedule_or_pattern, now_dt):
+                if not cron_matches(trigger.schedule_or_pattern, now_dt, tz=self._tz):
                     continue
-                minute_bucket = now_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M")
+                minute_bucket = now_dt.astimezone(self._tz).strftime("%Y-%m-%dT%H:%M")
                 decisions.append(
                     self._attempt_fire(
                         trigger,
                         dedup_key=f"cron:{minute_bucket}",
                         event_payload={"cron": trigger.schedule_or_pattern, "at": minute_bucket},
                         now_dt=now_dt,
+                        suppress_repeat_event=True,
                     )
                 )
             elif trigger.kind is TriggerKind.INTERVAL:
@@ -728,6 +831,7 @@ class TriggerDaemon:
                         dedup_key=f"interval:{bucket}",
                         event_payload={"interval_sec": period},
                         now_dt=now_dt,
+                        suppress_repeat_event=True,
                     )
                 )
             elif trigger.kind is TriggerKind.FILE_WATCH:
@@ -743,6 +847,7 @@ class TriggerDaemon:
                             "digest": digest,
                         },
                         now_dt=now_dt,
+                        suppress_repeat_event=True,
                     )
                 )
         return decisions

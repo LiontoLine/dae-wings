@@ -643,6 +643,7 @@ class ContextAssembler:
             folded_turns_summary: str,
             distill_older_obs: bool,
             emergency_clamp_obs_chars: int | None,
+            emergency_clamp_assistant_chars: int | None = None,
             anchor_evidence_tokens: int,
             anchor_evidence_items: int,
         ) -> tuple[list[Message], int, dict[str, int]]:
@@ -729,6 +730,12 @@ class ContextAssembler:
                 asst_text = rec.assistant_content
                 if distill_older_obs and not is_recent and len(asst_text) > 700:
                     asst_text = asst_text[:680] + "…[assistant turn trimmed]"
+                elif (
+                    emergency_clamp_assistant_chars is not None
+                    and len(asst_text) > emergency_clamp_assistant_chars
+                ):
+                    keep_n = max(200, emergency_clamp_assistant_chars - 40)
+                    asst_text = asst_text[:keep_n] + "…[assistant turn emergency-clamped]"
                 msgs.append(Message(role="assistant", content=asst_text))
                 slot_turns += estimate_tokens(asst_text) + 6
 
@@ -913,6 +920,7 @@ class ContextAssembler:
                 folded_turns_summary=folded_turns_summary,
                 distill_older_obs=True,
                 emergency_clamp_obs_chars=emergency_clamp,
+                emergency_clamp_assistant_chars=2500,
                 anchor_evidence_tokens=anchor_ev_tokens,
                 anchor_evidence_items=anchor_ev_items,
             )

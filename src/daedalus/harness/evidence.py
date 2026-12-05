@@ -160,6 +160,24 @@ def build_obsidian_uri(
     return f"obsidian://open?vault={quote(vault_name, safe='')}&file={quote(target, safe='')}"
 
 
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+
+
+def _parse_fence_open(stripped: str) -> tuple[str, int] | None:
+    """Return `(fence_char, fence_len)` for GFM opening fences; ignore inline code like ````a````."""
+    m = _FENCE_OPEN_RE.match(stripped)
+    if not m:
+        return None
+    marker, rest = m.group(1), m.group(2)
+    if marker[0] == "`" and "`" in rest:
+        return None
+    return marker[0], len(marker)
+
+
+def _is_fence_close(stripped: str, fence_char: str, fence_len: int) -> bool:
+    return len(stripped) >= fence_len and set(stripped) == {fence_char}
+
+
 def parse_markdown_document(text: str) -> dict[str, Any]:
     """Deterministically parse frontmatter, headings with line spans, tags, and open tasks."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -183,16 +201,20 @@ def parse_markdown_document(text: str) -> dict[str, Any]:
     tags: list[str] = []
     seen_tags: set[str] = set()
     open_tasks: list[dict[str, Any]] = []
-    in_fence = False
+    fence_state: tuple[str, int] | None = None
     current_heading = ""
 
     for zero_idx in range(start_idx, len(lines)):
         line_no = zero_idx + 1
         line = lines[zero_idx]
-        if line.strip().startswith("```"):
-            in_fence = not in_fence
+        stripped = line.strip()
+        if fence_state is not None:
+            if _is_fence_close(stripped, fence_state[0], fence_state[1]):
+                fence_state = None
             continue
-        if in_fence:
+        opened = _parse_fence_open(stripped)
+        if opened is not None:
+            fence_state = opened
             continue
 
         h_match = _HEADING_RE.match(line)
@@ -503,7 +525,7 @@ def parse_citation_spec(raw_spec: str) -> dict[str, str]:
     return {"path": path_part, "heading": heading, "short_hash": short_h}
 
 
-_TABLE_SEP_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?$")
+_TABLE_SEP_RE = re.compile(r"^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?$")
 
 
 def audit_draft_evidence(
@@ -552,8 +574,9 @@ def audit_draft_evidence(
             return True
         return any(h == clean_t or clean_t in h for h in headings_lower)
 
-    in_fence = False
+    fence_state: tuple[str, int] | None = None
     in_table_body = False
+    heading_stack: list[tuple[int, str]] = []
     current_heading = ""
     cited_claim_count = 0
     version_verified_count = 0
@@ -562,17 +585,28 @@ def audit_draft_evidence(
     for idx, line in enumerate(lines):
         line_no = idx + 1
         stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
+        if fence_state is not None:
+            if _is_fence_close(stripped, fence_state[0], fence_state[1]):
+                fence_state = None
             in_table_body = False
             continue
-        if in_fence or not stripped:
+        opened = _parse_fence_open(stripped)
+        if opened is not None:
+            fence_state = opened
+            in_table_body = False
+            continue
+        if not stripped:
             in_table_body = False
             continue
 
         h_match = _HEADING_RE.match(line)
         if h_match:
-            current_heading = h_match.group(2).strip()
+            lvl = len(h_match.group(1))
+            title = h_match.group(2).strip()
+            while heading_stack and heading_stack[-1][0] >= lvl:
+                heading_stack.pop()
+            heading_stack.append((lvl, title))
+            current_heading = title
             in_table_body = False
             continue
 
@@ -617,8 +651,11 @@ def audit_draft_evidence(
                 {"line": line_no, "heading": current_heading, "text": stripped[:220]}
             )
 
-        heading_lower = current_heading.lower()
-        is_fact_section = any(h in heading_lower for h in _FACT_HEADING_HINTS)
+        is_fact_section = any(
+            hint in h_title.lower()
+            for _lvl, h_title in heading_stack
+            for hint in _FACT_HEADING_HINTS
+        )
 
         bullet_match = _BULLET_RE.match(line)
         if bullet_match:

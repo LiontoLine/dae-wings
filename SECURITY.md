@@ -24,6 +24,13 @@ macOS 安全保存使用系统钥匙串，并将凭证与连接参数绑定。�
 
 数据库、事件、制品、备份、审计导出、日志和检索索引可能包含代码及业务信息，即使没有 API Key，也不应默认公开。分享最小化复现，使用合成数据并逐项审查附件。
 
+## Dae-Wings 个人代理边界
+
+- **只读素材与工作区隔离**：用户上传至 `sources/` 的参考素材对 Agent 工具强制只读；`safe_shell` 在执行前后会校验并回滚任何对 `sources/` 的篡改；任务工作区拒绝指向系统目录、宿主凭据目录或 `.daedalus` 内部状态目录，列表与读取均受 `ALWAYS_DENIED_PATHS`（如 `.env`、`*.pem`、`*.key`、`id_rsa*`、`id_ed25519*`）过滤。
+- **动作分级与染毒升级**：L0/L1/L2/L3 动作均经 `ActionPolicyEngine` + `ToolOutbox` 门禁。一旦会话接触外部网页或第三方工具返回进入染毒态（`tainted`），不仅 L2/L3 外部写操作必须人工审批，连 `safe_shell` 与 `coding_repo` 也会强制升级为待审批；启用 Owner 身份校验（`identity.enforced`）后，清除染毒、确认记忆、放宽约束与解除急停开关均校验注册 Owner。
+- **出站 SSRF 与重定向拦截**：`check_egress` 默认执行 DNS 解析校验并阻止回环、RFC1918 私网、链路本地/云元数据及 IPv4 映射 IPv6 地址；Webhook 与 HTTP MCP 拒绝 3xx 重定向；Playwright 浏览器拦截子资源出站并仅向同源目标附加连接器认证头；模型接口拒绝云元数据/未指定地址与非模型专用 `api_key_env`。
+- **本机回环与浏览器防护**：即使在默认本机回环免登录模式（`127.0.0.1`），服务端仍强制校验回环 `Host` 头（防 DNS Rebinding）、拦截跨站写操作（`Origin` / `Sec-Fetch-Site`），并在 HTML 页面输出 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 与 `Content-Security-Policy: frame-ancestors 'none'`。
+
 恢复、重放和人工批准必须经现有服务与状态机，不应通过手改数据库、Git 引用或审计记录绕过约束。启动和恢复模型连接不会自动继续中断任务。回滚只覆盖系统所管理的代码与任务状态，不能撤销外部 API 或第三方系统中的副作用。
 
 若怀疑密钥泄漏，先在服务商侧撤销或轮换，再停止相关任务并审查运行资料；删除 Git 文件或清除 UI 连接不能撤销已经泄漏的凭证。

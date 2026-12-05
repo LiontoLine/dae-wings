@@ -510,11 +510,13 @@ class PersonalMemoryStore:
             if existing_row is not None:
                 existing = MemoryRecord.from_row(existing_row)
                 merged_verified = existing.verified or verified
-                merged_tainted = (
-                    False
-                    if (merged_verified and has_human_confirm)
-                    else (existing.tainted or effective_tainted)
-                )
+                if merged_verified and has_human_confirm:
+                    merged_tainted = False
+                elif not existing.tainted and effective_tainted and not has_human_confirm:
+                    # Never let an unconfirmed tainted write poison an existing clean memory.
+                    merged_tainted = False
+                else:
+                    merged_tainted = existing.tainted or effective_tainted
                 merged_pinned = existing.pinned or effective_pinned
                 merged_conf = max(existing.confidence, clamped_conf)
                 merged_imp = max(existing.importance, eff_imp)

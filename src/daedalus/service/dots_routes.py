@@ -604,7 +604,7 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/memories/{memory_id}/confirm")
     def confirm_memory(memory_id: str, body: ConfirmMemoryRequest) -> dict[str, Any]:
         try:
-            rec = _dots().memory.confirm_memory(
+            rec = _dots().confirm_memory(
                 memory_id,
                 confirmed_by=body.confirmed_by,
                 pin=body.pin,
@@ -732,13 +732,16 @@ def dots_router(state: Any) -> APIRouter:
 
     @router.post("/kill-switch")
     def set_kill_switch(body: KillSwitchRequest) -> dict[str, Any]:
-        dots = _dots()
-        status = (
-            dots.triggers.activate_kill_switch(actor=body.actor, reason=body.reason)
-            if body.active
-            else dots.triggers.deactivate_kill_switch(actor=body.actor, reason=body.reason)
-        )
-        return {"kill_switch": status}
+        try:
+            status = _dots().set_kill_switch(
+                active=body.active,
+                actor=body.actor,
+                reason=body.reason,
+            )
+            return {"kill_switch": status}
+        except Exception as error:
+            _raise_http(error)
+            raise
 
     # ---------------------------------------------- periodic verifier, digest & connectors
     @router.post("/missions/{mission_id}/verify")

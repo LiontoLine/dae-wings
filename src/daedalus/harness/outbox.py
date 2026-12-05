@@ -306,6 +306,49 @@ class ToolOutbox:
             ).fetchone()
             return OutboxRecord.from_row(updated)
 
+    def release_to_awaiting(
+        self,
+        outbox_id: str,
+        *,
+        reason: str,
+        actor: str = "harness.runtime",
+    ) -> OutboxRecord:
+        """Revert an unexecuted PENDING claim back to AWAITING_APPROVAL after pre-run failure."""
+        now = utc_now()
+        with self.store.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            if row is None:
+                raise OutboxError(f"unknown outbox intent: {outbox_id}")
+            record = OutboxRecord.from_row(row)
+            if record.status is not OutboxStatus.PENDING:
+                return record
+            connection.execute(
+                """
+                UPDATE tool_outbox
+                SET status = ?, approval_id = '', error = ?, updated_at = ?
+                WHERE outbox_id = ?
+                """,
+                (OutboxStatus.AWAITING_APPROVAL.value, reason[:400], now, outbox_id),
+            )
+            self._append_outbox_event(
+                connection,
+                outbox_id=outbox_id,
+                session_id=record.session_id,
+                event_type="AuditNote",
+                actor=actor,
+                payload={
+                    "kind": "outbox_approval_released",
+                    "outbox_id": outbox_id,
+                    "reason": reason[:400],
+                },
+            )
+            updated = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            return OutboxRecord.from_row(updated)
+
     def reject(self, outbox_id: str, *, reason: str, actor: str = "owner") -> OutboxRecord:
         """Permanently reject an AWAITING_APPROVAL intent."""
         now = utc_now()

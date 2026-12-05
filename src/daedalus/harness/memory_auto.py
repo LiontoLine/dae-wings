@@ -40,9 +40,13 @@ _ONE_OFF_MARKERS = (
 )
 _QUESTION_ENDINGS = ("?", "？", "吗", "呢")
 _PROCEDURAL_CUES = re.compile(
-    r"(?:以后|今后|每次|以后每次|默认|一律|始终|一直|请记住|记住|不要把|绝不要|绝不把|"
+    r"(?:以后|今后|每次|以后每次|一律|请记住|记住|不要把|绝不要|绝不把|"
     r"习惯上|我喜欢|我偏好|我的习惯是|汇报时请|周报请|纪要请|"
-    r"\balways\b|\bnever\b|\bfrom now on\b|\bby default\b|\bi prefer\b|\bremember that\b)",
+    r"请默认|默认用|默认使用|默认按|默认以|默认输出|默认采用|"
+    r"始终用|始终使用|始终按|始终保持|请始终|请一直|一直保持|"
+    r"\bfrom now on\b|\bby default\b|\bi prefer\b|\bremember that\b|"
+    r"\b(?:please\s+|you\s+should\s+|i\s+)?always\s+(?:use|write|format|put|include|reply|respond|keep|start|lead)\b|"
+    r"\b(?:please\s+|you\s+should\s+)?never\s+(?:use|write|put|include|claim|state|push|delete|send)\b)",
     re.IGNORECASE,
 )
 

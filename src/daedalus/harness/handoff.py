@@ -538,7 +538,7 @@ class MissionManager:
 
     def list_sessions(self, mission_id: str) -> list[SessionRecord]:
         rows = self.store.connection.execute(
-            "SELECT * FROM sessions WHERE mission_id = ? ORDER BY started_at ASC, session_id ASC",
+            "SELECT * FROM sessions WHERE mission_id = ? ORDER BY rowid ASC",
             (mission_id,),
         ).fetchall()
         return [SessionRecord.from_row(row) for row in rows]
@@ -1124,6 +1124,65 @@ class MissionManager:
             )
             return updated_session, updated_mission
 
+    def _close_active_running_session_locked(
+        self,
+        conn: sqlite3.Connection,
+        mission: MissionRecord,
+        *,
+        next_state: RunState,
+        actor: str,
+        reason: str,
+        now: str,
+    ) -> None:
+        """Close any RUNNING active session while preserving inherited ProgressArtifact."""
+        if not mission.active_session_id:
+            return
+        s_row = conn.execute(
+            "SELECT * FROM sessions WHERE session_id = ?",
+            (mission.active_session_id,),
+        ).fetchone()
+        if s_row is None:
+            return
+        session = SessionRecord.from_row(s_row)
+        if session.status is not RunState.RUNNING:
+            return
+        progress_sha = session.progress_blob_sha256
+        if not progress_sha and session.parent_session_id:
+            parent_row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?",
+                (session.parent_session_id,),
+            ).fetchone()
+            if parent_row is not None:
+                parent_progress = self.load_progress(SessionRecord.from_row(parent_row))
+                if parent_progress is not None:
+                    carried = ProgressArtifact(
+                        mission_id=mission.mission_id,
+                        session_id=session.session_id,
+                        completed_items=parent_progress.completed_items,
+                        pending_items=parent_progress.pending_items,
+                        verified_facts=parent_progress.verified_facts,
+                        open_blockers=parent_progress.open_blockers,
+                        constraints_digest=mission.constraints.digest(),
+                    )
+                    ref = self.blob_store.put_json(carried.to_dict())
+                    self._record_blob_row(conn, ref, now)
+                    progress_sha = ref.sha256
+        conn.execute(
+            """
+            UPDATE sessions
+            SET status = ?, progress_blob_sha256 = ?, finished_at = ?, updated_at = ?
+            WHERE session_id = ?
+            """,
+            (next_state.value, progress_sha, now, now, session.session_id),
+        )
+        self._append_session_event(
+            session_id=session.session_id,
+            mission_id=mission.mission_id,
+            event_type="SessionEnded",
+            actor=actor,
+            payload={"status": next_state.value, "reason": reason[:240]},
+        )
+
     def pause_mission(
         self,
         mission_id: str,
@@ -1141,6 +1200,14 @@ class MissionManager:
                 raise HandoffError(f"unknown mission_id: {mission_id!r}")
             mission = MissionRecord.from_row(m_row)
             next_state = resolve_run_transition(mission.status, "RunPaused")
+            self._close_active_running_session_locked(
+                conn,
+                mission,
+                next_state=next_state,
+                actor=actor,
+                reason=reason,
+                now=now,
+            )
             conn.execute(
                 "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
                 (next_state.value, now, mission_id),
@@ -1176,6 +1243,14 @@ class MissionManager:
                 raise HandoffError(f"unknown mission_id: {mission_id!r}")
             mission = MissionRecord.from_row(m_row)
             next_state = resolve_run_transition(mission.status, "RunCancelled")
+            self._close_active_running_session_locked(
+                conn,
+                mission,
+                next_state=next_state,
+                actor=actor,
+                reason=reason,
+                now=now,
+            )
             conn.execute(
                 "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
                 (next_state.value, now, mission_id),

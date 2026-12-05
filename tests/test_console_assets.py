@@ -14,6 +14,9 @@ TEMPLATES = SERVICE / "templates"
 DOTS_HTML = TEMPLATES / "dots.html"
 DOTS_JS = STATIC / "dots.js"
 DOTS_CSS = STATIC / "dots.css"
+NEBULA_HTML = TEMPLATES / "nebula.html"
+NEBULA_JS = STATIC / "nebula.js"
+NEBULA_CSS = STATIC / "nebula.css"
 WINGS_MD_JS = STATIC / "wings-md.js"
 WINGS_ICON = STATIC / "wings-icon.svg"
 
@@ -90,12 +93,55 @@ def test_dots_html_has_unique_ids_zero_cdn_and_no_daedalus_branding() -> None:
 
 
 def test_every_static_reference_exists_on_disk() -> None:
-    """Every `/static/...` URL referenced in dots.html and dots.css must exist locally."""
+    """Every `/static/...` URL referenced in Wings/Nebula HTML & CSS must exist locally."""
     refs = set(_STATIC_REF.findall(DOTS_HTML.read_text(encoding="utf-8")))
     refs |= set(_STATIC_REF.findall(DOTS_CSS.read_text(encoding="utf-8")))
+    refs |= set(_STATIC_REF.findall(NEBULA_HTML.read_text(encoding="utf-8")))
+    refs |= set(_STATIC_REF.findall(NEBULA_CSS.read_text(encoding="utf-8")))
     assert refs
     missing = [ref for ref in sorted(refs) if not (STATIC / ref.removeprefix("/static/")).is_file()]
     assert not missing, f"missing referenced static assets: {missing}"
+
+
+def test_nebula_html_dom_ids_zero_cdn_and_api_routes(tmp_path: Path) -> None:
+    """Nebula HTML/JS maintains valid unique IDs, zero CDN, and registered API paths."""
+    from fastapi.testclient import TestClient
+
+    from daedalus.config import Settings, WorkspaceSettings
+    from daedalus.service.app import create_app
+
+    html = NEBULA_HTML.read_text(encoding="utf-8")
+    script = NEBULA_JS.read_text(encoding="utf-8")
+    assert "Daedalus" not in html
+    assert "cdn.jsdelivr.net" not in html
+    assert "unpkg.com" not in html
+    assert "https://fonts." not in html
+
+    queried = set(_GET_BY_ID.findall(script))
+    assert queried, "nebula.js should query DOM elements"
+    available = set(_HTML_ID.findall(html)) | set(_HTML_ID.findall(script))
+    missing = sorted(queried - available)
+    assert not missing, f"nebula.js queries missing DOM ids: {missing}"
+
+    with TestClient(
+        create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path / "nebula-routes"))))
+    ) as client:
+        routes = {_normalise(p) for p in client.get("/openapi.json").json()["paths"]}
+        resp = client.get("/wings/nebula")
+        assert resp.status_code == 200
+
+    calls = {
+        _normalise(path)
+        for path in _API_CALL.findall(script)
+        if path.startswith("/api")
+    }
+    assert calls
+    unmatched = sorted(
+        call
+        for call in calls
+        if call not in routes and not any(r.startswith(call + "/") for r in routes)
+    )
+    assert not unmatched, f"nebula.js calls unregistered API paths: {unmatched}"
 
 
 def test_every_api_literal_in_dots_js_matches_registered_routes(tmp_path: Path) -> None:

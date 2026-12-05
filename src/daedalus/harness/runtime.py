@@ -19,7 +19,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from daedalus.application.identity import ApprovalOutcome, OwnerRegistry
+from daedalus.application.identity import (
+    ApprovalOutcome,
+    OwnerNotRegistered,
+    OwnerRegistry,
+    OwnerRevoked,
+)
 from daedalus.application.worker import CodingWorker
 from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
@@ -54,7 +59,7 @@ from daedalus.harness.evidence import (
     short_hash,
     validate_source_content,
 )
-from daedalus.harness.handoff import MissionManager, MissionRecord
+from daedalus.harness.handoff import MissionManager, MissionRecord, SessionRecord
 from daedalus.harness.loop import AgentLoop, LoopConfig, LoopResult, build_effort_loop_config
 from daedalus.harness.memory import PersonalMemoryStore, register_memory_tools
 from daedalus.harness.memory_auto import run_auto_memory_maintenance
@@ -646,6 +651,28 @@ class DotsRuntime:
     def _delete_pending_call(self, outbox_id: str) -> None:
         self._pending_call_path(outbox_id).unlink(missing_ok=True)
 
+    @staticmethod
+    def _is_mission_tainted(mission: MissionRecord, sessions: list[SessionRecord]) -> bool:
+        if not sessions:
+            return False
+        latest = sessions[-1]
+        return bool(latest.tainted and mission.taint_cleared_at_session != latest.session_id)
+
+    def _require_enrolled_owner(self, actor: str, *, action: str) -> None:
+        if not self.identity.enforced:
+            return
+        owner_id = str(actor or "").strip()
+        owner = self.identity.get(owner_id) if owner_id else None
+        if owner is None:
+            raise OwnerNotRegistered(
+                f"action {action!r} requires a registered owner when identity enforcement is active; "
+                f"got {owner_id!r}"
+            )
+        if owner.revoked:
+            raise OwnerRevoked(
+                f"owner {owner_id!r} was revoked at {owner.revoked_at} and may not perform {action!r}"
+            )
+
     # ------------------------------------------------------------------ mission CRUD & read
     def list_missions(self, *, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.store.connection.execute(
@@ -660,12 +687,11 @@ class DotsRuntime:
                 (mission.mission_id, OutboxStatus.AWAITING_APPROVAL.value),
             ).fetchone()[0]
             sessions = self.missions.list_sessions(mission.mission_id)
-            latest_session = sessions[-1] if sessions else None
             items.append(
                 {
                     **mission.to_dict(),
                     "session_count": len(sessions),
-                    "tainted": bool(latest_session.tainted) if latest_session else False,
+                    "tainted": self._is_mission_tainted(mission, sessions),
                     "pending_approvals": int(pending_count),
                     "running_in_background": self.is_mission_busy(mission.mission_id),
                 }
@@ -813,7 +839,7 @@ class DotsRuntime:
         return {
             "mission": mission.to_dict(),
             "sessions": [s.to_dict() for s in sessions],
-            "tainted": bool(sessions[-1].tainted) if sessions else False,
+            "tainted": self._is_mission_tainted(mission, sessions),
             "latest_progress": latest_progress,
             "approvals": approvals,
             "events": stream_events,
@@ -909,6 +935,10 @@ class DotsRuntime:
                 sid = str(cleaned.get("session_id") or "")
                 if sid and on_session_started is not None:
                     on_session_started(sid)
+            elif etype == "approved_tool_executed":
+                done_outbox = str(cleaned.get("outbox_id") or "")
+                if done_outbox:
+                    self._delete_pending_call(done_outbox)
             elif etype == "approval_parked":
                 raw_args = cleaned.pop("call_arguments", None)
                 outbox_id = str(cleaned.get("outbox_id") or "")
@@ -1035,11 +1065,19 @@ class DotsRuntime:
             if mission is None:
                 raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
             if mission.status in {RunState.COMPLETED, RunState.FAILED}:
-                if allow_reopen and not str(actor).startswith("trigger:"):
+                is_trigger_actor = str(actor).startswith("trigger:")
+                can_reopen = allow_reopen and (
+                    mission.status is RunState.COMPLETED or not is_trigger_actor
+                )
+                if can_reopen:
                     reopen_reason = (
-                        "user_retry_after_failure"
-                        if mission.status is RunState.FAILED
-                        else "user_followup"
+                        "trigger_scheduled_run"
+                        if is_trigger_actor
+                        else (
+                            "user_retry_after_failure"
+                            if mission.status is RunState.FAILED
+                            else "user_followup"
+                        )
                     )
                     mission = self.missions.reopen_mission(
                         mission_id,
@@ -1302,6 +1340,31 @@ class DotsRuntime:
         instruction: str,
         updated_constraints: MissionConstraints | None = None,
     ) -> dict[str, Any]:
+        if updated_constraints is not None and self.identity.enforced:
+            current = self.missions.get_mission(mission_id)
+            if current is not None:
+                cur_c = current.constraints
+                loosens_auto = (
+                    not cur_c.auto_approve_external_writes
+                    and updated_constraints.auto_approve_external_writes
+                )
+                loosens_domains = not set(updated_constraints.allowed_egress_domains).issubset(
+                    set(cur_c.allowed_egress_domains)
+                )
+                loosens_methods = not set(updated_constraints.allowed_egress_methods).issubset(
+                    set(cur_c.allowed_egress_methods)
+                )
+                loosens_tools = (
+                    bool(cur_c.allowed_tools)
+                    and (
+                        not updated_constraints.allowed_tools
+                        or not set(updated_constraints.allowed_tools).issubset(
+                            set(cur_c.allowed_tools)
+                        )
+                    )
+                )
+                if loosens_auto or loosens_domains or loosens_methods or loosens_tools:
+                    self._require_enrolled_owner(actor, action="steer_mission_loosen_constraints")
         mission, directive = self.missions.steer_mission(
             mission_id,
             actor=actor,
@@ -1343,6 +1406,16 @@ class DotsRuntime:
         return {"mission": mission.to_dict(), "session": session.to_dict()}
 
     def clear_taint(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        if self.is_mission_busy(mission_id):
+            raise DotsRuntimeError(
+                f"cannot clear taint while mission {mission_id!r} has a running session"
+            )
+        current = self.missions.get_mission(mission_id)
+        if current is not None and current.status is RunState.RUNNING:
+            raise DotsRuntimeError(
+                f"cannot clear taint while mission {mission_id!r} is RUNNING; pause or wait first"
+            )
+        self._require_enrolled_owner(actor, action="clear_taint")
         mission = self.missions.clear_taint(mission_id, actor=actor, reason=reason)
         self.events.publish(
             mission_id,
@@ -1350,6 +1423,30 @@ class DotsRuntime:
             {"actor": actor, "reason": reason},
         )
         return mission.to_dict()
+
+    def confirm_memory(
+        self,
+        memory_id: str,
+        *,
+        confirmed_by: str,
+        pin: bool | None = None,
+        promote_layer: MemoryLayer | None = None,
+        importance: float | None = None,
+    ):
+        self._require_enrolled_owner(confirmed_by, action="confirm_memory")
+        return self.memory.confirm_memory(
+            memory_id,
+            confirmed_by=confirmed_by,
+            pin=pin,
+            promote_layer=promote_layer,
+            importance=importance,
+        )
+
+    def set_kill_switch(self, *, active: bool, actor: str, reason: str) -> dict[str, Any]:
+        if active:
+            return self.triggers.activate_kill_switch(actor=actor, reason=reason)
+        self._require_enrolled_owner(actor, action="deactivate_kill_switch")
+        return self.triggers.deactivate_kill_switch(actor=actor, reason=reason)
 
     # -------------------------------------------------------- asynchronous signed approvals
     def _describe_outbox_record(self, rec: OutboxRecord) -> dict[str, Any]:
@@ -1425,6 +1522,12 @@ class DotsRuntime:
                 f"mission {record.mission_id!r} already has a running session"
             )
 
+        frozen_call, auth_snapshot = self._load_pending_envelope(outbox_id)
+        if auto_resume and record.mission_id and frozen_call is None:
+            raise DotsRuntimeError(
+                f"pending call payload missing for outbox {outbox_id!r}; cannot auto-resume safely"
+            )
+
         risk = _RISK_MAP.get(record.risk_level, RiskLevel.CRITICAL)
         subject = approval_sign_subject(outbox_id, record.args_digest)
         outcome: ApprovalOutcome = self.identity.authorise(
@@ -1433,7 +1536,6 @@ class DotsRuntime:
             spec_digest=subject,
             signature=signature,
         )
-        frozen_call, auth_snapshot = self._load_pending_envelope(outbox_id)
         approval_id = new_id("appr")
         claimed = self.outbox.approve_and_claim(
             outbox_id,
@@ -1483,20 +1585,25 @@ class DotsRuntime:
                 and "record_memory" in auth_snapshot
                 else None
             )
-            resume_payload = self.run_chat(
-                claimed.mission_id,
-                message="",
-                approved_calls=[(outbox_id, frozen_call)],
-                wait=wait,
-                actor=outcome.owner_id,
-                thinking_effort=snap_effort,
-                role_preset=snap_role,
-                enabled_capabilities=snap_caps,
-                record_memory=snap_record,
-            )
-            self._delete_pending_call(outbox_id)
-        elif not auto_resume:
-            self._delete_pending_call(outbox_id)
+            try:
+                resume_payload = self.run_chat(
+                    claimed.mission_id,
+                    message="",
+                    approved_calls=[(outbox_id, frozen_call)],
+                    wait=wait,
+                    actor=outcome.owner_id,
+                    thinking_effort=snap_effort,
+                    role_preset=snap_role,
+                    enabled_capabilities=snap_caps,
+                    record_memory=snap_record,
+                )
+            except Exception as error:
+                self.outbox.release_to_awaiting(
+                    outbox_id,
+                    reason=f"auto_resume_failed: {error}",
+                    actor="harness.runtime",
+                )
+                raise
 
         return {
             "approval": self._describe_outbox_record(claimed),
