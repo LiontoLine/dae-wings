@@ -181,26 +181,45 @@ def test_nebula_on_demand_render_and_reduced_motion_contract() -> None:
     nebula_src = nebula_js_path.read_text(encoding="utf-8")
     assert "prefers-reduced-motion: reduce" in nebula_src
     assert "shouldContinueAnimationLoop" in nebula_src
-    assert "autoOrbit" not in nebula_src, "2D continuum observatory must stay still by default"
+    assert "autoOrbit" not in nebula_src, "3D Corona Australis nebula observatory must stay still by default"
 
     _run_node(
         f"""
 const assert = require("assert");
 const neb = require({json.dumps(str(nebula_js_path))});
 
+const settledCam = {{
+  yaw: 0.34, targetYaw: 0.34,
+  pitch: 0.22, targetPitch: 0.22,
+  distance: 880, targetDistance: 880,
+  tx: 0, targetTx: 0, ty: 0, targetTy: 0, tz: 0, targetTz: 0,
+}};
+const movingCam = Object.assign({{}}, settledCam, {{ targetYaw: 0.9 }});
+
+assert.strictEqual(neb.isCameraSettled(settledCam), true);
+assert.strictEqual(neb.isCameraSettled(movingCam), false);
+
 // Strictly still at idle (zero rAF drain)
 assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ flightActive: false, reducedMotion: false }}),
+  neb.shouldContinueAnimationLoop({{ dragging: false, flightActive: false, cam: settledCam, reducedMotion: false }}),
   false
 );
-// Continues only during explicit short focus/cluster flight when reduced-motion is off
+// Continues while user drags, during timed fly-in, or while damped target settles
 assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ flightActive: true, reducedMotion: false }}),
+  neb.shouldContinueAnimationLoop({{ dragging: true, flightActive: false, cam: settledCam, reducedMotion: false }}),
   true
 );
-// Reduced motion enabled -> snaps instantly with zero animation loop
 assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ flightActive: true, reducedMotion: true }}),
+  neb.shouldContinueAnimationLoop({{ dragging: false, flightActive: true, cam: settledCam, reducedMotion: false }}),
+  true
+);
+assert.strictEqual(
+  neb.shouldContinueAnimationLoop({{ dragging: false, flightActive: false, cam: movingCam, reducedMotion: false }}),
+  true
+);
+// Reduced motion enabled -> snaps instantly with zero animation loop when not dragging
+assert.strictEqual(
+  neb.shouldContinueAnimationLoop({{ dragging: false, flightActive: true, cam: movingCam, reducedMotion: true }}),
   false
 );
 
@@ -320,9 +339,9 @@ def test_six_signature_animations_and_motion_discipline() -> None:
     assert "syncNavIndicator" in dots_js_src
     assert "savedChatScrollTop" in dots_js_src
 
-    # 5. Continuum observatory quiet focus & return to prior view (Esc / close)
+    # 5. 3D Nebula fly-in, settle & return to prior 3D camera (Esc / close)
     assert "capturePreFocusIfNeeded" in nebula_js_src
-    assert "exitFocusToPreviousView" in nebula_js_src
+    assert "exitFocusToPreviousCamera" in nebula_js_src
     assert "neb-insp-settle" in nebula_css
     assert "prefers-reduced-motion: reduce" in dots_css
     assert "prefers-reduced-motion: reduce" in nebula_css
@@ -372,22 +391,22 @@ const rect = ui.computeNavIndicatorRect(
 );
 assert.deepStrictEqual(rect, {{ top: 64, left: 0, width: 56, height: 48 }});
 
-// Continuum observatory easeOutQuart + viewport snapshot/interpolation
+// 3D Nebula observatory easeOutQuart + camera snapshot/interpolation
 assert.strictEqual(neb.easeOutQuart(0), 0);
 assert(neb.easeOutQuart(0.5) > 0.9, "easeOutQuart should launch fast and decelerate smoothly");
 assert.strictEqual(neb.easeOutQuart(1), 1);
 
-const viewA = neb.snapshotView({{ cx: 0, cy: 0, zoom: 1.0 }});
-const viewB = {{ cx: 180, cy: -80, zoom: 2.6 }};
-const midV = neb.interpolateView(viewA, viewB, 0.5);
-assert(midV.zoom > 2.3 && midV.zoom < 2.6, "fast-launch interpolation expected near target by t=0.5");
-assert.strictEqual(viewA.zoom, 1.0, "snapshotView must stay immutable");
+const camA = neb.snapshotCamera({{ yaw: 0.34, pitch: 0.22, distance: 880, tx: 0, ty: 0, tz: 0 }});
+const camB = {{ yaw: 0.9, pitch: -0.1, distance: 310, tx: 180, ty: -80, tz: 120 }};
+const midC = neb.interpolateCamera(camA, camB, 0.5);
+assert(midC.distance < 360 && midC.distance > 310, "fast-launch interpolation expected near target by t=0.5");
+assert.strictEqual(camA.distance, 880, "snapshotCamera must stay immutable");
 assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ flightActive: true, reducedMotion: false }}),
+  neb.shouldContinueAnimationLoop({{ dragging: false, flightActive: true, cam: null, reducedMotion: false }}),
   true
 );
 assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ flightActive: true, reducedMotion: true }}),
+  neb.shouldContinueAnimationLoop({{ dragging: false, flightActive: true, cam: null, reducedMotion: true }}),
   false
 );
 """

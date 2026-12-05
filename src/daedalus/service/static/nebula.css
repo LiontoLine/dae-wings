@@ -368,17 +368,8 @@ body {
   gap: 6px;
 }
 
-.neb-range-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-family: var(--obs-mono);
-  font-size: 0.66rem;
-  color: var(--obs-ink-faint);
-}
-
-.neb-range-wrap input[type="range"] {
-  width: 58px;
+.neb-stretch-group input[type="range"] {
+  width: 72px;
   height: 3px;
   accent-color: var(--obs-accent);
   cursor: pointer;
@@ -389,7 +380,7 @@ body {
   font-size: 0.68rem;
   color: var(--obs-ink-dim);
   font-variant-numeric: tabular-nums;
-  min-width: 66px;
+  min-width: 38px;
 }
 
 .neb-chip {

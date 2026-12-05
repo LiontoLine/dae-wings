@@ -171,7 +171,7 @@ def test_nebula_html_route_offline_integrity_and_homepage_entry(tmp_path: Path) 
 
 
 def test_nebula_js_layout_physics_connected_set_and_inspector_xss_safety() -> None:
-    """Verify 2D orthographic continuum field, log stretch, Marching Squares contours, slice zoom & XSS safety."""
+    """Verify 3D Corona Australis volumetric cloud layout, 3D projection/pan, depth LOD & XSS safety."""
     _run_node(
         f"""
         const assert = require("assert");
@@ -193,58 +193,56 @@ def test_nebula_js_layout_physics_connected_set_and_inspector_xss_safety() -> No
           ]
         }};
 
-        const layout = ui.computeContinuumLayout(sampleGraph);
+        const layout = ui.computeNebula3DLayout(sampleGraph);
         assert.strictEqual(layout.nodes.length, 3);
+        const zSpan = Math.max(...layout.nodes.map((n) => n.z)) - Math.min(...layout.nodes.map((n) => n.z));
+        assert(zSpan > 20, "3D nebula layout must distribute cores across real Z depth, got zSpan=" + zSpan);
         layout.nodes.forEach((n) => {{
-          assert(Number.isFinite(n.x) && Number.isFinite(n.y), "2D orthographic coords must be finite");
+          assert(Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.z), "3D coords must be finite");
           assert(n.signalStrength >= 0.1 && n.signalStrength <= 1.0, "relative signal strength bounded");
         }});
 
-        // Synthesize 2D scalar continuum field & verify generous dark floor + selected cluster contours
-        const field = ui.synthesizeContinuumField(layout, {{ width: 120, height: 80, activeClusterId: "core_principles" }});
-        assert.strictEqual(field.grid.length, 120 * 80);
-        let darkCells = 0;
-        let peakVal = 0;
-        for (let i = 0; i < field.grid.length; i++) {{
-          if (field.grid[i] < 0.08) darkCells++;
-          if (field.grid[i] > peakVal) peakVal = field.grid[i];
-        }}
-        assert(darkCells / field.grid.length > 0.5, "continuum map must preserve generous dark floor");
-        assert(peakVal > 0.65, "bright signal cores must register strong relative peak: " + peakVal);
-        assert(field.selectedClusterGrid && field.selectedPeak > 0.3, "selected cluster field must exist");
+        // Volumetric Corona Australis clouds must include BOTH dark occluding dust AND ice-blue reflection gas
+        assert(Array.isArray(layout.cloudVolumes) && layout.cloudVolumes.length >= 20, "expected volumetric 3D cloud puffs");
+        const speciesSet = new Set(layout.cloudVolumes.map((v) => v.species));
+        assert(speciesSet.has("dark_dust"), "Corona Australis style requires dark molecular dust occlusion");
+        assert(speciesSet.has("ice_blue"), "Corona Australis style requires luminous ice-blue reflection dust");
+        assert(speciesSet.has("amber_core"), "hot core cluster should carry warm amber reflection pocket");
 
-        const contours = ui.extractIsoContours(
-          field.selectedClusterGrid,
-          field.width,
-          field.height,
-          field,
-          [field.selectedPeak * 0.2, field.selectedPeak * 0.55]
-        );
-        assert.strictEqual(contours.length, 2);
-        assert(contours[0].segments.length > 8, "Marching Squares must extract irregular iso-intensity contours");
+        // Each cluster carries 3D irregular iso-density contour shells
+        layout.clusters.forEach((cl) => {{
+          assert(Array.isArray(cl.contourShells) && cl.contourShells.length >= 2, "cluster must carry 3D contour shells");
+          assert(cl.contourShells[0].points.length >= 16, "contour shell must contain smooth closed 3D loop");
+        }});
 
-        // Logarithmic brightness stretch + restrained continuum LUT (near-black -> indigo -> slate -> rare warm-white)
-        assert.strictEqual(ui.logStretch(0.0, 0.03, 0.98), 0);
-        assert(ui.logStretch(0.25, 0.03, 0.98) > 0.45, "log stretch must lift faint diffused skirts");
-        assert.strictEqual(ui.logStretch(1.0, 0.03, 0.98), 1);
-        const bgRgb = ui.sampleContinuumLut(0.0);
-        const midRgb = ui.sampleContinuumLut(0.5);
-        const pkRgb = ui.sampleContinuumLut(1.0);
-        assert(bgRgb[0] < 12 && bgRgb[1] < 12 && bgRgb[2] < 18, "noise floor must be near-black");
-        assert(midRgb[2] > midRgb[0], "mid-range continuum must sit in restrained indigo/slate blue");
+        // Corona Australis restrained palette LUT (near-black -> dark umber -> ice-blue -> rare warm-white peak)
+        const bgRgb = ui.sampleCoronaLut(0.0);
+        const dustRgb = ui.sampleCoronaLut(0.22);
+        const blueRgb = ui.sampleCoronaLut(0.72);
+        const pkRgb = ui.sampleCoronaLut(1.0);
+        assert(bgRgb[0] < 12 && bgRgb[1] < 12 && bgRgb[2] < 18, "deep space floor must be near-black");
+        assert(dustRgb[0] >= dustRgb[2], "dark molecular dust band should lean warm charcoal-umber");
+        assert(blueRgb[2] > blueRgb[0] + 40, "reflection nebula band must be Corona Australis ice-blue");
         assert(pkRgb[0] >= 250 && pkRgb[1] >= 240 && pkRgb[2] >= 220, "peak must approach warm-white");
 
-        // Pointer-centered orthographic slice zoom preserves exact world point under cursor
-        const view0 = {{ cx: 0, cy: 0, zoom: 1.0 }};
-        const beforeW = ui.screenToWorld(910, 260, view0, 1280, 760);
-        const view1 = ui.zoomAtScreenPoint(view0, 910, 260, 1.5, 1280, 760);
-        const afterW = ui.screenToWorld(910, 260, view1, 1280, 760);
-        assert(Math.abs(beforeW.wx - afterW.wx) < 1e-6 && Math.abs(beforeW.wy - afterW.wy) < 1e-6);
+        // 3D perspective projection foreshortening + near-plane culling
+        const cam = {{ yaw: 0, pitch: 0, distance: 800, tx: 0, ty: 0, tz: 0, focal: 760 }};
+        const nearP = ui.project3D(100, 0, -200, cam, 1280, 760);
+        const farP = ui.project3D(100, 0, 200, cam, 1280, 760);
+        assert(nearP.visible && farP.visible && nearP.scale > farP.scale, "3D projection must apply foreshortening");
+        const behindP = ui.project3D(0, 0, -900, cam, 1280, 760);
+        assert.strictEqual(behindP.visible, false, "behind-camera points must be culled");
 
-        // Progressive slice detail: default panoramic view hides labels; zoomed slices disclose progressively
-        assert.strictEqual(ui.getSliceTier(1.0).showLabels, false);
-        assert.strictEqual(ui.getSliceTier(1.6).majorOnly, true);
-        assert.strictEqual(ui.getSliceTier(2.6).majorOnly, false);
+        // 3D screen-space pan shifts camera target cleanly left/right/up/down
+        const pRight = ui.panCamera3D(cam, 120, 0);
+        assert(pRight.tx < cam.tx - 80, "dragging right pans camera target left so scene follows cursor right");
+        const pDown = ui.panCamera3D(cam, 0, 90);
+        assert(pDown.ty < cam.ty - 60, "dragging down pans camera target up so scene follows cursor down");
+
+        // Progressive 3D depth detail: panoramic view hides labels; close-up inside cloud discloses all
+        assert.strictEqual(ui.getDepthTier(880).showLabels, false);
+        assert.strictEqual(ui.getDepthTier(500).majorOnly, true);
+        assert.strictEqual(ui.getDepthTier(260).majorOnly, false);
 
         const connected = ui.computeConnectedSet("mem_1", layout.edges, {{ origin: true, semantic: true }});
         assert(connected["mem_1"] && connected["origin:m1"] && connected["mem_2"]);
