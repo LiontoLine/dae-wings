@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Dae-Wings</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-12" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-12" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-14" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-14" />
 </head>
 <body data-page="wings">
   <section
@@ -129,31 +129,34 @@
             </div>
           </header>
 
-          <!-- Spacious Conversation Stream / Welcome Cards -->
-          <div id="dots-stream" class="dots-stream" aria-live="polite">
-            <div class="wings-welcome" id="wings-welcome">
-              <img src="/static/wings-icon.svg?v=wings-p5-12" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
-              <h3>今天想一起搞定什么？</h3>
-              <p class="wings-sub">点下面一张卡片直接开始，或在底部输入框随口交代就好</p>
-              <div class="wings-quick-grid">
-                <button type="button" class="wings-quick-card" data-quick-role="report" data-quick-effort="high" data-quick-caps="files_read,files_write,memory" data-quick-title="本周工作周报" data-quick-prompt="请帮我整理一份本周工作周报：结论先行，列出本周核心产出（表格）、关键风险和下周计划，并顺手保存成 weekly-report.md。">
-                  <strong>📊 写一份本周周报</strong>
-                  <span>结论先行 · 表格量化 · 一键导出 Markdown</span>
-                </button>
-                <button type="button" class="wings-quick-card" data-quick-role="notes" data-quick-effort="medium" data-quick-caps="files_read,files_write,memory" data-quick-title="会议纪要整理" data-quick-prompt="下面我会发给你一段会议记录，请帮我提炼核心结论、已定决策、带负责人的待办勾选清单，以及待确认事项。">
-                  <strong>📝 提炼会议纪要</strong>
-                  <span>自动抓重点 · 生成可勾选待办清单</span>
-                </button>
-                <button type="button" class="wings-quick-card" data-quick-role="general" data-quick-effort="medium" data-quick-caps="files_read,files_write,memory" data-quick-title="今日工作规划" data-quick-prompt="帮我把今天要做的事情排一下优先级，拆成清晰的步骤和检查清单，方便我逐项推进。">
-                  <strong>📌 梳理今日待办</strong>
-                  <span>按轻重缓急拆解 · 随时插话调整</span>
-                </button>
-                <button type="button" class="wings-quick-card" data-quick-role="report" data-quick-effort="high" data-quick-caps="files_read,files_write,memory,web" data-quick-title="资料对比与调研汇总" data-quick-prompt="请帮我做一份专题资料汇总：先明确对比维度，再整理成直观的结论表格和行动建议。">
-                  <strong>🔍 整理调研综述</strong>
-                  <span>深度思考 · 结构对比 · 外部网页安全隔离</span>
-                </button>
+          <!-- Spacious Conversation Stream / Welcome Cards + Smart Scroll Anchor -->
+          <div class="wings-stream-wrap">
+            <div id="dots-stream" class="dots-stream" aria-live="polite">
+              <div class="wings-welcome" id="wings-welcome">
+                <img src="/static/wings-icon.svg?v=wings-p5-14" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
+                <h3>今天想一起搞定什么？</h3>
+                <p class="wings-sub">点下面一张卡片直接开始，或在底部输入框随口交代就好</p>
+                <div class="wings-quick-grid">
+                  <button type="button" class="wings-quick-card" data-quick-role="report" data-quick-effort="high" data-quick-caps="files_read,files_write,memory" data-quick-title="本周工作周报" data-quick-prompt="请帮我整理一份本周工作周报：结论先行，列出本周核心产出（表格）、关键风险和下周计划，并顺手保存成 weekly-report.md。">
+                    <strong>📊 写一份本周周报</strong>
+                    <span>结论先行 · 表格量化 · 一键导出 Markdown</span>
+                  </button>
+                  <button type="button" class="wings-quick-card" data-quick-role="notes" data-quick-effort="medium" data-quick-caps="files_read,files_write,memory" data-quick-title="会议纪要整理" data-quick-prompt="下面我会发给你一段会议记录，请帮我提炼核心结论、已定决策、带负责人的待办勾选清单，以及待确认事项。">
+                    <strong>📝 提炼会议纪要</strong>
+                    <span>自动抓重点 · 生成可勾选待办清单</span>
+                  </button>
+                  <button type="button" class="wings-quick-card" data-quick-role="general" data-quick-effort="medium" data-quick-caps="files_read,files_write,memory" data-quick-title="今日工作规划" data-quick-prompt="帮我把今天要做的事情排一下优先级，拆成清晰的步骤和检查清单，方便我逐项推进。">
+                    <strong>📌 梳理今日待办</strong>
+                    <span>按轻重缓急拆解 · 随时插话调整</span>
+                  </button>
+                  <button type="button" class="wings-quick-card" data-quick-role="report" data-quick-effort="high" data-quick-caps="files_read,files_write,memory,web" data-quick-title="资料对比与调研汇总" data-quick-prompt="请帮我做一份专题资料汇总：先明确对比维度，再整理成直观的结论表格和行动建议。">
+                    <strong>🔍 整理调研综述</strong>
+                    <span>深度思考 · 结构对比 · 外部网页安全隔离</span>
+                  </button>
+                </div>
               </div>
             </div>
+            <button type="button" id="wings-scroll-bottom-btn" class="wings-jump-bottom" hidden>↓ 新回复</button>
           </div>
 
           <!-- Gemini-Style Ultra-Clean Composer: Airy, Never Blocks Stream Above -->
@@ -473,7 +476,7 @@
             </div>
           </div>
           <div id="wings-cite-meta" class="wings-cite-meta"></div>
-          <pre id="wings-cite-body" class="wings-step-pre"></pre>
+          <div id="wings-cite-body" class="wings-cite-body" tabindex="-1"></div>
         </div>
         <div id="wings-files-list" class="wings-files-list">
           <div class="dots-empty">本次对话还没有生成文件。</div>
@@ -659,7 +662,7 @@
     </dialog>
   </section>
 
-  <script src="/static/wings-md.js?v=wings-p5-13"></script>
-  <script src="/static/dots.js?v=wings-p5-13"></script>
+  <script src="/static/wings-md.js?v=wings-p5-14"></script>
+  <script src="/static/dots.js?v=wings-p5-14"></script>
 </body>
 </html>

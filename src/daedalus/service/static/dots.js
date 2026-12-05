@@ -542,23 +542,23 @@
             '<div class="wings-auto-mem-actions">' +
             '<button type="button" class="wings-btn ghost small" data-stream-mem-delete="' +
             esc(item.memory_id || "") +
-            '">撤销</button>' +
+            '" data-stream-mem-evolved="true">撤销</button>' +
             "</div></div>"
         );
       });
       proposedList.forEach(function (item) {
         rows.push(
           '<div class="wings-auto-mem-row">' +
-            '<span><span class="dots-pill hot">习惯建议</span> ' +
+            '<span><span class="dots-pill hot">建议记住</span> ' +
             esc(item.content || "") +
             "</span>" +
             '<div class="wings-auto-mem-actions">' +
             '<button type="button" class="wings-btn primary small" data-stream-mem-confirm="' +
             esc(item.memory_id || "") +
-            '">✓ 固定为长期习惯</button>' +
+            '">确认</button>' +
             '<button type="button" class="wings-btn ghost small" data-stream-mem-delete="' +
             esc(item.memory_id || "") +
-            '">忽略</button>' +
+            '" data-stream-mem-ignore="true">忽略</button>' +
             "</div></div>"
         );
       });
@@ -570,7 +570,7 @@
         );
       }
       return (
-        '<article class="dots-event auto-memory" data-seq="' +
+        '<article class="dots-event auto-memory wings-mem-quiet" data-seq="' +
         esc(evt.seq || "") +
         '">' +
         '<div class="dots-event-head"><strong>🧠 记忆自动整理</strong>' +
@@ -1211,19 +1211,396 @@
       .join("");
   }
 
+  var TASK_CARD_PROGRESS_TYPES = {
+    mission_created: true,
+    mission_reopened: true,
+    session_started: true,
+    turn_started: true,
+    context_compacted: true,
+    output_budget_expanded: true,
+    tool_called: true,
+    tool_result: true,
+    approved_tool_executed: true,
+    approval_parked: true,
+    approval_approved: true,
+    approval_rejected: true,
+    trigger_fired: true,
+  };
+
+  function isNearBottom(metrics, threshold) {
+    var lim = typeof threshold === "number" ? threshold : 64;
+    if (!metrics) return true;
+    var top = Number(metrics.scrollTop || 0);
+    var ch = Number(metrics.clientHeight || 0);
+    var sh = Number(metrics.scrollHeight || 0);
+    return sh - (top + ch) <= lim;
+  }
+
+  function shortFileBase(path) {
+    var s = String(path || "").trim();
+    if (!s) return "";
+    var parts = s.split("/");
+    return parts[parts.length - 1] || s;
+  }
+
+  function extractPathHintFromPayload(p) {
+    if (!p || typeof p !== "object") return "";
+    if (p.path) return String(p.path);
+    if (p.arguments && p.arguments.path) return String(p.arguments.path);
+    if (p.arguments_preview && p.arguments_preview.path) return String(p.arguments_preview.path);
+    var prev = String(p.output_preview || "");
+    var m = prev.match(/"path"\s*:\s*"([^"]+)"/);
+    return m ? m[1] : "";
+  }
+
+  function startingHeadlineForRole(role) {
+    if (role === "notes") return "正在整理会议纪要…";
+    if (role === "report") return "正在汇总汇报材料…";
+    if (role === "coder") return "正在分析任务与代码…";
+    return "正在处理本轮请求…";
+  }
+
+  function summarizeTaskRun(events, opts) {
+    var role = (opts && opts.role) || "general";
+    var list = Array.isArray(events) ? events : [];
+    var phase = "starting";
+    var headline = startingHeadlineForRole(role);
+    var readFiles = [];
+    var writtenFiles = [];
+    var callPaths = {};
+    var steps = [];
+    var tainted = false;
+    var lastSeq = 0;
+    var errorDetail = "";
+    var awaitingTool = "";
+
+    function pushUnique(arr, val) {
+      var clean = String(val || "").trim();
+      if (clean && arr.indexOf(clean) === -1) arr.push(clean);
+    }
+
+    list.forEach(function (evt) {
+      if (!evt) return;
+      var type = evt.type || "";
+      var p = evt.payload || evt;
+      var seq = Number(evt.seq || p.seq || 0);
+      if (seq > lastSeq) lastSeq = seq;
+      if (p.tainted) tainted = true;
+
+      if (type === "session_started") {
+        if (phase === "starting") phase = "working";
+        steps.push({
+          seq: seq,
+          label: p.resumed_context
+            ? "承接前文继续推进（" + (p.history_messages || 0) + " 条上下文）"
+            : "开始本轮会话",
+        });
+      } else if (type === "turn_started") {
+        if (phase === "starting") phase = "working";
+        var est = Number(p.estimated_input_tokens || 0);
+        steps.push({
+          seq: seq,
+          label: "第 " + (p.turn || 1) + " 轮推理" + (est > 0 ? " · ~" + est + " tokens" : ""),
+        });
+      } else if (type === "context_compacted") {
+        steps.push({
+          seq: seq,
+          label: "上下文整理 Stage " + (p.compaction_stage || 1) + "（钉住 " + (p.evidence_count || 0) + " 条证据）",
+        });
+      } else if (type === "output_budget_expanded") {
+        headline = "内容较长，已自动扩容输出继续生成…";
+        steps.push({
+          seq: seq,
+          label: "输出预算扩容 " + (p.previous_max_tokens || "") + " → " + (p.next_max_tokens || ""),
+        });
+      } else if (type === "tool_called") {
+        phase = "working";
+        var tname = String(p.tool_name || "");
+        var pathHint = extractPathHintFromPayload(p);
+        if (p.call_id && pathHint) callPaths[p.call_id] = pathHint;
+        if (tname === "fs_read" || tname === "source_search") {
+          headline = pathHint ? "正在读取 " + shortFileBase(pathHint) + "…" : "正在检索只读素材…";
+        } else if (tname === "fs_write") {
+          headline = pathHint ? "正在写入 " + shortFileBase(pathHint) + "…" : "正在保存草稿…";
+        } else if (tname === "web_fetch" || tname === "browser_browse") {
+          headline = "正在查阅外部资料…";
+        } else if (tname === "memory_recall") {
+          headline = "正在查阅你的工作习惯…";
+        } else if (tname) {
+          headline = "正在执行 " + tname + "…";
+        }
+        steps.push({ seq: seq, label: "调用 " + (tname || "工具") + (pathHint ? " · " + pathHint : "") });
+      } else if (type === "tool_result" || type === "approved_tool_executed") {
+        var rname = String(p.tool_name || "");
+        var ok = p.ok !== false;
+        var rpath = extractPathHintFromPayload(p) || (p.call_id && callPaths[p.call_id]) || "";
+        if (ok) {
+          if (rname === "fs_read" || rname === "source_search" || rname === "fs_list") {
+            if (rpath) pushUnique(readFiles, rpath);
+            if (readFiles.length === 1) {
+              headline = "已读取 " + shortFileBase(readFiles[0]);
+            } else if (readFiles.length > 1) {
+              headline = "已读取 " + shortFileBase(readFiles[0]) + " 等 " + readFiles.length + " 份资料";
+            } else {
+              headline = "已查阅素材资料";
+            }
+          } else if (rname === "fs_write") {
+            if (rpath) pushUnique(writtenFiles, rpath);
+            headline = writtenFiles.length
+              ? "草稿已保存 · " + shortFileBase(writtenFiles[writtenFiles.length - 1])
+              : "草稿已保存";
+          } else if (type === "approved_tool_executed") {
+            headline = "已执行签批动作 · " + rname;
+          }
+        }
+        steps.push({
+          seq: seq,
+          label:
+            (ok ? "✓ " : "⚠️ ") +
+            (rname || "工具") +
+            (rpath ? " · " + rpath : "") +
+            (!ok && p.error ? "（" + String(p.error).slice(0, 60) + "）" : ""),
+        });
+      } else if (type === "approval_parked") {
+        phase = "awaiting_approval";
+        awaitingTool = String(p.tool_name || "敏感动作");
+        headline = "等你确认 · 查看动作（" + awaitingTool + "）";
+        steps.push({ seq: seq, label: "🛡️ 审批停靠 · " + awaitingTool });
+      } else if (type === "approval_approved") {
+        phase = "working";
+        headline = "已批准放行，继续执行…";
+        steps.push({ seq: seq, label: "✅ 已批准 · " + (p.tool_name || "") });
+      } else if (type === "approval_rejected") {
+        phase = "paused";
+        headline = "已拒绝动作 · " + (p.tool_name || "");
+        steps.push({ seq: seq, label: "⛔ 已拒绝 · " + (p.tool_name || "") });
+      } else if (type === "session_finished") {
+        var finStatus = String(p.status || "COMPLETED");
+        if (Array.isArray(p.artifacts_written)) {
+          p.artifacts_written.forEach(function (fp) {
+            pushUnique(writtenFiles, fp);
+          });
+        }
+        if (finStatus === "FAILED" || finStatus === "PARTIAL_FAILURE") {
+          phase = "failed";
+          errorDetail = String(p.stop_reason || "执行失败");
+          headline = writtenFiles.length
+            ? "未完成 · 已保留草稿 " + shortFileBase(writtenFiles[writtenFiles.length - 1])
+            : "未完成 · " + errorDetail;
+        } else if (finStatus === "PAUSED") {
+          phase = "paused";
+          headline = "已暂停 · " + String(p.stop_reason || "可继续推进");
+        } else {
+          phase = "completed";
+          if (writtenFiles.length) {
+            headline = "草稿已保存 · " + shortFileBase(writtenFiles[writtenFiles.length - 1]);
+          } else if (readFiles.length === 1) {
+            headline = "已完成 · 已读取 " + shortFileBase(readFiles[0]);
+          } else if (readFiles.length > 1) {
+            headline = "已完成 · 已读取 " + readFiles.length + " 份资料";
+          } else {
+            headline = "已完成处理";
+          }
+        }
+      } else if (type === "session_failed") {
+        phase = "failed";
+        errorDetail = String(p.error || "执行中断");
+        headline = writtenFiles.length
+          ? "未完成 · 已保留草稿 " + shortFileBase(writtenFiles[writtenFiles.length - 1])
+          : "未完成 · " + errorDetail.slice(0, 60);
+        steps.push({ seq: seq, label: "❌ 失败：" + errorDetail.slice(0, 80) });
+      } else if (type === "mission_reopened") {
+        steps.push({ seq: seq, label: "↩️ 承接前文继续对话" });
+      } else if (type === "mission_created") {
+        steps.push({ seq: seq, label: "会话已创建" });
+      } else if (type === "trigger_fired") {
+        steps.push({ seq: seq, label: "⚡ 触发器唤醒 · " + (p.kind || "") });
+      }
+    });
+
+    return {
+      phase: phase,
+      headline: headline,
+      readFiles: readFiles,
+      writtenFiles: writtenFiles,
+      steps: steps,
+      tainted: tainted,
+      lastSeq: lastSeq,
+      errorDetail: errorDetail,
+      awaitingTool: awaitingTool,
+    };
+  }
+
+  function renderTaskCardInner(summary, opts) {
+    var animateStatus = Boolean(opts && opts.animateStatus);
+    var keepLogOpen = Boolean(opts && opts.keepLogOpen);
+    var actions = [];
+    if (summary.writtenFiles && summary.writtenFiles.length) {
+      summary.writtenFiles.forEach(function (fp) {
+        actions.push(
+          '<button type="button" class="wings-btn ghost small" data-open-artifact="' +
+            esc(fp) +
+            '">📄 打开 ' +
+            esc(shortFileBase(fp)) +
+            "</button>"
+        );
+      });
+    }
+    if (summary.phase === "awaiting_approval") {
+      actions.push(
+        '<button type="button" class="wings-btn primary small" data-open-approvals="true">查看动作</button>'
+      );
+    }
+    var sourcesBlock = "";
+    if (summary.readFiles && summary.readFiles.length > 1) {
+      sourcesBlock =
+        '<details class="wings-task-sources"><summary>已读取 ' +
+        esc(summary.readFiles.length) +
+        " 份资料（点击展开）</summary><ul>" +
+        summary.readFiles
+          .map(function (fp) {
+            return "<li class='mono'>" + esc(fp) + "</li>";
+          })
+          .join("") +
+        "</ul></details>";
+    }
+    var errBlock =
+      summary.phase === "failed" && summary.errorDetail
+        ? '<div class="dots-event-hint">原因：' + esc(summary.errorDetail.slice(0, 220)) + "</div>"
+        : "";
+    var detailsBlock =
+      summary.steps && summary.steps.length
+        ? '<details class="wings-task-details"' +
+          (keepLogOpen ? " open" : "") +
+          "><summary><span>详细执行记录（" +
+          esc(summary.steps.length) +
+          " 步）</span>" +
+          (summary.tainted ? '<span class="dots-pill warn">🛡️ 含外部隔离</span>' : "") +
+          '</summary><ul class="wings-task-log-list">' +
+          summary.steps
+            .map(function (st) {
+              return (
+                '<li class="wings-task-log-row"><span>' +
+                esc(st.label) +
+                '</span><span class="mono">' +
+                (st.seq ? "#" + esc(st.seq) : "") +
+                "</span></li>"
+              );
+            })
+            .join("") +
+          "</ul></details>"
+        : "";
+
+    return (
+      '<div class="wings-task-head">' +
+      '<div class="wings-task-status-wrap">' +
+      '<span class="wings-task-dot" aria-hidden="true"></span>' +
+      '<span class="wings-task-headline' +
+      (animateStatus ? " is-updating" : "") +
+      '">' +
+      esc(summary.headline) +
+      "</span></div>" +
+      (actions.length ? '<div class="wings-task-actions">' + actions.join("") + "</div>" : "") +
+      "</div>" +
+      sourcesBlock +
+      errBlock +
+      detailsBlock
+    );
+  }
+
+  function renderTaskCard(summary, opts) {
+    var liveAttr = opts && opts.live ? ' data-live-task="true"' : "";
+    return (
+      '<article class="wings-task-card phase-' +
+      esc(summary.phase || "working") +
+      '" data-seq="' +
+      esc(summary.lastSeq || "") +
+      '"' +
+      liveAttr +
+      ">" +
+      renderTaskCardInner(summary, opts) +
+      "</article>"
+    );
+  }
+
+  function groupTimelineItems(events, opts) {
+    var items = [];
+    var currentTask = null;
+    (Array.isArray(events) ? events : []).forEach(function (evt) {
+      if (!evt) return;
+      var t = evt.type || "";
+      if (TASK_CARD_PROGRESS_TYPES[t]) {
+        if (!currentTask) {
+          currentTask = { kind: "task", events: [], settled: false };
+          items.push(currentTask);
+        }
+        currentTask.events.push(evt);
+        return;
+      }
+      if (t === "session_finished" || t === "session_failed") {
+        if (currentTask) {
+          currentTask.events.push(evt);
+          currentTask.settled = true;
+          currentTask = null;
+        }
+        var p = evt.payload || {};
+        var hasVisibleBody =
+          t === "session_failed" ||
+          Boolean(String(p.answer || "").trim()) ||
+          String(p.status || "") === "FAILED" ||
+          String(p.status || "") === "PARTIAL_FAILURE";
+        if (hasVisibleBody) {
+          items.push({ kind: "event", event: evt });
+        }
+        return;
+      }
+      if (t === "user_message" && currentTask) {
+        currentTask.settled = true;
+        currentTask = null;
+      }
+      items.push({ kind: "event", event: evt });
+    });
+    return items.map(function (it) {
+      if (it.kind === "task") {
+        return {
+          kind: "task",
+          events: it.events,
+          settled: it.settled,
+          summary: summarizeTaskRun(it.events, opts),
+        };
+      }
+      return it;
+    });
+  }
+
   function renderSourceSnippetMeta(snip) {
     if (!snip) return "";
-    var verBadge = snip.version_changed
-      ? '<span class="dots-pill bad">⚠️ 源文件在引用后已更新（引用 @' +
+    var missingHeading = Boolean(snip.heading && snip.heading_found === false);
+    var fuzzyHeading = Boolean(snip.heading && snip.heading_found === true && snip.heading_exact === false);
+    var verBadge = "";
+    if (snip.version_changed) {
+      verBadge =
+        '<span class="dots-pill bad">⚠️ 源文件在引用后已更新（引用 @' +
         esc(snip.expected_hash || "") +
         " → 当前 @" +
         esc(snip.short_hash || "") +
-        "）</span>"
-      : '<span class="dots-pill ok">✅ 版本一致 @' + esc(snip.short_hash || "") + "</span>";
-    var headingWarn =
-      snip.heading && snip.heading_found === false
-        ? '<span class="dots-pill warn">⚠️ 未找到小节「#' + esc(snip.heading) + "」，已回退文件开头</span>"
-        : "";
+        "）</span>";
+    } else if (missingHeading) {
+      verBadge =
+        '<span class="dots-pill warn">⚠️ 文件版本一致，未定位到该小节「#' +
+        esc(snip.heading) +
+        "」</span>";
+    } else {
+      verBadge = '<span class="dots-pill ok">✅ 版本一致 @' + esc(snip.short_hash || "") + "</span>";
+    }
+    var headingWarn = "";
+    if (missingHeading && snip.version_changed) {
+      headingWarn =
+        '<span class="dots-pill warn">⚠️ 未定位到小节「#' + esc(snip.heading) + "」，已展示文件开头</span>";
+    } else if (fuzzyHeading) {
+      headingWarn =
+        '<span class="dots-pill warn">⚠️ 未精确匹配小节，近似定位到「#' + esc(snip.heading) + "」</span>";
+    }
     var histBadge =
       snip.version_changed && snip.historical_version_available
         ? '<span class="dots-pill accent">🕘 已附引用当时归档原文</span>'
@@ -1242,6 +1619,56 @@
       headingWarn +
       histBadge
     );
+  }
+
+  function renderSourceSnippetLines(rawText, startLine, highlightTarget) {
+    var lines = String(rawText || "").split("\n");
+    var highlightedCount = 0;
+    return lines
+      .map(function (line, idx) {
+        var ln = Number(startLine || 1) + idx;
+        var shouldPulse = false;
+        if (highlightTarget && highlightedCount < 5) {
+          if (idx === 0 || line.trim().length > 0) {
+            shouldPulse = true;
+            highlightedCount += 1;
+          }
+        }
+        return (
+          '<div class="wings-cite-line' +
+          (shouldPulse ? " is-target-pulse" : "") +
+          '"><span class="wings-cite-ln">' +
+          esc(ln) +
+          "</span><span>" +
+          esc(line || " ") +
+          "</span></div>"
+        );
+      })
+      .join("");
+  }
+
+  function renderSourceSnippetBody(snip) {
+    if (!snip) return "";
+    // ONLY highlight when the heading was accurately located on an unchanged source version!
+    var canHighlightCurrent = Boolean(
+      !snip.version_changed &&
+        snip.heading &&
+        snip.heading_found === true &&
+        snip.heading_exact === true
+    );
+    if (snip.version_changed && snip.historical_version_available && snip.historical_snippet) {
+      return (
+        '<div class="wings-cite-section-label">🕘 引用当时归档原文（@' +
+        esc(snip.expected_hash || "") +
+        "）</div>" +
+        renderSourceSnippetLines(snip.historical_snippet, 1, false) +
+        '<div class="wings-cite-section-label">📄 当前最新版本（@' +
+        esc(snip.short_hash || "") +
+        "）</div>" +
+        renderSourceSnippetLines(snip.snippet || "", snip.line_start || 1, false)
+      );
+    }
+    return renderSourceSnippetLines(snip.snippet || "", snip.line_start || 1, canHighlightCurrent);
   }
 
   function renderWorkspaceFiles(files, activePath) {
@@ -1325,6 +1752,11 @@
     renderWorkBriefGaps: renderWorkBriefGaps,
     renderWorkBriefSources: renderWorkBriefSources,
     renderSourceSnippetMeta: renderSourceSnippetMeta,
+    renderSourceSnippetBody: renderSourceSnippetBody,
+    isNearBottom: isNearBottom,
+    summarizeTaskRun: summarizeTaskRun,
+    renderTaskCard: renderTaskCard,
+    groupTimelineItems: groupTimelineItems,
     renderWorkspaceFiles: renderWorkspaceFiles,
     renderVerificationReport: renderVerificationReport,
   };
@@ -1409,10 +1841,21 @@
       source: null,
       lastSeq: 0,
       missions: [],
+      autoFollow: true,
+      unreadBelowCount: 0,
+      scrollRafId: 0,
+      liveTaskEvents: [],
+      liveTaskHeadline: "",
+      isSubmitting: false,
+      citeRequestSeq: 0,
+      lastCiteTrigger: null,
+      drawerOpenedByCite: false,
     };
 
     var elMissions = document.getElementById("dots-missions");
     var elStream = document.getElementById("dots-stream");
+    var elJumpBottom = document.getElementById("wings-scroll-bottom-btn");
+    var btnSend = document.getElementById("dots-send");
     var initialWelcomeHtml = elStream.innerHTML;
     var elTitle = document.getElementById("dots-active-title");
     var elMeta = document.getElementById("dots-active-meta");
@@ -1636,6 +2079,86 @@
       });
     });
 
+    function hasActiveSelectionInStream() {
+      if (typeof window === "undefined" || !window.getSelection) return false;
+      var sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.toString().trim()) return false;
+      var anchor = sel.anchorNode;
+      var focus = sel.focusNode;
+      return Boolean(
+        (anchor && elStream.contains(anchor)) || (focus && elStream.contains(focus))
+      );
+    }
+
+    function updateJumpBottomButton() {
+      if (!elJumpBottom) return;
+      if (state.autoFollow) {
+        elJumpBottom.hidden = true;
+        return;
+      }
+      if (state.unreadBelowCount > 0) {
+        elJumpBottom.textContent =
+          state.unreadBelowCount > 1 ? "↓ " + state.unreadBelowCount + " 条新回复" : "↓ 新回复";
+        elJumpBottom.hidden = false;
+      }
+    }
+
+    function scrollStreamToBottomImmediate() {
+      state.autoFollow = true;
+      state.unreadBelowCount = 0;
+      if (elJumpBottom) elJumpBottom.hidden = true;
+      elStream.scrollTop = elStream.scrollHeight;
+    }
+
+    function maybeFollowStream(kind) {
+      if (kind === "user" || kind === "initial") {
+        scrollStreamToBottomImmediate();
+        return;
+      }
+      if (state.autoFollow && !hasActiveSelectionInStream()) {
+        if (!state.scrollRafId && typeof requestAnimationFrame === "function") {
+          state.scrollRafId = requestAnimationFrame(function () {
+            state.scrollRafId = 0;
+            if (state.autoFollow && !hasActiveSelectionInStream()) {
+              elStream.scrollTop = elStream.scrollHeight;
+            }
+          });
+        } else if (typeof requestAnimationFrame !== "function") {
+          elStream.scrollTop = elStream.scrollHeight;
+        }
+        return;
+      }
+      if (kind === "reply") {
+        state.unreadBelowCount += 1;
+        updateJumpBottomButton();
+      } else if (elJumpBottom && elJumpBottom.hidden && !state.autoFollow) {
+        elJumpBottom.textContent = "↓ 新进展";
+        elJumpBottom.hidden = false;
+      }
+    }
+
+    elStream.addEventListener("scroll", function () {
+      var near = isNearBottom(elStream, 64);
+      state.autoFollow = near;
+      if (near) {
+        state.unreadBelowCount = 0;
+        if (elJumpBottom) elJumpBottom.hidden = true;
+      }
+    });
+    if (elJumpBottom) {
+      elJumpBottom.addEventListener("click", function () {
+        scrollStreamToBottomImmediate();
+      });
+    }
+
+    function setSubmitting(submitting) {
+      state.isSubmitting = Boolean(submitting);
+      if (btnSend) {
+        btnSend.disabled = state.isSubmitting;
+        btnSend.classList.toggle("is-submitting", state.isSubmitting);
+      }
+    }
+
     function renderAttachmentChips() {
       if (!state.attachments.length) {
         elAttachChips.innerHTML = "";
@@ -1645,12 +2168,38 @@
       elAttachChips.hidden = false;
       elAttachChips.innerHTML = state.attachments
         .map(function (att, idx) {
+          var st = att.status || "pending";
+          var stateBadge =
+            st === "ingested"
+              ? '<span class="wings-attach-state">✓ 已入库 · 只读' +
+                (att.shortHash ? " @" + esc(att.shortHash) : "") +
+                "</span>"
+              : st === "uploading"
+                ? '<span class="wings-attach-state">入库中…</span>'
+                : st === "failed"
+                  ? '<span class="wings-attach-state" title="' +
+                    esc(att.error || "入库失败") +
+                    '">✕ ' +
+                    esc(String(att.error || "入库失败").slice(0, 28)) +
+                    "</span>"
+                  : '<span class="wings-attach-state">待发送</span>';
+          var retryBtn =
+            st === "failed"
+              ? ' <button type="button" class="wings-attach-retry" data-retry-attach="' +
+                idx +
+                '">重试</button>'
+              : "";
           return (
-            '<span class="wings-attach-chip">📎 ' +
+            '<span class="wings-attach-chip is-' +
+            esc(st) +
+            '">📎 ' +
             esc(att.name) +
             " (" +
             esc(formatBytes(att.size)) +
-            ') <button type="button" data-remove-attach="' +
+            ") " +
+            stateBadge +
+            retryBtn +
+            ' <button type="button" data-remove-attach="' +
             idx +
             '" aria-label="移除">✕</button></span>'
           );
@@ -1662,7 +2211,17 @@
       var files = Array.prototype.slice.call(fileList || []).slice(0, 10);
       files.forEach(function (file) {
         if (file.size > 512000) {
-          elComposerStatus.textContent = file.name + " 超过 512KB，已跳过";
+          state.attachments.push({
+            name: file.name,
+            size: file.size,
+            content: "",
+            status: "failed",
+            error: "超过 512KB 上限",
+            uploadedSource: null,
+            shortHash: "",
+          });
+          renderAttachmentChips();
+          elComposerStatus.textContent = file.name + " 超过 512KB 上限，无法入库";
           return;
         }
         var reader = new FileReader();
@@ -1671,11 +2230,43 @@
             name: file.name,
             size: file.size,
             content: String(reader.result || ""),
+            status: "pending",
+            error: "",
+            uploadedSource: null,
+            shortHash: "",
           });
           renderAttachmentChips();
         };
         reader.readAsText(file);
       });
+    }
+
+    function uploadSingleAttachment(mid, att) {
+      att.status = "uploading";
+      att.error = "";
+      renderAttachmentChips();
+      return api("/api/dots/missions/" + encodeURIComponent(mid) + "/sources", {
+        method: "POST",
+        body: JSON.stringify({
+          actor: "user",
+          files: [{ name: att.name, content: att.content }],
+        }),
+      })
+        .then(function (res) {
+          var src = res && Array.isArray(res.sources) && res.sources[0];
+          att.status = "ingested";
+          att.error = "";
+          att.uploadedSource = src || null;
+          att.shortHash = (src && src.short_hash) || "";
+          renderAttachmentChips();
+          return src;
+        })
+        .catch(function (err) {
+          att.status = "failed";
+          att.error = err.message || "上传失败";
+          renderAttachmentChips();
+          throw new Error(att.name + "：" + att.error);
+        });
     }
 
     document.getElementById("wings-attach-btn").addEventListener("click", function () {
@@ -1692,7 +2283,8 @@
         ev.preventDefault();
         composerForm.classList.add("drag-over");
       });
-      composerForm.addEventListener("dragleave", function () {
+      composerForm.addEventListener("dragleave", function (ev) {
+        if (ev.relatedTarget && composerForm.contains(ev.relatedTarget)) return;
         composerForm.classList.remove("drag-over");
       });
       composerForm.addEventListener("drop", function (ev) {
@@ -1704,6 +2296,32 @@
       });
     }
     elAttachChips.addEventListener("click", function (ev) {
+      var retryBtn = ev.target.closest("[data-retry-attach]");
+      if (retryBtn) {
+        var rIdx = Number(retryBtn.dataset.retryAttach);
+        var att = state.attachments[rIdx];
+        if (!att) return;
+        if (att.size > 512000) {
+          elComposerStatus.textContent = att.name + " 超过 512KB 上限，请精简后重新添加";
+          return;
+        }
+        if (state.activeMissionId) {
+          elComposerStatus.textContent = "正在重试入库 " + att.name + "...";
+          uploadSingleAttachment(state.activeMissionId, att)
+            .then(function () {
+              elComposerStatus.textContent = att.name + " 已入库（只读），点击发送即可继续";
+            })
+            .catch(function (err) {
+              elComposerStatus.textContent = "重试失败：" + err.message;
+            });
+        } else {
+          att.status = "pending";
+          att.error = "";
+          renderAttachmentChips();
+          elComposerStatus.textContent = "已重置 " + att.name + " 为待发送状态";
+        }
+        return;
+      }
       var btn = ev.target.closest("[data-remove-attach]");
       if (!btn) return;
       state.attachments.splice(Number(btn.dataset.removeAttach), 1);
@@ -2126,6 +2744,92 @@
         });
     });
 
+    function settleLiveTaskCard() {
+      var liveEl = elStream.querySelector('[data-live-task="true"]');
+      if (liveEl) liveEl.removeAttribute("data-live-task");
+      state.liveTaskEvents = [];
+      state.liveTaskHeadline = "";
+    }
+
+    function upsertLiveTaskCard(evt, settleAfter) {
+      var welcome = elStream.querySelector(".wings-welcome, .dots-empty");
+      if (welcome) elStream.innerHTML = "";
+      if (evt) state.liveTaskEvents.push(evt);
+      var summary = summarizeTaskRun(state.liveTaskEvents, { role: state.activeRole });
+      var headlineChanged = summary.headline !== state.liveTaskHeadline;
+      state.liveTaskHeadline = summary.headline;
+
+      var card = elStream.querySelector('[data-live-task="true"]');
+      if (!card) {
+        var wrap = document.createElement("div");
+        wrap.innerHTML = renderTaskCard(summary, {
+          live: !settleAfter,
+          animateStatus: false,
+        });
+        card = wrap.firstElementChild;
+        if (card) elStream.appendChild(card);
+      } else {
+        var logDetails = card.querySelector(".wings-task-details");
+        var keepOpen = Boolean(logDetails && logDetails.open);
+        card.className = "wings-task-card phase-" + summary.phase;
+        if (summary.lastSeq) card.dataset.seq = String(summary.lastSeq);
+        card.innerHTML = renderTaskCardInner(summary, {
+          animateStatus: headlineChanged,
+          keepLogOpen: keepOpen,
+        });
+        if (settleAfter) card.removeAttribute("data-live-task");
+      }
+      if (settleAfter) {
+        state.liveTaskEvents = [];
+        state.liveTaskHeadline = "";
+      }
+      return card;
+    }
+
+    function appendStandaloneEventNode(evt) {
+      var welcome = elStream.querySelector(".wings-welcome, .dots-empty");
+      if (welcome) elStream.innerHTML = "";
+      var wrapper = document.createElement("div");
+      wrapper.innerHTML = renderTimelineEvent(evt);
+      if (wrapper.firstElementChild) {
+        elStream.appendChild(wrapper.firstElementChild);
+      }
+    }
+
+    function applyStreamEvent(evt) {
+      if (!evt) return;
+      var evName = evt.type || "";
+      var data = evt.payload || {};
+      if (TASK_CARD_PROGRESS_TYPES[evName]) {
+        upsertLiveTaskCard(evt, false);
+        maybeFollowStream(evName === "approval_parked" ? "reply" : "progress");
+        return;
+      }
+      if (evName === "session_finished" || evName === "session_failed") {
+        if (state.liveTaskEvents.length || elStream.querySelector('[data-live-task="true"]')) {
+          upsertLiveTaskCard(evt, true);
+        }
+        var hasVisibleBody =
+          evName === "session_failed" ||
+          Boolean(String(data.answer || "").trim()) ||
+          String(data.status || "") === "FAILED" ||
+          String(data.status || "") === "PARTIAL_FAILURE";
+        if (hasVisibleBody) {
+          appendStandaloneEventNode(evt);
+        }
+        maybeFollowStream("reply");
+        return;
+      }
+      if (evName === "user_message") {
+        settleLiveTaskCard();
+        appendStandaloneEventNode(evt);
+        maybeFollowStream("user");
+        return;
+      }
+      appendStandaloneEventNode(evt);
+      maybeFollowStream("progress");
+    }
+
     // SSE stream
     function connectStream(missionId) {
       if (state.source) {
@@ -2192,15 +2896,10 @@
               } else if (evName === "session_failed") {
                 elComposerStatus.textContent = "本轮执行出错，请查看上方原因后重试";
               } else if (evName === "approval_parked") {
-                elComposerStatus.textContent = "等待右侧抽屉签批后继续";
+                elComposerStatus.textContent = "等你确认 · 查看右侧抽屉动作";
               }
             }
-            var wrapper = document.createElement("div");
-            wrapper.innerHTML = renderTimelineEvent({ seq: seq, type: evName, payload: data });
-            var welcome = elStream.querySelector(".wings-welcome, .dots-empty");
-            if (welcome) elStream.innerHTML = "";
-            if (wrapper.firstElementChild) elStream.appendChild(wrapper.firstElementChild);
-            elStream.scrollTop = elStream.scrollHeight;
+            applyStreamEvent({ seq: seq, type: evName, payload: data });
             if (evName === "approval_parked") {
               setDrawerOpen(true, "approvals");
             }
@@ -2275,6 +2974,11 @@
       }
       state.activeMissionId = "";
       state.lastSeq = 0;
+      state.autoFollow = true;
+      state.unreadBelowCount = 0;
+      state.liveTaskEvents = [];
+      state.liveTaskHeadline = "";
+      if (elJumpBottom) elJumpBottom.hidden = true;
       shell.dataset.busy = "false";
       elTitle.hidden = true;
       elTitle.textContent = "";
@@ -2283,7 +2987,7 @@
       btnClearTaint.hidden = true;
       if (elRevisionBar) elRevisionBar.hidden = true;
       if (elSavePrefCheck) elSavePrefCheck.checked = false;
-      if (elCiteBox) elCiteBox.hidden = true;
+      closeCitationPreview(false);
       syncMissionScopeInputs(null);
       elStream.innerHTML = initialWelcomeHtml;
       elMissions.innerHTML = renderMissionList(state.missions, "");
@@ -2309,26 +3013,36 @@
         var evs = detail.events || [];
         if (!keepStream) {
           state.lastSeq = evs.length ? Number(evs[evs.length - 1].seq || 0) : 0;
+          state.liveTaskEvents = [];
+          state.liveTaskHeadline = "";
           if (evs.length) {
-            elStream.innerHTML = evs.map(renderTimelineEvent).join("");
-            elStream.scrollTop = elStream.scrollHeight;
+            var grouped = groupTimelineItems(evs, { role: state.activeRole });
+            elStream.innerHTML = grouped
+              .map(function (item, idx) {
+                if (item.kind === "task") {
+                  var isTailLive = !item.settled && idx === grouped.length - 1;
+                  if (isTailLive) {
+                    state.liveTaskEvents = item.events.slice();
+                    state.liveTaskHeadline = item.summary.headline;
+                  }
+                  return renderTaskCard(item.summary, { live: isTailLive });
+                }
+                return renderTimelineEvent(item.event);
+              })
+              .join("");
+            maybeFollowStream("initial");
           } else {
             elStream.innerHTML =
               '<div class="dots-empty">会话已就绪，输入下一条指令即可开始推进。</div>';
           }
           connectStream(missionId);
         } else {
-          // Catch up any fast-completing events missed before EventSource connected.
+          // Catch up any fast-completing events missed before EventSource connected WITHOUT hijacking scroll/selection!
           evs.forEach(function (evt) {
             var seq = Number(evt.seq || 0);
             if (seq <= state.lastSeq) return;
             state.lastSeq = seq;
-            var wrapper = document.createElement("div");
-            wrapper.innerHTML = renderTimelineEvent(evt);
-            var welcome = elStream.querySelector(".wings-welcome, .dots-empty");
-            if (welcome) elStream.innerHTML = "";
-            if (wrapper.firstElementChild) elStream.appendChild(wrapper.firstElementChild);
-            elStream.scrollTop = elStream.scrollHeight;
+            applyStreamEvent(evt);
           });
           if (!state.source || state.source.readyState === 2) {
             connectStream(missionId);
@@ -2544,13 +3258,49 @@
       });
     }
 
-    function openCitationPreview(citePath, citeHeading, citeHash) {
+    function clearActiveCiteHighlight() {
+      document.querySelectorAll(".wmd-cite.is-active-cite").forEach(function (el) {
+        el.classList.remove("is-active-cite");
+      });
+    }
+
+    function closeCitationPreview(restoreFocus) {
+      state.citeRequestSeq += 1;
+      if (elCiteBox) {
+        elCiteBox.hidden = true;
+        elCiteBox.classList.remove("is-exact");
+      }
+      clearActiveCiteHighlight();
+      if (state.drawerOpenedByCite && window.innerWidth <= 1140) {
+        setDrawerOpen(false);
+      }
+      state.drawerOpenedByCite = false;
+      if (restoreFocus && state.lastCiteTrigger && document.contains(state.lastCiteTrigger)) {
+        try {
+          state.lastCiteTrigger.focus({ preventScroll: true });
+        } catch (_err) {
+          state.lastCiteTrigger.focus();
+        }
+      }
+    }
+
+    function openCitationPreview(citePath, citeHeading, citeHash, triggerEl) {
       if (!state.activeMissionId || !citePath) return;
+      var reqSeq = ++state.citeRequestSeq;
+      var drawerWasClosed = shell.dataset.drawerOpen !== "true";
+      state.drawerOpenedByCite = drawerWasClosed;
+      state.lastCiteTrigger = triggerEl || document.activeElement || null;
+      clearActiveCiteHighlight();
+      if (triggerEl && triggerEl.classList) triggerEl.classList.add("is-active-cite");
+
       setDrawerOpen(true, "artifacts");
-      if (elCiteBox) elCiteBox.hidden = false;
+      if (elCiteBox) {
+        elCiteBox.hidden = false;
+        elCiteBox.classList.remove("is-exact");
+      }
       if (elCiteTitle) elCiteTitle.textContent = "📎 原文出处对照 · " + citePath;
       if (elCiteMeta) elCiteMeta.innerHTML = '<span class="dots-pill">加载原文片段...</span>';
-      if (elCiteBody) elCiteBody.textContent = "";
+      if (elCiteBody) elCiteBody.innerHTML = "";
       if (elCiteObsidian) elCiteObsidian.hidden = true;
       var qs =
         "?path=" +
@@ -2561,22 +3311,23 @@
         encodeURIComponent(citeHash || "");
       api("/api/dots/missions/" + encodeURIComponent(state.activeMissionId) + "/source-snippet" + qs)
         .then(function (snip) {
-          if (elCiteTitle) elCiteTitle.textContent = "📎 原文出处对照";
+          // Guard against out-of-order responses when user clicks citation A then B!
+          if (reqSeq !== state.citeRequestSeq) return;
+          var isExact = Boolean(
+            !snip.version_changed &&
+              snip.heading &&
+              snip.heading_found === true &&
+              snip.heading_exact === true
+          );
+          if (elCiteBox) elCiteBox.classList.toggle("is-exact", isExact);
+          if (elCiteTitle) {
+            elCiteTitle.textContent =
+              "📎 " + (snip.path || citePath) + (snip.heading ? " · #" + snip.heading : "");
+          }
           if (elCiteMeta) elCiteMeta.innerHTML = renderSourceSnippetMeta(snip);
           if (elCiteBody) {
-            if (snip.version_changed && snip.historical_version_available && snip.historical_snippet) {
-              elCiteBody.textContent =
-                "=== 引用当时原文（@" +
-                (snip.expected_hash || "") +
-                "） ===\n" +
-                snip.historical_snippet +
-                "\n\n=== 当前最新版本（@" +
-                (snip.short_hash || "") +
-                "） ===\n" +
-                (snip.snippet || "");
-            } else {
-              elCiteBody.textContent = snip.snippet || "";
-            }
+            elCiteBody.innerHTML = renderSourceSnippetBody(snip);
+            elCiteBody.scrollTop = 0;
           }
           if (elCiteObsidian) {
             if (snip.obsidian_uri) {
@@ -2588,6 +3339,7 @@
           }
         })
         .catch(function (err) {
+          if (reqSeq !== state.citeRequestSeq) return;
           if (elCiteMeta) {
             elCiteMeta.innerHTML = '<span class="dots-pill bad">无法定位原文：' + esc(err.message) + "</span>";
           }
@@ -2595,7 +3347,15 @@
     }
 
     document.getElementById("wings-cite-close").addEventListener("click", function () {
-      if (elCiteBox) elCiteBox.hidden = true;
+      closeCitationPreview(true);
+    });
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Escape") return;
+      if ((modelDialog && modelDialog.open) || (advDialog && advDialog.open)) return;
+      if (elCiteBox && !elCiteBox.hidden) {
+        ev.preventDefault();
+        closeCitationPreview(true);
+      }
     });
 
     function refreshBrief(push) {
@@ -2686,8 +3446,15 @@
         openCitationPreview(
           citeBtn.dataset.citePath,
           citeBtn.dataset.citeHeading || "",
-          citeBtn.dataset.citeHash || ""
+          citeBtn.dataset.citeHash || "",
+          citeBtn
         );
+        return;
+      }
+      var openApprBtn = ev.target.closest("[data-open-approvals]");
+      if (openApprBtn) {
+        setDrawerOpen(true, "approvals");
+        refreshApprovals();
         return;
       }
       var openArtifactBtn = ev.target.closest("[data-open-artifact]");
@@ -2701,12 +3468,19 @@
         var confirmMid = streamMemConfirm.dataset.streamMemConfirm;
         if (!confirmMid) return;
         streamMemConfirm.disabled = true;
+        var confirmRow = streamMemConfirm.closest(".wings-auto-mem-row");
         api("/api/dots/memories/" + encodeURIComponent(confirmMid) + "/confirm", {
           method: "POST",
           body: JSON.stringify({ confirmed_by: "owner", pin: true }),
         })
           .then(function () {
-            streamMemConfirm.textContent = "已固定为长期习惯 ✓";
+            if (confirmRow) {
+              confirmRow.classList.add("is-settled");
+              var acts = confirmRow.querySelector(".wings-auto-mem-actions");
+              if (acts) acts.innerHTML = '<span class="dots-pill ok">✓ 已记住</span>';
+            } else {
+              streamMemConfirm.textContent = "✓ 已记住";
+            }
             refreshMemories();
           })
           .catch(function (err) {
@@ -2720,11 +3494,25 @@
         var delMid = streamMemDelete.dataset.streamMemDelete;
         if (!delMid) return;
         streamMemDelete.disabled = true;
+        var delRow = streamMemDelete.closest(".wings-auto-mem-row");
+        var isIgnore = streamMemDelete.dataset.streamMemIgnore === "true";
+        var isEvolved = streamMemDelete.dataset.streamMemEvolved === "true";
         api("/api/dots/memories/" + encodeURIComponent(delMid), {
           method: "DELETE",
         })
           .then(function () {
-            streamMemDelete.textContent = "已撤销";
+            var doneLabel = isIgnore
+              ? "已忽略"
+              : isEvolved
+                ? "已撤销（已恢复旧记忆）"
+                : "已撤销";
+            if (delRow) {
+              delRow.classList.add("is-settled");
+              var acts = delRow.querySelector(".wings-auto-mem-actions");
+              if (acts) acts.innerHTML = '<span class="dots-pill neutral">' + esc(doneLabel) + "</span>";
+            } else {
+              streamMemDelete.textContent = doneLabel;
+            }
             refreshMemories();
           })
           .catch(function (err) {
@@ -2805,8 +3593,9 @@
       if (btn) loadMissionDetail(btn.dataset.missionId, false);
     });
 
-    // Composer submit (uploads attachments into read-only sources/ instead of concatenating raw text!)
+    // Composer submit (防重提交 + 逐文件真实入库反馈 + 失败保留原输入与附件)
     function submitComposer() {
+      if (state.isSubmitting) return;
       var baseText = inputBox.value.trim();
       var pendingAttachments = state.attachments.slice();
       if (!baseText && !pendingAttachments.length) return;
@@ -2817,30 +3606,41 @@
           " 字，超出单条消息上限（8,000 字）；建议存成 .md 文件通过「📎 添素材」挂载到只读区。";
         return;
       }
+      var oversized = pendingAttachments.find(function (a) {
+        return a.size > 512000;
+      });
+      if (oversized) {
+        elComposerStatus.textContent =
+          oversized.name + " 超过 512KB 上限，请移除或精简后再发送。";
+        return;
+      }
       var steerEl = document.getElementById("wings-steer-check");
       var isSteer = Boolean(steerEl && steerEl.checked && state.activeMissionId);
       var savePref = Boolean(elSavePrefCheck && elSavePrefCheck.checked && state.activeMissionId && !isSteer);
       closeAdvancedDialog();
+      setSubmitting(true);
 
       function uploadAndDispatch(mid) {
-        var uploadStep = pendingAttachments.length
-          ? api("/api/dots/missions/" + encodeURIComponent(mid) + "/sources", {
-              method: "POST",
-              body: JSON.stringify({
-                actor: "user",
-                files: pendingAttachments.map(function (a) {
-                  return { name: a.name, content: a.content };
-                }),
-              }),
-            })
-          : Promise.resolve(null);
+        var uploadedSources = [];
+        var chain = Promise.resolve();
+        pendingAttachments.forEach(function (att) {
+          chain = chain.then(function () {
+            if (att.status === "ingested" && att.uploadedSource) {
+              uploadedSources.push(att.uploadedSource);
+              return null;
+            }
+            return uploadSingleAttachment(mid, att).then(function (src) {
+              if (src) uploadedSources.push(src);
+            });
+          });
+        });
 
-        return uploadStep.then(function (upRes) {
+        return chain.then(function () {
           var refBlock = "";
-          if (upRes && Array.isArray(upRes.sources) && upRes.sources.length) {
+          if (uploadedSources.length) {
             refBlock =
               "\n\n" +
-              upRes.sources
+              uploadedSources
                 .map(function (s) {
                   var hs = (s.headings || [])
                     .slice(0, 4)
@@ -2887,7 +3687,13 @@
             if (steerEl) steerEl.checked = false;
             if (elSavePrefCheck) elSavePrefCheck.checked = false;
             syncAdvancedBadge();
-            elComposerStatus.textContent = isSteer ? "方向已调整" : effortLabel(state.thinkingEffort) + " · 思考中";
+            elComposerStatus.textContent = isSteer
+              ? "方向已调整"
+              : effortLabel(state.thinkingEffort) + " · 处理中";
+            if (!isSteer) {
+              upsertLiveTaskCard(null, false);
+              maybeFollowStream("user");
+            }
             refreshMissions();
             if (savePref) refreshMemories();
             return loadMissionDetail(mid, true).then(function () {
@@ -2930,7 +3736,7 @@
             createPayload.constraints.writable_paths = quickWritable;
           }
         }
-        elComposerStatus.textContent = pendingAttachments.length ? "正在安全入库只读素材..." : "正在创建会话...";
+        elComposerStatus.textContent = pendingAttachments.length ? "正在创建会话并入库素材..." : "正在创建会话...";
         api("/api/dots/missions", { method: "POST", body: JSON.stringify(createPayload) })
           .then(function (res) {
             return refreshMissions()
@@ -2942,14 +3748,21 @@
               });
           })
           .catch(function (err) {
-            elComposerStatus.textContent = "发送失败：" + err.message;
+            elComposerStatus.textContent = "发送失败（已保留原输入与素材）：" + err.message;
+          })
+          .finally(function () {
+            setSubmitting(false);
           });
         return;
       }
 
-      uploadAndDispatch(state.activeMissionId).catch(function (err) {
-        elComposerStatus.textContent = "发送失败：" + err.message;
-      });
+      uploadAndDispatch(state.activeMissionId)
+        .catch(function (err) {
+          elComposerStatus.textContent = "发送失败（已保留原输入与素材）：" + err.message;
+        })
+        .finally(function () {
+          setSubmitting(false);
+        });
     }
 
     document.getElementById("dots-composer").addEventListener("submit", function (ev) {
@@ -3006,7 +3819,8 @@
         openCitationPreview(
           citeBtn.dataset.citePath,
           citeBtn.dataset.citeHeading || "",
-          citeBtn.dataset.citeHash || ""
+          citeBtn.dataset.citeHash || "",
+          citeBtn
         );
       }
     });

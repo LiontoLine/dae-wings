@@ -556,6 +556,26 @@
     );
   }
 
+  function isCameraSettled(cam) {
+    if (!cam) return true;
+    return (
+      Math.abs((cam.targetYaw || 0) - (cam.yaw || 0)) < 0.0008 &&
+      Math.abs((cam.targetPitch || 0) - (cam.pitch || 0)) < 0.0008 &&
+      Math.abs((cam.targetDistance || 0) - (cam.distance || 0)) < 0.35 &&
+      Math.abs((cam.targetTx || 0) - (cam.tx || 0)) < 0.25 &&
+      Math.abs((cam.targetTy || 0) - (cam.ty || 0)) < 0.25 &&
+      Math.abs((cam.targetTz || 0) - (cam.tz || 0)) < 0.25
+    );
+  }
+
+  function shouldContinueAnimationLoop(opts) {
+    if (!opts) return false;
+    if (opts.dragging) return true;
+    if (opts.reducedMotion) return false;
+    if (opts.autoOrbit) return true;
+    return !isCameraSettled(opts.cam);
+  }
+
   var NebulaUI = {
     esc: esc,
     layerLabel: layerLabel,
@@ -568,6 +588,8 @@
     stepPhysics: stepPhysics,
     computeConnectedSet: computeConnectedSet,
     renderInspectorHtml: renderInspectorHtml,
+    isCameraSettled: isCameraSettled,
+    shouldContinueAnimationLoop: shouldContinueAnimationLoop,
   };
 
   if (typeof module !== "undefined" && module.exports) {
@@ -626,6 +648,12 @@
     var btnClearDemo = document.getElementById("nebula-clear-demo-btn");
     var btnOrbit = document.getElementById("nebula-orbit-btn");
 
+    var motionQuery =
+      typeof window !== "undefined" && window.matchMedia
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    var prefersReducedMotion = Boolean(motionQuery && motionQuery.matches);
+
     var state = {
       raw: null,
       nodes: [],
@@ -642,7 +670,9 @@
       activeClusterId: "",
       tempFilter: "",
       searchQuery: "",
-      autoOrbit: true,
+      reducedMotion: prefersReducedMotion,
+      autoOrbit: !prefersReducedMotion,
+      rafId: 0,
       edgeKinds: {
         origin: true,
         evolution: true,
@@ -741,6 +771,32 @@
       });
     }
 
+    function snapCameraToTarget() {
+      state.cam.yaw = state.cam.targetYaw;
+      state.cam.pitch = state.cam.targetPitch;
+      state.cam.distance = state.cam.targetDistance;
+      state.cam.tx = state.cam.targetTx;
+      state.cam.ty = state.cam.targetTy;
+      state.cam.tz = state.cam.targetTz;
+    }
+
+    function requestRender() {
+      if (state.rafId) return;
+      state.rafId = requestAnimationFrame(drawFrame);
+    }
+
+    if (motionQuery && typeof motionQuery.addEventListener === "function") {
+      motionQuery.addEventListener("change", function (ev) {
+        state.reducedMotion = Boolean(ev.matches);
+        if (state.reducedMotion) {
+          state.autoOrbit = false;
+          snapCameraToTarget();
+          syncOrbitBtn();
+        }
+        requestRender();
+      });
+    }
+
     function syncOrbitBtn() {
       if (!btnOrbit) return;
       btnOrbit.classList.toggle("active", state.autoOrbit);
@@ -756,6 +812,7 @@
       canvas.height = Math.floor(state.height * state.dpr);
       canvas.style.width = state.width + "px";
       canvas.style.height = state.height + "px";
+      requestRender();
     }
     resizeCanvas();
     window.addEventListener("resize", resizeCanvas);
@@ -795,6 +852,8 @@
       } else {
         state.cam.targetDistance = Math.max(580, Math.min(1180, maxR * 2.45));
       }
+      if (state.reducedMotion) snapCameraToTarget();
+      requestRender();
     }
 
     function flyToCluster(clusterId) {
@@ -916,6 +975,8 @@
       state.cam.targetTy = node.y;
       state.cam.targetTz = node.z;
       state.cam.targetDistance = Math.min(state.cam.targetDistance, 290);
+      if (state.reducedMotion) snapCameraToTarget();
+      requestRender();
     }
 
     function applyGraphData(data, keepSelection) {
@@ -951,11 +1012,9 @@
         state.selectedId = "";
         elInspector.hidden = true;
         flyToNodes(state.nodes, false);
-        state.cam.tx = state.cam.targetTx;
-        state.cam.ty = state.cam.targetTy;
-        state.cam.tz = state.cam.targetTz;
-        state.cam.distance = state.cam.targetDistance;
+        snapCameraToTarget();
       }
+      requestRender();
     }
 
     function loadNebula(keepSelection) {
@@ -1139,18 +1198,26 @@
     var lastLodLevel = 0;
 
     function drawFrame() {
-      state.tick += 1;
-      if (state.autoOrbit && !state.dragMode) {
+      state.rafId = 0;
+      if (state.autoOrbit && !state.dragMode && !state.reducedMotion) {
+        state.tick += 1;
         state.cam.targetYaw += 0.0011;
       }
 
-      // Smooth damped 3D camera kinematics
-      state.cam.yaw += (state.cam.targetYaw - state.cam.yaw) * 0.12;
-      state.cam.pitch += (state.cam.targetPitch - state.cam.pitch) * 0.12;
-      state.cam.distance += (state.cam.targetDistance - state.cam.distance) * 0.12;
-      state.cam.tx += (state.cam.targetTx - state.cam.tx) * 0.12;
-      state.cam.ty += (state.cam.targetTy - state.cam.ty) * 0.12;
-      state.cam.tz += (state.cam.targetTz - state.cam.tz) * 0.12;
+      // Smooth damped 3D camera kinematics (snaps immediately when reduced-motion is active)
+      if (state.reducedMotion) {
+        snapCameraToTarget();
+      } else {
+        state.cam.yaw += (state.cam.targetYaw - state.cam.yaw) * 0.12;
+        state.cam.pitch += (state.cam.targetPitch - state.cam.pitch) * 0.12;
+        state.cam.distance += (state.cam.targetDistance - state.cam.distance) * 0.12;
+        state.cam.tx += (state.cam.targetTx - state.cam.tx) * 0.12;
+        state.cam.ty += (state.cam.targetTy - state.cam.ty) * 0.12;
+        state.cam.tz += (state.cam.targetTz - state.cam.tz) * 0.12;
+        if (!state.autoOrbit && !state.dragMode && isCameraSettled(state.cam)) {
+          snapCameraToTarget();
+        }
+      }
 
       var lod = getLodLevel(state.cam.distance);
       if (lod.level !== lastLodLevel && elLodBadge) {
@@ -1613,7 +1680,17 @@
       }
 
       ctx.restore();
-      requestAnimationFrame(drawFrame);
+      // On-demand rendering: stop scheduling rAF once orbit is off and camera has settled!
+      if (
+        shouldContinueAnimationLoop({
+          autoOrbit: state.autoOrbit,
+          dragging: Boolean(state.dragMode),
+          cam: state.cam,
+          reducedMotion: state.reducedMotion,
+        })
+      ) {
+        requestRender();
+      }
     }
 
     // 3D Orbit (Left Drag) + 3D Pan (Shift+Drag / Right Drag) + Dolly Zoom (Wheel) + Double-Click Fly-In!
@@ -1634,6 +1711,7 @@
         tz: state.cam.targetTz,
       };
       canvas.classList.add("dragging");
+      requestRender();
     });
 
     window.addEventListener("pointermove", function (ev) {
@@ -1662,12 +1740,17 @@
           state.cam.targetTy = state.dragStart.ty - dy * panSpeed * cosP;
           state.cam.targetTz = state.dragStart.tz + dx * panSpeed * sinY + dy * panSpeed * sinP * cosY;
         }
+        requestRender();
         return;
       }
 
       var hit = hitTest(ev.clientX, ev.clientY);
       var hitCl = hit ? "" : hitTestClusterLabel(ev.clientX, ev.clientY);
-      state.hoverId = hit ? hit.id : "";
+      var nextHoverId = hit ? hit.id : "";
+      if (nextHoverId !== state.hoverId) {
+        state.hoverId = nextHoverId;
+        requestRender();
+      }
       canvas.classList.toggle("pointer", Boolean(hit || hitCl));
       if (hit) {
         elTooltip.hidden = false;
@@ -1730,6 +1813,7 @@
         }
         state.selectedId = "";
         elInspector.hidden = true;
+        requestRender();
       }
     });
 
@@ -1740,6 +1824,8 @@
         renderCloudDock();
         focusNode(hit.id);
         state.cam.targetDistance = 240;
+        if (state.reducedMotion) snapCameraToTarget();
+        requestRender();
       }
     });
 
@@ -1749,6 +1835,8 @@
         ev.preventDefault();
         var factor = ev.deltaY > 0 ? 1.12 : 0.88;
         state.cam.targetDistance = Math.max(150, Math.min(1650, state.cam.targetDistance * factor));
+        if (state.reducedMotion) snapCameraToTarget();
+        requestRender();
       },
       { passive: false }
     );
@@ -1769,14 +1857,25 @@
 
     document.getElementById("nebula-zoom-in").addEventListener("click", function () {
       state.cam.targetDistance = Math.max(150, state.cam.targetDistance * 0.74);
+      if (state.reducedMotion) snapCameraToTarget();
+      requestRender();
     });
     document.getElementById("nebula-zoom-out").addEventListener("click", function () {
       state.cam.targetDistance = Math.min(1650, state.cam.targetDistance * 1.32);
+      if (state.reducedMotion) snapCameraToTarget();
+      requestRender();
     });
 
     btnOrbit.addEventListener("click", function () {
+      if (state.reducedMotion) {
+        state.autoOrbit = false;
+        syncOrbitBtn();
+        showToast("已开启系统「减少动态效果」，已保持静态观察模式");
+        return;
+      }
       state.autoOrbit = !state.autoOrbit;
       syncOrbitBtn();
+      requestRender();
     });
 
     document.querySelectorAll("[data-edge-toggle]").forEach(function (btn) {
@@ -1784,6 +1883,7 @@
         var k = btn.dataset.edgeToggle;
         state.edgeKinds[k] = !state.edgeKinds[k];
         btn.classList.toggle("active", state.edgeKinds[k]);
+        requestRender();
       });
     });
 
@@ -1793,6 +1893,7 @@
         document.querySelectorAll("[data-temp-filter]").forEach(function (b) {
           b.classList.toggle("active", b === btn);
         });
+        requestRender();
       });
     });
 
@@ -1807,6 +1908,7 @@
           flyToNodes(matched, true);
         }
       }
+      requestRender();
     });
 
     document.getElementById("nebula-reset-view").addEventListener("click", function () {
@@ -1823,8 +1925,9 @@
       state.cam.targetYaw = 0.42;
       state.cam.targetPitch = 0.28;
       flyToNodes(state.nodes, false);
-      state.autoOrbit = true;
+      state.autoOrbit = !state.reducedMotion;
       syncOrbitBtn();
+      requestRender();
     });
 
     document.getElementById("nebula-refresh").addEventListener("click", function () {
@@ -1865,6 +1968,7 @@
     document.getElementById("nebula-insp-close").addEventListener("click", function () {
       state.selectedId = "";
       elInspector.hidden = true;
+      requestRender();
     });
 
     elInspBody.addEventListener("click", function (ev) {
@@ -1922,6 +2026,6 @@
     // Boot
     syncOrbitBtn();
     loadNebula(false);
-    requestAnimationFrame(drawFrame);
+    requestRender();
   });
 })(typeof window !== "undefined" ? window : globalThis);

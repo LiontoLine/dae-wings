@@ -483,11 +483,49 @@ pre,
 
 /* ---------------------------------------------------------------- Chat Main Column */
 .wings-chat-main {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   background: var(--w-bg);
+}
+
+.wings-stream-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.wings-jump-bottom {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 12;
+  border: 1px solid var(--w-border-strong);
+  background: var(--w-surface);
+  color: var(--w-ink);
+  box-shadow: var(--w-shadow);
+  border-radius: 999px;
+  padding: 6px 14px;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.wings-jump-bottom:hover {
+  border-color: var(--w-accent);
+  background: var(--w-accent-soft);
+  color: var(--w-accent-ink);
+}
+
+.wings-jump-bottom[hidden] {
+  display: none;
 }
 
 .wings-chat-topbar {
@@ -1863,21 +1901,346 @@ pre,
   border-color: var(--w-accent);
 }
 
+.wmd-cite.is-active-cite {
+  border-color: var(--w-accent);
+  box-shadow: 0 0 0 2px var(--w-accent-soft);
+  font-weight: 600;
+}
+
 .wings-cite-box {
   margin-bottom: 10px;
   padding: 10px 12px;
   border-radius: 12px;
-  border: 1px solid var(--w-accent);
+  border: 1px solid var(--w-border-strong);
   background: var(--w-surface-soft);
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
+.wings-cite-box.is-exact {
+  border-color: var(--w-accent);
+}
+
 .wings-cite-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.wings-cite-body {
+  max-height: 300px;
+  overflow: auto;
+  border-radius: 9px;
+  border: 1px solid var(--w-border);
+  background: var(--w-surface);
+  padding: 6px 0;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.76rem;
+  line-height: 1.55;
+}
+
+.wings-cite-section-label {
+  padding: 4px 10px;
+  margin: 4px 0 2px;
+  font-family: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--w-ink-dim);
+  background: var(--w-surface-soft);
+  border-top: 1px solid var(--w-border);
+  border-bottom: 1px solid var(--w-border);
+}
+
+.wings-cite-section-label:first-child {
+  margin-top: 0;
+  border-top: none;
+}
+
+.wings-cite-line {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr);
+  gap: 8px;
+  padding: 1px 10px 1px 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-left: 2px solid transparent;
+}
+
+.wings-cite-ln {
+  color: var(--w-ink-faint);
+  text-align: right;
+  user-select: none;
+}
+
+.wings-cite-line.is-target-steady {
+  border-left-color: var(--w-accent);
+  background: var(--w-accent-soft);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .wings-cite-line.is-target-pulse {
+    border-left-color: var(--w-accent);
+    animation: wings-cite-flash 1.45s ease-out forwards;
+  }
+  @keyframes wings-cite-flash {
+    0% {
+      background: rgba(76, 102, 255, 0.28);
+    }
+    32% {
+      background: rgba(76, 102, 255, 0.22);
+    }
+    100% {
+      background: rgba(76, 102, 255, 0.05);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wings-cite-line.is-target-pulse {
+    border-left-color: var(--w-accent);
+    background: var(--w-accent-soft);
+  }
+}
+
+/* ---------------------------------------------------------------- Stable Task Progress Card */
+.wings-task-card {
+  border: 1px solid var(--w-border);
+  background: var(--w-surface);
+  border-radius: 12px;
+  padding: 10px 14px;
+  margin: 4px 0;
+  box-shadow: var(--w-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wings-task-card.phase-awaiting_approval {
+  border-color: rgba(230, 155, 56, 0.55);
+  background: var(--w-warn-soft);
+}
+
+.wings-task-card.phase-failed {
+  border-color: rgba(207, 61, 76, 0.45);
+  background: var(--w-bad-soft);
+}
+
+.wings-task-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 24px;
+}
+
+.wings-task-status-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wings-task-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--w-accent);
+}
+
+.wings-task-card.phase-completed .wings-task-dot {
+  background: var(--w-ok);
+}
+
+.wings-task-card.phase-awaiting_approval .wings-task-dot {
+  background: var(--w-gold);
+}
+
+.wings-task-card.phase-failed .wings-task-dot {
+  background: var(--w-bad);
+}
+
+.wings-task-card.phase-paused .wings-task-dot {
+  background: var(--w-ink-faint);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .wings-task-card.phase-starting .wings-task-dot,
+  .wings-task-card.phase-working .wings-task-dot {
+    animation: wings-dot-breathe 1.5s ease-in-out infinite;
+  }
+  @keyframes wings-dot-breathe {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.82); }
+  }
+  .wings-task-headline.is-updating {
+    animation: wings-status-fade 120ms ease-out;
+  }
+  @keyframes wings-status-fade {
+    from { opacity: 0.25; }
+    to { opacity: 1; }
+  }
+}
+
+.wings-task-headline {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--w-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wings-task-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wings-task-sources {
+  font-size: 0.77rem;
+  color: var(--w-ink-dim);
+}
+
+.wings-task-sources summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.wings-task-sources ul {
+  margin: 4px 0 0 18px;
+  padding: 0;
+}
+
+.wings-task-details {
+  font-size: 0.76rem;
+  color: var(--w-ink-dim);
+  border-top: 1px dashed var(--w-border);
+  padding-top: 6px;
+}
+
+.wings-task-details summary {
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.wings-task-log-list {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wings-task-log-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: var(--w-surface-soft);
+}
+
+.wings-send-btn.is-submitting {
+  transform: scale(0.94);
+  opacity: 0.72;
+}
+
+.wings-attach-chip.is-pending {
+  border-color: var(--w-border-strong);
+}
+
+.wings-attach-chip.is-uploading {
+  border-color: var(--w-accent);
+  background: var(--w-accent-soft);
+}
+
+.wings-attach-chip.is-ingested {
+  border-color: rgba(19, 154, 104, 0.4);
+  background: var(--w-ok-soft);
+  color: var(--w-ok);
+}
+
+.wings-attach-chip.is-failed {
+  border-color: rgba(207, 61, 76, 0.45);
+  background: var(--w-bad-soft);
+  color: var(--w-bad);
+}
+
+.wings-attach-state {
+  font-size: 0.7rem;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--w-surface);
+  color: var(--w-ink-dim);
+  border: 1px solid var(--w-border);
+}
+
+.wings-attach-chip.is-ingested .wings-attach-state {
+  color: var(--w-ok);
+  border-color: rgba(19, 154, 104, 0.35);
+}
+
+.wings-attach-chip.is-failed .wings-attach-state {
+  color: var(--w-bad);
+  border-color: rgba(207, 61, 76, 0.35);
+}
+
+.wings-attach-retry {
+  border: 1px solid rgba(207, 61, 76, 0.45);
+  background: var(--w-surface);
+  color: var(--w-bad);
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 0.7rem;
+  cursor: pointer;
+}
+
+.dots-composer.drag-over::before {
+  content: "松开即可添为待发送素材（发送后入库至只读 sources/）";
+  display: block;
+  margin-bottom: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--w-surface);
+  color: var(--w-accent-ink);
+  font-size: 0.76rem;
+  font-weight: 600;
+  border: 1px dashed var(--w-accent);
+}
+
+/* Quiet inline memory feedback strip */
+.dots-event.auto-memory.wings-mem-quiet {
+  border: 1px solid var(--w-border);
+  background: transparent;
+  box-shadow: none;
+  padding: 6px 10px;
+  margin: 2px 0;
+}
+
+.wings-mem-quiet .dots-event-head {
+  font-size: 0.74rem;
+  color: var(--w-ink-faint);
+  margin-bottom: 4px;
+}
+
+.wings-mem-quiet .wings-auto-mem-row {
+  background: var(--w-surface-soft);
+  padding: 5px 9px;
+  font-size: 0.78rem;
+  transition: opacity 140ms ease, background 140ms ease;
+}
+
+.wings-mem-quiet .wings-auto-mem-row.is-settled {
+  opacity: 0.75;
 }
 
 .wings-revision-bar {
