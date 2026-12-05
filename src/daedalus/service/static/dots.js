@@ -1423,11 +1423,16 @@
       }
     });
 
+    var isDeliverable = Boolean(phase === "completed" && writtenFiles.length > 0);
+    var primaryArtifact = writtenFiles.length ? writtenFiles[writtenFiles.length - 1] : "";
+
     return {
       phase: phase,
       headline: headline,
       readFiles: readFiles,
       writtenFiles: writtenFiles,
+      primaryArtifact: primaryArtifact,
+      isDeliverable: isDeliverable,
       steps: steps,
       tainted: tainted,
       lastSeq: lastSeq,
@@ -1436,26 +1441,18 @@
     };
   }
 
+  function computeNavIndicatorRect(activeRect, containerRect) {
+    if (!activeRect || !containerRect) return null;
+    var top = Math.max(0, Number(activeRect.top || 0) - Number(containerRect.top || 0));
+    var left = Math.max(0, Number(activeRect.left || 0) - Number(containerRect.left || 0));
+    var width = Math.max(0, Number(activeRect.width || 0));
+    var height = Math.max(0, Number(activeRect.height || 0));
+    return { top: top, left: left, width: width, height: height };
+  }
+
   function renderTaskCardInner(summary, opts) {
     var animateStatus = Boolean(opts && opts.animateStatus);
     var keepLogOpen = Boolean(opts && opts.keepLogOpen);
-    var actions = [];
-    if (summary.writtenFiles && summary.writtenFiles.length) {
-      summary.writtenFiles.forEach(function (fp) {
-        actions.push(
-          '<button type="button" class="wings-btn ghost small" data-open-artifact="' +
-            esc(fp) +
-            '">📄 打开 ' +
-            esc(shortFileBase(fp)) +
-            "</button>"
-        );
-      });
-    }
-    if (summary.phase === "awaiting_approval") {
-      actions.push(
-        '<button type="button" class="wings-btn primary small" data-open-approvals="true">查看动作</button>'
-      );
-    }
     var sourcesBlock = "";
     if (summary.readFiles && summary.readFiles.length > 1) {
       sourcesBlock =
@@ -1496,6 +1493,78 @@
           "</ul></details>"
         : "";
 
+    // Flagship morph: once a file is confirmed written and the run completed,
+    // the SAME task card settles cleanly into a Deliverable Card ("成果卡")!
+    if (summary.isDeliverable && summary.primaryArtifact) {
+      var primary = summary.primaryArtifact;
+      var extras = (summary.writtenFiles || []).filter(function (fp) {
+        return fp !== primary;
+      });
+      var subText =
+        summary.readFiles && summary.readFiles.length
+          ? "基于 " + summary.readFiles.length + " 份只读素材生成"
+          : primary;
+      var extraRow = extras.length
+        ? '<div class="wings-deliverable-extras">' +
+          extras
+            .map(function (fp) {
+              return (
+                '<button type="button" class="wings-btn ghost small" data-open-artifact="' +
+                esc(fp) +
+                '">📄 ' +
+                esc(shortFileBase(fp)) +
+                "</button>"
+              );
+            })
+            .join("") +
+          "</div>"
+        : "";
+      return (
+        '<div class="wings-deliverable-bar">' +
+        '<div class="wings-deliverable-id">' +
+        '<span class="wings-deliverable-badge">✓ 已交付</span>' +
+        '<span class="wings-deliverable-name">📄 ' +
+        esc(shortFileBase(primary)) +
+        "</span>" +
+        '<span class="wings-deliverable-sub">' +
+        esc(subText) +
+        "</span>" +
+        "</div>" +
+        '<div class="wings-task-actions">' +
+        '<button type="button" class="wings-btn primary small" data-open-artifact="' +
+        esc(primary) +
+        '">预览</button>' +
+        '<button type="button" class="wings-btn ghost small" data-revise-artifact="' +
+        esc(primary) +
+        '">改稿</button>' +
+        '<button type="button" class="wings-btn ghost small" data-export-artifact="' +
+        esc(primary) +
+        '">导出</button>' +
+        "</div></div>" +
+        extraRow +
+        sourcesBlock +
+        detailsBlock
+      );
+    }
+
+    var actions = [];
+    if (summary.writtenFiles && summary.writtenFiles.length) {
+      summary.writtenFiles.forEach(function (fp) {
+        actions.push(
+          '<button type="button" class="wings-btn ghost small" data-open-artifact="' +
+            esc(fp) +
+            '">📄 打开 ' +
+            esc(shortFileBase(fp)) +
+            "</button>"
+        );
+      });
+    }
+    if (summary.phase === "awaiting_approval") {
+      actions.push(
+        '<button type="button" class="wings-btn primary small" data-open-approvals="true">查看动作</button>'
+      );
+    }
+
     return (
       '<div class="wings-task-head">' +
       '<div class="wings-task-status-wrap">' +
@@ -1515,9 +1584,12 @@
 
   function renderTaskCard(summary, opts) {
     var liveAttr = opts && opts.live ? ' data-live-task="true"' : "";
+    var classes = "wings-task-card phase-" + esc(summary.phase || "working");
+    if (summary.isDeliverable) classes += " is-deliverable";
+    if (opts && opts.morphFinish && summary.isDeliverable) classes += " is-morph-finish";
     return (
-      '<article class="wings-task-card phase-' +
-      esc(summary.phase || "working") +
+      '<article class="' +
+      classes +
       '" data-seq="' +
       esc(summary.lastSeq || "") +
       '"' +
@@ -1761,6 +1833,7 @@
     isNearBottom: isNearBottom,
     summarizeTaskRun: summarizeTaskRun,
     renderTaskCard: renderTaskCard,
+    computeNavIndicatorRect: computeNavIndicatorRect,
     groupTimelineItems: groupTimelineItems,
     renderWorkspaceFiles: renderWorkspaceFiles,
     renderVerificationReport: renderVerificationReport,
@@ -1853,6 +1926,9 @@
       liveTaskEvents: [],
       liveTaskHeadline: "",
       isSubmitting: false,
+      justSentAt: 0,
+      savedChatScrollTop: null,
+      savedChatAutoFollow: true,
       citeRequestSeq: 0,
       lastCiteTrigger: null,
       drawerOpenedByCite: false,
@@ -1948,8 +2024,39 @@
       applyTheme(shell.dataset.wingsTheme === "dark" ? "light" : "dark");
     });
 
-    // View switching
+    // View switching + shared sliding indicator + chat scroll memory
+    var elNavGroup = document.querySelector(".wings-nav-group");
+    var elNavIndicator = document.getElementById("wings-nav-indicator");
+
+    function syncNavIndicator(instant) {
+      if (!elNavGroup || !elNavIndicator) return;
+      var activeBtn = elNavGroup.querySelector(".wings-nav-btn.active[data-view]");
+      if (!activeBtn) return;
+      var rect = computeNavIndicatorRect(
+        activeBtn.getBoundingClientRect(),
+        elNavGroup.getBoundingClientRect()
+      );
+      if (!rect || !rect.height) return;
+      if (instant) {
+        elNavIndicator.style.transition = "none";
+      }
+      elNavIndicator.style.width = rect.width + "px";
+      elNavIndicator.style.height = rect.height + "px";
+      elNavIndicator.style.transform =
+        "translate3d(" + rect.left + "px, " + rect.top + "px, 0)";
+      elNavGroup.dataset.indicatorReady = "true";
+      if (instant) {
+        void elNavIndicator.offsetHeight;
+        elNavIndicator.style.transition = "";
+      }
+    }
+
     function switchView(viewName) {
+      var prevView = state.activeView;
+      if (prevView === "chat" && viewName !== "chat" && elStream) {
+        state.savedChatScrollTop = elStream.scrollTop;
+        state.savedChatAutoFollow = state.autoFollow;
+      }
       state.activeView = viewName;
       shell.dataset.activeView = viewName;
       document.querySelectorAll(".wings-nav-btn[data-view]").forEach(function (btn) {
@@ -1960,6 +2067,18 @@
       document.querySelectorAll(".wings-view[data-view-panel]").forEach(function (panel) {
         panel.classList.toggle("active", panel.dataset.viewPanel === viewName);
       });
+      syncNavIndicator(false);
+      if (viewName === "chat" && state.savedChatScrollTop !== null && elStream) {
+        var targetTop = state.savedChatScrollTop;
+        var targetFollow = state.savedChatAutoFollow;
+        requestAnimationFrame(function () {
+          elStream.scrollTop = targetTop;
+          state.autoFollow = targetFollow;
+          if (elJumpBottom) {
+            elJumpBottom.hidden = targetFollow || state.unreadBelowCount === 0;
+          }
+        });
+      }
       if (viewName === "brief") refreshBrief(false);
       if (viewName === "followups") refreshTriggers();
       if (viewName === "about") {
@@ -1972,6 +2091,12 @@
       btn.addEventListener("click", function () {
         switchView(btn.dataset.view);
       });
+    });
+    window.addEventListener("resize", function () {
+      syncNavIndicator(true);
+    });
+    requestAnimationFrame(function () {
+      syncNavIndicator(true);
     });
 
     // Right drawer
@@ -2171,6 +2296,18 @@
       }
     }
 
+    var wingSpreadTimer = 0;
+    function triggerSendWingSpread() {
+      if (!btnSend) return;
+      clearTimeout(wingSpreadTimer);
+      btnSend.classList.remove("is-wing-spread");
+      void btnSend.offsetWidth;
+      btnSend.classList.add("is-wing-spread");
+      wingSpreadTimer = setTimeout(function () {
+        btnSend.classList.remove("is-wing-spread");
+      }, 260);
+    }
+
     function renderAttachmentChips() {
       if (!state.attachments.length) {
         elAttachChips.innerHTML = "";
@@ -2201,9 +2338,12 @@
                 idx +
                 '">重试</button>'
               : "";
+          var magnetClass = att.justAdded ? " is-magnet-in" : "";
+          att.justAdded = false;
           return (
             '<span class="wings-attach-chip is-' +
             esc(st) +
+            magnetClass +
             '">📎 ' +
             esc(att.name) +
             " (" +
@@ -2231,6 +2371,7 @@
             error: "超过 512KB 上限",
             uploadedSource: null,
             shortHash: "",
+            justAdded: true,
           });
           renderAttachmentChips();
           elComposerStatus.textContent = file.name + " 超过 512KB 上限，无法入库";
@@ -2246,6 +2387,7 @@
             error: "",
             uploadedSource: null,
             shortHash: "",
+            justAdded: true,
           });
           renderAttachmentChips();
         };
@@ -2783,18 +2925,32 @@
         wrap.innerHTML = renderTaskCard(summary, {
           live: !settleAfter,
           animateStatus: false,
+          morphFinish: Boolean(settleAfter && summary.isDeliverable),
         });
         card = wrap.firstElementChild;
         if (card) elStream.appendChild(card);
       } else {
         var logDetails = card.querySelector(".wings-task-details");
         var keepOpen = Boolean(logDetails && logDetails.open);
-        card.className = "wings-task-card phase-" + summary.phase;
+        var wasDeliverable = card.classList.contains("is-deliverable");
+        var shouldMorph = Boolean(settleAfter && summary.isDeliverable && !wasDeliverable);
+        card.className =
+          "wings-task-card phase-" +
+          summary.phase +
+          (summary.isDeliverable ? " is-deliverable" : "") +
+          (shouldMorph ? " is-morph-finish" : "");
         if (summary.lastSeq) card.dataset.seq = String(summary.lastSeq);
         card.innerHTML = renderTaskCardInner(summary, {
           animateStatus: headlineChanged,
           keepLogOpen: keepOpen,
         });
+        if (shouldMorph) {
+          (function (morphEl) {
+            setTimeout(function () {
+              morphEl.classList.remove("is-morph-finish");
+            }, 220);
+          })(card);
+        }
         if (settleAfter) card.removeAttribute("data-live-task");
       }
       if (settleAfter) {
@@ -2809,8 +2965,21 @@
       if (welcome) elStream.innerHTML = "";
       var wrapper = document.createElement("div");
       wrapper.innerHTML = renderTimelineEvent(evt);
-      if (wrapper.firstElementChild) {
-        elStream.appendChild(wrapper.firstElementChild);
+      var node = wrapper.firstElementChild;
+      if (node) {
+        if (
+          evt &&
+          evt.type === "user_message" &&
+          state.justSentAt &&
+          Date.now() - state.justSentAt < 3500
+        ) {
+          state.justSentAt = 0;
+          node.classList.add("is-fresh-lift");
+          setTimeout(function () {
+            node.classList.remove("is-fresh-lift");
+          }, 220);
+        }
+        elStream.appendChild(node);
       }
     }
 
@@ -3004,6 +3173,8 @@
       state.lastSeq = 0;
       state.autoFollow = true;
       state.unreadBelowCount = 0;
+      state.savedChatScrollTop = null;
+      state.savedChatAutoFollow = true;
       state.liveTaskEvents = [];
       state.liveTaskHeadline = "";
       if (elJumpBottom) elJumpBottom.hidden = true;
@@ -3028,6 +3199,8 @@
       var switchingMission = state.activeMissionId && state.activeMissionId !== missionId;
       state.activeMissionId = missionId;
       if (!keepStream && switchingMission) {
+        state.savedChatScrollTop = null;
+        state.savedChatAutoFollow = true;
         clearDrawerPreviews();
       }
       return api("/api/dots/missions/" + encodeURIComponent(missionId)).then(function (detail) {
@@ -3081,7 +3254,11 @@
             connectStream(missionId);
           }
         }
-        if (!detail.running_in_background && elComposerStatus.textContent.indexOf("思考中") !== -1) {
+        if (
+          !detail.running_in_background &&
+          (elComposerStatus.textContent.indexOf("思考中") !== -1 ||
+            elComposerStatus.textContent.indexOf("处理中") !== -1)
+        ) {
           elComposerStatus.textContent =
             m.status === "COMPLETED"
               ? "已完成回复（可直接追问）"
@@ -3507,6 +3684,49 @@
         openWorkspaceFile(openArtifactBtn.dataset.openArtifact);
         return;
       }
+      var reviseArtifactBtn = ev.target.closest("[data-revise-artifact]");
+      if (reviseArtifactBtn) {
+        var revPath = reviseArtifactBtn.dataset.reviseArtifact || "";
+        if (revPath && inputBox) {
+          var prefix = "请修改 " + revPath + "：";
+          if (!inputBox.value.trim()) {
+            inputBox.value = prefix;
+          } else if (inputBox.value.indexOf(revPath) === -1) {
+            inputBox.value = prefix + inputBox.value.trim();
+          }
+          autoResizeInput();
+          inputBox.focus();
+          if (typeof inputBox.setSelectionRange === "function") {
+            var endPos = inputBox.value.length;
+            inputBox.setSelectionRange(endPos, endPos);
+          }
+          elComposerStatus.textContent = "已定位改稿目标：" + shortFileBase(revPath);
+        }
+        return;
+      }
+      var exportArtifactBtn = ev.target.closest("[data-export-artifact]");
+      if (exportArtifactBtn && state.activeMissionId) {
+        var expPath = exportArtifactBtn.dataset.exportArtifact || "";
+        if (!expPath) return;
+        exportArtifactBtn.disabled = true;
+        api(
+          "/api/dots/missions/" +
+            encodeURIComponent(state.activeMissionId) +
+            "/file?path=" +
+            encodeURIComponent(expPath)
+        )
+          .then(function (res) {
+            triggerDownload(shortFileBase(expPath) || "draft.md", (res && res.content) || "");
+            elComposerStatus.textContent = "已导出 " + shortFileBase(expPath);
+          })
+          .catch(function (err) {
+            elComposerStatus.textContent = "导出失败：" + err.message;
+          })
+          .finally(function () {
+            exportArtifactBtn.disabled = false;
+          });
+        return;
+      }
       var streamMemConfirm = ev.target.closest("[data-stream-mem-confirm]");
       if (streamMemConfirm) {
         var confirmMid = streamMemConfirm.dataset.streamMemConfirm;
@@ -3724,6 +3944,8 @@
               };
           elComposerStatus.textContent = isSteer ? "正在调整方向..." : "发送中...";
           return api(path, { method: "POST", body: JSON.stringify(body) }).then(function () {
+            state.justSentAt = Date.now();
+            triggerSendWingSpread();
             inputBox.value = "";
             autoResizeInput();
             state.attachments = [];

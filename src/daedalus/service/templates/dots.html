@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Dae-Wings</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-15" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-15" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-16" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-16" />
 </head>
 <body data-page="wings">
   <section
@@ -39,6 +39,7 @@
       </div>
 
       <div class="wings-nav-group" role="tablist" aria-label="功能视图">
+        <span id="wings-nav-indicator" class="wings-nav-indicator" aria-hidden="true"></span>
         <button type="button" class="wings-nav-btn active" data-view="chat" role="tab" aria-selected="true" title="聊天协作">
           <span class="wings-nav-ico" aria-hidden="true">💬</span>
           <span class="wings-nav-lbl">对话</span>
@@ -133,7 +134,7 @@
           <div class="wings-stream-wrap">
             <div id="dots-stream" class="dots-stream" aria-live="polite">
               <div class="wings-welcome" id="wings-welcome">
-                <img src="/static/wings-icon.svg?v=wings-p5-15" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
+                <img src="/static/wings-icon.svg?v=wings-p5-16" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
                 <h3>今天想一起搞定什么？</h3>
                 <p class="wings-sub">点下面一张卡片直接开始，或在底部输入框随口交代就好</p>
                 <div class="wings-quick-grid">
@@ -199,7 +200,11 @@
                   <span id="wings-model-label">连接模型</span>
                 </button>
                 <button type="submit" id="dots-send" class="wings-btn primary wings-send-btn" title="发送（Enter 发送，Shift + Enter 换行）" aria-label="发送">
-                  <span>↑</span>
+                  <svg class="wings-send-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path class="wings-send-wl" d="M12 16.6C10.1 12.7 7.3 9.7 3.6 7.8C5.3 11.6 7.7 14.5 11.4 16.7" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round" />
+                    <path class="wings-send-wr" d="M12 16.6C13.9 12.7 16.7 9.7 20.4 7.8C18.7 11.6 16.3 14.5 12.6 16.7" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round" />
+                    <path class="wings-send-stem" d="M12 17.4V7.1M9.2 9.9L12 7L14.8 9.9" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
                 </button>
               </div>
             </div>
@@ -662,7 +667,7 @@
     </dialog>
   </section>
 
-  <script src="/static/wings-md.js?v=wings-p5-15"></script>
-  <script src="/static/dots.js?v=wings-p5-15"></script>
+  <script src="/static/wings-md.js?v=wings-p5-16"></script>
+  <script src="/static/dots.js?v=wings-p5-16"></script>
 </body>
 </html>

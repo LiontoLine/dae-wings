@@ -574,10 +574,40 @@
     );
   }
 
+  function easeOutQuart(t) {
+    var clamped = Math.max(0, Math.min(1, Number(t) || 0));
+    return 1 - Math.pow(1 - clamped, 4);
+  }
+
+  function snapshotCamera(cam) {
+    if (!cam) return null;
+    return {
+      yaw: Number(cam.yaw || 0),
+      pitch: Number(cam.pitch || 0),
+      distance: Number(cam.distance || 900),
+      tx: Number(cam.tx || 0),
+      ty: Number(cam.ty || 0),
+      tz: Number(cam.tz || 0),
+    };
+  }
+
+  function interpolateCamera(fromCam, toCam, rawT) {
+    var e = easeOutQuart(rawT);
+    return {
+      yaw: fromCam.yaw + (toCam.yaw - fromCam.yaw) * e,
+      pitch: fromCam.pitch + (toCam.pitch - fromCam.pitch) * e,
+      distance: fromCam.distance + (toCam.distance - fromCam.distance) * e,
+      tx: fromCam.tx + (toCam.tx - fromCam.tx) * e,
+      ty: fromCam.ty + (toCam.ty - fromCam.ty) * e,
+      tz: fromCam.tz + (toCam.tz - fromCam.tz) * e,
+    };
+  }
+
   function shouldContinueAnimationLoop(opts) {
     if (!opts) return false;
     if (opts.dragging) return true;
     if (opts.reducedMotion) return false;
+    if (opts.flightActive) return true;
     if (opts.autoOrbit) return true;
     return !isCameraSettled(opts.cam);
   }
@@ -595,6 +625,9 @@
     computeConnectedSet: computeConnectedSet,
     renderInspectorHtml: renderInspectorHtml,
     isCameraSettled: isCameraSettled,
+    easeOutQuart: easeOutQuart,
+    snapshotCamera: snapshotCamera,
+    interpolateCamera: interpolateCamera,
     shouldContinueAnimationLoop: shouldContinueAnimationLoop,
   };
 
@@ -679,6 +712,9 @@
       reducedMotion: prefersReducedMotion,
       autoOrbit: !prefersReducedMotion,
       rafId: 0,
+      camFlight: null,
+      preFocusCamera: null,
+      preFocusClusterId: "",
       edgeKinds: {
         origin: true,
         evolution: true,
@@ -784,12 +820,75 @@
     }
 
     function snapCameraToTarget() {
+      state.camFlight = null;
       state.cam.yaw = state.cam.targetYaw;
       state.cam.pitch = state.cam.targetPitch;
       state.cam.distance = state.cam.targetDistance;
       state.cam.tx = state.cam.targetTx;
       state.cam.ty = state.cam.targetTy;
       state.cam.tz = state.cam.targetTz;
+    }
+
+    function startCameraFlight(targetPose, opts) {
+      var durationMs = opts && typeof opts.durationMs === "number" ? opts.durationMs : 420;
+      var onArrive = opts && typeof opts.onArrive === "function" ? opts.onArrive : null;
+      var to = {
+        yaw: typeof targetPose.yaw === "number" ? targetPose.yaw : state.cam.targetYaw,
+        pitch: typeof targetPose.pitch === "number" ? targetPose.pitch : state.cam.targetPitch,
+        distance:
+          typeof targetPose.distance === "number" ? targetPose.distance : state.cam.targetDistance,
+        tx: typeof targetPose.tx === "number" ? targetPose.tx : state.cam.targetTx,
+        ty: typeof targetPose.ty === "number" ? targetPose.ty : state.cam.targetTy,
+        tz: typeof targetPose.tz === "number" ? targetPose.tz : state.cam.targetTz,
+      };
+      state.cam.targetYaw = to.yaw;
+      state.cam.targetPitch = to.pitch;
+      state.cam.targetDistance = to.distance;
+      state.cam.targetTx = to.tx;
+      state.cam.targetTy = to.ty;
+      state.cam.targetTz = to.tz;
+      if (state.reducedMotion || durationMs <= 0) {
+        snapCameraToTarget();
+        if (onArrive) onArrive();
+        requestRender();
+        return;
+      }
+      state.camFlight = {
+        from: snapshotCamera(state.cam),
+        to: to,
+        startMs: typeof performance !== "undefined" ? performance.now() : Date.now(),
+        durationMs: durationMs,
+        onArrive: onArrive,
+      };
+      requestRender();
+    }
+
+    function capturePreFocusCameraIfNeeded() {
+      if (!state.preFocusCamera) {
+        state.preFocusCamera = snapshotCamera(state.cam);
+        state.preFocusClusterId = state.activeClusterId || "";
+      }
+    }
+
+    function exitFocusToPreviousCamera() {
+      state.selectedId = "";
+      if (elInspector) {
+        elInspector.hidden = true;
+        elInspector.classList.remove("is-settling");
+      }
+      if (state.preFocusCamera) {
+        var bookmark = state.preFocusCamera;
+        var prevCluster = state.preFocusClusterId || "";
+        state.preFocusCamera = null;
+        state.preFocusClusterId = "";
+        state.activeClusterId = prevCluster;
+        state.autoOrbit = false;
+        syncOrbitBtn();
+        renderCloudDock();
+        startCameraFlight(bookmark, { durationMs: 380 });
+      } else {
+        requestRender();
+      }
     }
 
     function requestRender() {
@@ -855,17 +954,13 @@
         if (d > maxR) maxR = d;
       });
 
-      state.cam.targetTx = cx;
-      state.cam.targetTy = cy;
-      state.cam.targetTz = cz;
-      if (closeUp) {
-        // Fly right inside the cluster so LOD Level 3 floating memory content cards appear!
-        state.cam.targetDistance = Math.max(220, Math.min(350, maxR * 2.15));
-      } else {
-        state.cam.targetDistance = Math.max(580, Math.min(1180, maxR * 2.45));
-      }
-      if (state.reducedMotion) snapCameraToTarget();
-      requestRender();
+      var nextDist = closeUp
+        ? Math.max(220, Math.min(350, maxR * 2.15))
+        : Math.max(580, Math.min(1180, maxR * 2.45));
+      startCameraFlight(
+        { tx: cx, ty: cy, tz: cz, distance: nextDist },
+        { durationMs: closeUp ? 440 : 400 }
+      );
     }
 
     function flyToCluster(clusterId) {
@@ -873,6 +968,7 @@
         return n.cluster_id === clusterId;
       });
       if (!members.length) return;
+      capturePreFocusCameraIfNeeded();
       state.autoOrbit = false;
       syncOrbitBtn();
       flyToNodes(members, true);
@@ -940,14 +1036,22 @@
       elCloudList.innerHTML = html;
     }
 
-    function openInspector(nodeId) {
+    function openInspector(nodeId, animateSettle) {
       state.selectedId = nodeId || "";
       var node = state.byId[state.selectedId];
       if (!node) {
         elInspector.hidden = true;
+        elInspector.classList.remove("is-settling");
         return;
       }
       elInspector.hidden = false;
+      if (animateSettle && !state.reducedMotion) {
+        elInspector.classList.remove("is-settling");
+        void elInspector.offsetWidth;
+        elInspector.classList.add("is-settling");
+      } else {
+        elInspector.classList.remove("is-settling");
+      }
       if (node.kind === "mission") {
         elInspTitle.textContent = "✦ " + (node.title || node.label);
         elInspBadges.innerHTML =
@@ -977,18 +1081,35 @@
       elInspBody.innerHTML = renderInspectorHtml(node, state.edges, state.byId, state.clustersById);
     }
 
-    function focusNode(nodeId) {
+    function focusNode(nodeId, targetDist) {
       var node = state.byId[nodeId];
       if (!node) return;
+      var wasOpen = Boolean(state.selectedId && !elInspector.hidden);
+      capturePreFocusCameraIfNeeded();
       state.autoOrbit = false;
       syncOrbitBtn();
-      openInspector(nodeId);
-      state.cam.targetTx = node.x;
-      state.cam.targetTy = node.y;
-      state.cam.targetTz = node.z;
-      state.cam.targetDistance = Math.min(state.cam.targetDistance, 290);
-      if (state.reducedMotion) snapCameraToTarget();
-      requestRender();
+      state.selectedId = nodeId;
+      var destDist =
+        typeof targetDist === "number" ? targetDist : Math.min(state.cam.targetDistance, 290);
+      if (wasOpen || state.reducedMotion) {
+        openInspector(nodeId, false);
+        startCameraFlight(
+          { tx: node.x, ty: node.y, tz: node.z, distance: destDist },
+          { durationMs: 380 }
+        );
+      } else {
+        startCameraFlight(
+          { tx: node.x, ty: node.y, tz: node.z, distance: destDist },
+          {
+            durationMs: 420,
+            onArrive: function () {
+              if (state.selectedId === nodeId) {
+                openInspector(nodeId, true);
+              }
+            },
+          }
+        );
+      }
     }
 
     function applyGraphData(data, keepSelection) {
@@ -1216,16 +1337,39 @@
         state.cam.targetYaw += 0.0011;
       }
 
-      // Smooth damped 3D camera kinematics (snaps immediately when reduced-motion is active)
+      // Smooth fast-launch / smooth-decelerate timed flight or damped interactive camera
       if (state.reducedMotion) {
-        snapCameraToTarget();
+        if (state.camFlight) {
+          var rmArrive = state.camFlight.onArrive;
+          snapCameraToTarget();
+          if (rmArrive) rmArrive();
+        } else {
+          snapCameraToTarget();
+        }
+      } else if (state.camFlight) {
+        var fl = state.camFlight;
+        var nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+        var progress = fl.durationMs > 0 ? (nowMs - fl.startMs) / fl.durationMs : 1;
+        if (progress >= 1) {
+          var onArrive = fl.onArrive;
+          snapCameraToTarget();
+          if (onArrive) onArrive();
+        } else {
+          var pose = interpolateCamera(fl.from, fl.to, progress);
+          state.cam.yaw = pose.yaw;
+          state.cam.pitch = pose.pitch;
+          state.cam.distance = pose.distance;
+          state.cam.tx = pose.tx;
+          state.cam.ty = pose.ty;
+          state.cam.tz = pose.tz;
+        }
       } else {
-        state.cam.yaw += (state.cam.targetYaw - state.cam.yaw) * 0.12;
-        state.cam.pitch += (state.cam.targetPitch - state.cam.pitch) * 0.12;
-        state.cam.distance += (state.cam.targetDistance - state.cam.distance) * 0.12;
-        state.cam.tx += (state.cam.targetTx - state.cam.tx) * 0.12;
-        state.cam.ty += (state.cam.targetTy - state.cam.ty) * 0.12;
-        state.cam.tz += (state.cam.targetTz - state.cam.tz) * 0.12;
+        state.cam.yaw += (state.cam.targetYaw - state.cam.yaw) * 0.14;
+        state.cam.pitch += (state.cam.targetPitch - state.cam.pitch) * 0.14;
+        state.cam.distance += (state.cam.targetDistance - state.cam.distance) * 0.14;
+        state.cam.tx += (state.cam.targetTx - state.cam.tx) * 0.14;
+        state.cam.ty += (state.cam.targetTy - state.cam.ty) * 0.14;
+        state.cam.tz += (state.cam.targetTz - state.cam.tz) * 0.14;
         if (!state.autoOrbit && !state.dragMode && isCameraSettled(state.cam)) {
           snapCameraToTarget();
         }
@@ -1697,6 +1841,7 @@
         shouldContinueAnimationLoop({
           autoOrbit: state.autoOrbit,
           dragging: Boolean(state.dragMode),
+          flightActive: Boolean(state.camFlight),
           cam: state.cam,
           reducedMotion: state.reducedMotion,
         })
@@ -1711,6 +1856,7 @@
     });
 
     canvas.addEventListener("pointerdown", function (ev) {
+      state.camFlight = null;
       state.pointerMoved = false;
       state.dragMode = ev.shiftKey || ev.button === 2 ? "pan" : "orbit";
       state.dragStart = {
@@ -1823,9 +1969,13 @@
           flyToCluster(hitCl);
           return;
         }
-        state.selectedId = "";
-        elInspector.hidden = true;
-        requestRender();
+        if (state.selectedId || state.preFocusCamera) {
+          exitFocusToPreviousCamera();
+        } else {
+          state.selectedId = "";
+          elInspector.hidden = true;
+          requestRender();
+        }
       }
     });
 
@@ -1834,10 +1984,7 @@
       if (hit) {
         state.activeClusterId = hit.cluster_id || "";
         renderCloudDock();
-        focusNode(hit.id);
-        state.cam.targetDistance = 240;
-        if (state.reducedMotion) snapCameraToTarget();
-        requestRender();
+        focusNode(hit.id, 240);
       }
     });
 
@@ -1845,6 +1992,7 @@
       "wheel",
       function (ev) {
         ev.preventDefault();
+        state.camFlight = null;
         var factor = ev.deltaY > 0 ? 1.12 : 0.88;
         state.cam.targetDistance = Math.max(150, Math.min(1650, state.cam.targetDistance * factor));
         if (state.reducedMotion) snapCameraToTarget();
@@ -1863,6 +2011,8 @@
       if (state.activeClusterId) {
         flyToCluster(state.activeClusterId);
       } else {
+        state.preFocusCamera = null;
+        state.preFocusClusterId = "";
         flyToNodes(state.nodes, false);
       }
     });
@@ -1924,6 +2074,8 @@
     });
 
     document.getElementById("nebula-reset-view").addEventListener("click", function () {
+      state.preFocusCamera = null;
+      state.preFocusClusterId = "";
       state.activeClusterId = "";
       state.tempFilter = "";
       state.searchQuery = "";
@@ -1978,9 +2130,15 @@
     });
 
     document.getElementById("nebula-insp-close").addEventListener("click", function () {
-      state.selectedId = "";
-      elInspector.hidden = true;
-      requestRender();
+      exitFocusToPreviousCamera();
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Escape") return;
+      if (state.selectedId || state.preFocusCamera) {
+        ev.preventDefault();
+        exitFocusToPreviousCamera();
+      }
     });
 
     elInspBody.addEventListener("click", function (ev) {

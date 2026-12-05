@@ -303,3 +303,111 @@ assert(taskItems.every((it) => it.summary.phase === "completed"), "no orphan pha
         )
         assert after_temp == pytest.approx(before_temp, abs=1e-9)
 
+
+def test_six_signature_animations_and_motion_discipline() -> None:
+    """Verify all 6 signature Dae-Wings animations + calm timing/reduced-motion discipline."""
+    dots_html = (TEMPLATES_DIR / "dots.html").read_text(encoding="utf-8")
+    dots_css = (STATIC_DIR / "dots.css").read_text(encoding="utf-8")
+    dots_js_path = STATIC_DIR / "dots.js"
+    dots_js_src = dots_js_path.read_text(encoding="utf-8")
+    nebula_js_path = STATIC_DIR / "nebula.js"
+    nebula_js_src = nebula_js_path.read_text(encoding="utf-8")
+    nebula_css = (STATIC_DIR / "nebula.css").read_text(encoding="utf-8")
+
+    # 1. Send button wing-spread + quiet brand emblem (no perpetual busy flapping)
+    assert 'class="wings-send-ico"' in dots_html
+    assert "wings-send-wl" in dots_html and "wings-send-wr" in dots_html
+    assert "wings-flutter" not in dots_css, "brand logo must stay quiet instead of perpetual flapping"
+    assert "triggerSendWingSpread()" in dots_js_src
+    assert "is-fresh-lift" in dots_js_src and "is-fresh-lift" in dots_css
+
+    # 2. Magnetic composer drop rim & single-shot chip entrance
+    assert ".dots-composer.drag-over" in dots_css
+    assert "is-magnet-in" in dots_js_src and "wings-chip-magnet" in dots_css
+
+    # 3. Deliverable card morph CSS + 620ms citation glow + 200ms drawer slide-in
+    assert "--w-t-press: 100ms;" in dots_css
+    assert "--w-t-state: 160ms;" in dots_css
+    assert "--w-t-drawer: 200ms;" in dots_css
+    assert "--w-t-cite: 620ms;" in dots_css
+    assert "wings-deliverable-morph" in dots_css
+
+    # 4. Shared 4-view sliding indicator + chat scroll memory
+    assert 'id="wings-nav-indicator"' in dots_html
+    assert "syncNavIndicator" in dots_js_src
+    assert "savedChatScrollTop" in dots_js_src
+
+    # 5. Nebula fly-in -> settle & return to prior camera (Esc / close)
+    assert "capturePreFocusCameraIfNeeded" in nebula_js_src
+    assert "exitFocusToPreviousCamera" in nebula_js_src
+    assert "neb-insp-settle" in nebula_css
+    assert "prefers-reduced-motion: reduce" in dots_css
+    assert "prefers-reduced-motion: reduce" in nebula_css
+
+    _run_node(
+        f"""
+const assert = require("assert");
+global.WingsMD = require({json.dumps(str(STATIC_DIR / "wings-md.js"))});
+const ui = require({json.dumps(str(dots_js_path))});
+const neb = require({json.dumps(str(nebula_js_path))});
+
+// Deliverable Card morph: completed + written file -> Deliverable Card with 预览 · 改稿 · 导出
+const delivSummary = ui.summarizeTaskRun([
+  {{ seq: 1, type: "session_started", payload: {{}} }},
+  {{ seq: 2, type: "tool_result", payload: {{ tool_name: "fs_read", ok: true, output_preview: '{{"path":"sources/a.md"}}' }} }},
+  {{ seq: 3, type: "tool_result", payload: {{ tool_name: "fs_read", ok: true, output_preview: '{{"path":"sources/b.md"}}' }} }},
+  {{ seq: 4, type: "tool_result", payload: {{ tool_name: "fs_write", ok: true, output_preview: '{{"path":"drafts/minutes.md"}}' }} }},
+  {{ seq: 5, type: "session_finished", payload: {{ status: "COMPLETED", answer: "完成", artifacts_written: ["drafts/minutes.md"] }} }},
+], {{ role: "notes" }});
+assert.strictEqual(delivSummary.isDeliverable, true);
+assert.strictEqual(delivSummary.primaryArtifact, "drafts/minutes.md");
+
+// History replay render must NOT include is-morph-finish animation class!
+const histHtml = ui.renderTaskCard(delivSummary);
+assert(histHtml.includes("is-deliverable"), "completed written artifact must render deliverable card");
+assert(!histHtml.includes("is-morph-finish"), "history replay must NEVER replay morph animation");
+assert(histHtml.includes("已交付"));
+assert(histHtml.includes('data-open-artifact="drafts/minutes.md"') && histHtml.includes(">预览<"));
+assert(histHtml.includes('data-revise-artifact="drafts/minutes.md"') && histHtml.includes(">改稿<"));
+assert(histHtml.includes('data-export-artifact="drafts/minutes.md"') && histHtml.includes(">导出<"));
+assert(histHtml.includes("基于 2 份只读素材生成"));
+
+// Live transition explicitly opts into one-shot is-morph-finish
+const liveMorphHtml = ui.renderTaskCard(delivSummary, {{ morphFinish: true }});
+assert(liveMorphHtml.includes("is-morph-finish"));
+
+// Working / failed runs must NOT become deliverable cards
+const workingSum = ui.summarizeTaskRun([
+  {{ seq: 1, type: "tool_result", payload: {{ tool_name: "fs_write", ok: true, output_preview: '{{"path":"drafts/wip.md"}}' }} }},
+]);
+assert.strictEqual(workingSum.isDeliverable, false);
+
+// Shared sliding nav indicator geometry
+const rect = ui.computeNavIndicatorRect(
+  {{ top: 164, left: 8, width: 56, height: 48 }},
+  {{ top: 100, left: 8, width: 56, height: 260 }}
+);
+assert.deepStrictEqual(rect, {{ top: 64, left: 0, width: 56, height: 48 }});
+
+// Nebula easeOutQuart (fast launch, smooth late deceleration) + camera snapshot/interpolation
+assert.strictEqual(neb.easeOutQuart(0), 0);
+assert(neb.easeOutQuart(0.5) > 0.9, "easeOutQuart should launch fast and decelerate smoothly");
+assert.strictEqual(neb.easeOutQuart(1), 1);
+
+const camA = neb.snapshotCamera({{ yaw: 0.4, pitch: 0.2, distance: 900, tx: 0, ty: 0, tz: 0 }});
+const camB = {{ yaw: 0.4, pitch: 0.2, distance: 260, tx: 100, ty: -40, tz: 60 }};
+const mid = neb.interpolateCamera(camA, camB, 0.5);
+assert(mid.distance < 350 && mid.distance > 260, "fast-launch interpolation expected near target by t=0.5");
+assert.strictEqual(camA.distance, 900, "snapshotCamera must stay immutable");
+assert.strictEqual(
+  neb.shouldContinueAnimationLoop({{ autoOrbit: false, dragging: false, flightActive: true, cam: camA, reducedMotion: false }}),
+  true
+);
+assert.strictEqual(
+  neb.shouldContinueAnimationLoop({{ autoOrbit: false, dragging: false, flightActive: true, cam: camA, reducedMotion: true }}),
+  false
+);
+"""
+    )
+
+
