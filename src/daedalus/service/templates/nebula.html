@@ -3,114 +3,137 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Dae-Wings · 3D 记忆星云</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-nebula-6" />
-  <link rel="stylesheet" href="/static/nebula.css?v=wings-nebula-6" />
+  <title>Dae-Wings · 记忆星云</title>
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-nebula-7" />
+  <link rel="stylesheet" href="/static/nebula.css?v=wings-nebula-7" />
 </head>
 <body data-page="wings-nebula">
   <div id="nebula-shell" class="nebula-shell" data-version="{{ version }}">
-    <!-- Full-Viewport 3D Volumetric Starfield Canvas -->
-    <canvas id="nebula-canvas" class="nebula-canvas" aria-label="3D 记忆星云关系图谱画布"></canvas>
+    <!-- Full-Viewport 2D Orthographic Continuum Map Canvas -->
+    <canvas id="nebula-canvas" class="nebula-canvas" aria-label="记忆星云二维连续谱观测画布"></canvas>
 
-    <!-- Floating Hover Tooltip -->
+    <!-- Minimal Hover Readout -->
     <div id="nebula-tooltip" class="nebula-tooltip" hidden></div>
 
-    <!-- Empty State CTA Overlay (only shown when zero memories exist) -->
+    <!-- Empty State Overlay (only when zero memories exist) -->
     <div id="nebula-empty" class="nebula-empty-overlay" hidden>
       <div class="nebula-empty-card">
-        <div class="nebula-empty-orb" aria-hidden="true">🌌</div>
-        <h2>你的 3D 记忆星海还很安静</h2>
-        <p>随着日常对话推进，Dae-Wings 会自动沉淀背景、习惯与演化脉络；也可以先一键载入一组可随时无痕清空的示例记忆星云，在 3D 星空中穿梭查看。</p>
+        <div class="neb-empty-tag">记忆数据模拟观测图 · 空场</div>
+        <h2>当前记忆底噪区尚无信号核</h2>
+        <p>随着你在工作台中推进日常对话，Dae-Wings 会自动沉淀背景、偏好与演化脉络；也可以先载入一组可随时无痕清空的示例记忆数据，查看连续谱分布与等值线结构。</p>
         <div class="nebula-empty-actions">
-          <button type="button" id="nebula-empty-seed" class="neb-btn primary">✨ 载入示例记忆星云</button>
-          <a href="/wings" class="neb-btn ghost">← 回到工作台聊天</a>
+          <button type="button" id="nebula-empty-seed" class="neb-btn primary">载入示例数据</button>
+          <a href="/wings" class="neb-btn ghost">← 返回工作台</a>
         </div>
       </div>
     </div>
 
-    <!-- Top Floating Observatory HUD -->
+    <!-- Top Slim Observatory Bar -->
     <header class="nebula-topbar">
       <div class="nebula-brand">
-        <a href="/wings" class="neb-btn ghost small" title="返回 Dae-Wings 对话工作台">← 返回工作台</a>
+        <a href="/wings" class="neb-btn ghost small" title="返回 Dae-Wings 对话工作台">← 工作台</a>
         <div class="nebula-title-wrap">
-          <h1>🌌 3D 记忆星云</h1>
-          <span class="nebula-sub">左键旋转星空 · 滚轮深入星团看记忆内容 · Shift+拖拽平移</span>
+          <h1>记忆星云</h1>
+          <span class="neb-disclaimer-badge">记忆数据模拟观测图</span>
         </div>
       </div>
 
       <div id="nebula-kpis" class="nebula-kpis" aria-live="polite">
-        <div class="neb-kpi"><strong id="kpi-clusters">0</strong><span>云团</span></div>
-        <div class="neb-kpi"><strong id="kpi-memories">0</strong><span>记忆星</span></div>
-        <div class="neb-kpi"><strong id="kpi-missions">0</strong><span>任务源</span></div>
-        <div class="neb-kpi"><strong id="kpi-edges">0</strong><span>连线</span></div>
-        <div class="neb-kpi"><strong id="kpi-temp">0.00</strong><span>均温</span></div>
+        <span class="neb-readout">云团 <strong id="kpi-clusters">0</strong></span>
+        <span class="neb-readout">信号核 <strong id="kpi-memories">0</strong></span>
+        <span class="neb-readout">来源任务 <strong id="kpi-missions">0</strong></span>
+        <span class="neb-readout">关联 <strong id="kpi-edges">0</strong></span>
+        <span class="neb-readout">均温 <strong id="kpi-temp">0.00</strong></span>
       </div>
 
       <div class="nebula-actions">
-        <input id="nebula-search" type="search" class="neb-search" placeholder="搜索记忆、标签或任务..." aria-label="搜索星云节点" />
-        <button type="button" id="nebula-orbit-btn" class="neb-btn accent small active" title="开关缓慢 3D 环绕漫游">🌀 漫游中</button>
-        <button type="button" id="nebula-seed-btn" class="neb-btn accent small" title="一键注入带 demo 标记的示例记忆星云（可随时无痕清空）">✨ 载入示例</button>
-        <button type="button" id="nebula-clear-demo-btn" class="neb-btn warn small" hidden title="仅删除带 demo_nebula 标记的示例记忆，不触碰真实记忆">🧹 清空示例</button>
-        <button type="button" id="nebula-reset-view" class="neb-btn ghost small" title="回到星系全景视角">⌖ 全景</button>
-        <button type="button" id="nebula-refresh" class="neb-btn ghost small" title="重新从本地数据库刷新星云">↻</button>
+        <input id="nebula-search" type="search" class="neb-search" placeholder="定位信号核 / 关键词..." aria-label="定位记忆信号核" />
+        <button type="button" id="nebula-seed-btn" class="neb-btn ghost small" title="注入可随时无痕清空的示例记忆数据">载入示例</button>
+        <button type="button" id="nebula-clear-demo-btn" class="neb-btn warn small" hidden title="仅清空带示例标记的演示记忆，不触碰真实记忆">清空示例</button>
+        <button type="button" id="nebula-reset-view" class="neb-btn ghost small" title="恢复正交全景视图">全景</button>
+        <button type="button" id="nebula-refresh" class="neb-btn ghost small" title="刷新本地记忆连续谱">↻</button>
       </div>
     </header>
 
-    <!-- Bottom-Left Floating Cloud Catalog & Layer Filters -->
-    <aside class="nebula-dock" aria-label="云团目录与图层筛选">
-      <div class="nebula-dock-section">
-        <div class="nebula-dock-head">
-          <strong>记忆星团（点击飞入近景细看）</strong>
-          <div class="nebula-zoom-controls">
-            <span id="nebula-lod-badge" class="neb-lod-badge">🔭 星系全景</span>
-            <button type="button" id="nebula-zoom-in" class="neb-mini-btn" title="推近进入星团内部">＋</button>
-            <button type="button" id="nebula-zoom-out" class="neb-mini-btn" title="拉远回到星系全景">－</button>
-          </div>
-        </div>
+    <!-- Bottom-Left Minimal Instrument Controls & Low-Contrast Telemetry -->
+    <aside class="nebula-controls" aria-label="观测切片与显像参数">
+      <div class="neb-ctrl-row">
+        <span class="neb-ctrl-label">云团</span>
         <div id="nebula-cloud-list" class="nebula-cloud-list"></div>
       </div>
 
-      <div class="nebula-dock-divider"></div>
-
-      <div class="nebula-dock-section nebula-filter-row">
-        <div class="nebula-filter-group" role="group" aria-label="连线图层">
-          <button type="button" class="neb-chip active" data-edge-toggle="origin"><span class="dot cyan"></span>任务生长</button>
-          <button type="button" class="neb-chip active" data-edge-toggle="evolution"><span class="dot gold"></span>认知演化</button>
-          <button type="button" class="neb-chip active" data-edge-toggle="semantic"><span class="dot violet"></span>语义缠绕</button>
-          <button type="button" class="neb-chip active" data-edge-toggle="co_domain"><span class="dot silver"></span>同域共振</button>
+      <div class="neb-ctrl-row neb-ctrl-params">
+        <div class="neb-param-group" aria-label="平移与缩放">
+          <span class="neb-ctrl-label">视图</span>
+          <button type="button" id="nebula-zoom-out" class="neb-mini-btn" title="缩小视图">−</button>
+          <button type="button" id="nebula-zoom-in" class="neb-mini-btn" title="放大视图">＋</button>
+          <button type="button" id="nebula-contour-btn" class="neb-toggle-btn active" aria-pressed="true" title="在选中云团上叠加等强度轮廓线">等值线</button>
         </div>
-        <div class="nebula-filter-group" role="group" aria-label="温度筛选">
-          <button type="button" class="neb-chip active" data-temp-filter="">全部温度</button>
-          <button type="button" class="neb-chip" data-temp-filter="hot">🔥 核心</button>
-          <button type="button" class="neb-chip" data-temp-filter="warm">🌤️ 习得</button>
-          <button type="button" class="neb-chip" data-temp-filter="cold">❄️ 渐冷</button>
+
+        <div class="neb-param-group neb-stretch-group" aria-label="对数强度范围">
+          <span class="neb-ctrl-label">强度范围</span>
+          <label class="neb-range-wrap" title="噪声底截断（下限）">
+            <span>下</span>
+            <input id="nebula-cut-min" type="range" min="0" max="45" step="1" value="3" />
+          </label>
+          <label class="neb-range-wrap" title="峰值拉伸上限">
+            <span>上</span>
+            <input id="nebula-cut-max" type="range" min="55" max="100" step="1" value="98" />
+          </label>
+          <span id="nebula-stretch-readout" class="neb-mono-val">0.03–0.98</span>
+        </div>
+
+        <div class="neb-param-group" role="group" aria-label="信号层级筛选">
+          <button type="button" class="neb-chip active" data-temp-filter="">全部</button>
+          <button type="button" class="neb-chip" data-temp-filter="hot">高亮核</button>
+          <button type="button" class="neb-chip" data-temp-filter="warm">中信号</button>
+          <button type="button" class="neb-chip" data-temp-filter="cold">弱外围</button>
         </div>
       </div>
 
-      <div class="nebula-legend-foot">
-        <span>✦ 脉冲菱星 = 任务源头</span>
-        <span>☀ 暖金星芒 = 核心底色</span>
-        <span>滚轮推进即可展开星团记忆全文卡片</span>
-        <span id="nebula-cloud-summary" class="nebula-hint"></span>
+      <div class="neb-telemetry-foot">
+        <span id="nebula-layer-readout">图层: 全场连续谱</span>
+        <span class="neb-sep">·</span>
+        <span id="nebula-zoom-readout">缩放: 1.00×</span>
+        <span class="neb-sep">·</span>
+        <span id="nebula-lod-badge">切片: 全景</span>
+        <span class="neb-sep">·</span>
+        <span id="nebula-cloud-summary">拖拽平移 · 滚轮以指针为中心推近</span>
       </div>
     </aside>
 
-    <!-- Right Slide-In Node Inspector Drawer -->
-    <aside id="nebula-inspector" class="nebula-inspector" aria-label="节点详情检视" hidden>
+    <!-- Edge Relative Signal Intensity Colorbar -->
+    <aside id="nebula-colorbar" class="nebula-colorbar" aria-label="相对信号强度色阶">
+      <div class="neb-cb-title">相对信号强度</div>
+      <div class="neb-cb-body">
+        <canvas id="nebula-colorbar-canvas" class="neb-cb-canvas" width="12" height="168" aria-hidden="true"></canvas>
+        <div class="neb-cb-ticks">
+          <span id="neb-cb-max">1.00</span>
+          <span>0.75</span>
+          <span>0.50</span>
+          <span>0.25</span>
+          <span id="neb-cb-min">0.00</span>
+        </div>
+      </div>
+      <div class="neb-cb-scale">对数拉伸</div>
+    </aside>
+
+    <!-- Calm Right Signal Core Inspector -->
+    <aside id="nebula-inspector" class="nebula-inspector" aria-label="信号核详情" hidden>
       <div class="nebula-insp-head">
         <div>
           <span id="insp-badge-row" class="neb-badges"></span>
-          <h2 id="insp-title">选中一颗记忆星</h2>
+          <h2 id="insp-title">选中一个信号核</h2>
         </div>
         <button type="button" id="nebula-insp-close" class="neb-icon-btn" aria-label="关闭详情">✕</button>
       </div>
       <div id="nebula-insp-body" class="nebula-insp-body"></div>
     </aside>
 
-    <!-- Subtle Status Toast -->
+    <!-- Quiet Status Toast -->
     <div id="nebula-toast" class="nebula-toast" hidden></div>
   </div>
 
-  <script src="/static/nebula.js?v=wings-nebula-6"></script>
+  <script src="/static/nebula.js?v=wings-nebula-7"></script>
 </body>
 </html>

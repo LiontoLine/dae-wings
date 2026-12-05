@@ -124,11 +124,15 @@ def test_nebula_html_route_offline_integrity_and_homepage_entry(tmp_path: Path) 
     html_src = (TEMPLATES_DIR / "nebula.html").read_text(encoding="utf-8")
     js_src = (STATIC_DIR / "nebula.js").read_text(encoding="utf-8")
 
-    # Zero CDN and zero legacy Daedalus branding
+    # Zero CDN, zero legacy Daedalus branding, explicit honest observatory labeling, zero fake astronomy
     assert "Daedalus" not in html_src
     assert "cdn.jsdelivr.net" not in html_src
     assert "unpkg.com" not in html_src
     assert "https://fonts." not in html_src
+    assert "记忆数据模拟观测图" in html_src
+    assert "相对信号强度" in html_src
+    for fake_unit in ("GHz", "MHz", "Jy/beam", "J2000"):
+        assert fake_unit not in html_src and fake_unit not in js_src
 
     # Unique IDs in nebula.html and every getElementById in nebula.js exists
     class _IdParser(HTMLParser):
@@ -167,7 +171,7 @@ def test_nebula_html_route_offline_integrity_and_homepage_entry(tmp_path: Path) 
 
 
 def test_nebula_js_layout_physics_connected_set_and_inspector_xss_safety() -> None:
-    """Verify nebula.js pure layout engine, constellation tracing, and XSS-safe inspector HTML."""
+    """Verify 2D orthographic continuum field, log stretch, Marching Squares contours, slice zoom & XSS safety."""
     _run_node(
         f"""
         const assert = require("assert");
@@ -189,30 +193,58 @@ def test_nebula_js_layout_physics_connected_set_and_inspector_xss_safety() -> No
           ]
         }};
 
-        const layout = ui.computeInitialLayout(sampleGraph);
+        const layout = ui.computeContinuumLayout(sampleGraph);
         assert.strictEqual(layout.nodes.length, 3);
         layout.nodes.forEach((n) => {{
-          assert(Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.z), "3D coords must be finite");
+          assert(Number.isFinite(n.x) && Number.isFinite(n.y), "2D orthographic coords must be finite");
+          assert(n.signalStrength >= 0.1 && n.signalStrength <= 1.0, "relative signal strength bounded");
         }});
-        assert(layout.nodes.some((n) => Math.abs(n.z) > 1), "3D galaxy layout must have real Z depth");
-        assert(Array.isArray(layout.cloudPuffs) && layout.cloudPuffs.length >= 12, "volumetric nebula puffs must exist");
 
-        // 3D perspective foreshortening: closer star has larger projected scale than farther star
-        const cam = {{ yaw: 0, pitch: 0, distance: 600, tx: 0, ty: 0, tz: 0, focal: 700 }};
-        const nearP = ui.project3D(10, 0, -120, cam, 1280, 800);
-        const farP = ui.project3D(10, 0, 180, cam, 1280, 800);
-        const behindP = ui.project3D(0, 0, -620, cam, 1280, 800);
-        assert(nearP.visible && farP.visible && nearP.scale > farP.scale, "near point must project larger");
-        assert.strictEqual(behindP.visible, false, "point behind camera plane must be culled");
+        // Synthesize 2D scalar continuum field & verify generous dark floor + selected cluster contours
+        const field = ui.synthesizeContinuumField(layout, {{ width: 120, height: 80, activeClusterId: "core_principles" }});
+        assert.strictEqual(field.grid.length, 120 * 80);
+        let darkCells = 0;
+        let peakVal = 0;
+        for (let i = 0; i < field.grid.length; i++) {{
+          if (field.grid[i] < 0.08) darkCells++;
+          if (field.grid[i] > peakVal) peakVal = field.grid[i];
+        }}
+        assert(darkCells / field.grid.length > 0.5, "continuum map must preserve generous dark floor");
+        assert(peakVal > 0.65, "bright signal cores must register strong relative peak: " + peakVal);
+        assert(field.selectedClusterGrid && field.selectedPeak > 0.3, "selected cluster field must exist");
 
-        // Semantic zoom-in LOD: zooming into cluster activates floating memory content cards
-        assert.strictEqual(ui.getLodLevel(920).showCards, false);
-        assert.strictEqual(ui.getLodLevel(560).level, 2);
-        assert.strictEqual(ui.getLodLevel(280).showCards, true);
-        assert.strictEqual(ui.getLodLevel(280).showEdgeLabels, true);
+        const contours = ui.extractIsoContours(
+          field.selectedClusterGrid,
+          field.width,
+          field.height,
+          field,
+          [field.selectedPeak * 0.2, field.selectedPeak * 0.55]
+        );
+        assert.strictEqual(contours.length, 2);
+        assert(contours[0].segments.length > 8, "Marching Squares must extract irregular iso-intensity contours");
 
-        const wrapped = ui.wrapLines("周报一律结论先行：先用三条核心结论总结本周交付，再用表格列出产出指标、风险与下周优先级。", 16, 3);
-        assert(wrapped.length >= 2 && wrapped.length <= 3);
+        // Logarithmic brightness stretch + restrained continuum LUT (near-black -> indigo -> slate -> rare warm-white)
+        assert.strictEqual(ui.logStretch(0.0, 0.03, 0.98), 0);
+        assert(ui.logStretch(0.25, 0.03, 0.98) > 0.45, "log stretch must lift faint diffused skirts");
+        assert.strictEqual(ui.logStretch(1.0, 0.03, 0.98), 1);
+        const bgRgb = ui.sampleContinuumLut(0.0);
+        const midRgb = ui.sampleContinuumLut(0.5);
+        const pkRgb = ui.sampleContinuumLut(1.0);
+        assert(bgRgb[0] < 12 && bgRgb[1] < 12 && bgRgb[2] < 18, "noise floor must be near-black");
+        assert(midRgb[2] > midRgb[0], "mid-range continuum must sit in restrained indigo/slate blue");
+        assert(pkRgb[0] >= 250 && pkRgb[1] >= 240 && pkRgb[2] >= 220, "peak must approach warm-white");
+
+        // Pointer-centered orthographic slice zoom preserves exact world point under cursor
+        const view0 = {{ cx: 0, cy: 0, zoom: 1.0 }};
+        const beforeW = ui.screenToWorld(910, 260, view0, 1280, 760);
+        const view1 = ui.zoomAtScreenPoint(view0, 910, 260, 1.5, 1280, 760);
+        const afterW = ui.screenToWorld(910, 260, view1, 1280, 760);
+        assert(Math.abs(beforeW.wx - afterW.wx) < 1e-6 && Math.abs(beforeW.wy - afterW.wy) < 1e-6);
+
+        // Progressive slice detail: default panoramic view hides labels; zoomed slices disclose progressively
+        assert.strictEqual(ui.getSliceTier(1.0).showLabels, false);
+        assert.strictEqual(ui.getSliceTier(1.6).majorOnly, true);
+        assert.strictEqual(ui.getSliceTier(2.6).majorOnly, false);
 
         const connected = ui.computeConnectedSet("mem_1", layout.edges, {{ origin: true, semantic: true }});
         assert(connected["mem_1"] && connected["origin:m1"] && connected["mem_2"]);

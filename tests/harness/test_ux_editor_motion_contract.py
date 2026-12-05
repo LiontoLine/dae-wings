@@ -181,52 +181,35 @@ def test_nebula_on_demand_render_and_reduced_motion_contract() -> None:
     nebula_src = nebula_js_path.read_text(encoding="utf-8")
     assert "prefers-reduced-motion: reduce" in nebula_src
     assert "shouldContinueAnimationLoop" in nebula_src
+    assert "autoOrbit" not in nebula_src, "2D continuum observatory must stay still by default"
 
     _run_node(
         f"""
 const assert = require("assert");
 const neb = require({json.dumps(str(nebula_js_path))});
 
-const settledCam = {{
-  yaw: 0.42, targetYaw: 0.42,
-  pitch: 0.28, targetPitch: 0.28,
-  distance: 900, targetDistance: 900,
-  tx: 10, targetTx: 10,
-  ty: 20, targetTy: 20,
-  tz: 30, targetTz: 30,
-}};
-const movingCam = Object.assign({{}}, settledCam, {{ targetDistance: 280 }});
-
-assert.strictEqual(neb.isCameraSettled(settledCam), true);
-assert.strictEqual(neb.isCameraSettled(movingCam), false);
-
-// Orbit off + camera settled -> STOP rAF loop completely!
+// Strictly still at idle (zero rAF drain)
 assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ autoOrbit: false, dragging: false, cam: settledCam, reducedMotion: false }}),
+  neb.shouldContinueAnimationLoop({{ flightActive: false, reducedMotion: false }}),
   false
 );
-// Orbit off + user clicked cluster (camera flying) -> CONTINUE smoothly until settled!
+// Continues only during explicit short focus/cluster flight when reduced-motion is off
 assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ autoOrbit: false, dragging: false, cam: movingCam, reducedMotion: false }}),
+  neb.shouldContinueAnimationLoop({{ flightActive: true, reducedMotion: false }}),
   true
 );
-// Reduced motion enabled -> NO continuous loop even if autoOrbit flag or camera target changed!
+// Reduced motion enabled -> snaps instantly with zero animation loop
 assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ autoOrbit: true, dragging: false, cam: movingCam, reducedMotion: true }}),
+  neb.shouldContinueAnimationLoop({{ flightActive: true, reducedMotion: true }}),
   false
 );
-// Active user dragging always renders!
-assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ autoOrbit: false, dragging: true, cam: settledCam, reducedMotion: true }}),
-  true
-);
 
-// Tainted star hides reinforce button; non-/wings mission_url refused
+// Tainted core hides reinforce button; non-/wings mission_url refused
 const taintedHtml = neb.renderInspectorHtml(
   {{ id: "m1", kind: "memory", label: "x", content: "c", layer: "episodic", temperature: 0.5, tainted: true, verified: false }},
   [], {{}}, {{}}
 );
-assert(!taintedHtml.includes("data-neb-reinforce"), "tainted star must not show reinforce button");
+assert(!taintedHtml.includes("data-neb-reinforce"), "tainted core must not show reinforce button");
 const badOriginHtml = neb.renderInspectorHtml(
   {{ id: "o1", kind: "mission", label: "x", title: "x", mission_url: "javascript:alert(1)", spawned_count: 1 }},
   [], {{}}, {{}}
@@ -337,9 +320,9 @@ def test_six_signature_animations_and_motion_discipline() -> None:
     assert "syncNavIndicator" in dots_js_src
     assert "savedChatScrollTop" in dots_js_src
 
-    # 5. Nebula fly-in -> settle & return to prior camera (Esc / close)
-    assert "capturePreFocusCameraIfNeeded" in nebula_js_src
-    assert "exitFocusToPreviousCamera" in nebula_js_src
+    # 5. Continuum observatory quiet focus & return to prior view (Esc / close)
+    assert "capturePreFocusIfNeeded" in nebula_js_src
+    assert "exitFocusToPreviousView" in nebula_js_src
     assert "neb-insp-settle" in nebula_css
     assert "prefers-reduced-motion: reduce" in dots_css
     assert "prefers-reduced-motion: reduce" in nebula_css
@@ -389,22 +372,22 @@ const rect = ui.computeNavIndicatorRect(
 );
 assert.deepStrictEqual(rect, {{ top: 64, left: 0, width: 56, height: 48 }});
 
-// Nebula easeOutQuart (fast launch, smooth late deceleration) + camera snapshot/interpolation
+// Continuum observatory easeOutQuart + viewport snapshot/interpolation
 assert.strictEqual(neb.easeOutQuart(0), 0);
 assert(neb.easeOutQuart(0.5) > 0.9, "easeOutQuart should launch fast and decelerate smoothly");
 assert.strictEqual(neb.easeOutQuart(1), 1);
 
-const camA = neb.snapshotCamera({{ yaw: 0.4, pitch: 0.2, distance: 900, tx: 0, ty: 0, tz: 0 }});
-const camB = {{ yaw: 0.4, pitch: 0.2, distance: 260, tx: 100, ty: -40, tz: 60 }};
-const mid = neb.interpolateCamera(camA, camB, 0.5);
-assert(mid.distance < 350 && mid.distance > 260, "fast-launch interpolation expected near target by t=0.5");
-assert.strictEqual(camA.distance, 900, "snapshotCamera must stay immutable");
+const viewA = neb.snapshotView({{ cx: 0, cy: 0, zoom: 1.0 }});
+const viewB = {{ cx: 180, cy: -80, zoom: 2.6 }};
+const midV = neb.interpolateView(viewA, viewB, 0.5);
+assert(midV.zoom > 2.3 && midV.zoom < 2.6, "fast-launch interpolation expected near target by t=0.5");
+assert.strictEqual(viewA.zoom, 1.0, "snapshotView must stay immutable");
 assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ autoOrbit: false, dragging: false, flightActive: true, cam: camA, reducedMotion: false }}),
+  neb.shouldContinueAnimationLoop({{ flightActive: true, reducedMotion: false }}),
   true
 );
 assert.strictEqual(
-  neb.shouldContinueAnimationLoop({{ autoOrbit: false, dragging: false, flightActive: true, cam: camA, reducedMotion: true }}),
+  neb.shouldContinueAnimationLoop({{ flightActive: true, reducedMotion: true }}),
   false
 );
 """
