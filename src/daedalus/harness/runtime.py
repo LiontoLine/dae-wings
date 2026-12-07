@@ -71,6 +71,14 @@ from daedalus.harness.memory_nebula import (
 )
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
+from daedalus.harness.radar import (
+    ActivityRadar,
+    RadarError,
+    RadarNotFoundError,
+    _to_local_day_and_utc_iso,
+    local_day_iso,
+    resolve_report_day,
+)
 from daedalus.harness.tools.blobs import register_blob_read_tool
 from daedalus.harness.tools.browser import BrowserBackend, register_browser_tools
 from daedalus.harness.tools.coding_repo import register_coding_repo_tool
@@ -553,6 +561,10 @@ class DotsRuntime:
             channels=self.channels,
             kill_switch_probe=lambda: self.triggers.kill_switch_active,
         )
+        self.radar = ActivityRadar(
+            self.workspace_root,
+            scrubber=self.connectors.scrub_text,
+        )
         if os.environ.get("DAEDALUS_DOTS_TRIGGERS_ENABLED", "").strip().lower() in {
             "1",
             "true",
@@ -599,6 +611,7 @@ class DotsRuntime:
     def close(self) -> None:
         self.triggers.stop()
         self._pool.shutdown(wait=True)
+        self.radar.close()
 
     # ----------------------------------------------------- pending approval call persistence
     def _pending_call_path(self, outbox_id: str) -> Path:
@@ -2290,3 +2303,359 @@ class DotsRuntime:
             "push_status": push_status,
             "push_receipts": [r.to_dict() for r in receipts],
         }
+
+    # ------------------------------------------------- local/remote Git + Agent Activity Radar
+    def _live_mission_radar_items(self, *, day_iso: str = "") -> list[dict[str, Any]]:
+        """Project recent Dae-Wings missions as concise outcome-oriented radar items."""
+        results: list[dict[str, Any]] = []
+        missions = self.list_missions(limit=20)
+        for m in missions:
+            mid = str(m["mission_id"])
+            updated = str(m.get("updated_at") or m.get("created_at") or "")
+            local_day, utc_obs = _to_local_day_and_utc_iso(updated)
+            if day_iso and local_day != day_iso:
+                continue
+            status_raw = str(m.get("status") or "PENDING")
+            running = bool(m.get("running_in_background")) or status_raw in {"RUNNING", "PENDING"}
+            if status_raw == "AWAITING_APPROVAL":
+                radar_status = "attention"
+            elif running and (
+                bool(m.get("running_in_background")) or int(m.get("session_count") or 0) > 0
+            ):
+                radar_status = "running"
+            elif status_raw == "FAILED":
+                radar_status = "attention"
+            else:
+                radar_status = "completed"
+
+            # Skip brand-new empty missions that have never run a session
+            if int(m.get("session_count") or 0) == 0 and not m.get("running_in_background"):
+                continue
+
+            deliverables: list[str] = []
+            try:
+                ws_root = self._mission_workspace_dir(mid)
+                if ws_root.is_dir():
+                    idx = index_workspace_sources(ws_root, include_drafts=True, max_files=30)
+                    deliverables = [
+                        Path(it["path"]).name
+                        for it in idx["sources"]
+                        if it.get("role") == "draft"
+                    ][:6]
+            except DotsMissionNotFound:
+                pass
+
+            latest_summary = ""
+            sessions = self.missions.list_sessions(mid)
+            for sess in reversed(sessions):
+                prog = self.missions.load_progress(sess)
+                if prog is not None and prog.summary.strip():
+                    latest_summary = prog.summary.strip()[:160]
+                    break
+
+            if radar_status == "attention":
+                outcome = (
+                    f"待签批 {int(m.get('pending_approvals') or 0)} 项"
+                    if status_raw == "AWAITING_APPROVAL"
+                    else "任务失败待处理"
+                )
+            elif radar_status == "running":
+                outcome = "正在后台执行中"
+            elif deliverables:
+                outcome = f"已产出 {len(deliverables)} 份草稿（{'、'.join(deliverables[:3])}）"
+            else:
+                outcome = "已完成对话交付"
+
+            results.append(
+                {
+                    "item_id": f"mission:{mid}",
+                    "source_id": "dae_wings",
+                    "source_kind": "dots_mission",
+                    "source_label": "Dae-Wings 对话",
+                    "status": radar_status,
+                    "title": str(m.get("title") or m.get("objective") or mid)[:80],
+                    "summary": latest_summary or str(m.get("objective") or "")[:140],
+                    "outcome": outcome,
+                    "deliverables": deliverables,
+                    "ref_id": mid,
+                    "workspace_path": str(m.get("workspace_root") or ""),
+                    "day_iso": local_day,
+                    "observed_at": utc_obs,
+                    "dismissed": False,
+                    "promoted_mission_id": mid,
+                    "updated_at": updated,
+                }
+            )
+        return results
+
+    def get_radar_snapshot(
+        self,
+        *,
+        scan: bool = False,
+        include_remote: bool = False,
+        day_iso: str = "",
+        source_kind: str = "",
+        status: str = "",
+        include_dismissed: bool = False,
+    ) -> dict[str, Any]:
+        scan_result: dict[str, Any] | None = None
+        if scan:
+            scan_result = self.radar.scan(include_remote=include_remote)
+
+        resolved_day = resolve_report_day(day_iso) if day_iso.strip() else ""
+        captured = self.radar.list_items(
+            day_iso=resolved_day,
+            source_kind="" if source_kind == "dots_mission" else source_kind,
+            status=status,
+            include_dismissed=include_dismissed,
+            limit=120,
+        )
+        if source_kind == "dots_mission":
+            captured = []
+        mission_items = (
+            []
+            if source_kind and source_kind != "dots_mission"
+            else self._live_mission_radar_items(day_iso=resolved_day)
+        )
+        if status:
+            mission_items = [it for it in mission_items if it["status"] == status]
+
+        rank = {"running": 0, "attention": 1, "pending_sync": 2, "completed": 3}
+        merged = [*captured, *mission_items]
+        merged.sort(
+            key=lambda it: (
+                rank.get(str(it.get("status") or ""), 9),
+                -datetime.fromisoformat(
+                    str(it.get("observed_at") or utc_now()).replace("Z", "+00:00")
+                ).timestamp(),
+            )
+        )
+
+        # Compute summary counts across ALL non-dismissed items (ignoring UI filters so badges stay accurate)
+        all_items = [
+            *self.radar.list_items(day_iso=resolved_day, include_dismissed=False, limit=250),
+            *self._live_mission_radar_items(day_iso=resolved_day),
+        ]
+        sources = self.radar.list_sources()
+        summary = {
+            "total": len(all_items),
+            "running": sum(1 for it in all_items if it["status"] == "running"),
+            "completed": sum(1 for it in all_items if it["status"] == "completed"),
+            "pending_sync": sum(1 for it in all_items if it["status"] == "pending_sync"),
+            "attention": sum(1 for it in all_items if it["status"] == "attention"),
+            "local_git": sum(1 for it in all_items if it["source_kind"] == "local_git"),
+            "remote_git": sum(1 for it in all_items if it["source_kind"] == "remote_git"),
+            "local_agent": sum(1 for it in all_items if it["source_kind"] == "local_agent"),
+            "dots_mission": sum(1 for it in all_items if it["source_kind"] == "dots_mission"),
+            "sources_count": len(sources),
+            "enabled_sources_count": sum(1 for s in sources if s["enabled"]),
+        }
+        return {
+            "summary": summary,
+            "items": merged[:80],
+            "sources": sources,
+            "scan_result": scan_result,
+            "yesterday_day": local_day_iso(-1),
+            "today_day": local_day_iso(0),
+        }
+
+    def promote_radar_item_to_mission(
+        self,
+        item_id: str,
+        *,
+        actor: str = "user",
+    ) -> dict[str, Any]:
+        item = self.radar.get_item(item_id)
+        if item is None:
+            raise RadarNotFoundError(f"未找到雷达条目：{item_id!r}")
+        if item.get("promoted_mission_id"):
+            existing = self.missions.get_mission(item["promoted_mission_id"])
+            if existing is not None:
+                return {"item": item, "mission": existing.to_dict(), "already_promoted": True}
+
+        ws_candidate = str(item.get("workspace_path") or "").strip()
+        ws_root = ""
+        ws_kind = WorkspaceKind.LOCAL_DIR
+        if ws_candidate and Path(ws_candidate).is_dir() and item["source_kind"] in {"local_git", "remote_git"}:
+            try:
+                resolved = self._validate_mission_workspace_root(ws_candidate)
+                if (resolved / ".git").exists():
+                    ws_root = str(resolved)
+                    ws_kind = WorkspaceKind.GIT_REPO
+            except DotsRuntimeError:
+                ws_root = ""
+
+        deliv_txt = "、".join(item.get("deliverables") or [])
+        objective_lines = [
+            f"跟进来源（{item['source_label']} · {item['source_kind']}）：{item['title']}",
+        ]
+        if item.get("summary"):
+            objective_lines.append(f"摘要：{item['summary']}")
+        if item.get("outcome"):
+            objective_lines.append(f"当前结果：{item['outcome']}")
+        if deliv_txt:
+            objective_lines.append(f"关联产物/文件：{deliv_txt}")
+        objective_lines.append("请先梳理现状与未完成事项，给出清晰可执行的跟进建议或直接完成后续整理。")
+
+        mission = self.create_mission(
+            title=f"跟进：{item['title'][:58]}",
+            objective="\n".join(objective_lines),
+            workspace_root=ws_root,
+            workspace_kind=ws_kind,
+            actor=actor,
+        )
+        updated = self.radar.mark_promoted(item_id, mission.mission_id)
+        return {"item": updated, "mission": mission.to_dict(), "already_promoted": False}
+
+    def build_daily_report(
+        self,
+        *,
+        day_iso: str = "yesterday",
+        scan: bool = False,
+        include_remote: bool = False,
+        push: bool = False,
+    ) -> dict[str, Any]:
+        """Generate a consolidated previous-day (or target-day) work report across Git, Local Agents & Dae-Wings."""
+        target_day = resolve_report_day(day_iso)
+        yesterday_iso = local_day_iso(-1)
+        is_yesterday = target_day == yesterday_iso
+
+        if scan:
+            self.radar.scan(include_remote=include_remote)
+
+        work_brief = self.build_work_brief(day_iso=target_day)
+        day_items = self.radar.list_items(day_iso=target_day, include_dismissed=False, limit=120)
+        mission_items = self._live_mission_radar_items(day_iso=target_day)
+
+        local_git = [it for it in day_items if it["source_kind"] == "local_git"]
+        remote_git = [it for it in day_items if it["source_kind"] == "remote_git"]
+        local_agents = [it for it in day_items if it["source_kind"] == "local_agent"]
+
+        # Always include active attention/pending_sync alerts (unpulled remote / unpushed commits)
+        active_alerts = [
+            it
+            for it in self.radar.list_items(include_dismissed=False, limit=60)
+            if it["status"] in {"running", "attention", "pending_sync"}
+        ]
+        open_followups: list[dict[str, Any]] = []
+        seen_followup_ids: set[str] = set()
+        for it in [*day_items, *mission_items, *active_alerts]:
+            if it["status"] in {"running", "attention", "pending_sync"} and it["item_id"] not in seen_followup_ids:
+                seen_followup_ids.add(it["item_id"])
+                open_followups.append(
+                    {
+                        "kind": "radar_item",
+                        "item_id": it["item_id"],
+                        "source_kind": it["source_kind"],
+                        "status": it["status"],
+                        "title": it["title"],
+                        "detail": it["outcome"] or it["summary"],
+                        "workspace_path": it.get("workspace_path", ""),
+                    }
+                )
+        for pd in work_brief.get("pending_decisions") or []:
+            open_followups.append(
+                {
+                    "kind": pd.get("kind", "decision"),
+                    "mission_id": pd.get("mission_id", ""),
+                    "title": pd.get("title", ""),
+                    "detail": pd.get("detail", ""),
+                }
+            )
+
+        highlights: list[str] = []
+        for it in [*local_git, *remote_git, *local_agents, *mission_items][:8]:
+            tail = it["outcome"] or it["summary"]
+            highlights.append(f"[{it['source_label']}] {it['title']}" + (f" — {tail}" if tail else ""))
+
+        title_prefix = "昨日全域工作复盘" if is_yesterday else "全域工作复盘"
+        summary = {
+            "day": target_day,
+            "is_yesterday": is_yesterday,
+            "local_git_count": len(local_git),
+            "remote_git_count": len(remote_git),
+            "local_agent_count": len(local_agents),
+            "dots_mission_count": len(mission_items),
+            "recent_drafts_count": work_brief["summary"]["recent_drafts_count"],
+            "open_followups_count": len(open_followups),
+            "total_activities": len(local_git) + len(remote_git) + len(local_agents) + len(mission_items),
+        }
+
+        md_lines = [
+            f"# Dae-Wings {title_prefix} · {target_day}",
+            "",
+            f"- 本地 Git 改动/提交：{len(local_git)} 项",
+            f"- 线上 Git 动态：{len(remote_git)} 项",
+            f"- 本机 Agent 任务摘要：{len(local_agents)} 项",
+            f"- Dae-Wings 对话协作：{len(mission_items)} 项（草稿 {summary['recent_drafts_count']} 份）",
+            f"- 待跟进事项：{len(open_followups)} 项",
+        ]
+
+        def _append_group(heading: str, items_group: list[dict[str, Any]]) -> None:
+            if not items_group:
+                return
+            md_lines.extend(["", f"## {heading}"])
+            for it in items_group[:15]:
+                delivs = "、".join(it.get("deliverables") or [])
+                line = f"- **{it['title']}**（{it['source_label']}）"
+                if it.get("outcome"):
+                    line += f"：{it['outcome']}"
+                elif it.get("summary"):
+                    line += f"：{it['summary']}"
+                if delivs:
+                    line += f" 〔文件: {delivs}〕"
+                md_lines.append(line)
+
+        _append_group("本地 Git 改动与提交", local_git)
+        _append_group("线上 Git 动态", remote_git)
+        _append_group("本机 Agent 任务成果", local_agents)
+        _append_group("Dae-Wings 对话推进", mission_items)
+
+        if open_followups:
+            md_lines.extend(["", "## 待跟进与待确认"])
+            for f in open_followups[:15]:
+                md_lines.append(f"- {f['title']}：{f.get('detail', '')}")
+
+        md_lines.extend(["", "---", "", work_brief.get("rendered_markdown", "")])
+        rendered_markdown = "\n".join(md_lines)
+
+        report: dict[str, Any] = {
+            "day": target_day,
+            "is_yesterday": is_yesterday,
+            "summary": summary,
+            "highlights": highlights,
+            "local_git": local_git[:25],
+            "remote_git": remote_git[:25],
+            "local_agents": local_agents[:25],
+            "dots_missions": mission_items[:20],
+            "open_followups": open_followups[:25],
+            "work_brief": work_brief,
+            "rendered_markdown": rendered_markdown,
+        }
+        if push:
+            headline = (
+                f"Git 本地 {len(local_git)} / 线上 {len(remote_git)} · "
+                f"本机 Agent {len(local_agents)} · 待跟进 {len(open_followups)}"
+            )
+            receipts = self.channels.notify(
+                NotificationMessage(
+                    severity=NotificationSeverity.INFO,
+                    title=f"Dae-Wings {title_prefix} · {target_day}",
+                    summary=headline,
+                    action_url=(
+                        f"{self.console_base_url}/wings"
+                        if self.console_base_url
+                        else "/wings"
+                    ),
+                )
+            )
+            delivered = [r for r in receipts if r.ok and not r.skipped]
+            failed = [r for r in receipts if not r.ok and not r.skipped]
+            report["push_ok"] = len(delivered) > 0 and len(failed) == 0
+            report["push_status"] = (
+                "sent"
+                if report["push_ok"]
+                else ("failed" if failed else "no_enabled_channel")
+            )
+            report["push_receipts"] = [r.to_dict() for r in receipts]
+        return report

@@ -30,6 +30,7 @@ from daedalus.harness.handoff import DailyBudgetExhausted, HandoffDriftError, Ha
 from daedalus.harness.memory import MemoryError as HarnessMemoryError
 from daedalus.harness.memory import MemoryPoisoningBlocked
 from daedalus.harness.outbox import OutboxError
+from daedalus.harness.radar import RadarError, RadarNotFoundError
 from daedalus.harness.runtime import (
     DotsApprovalNotFound,
     DotsFileNotFound,
@@ -185,8 +186,49 @@ class VerifyMissionRequest(BaseModel):
     actor: str = Field(default="periodic_verifier", min_length=1, max_length=80)
 
 
+class RadarSourceCreateRequest(BaseModel):
+    kind: Literal["git_repo", "agent_dir", "custom_feed"]
+    label: str = Field(default="", max_length=80)
+    path: str = Field(default="", max_length=512)
+    agent_type: str = Field(default="auto", max_length=40)
+    fetch_remote: bool = False
+    enabled: bool = True
+
+
+class RadarSourceToggleRequest(BaseModel):
+    enabled: bool | None = None
+    fetch_remote: bool | None = None
+    label: str | None = Field(default=None, max_length=80)
+
+
+class RadarScanRequest(BaseModel):
+    fetch_remote: bool = False
+    lookback_days: int = Field(default=7, ge=1, le=30)
+
+
+class RadarDiscoverRequest(BaseModel):
+    auto_add: bool = False
+
+
+class RadarIngestRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    summary: str = Field(default="", max_length=400)
+    status: Literal["running", "completed", "pending_sync", "attention"] = "completed"
+    outcome: str = Field(default="", max_length=240)
+    deliverables: list[str] = Field(default_factory=list, max_length=12)
+    source_kind: Literal["local_git", "remote_git", "local_agent", "dots_mission"] = "local_agent"
+    source_label: str = Field(default="本机上报", max_length=80)
+    ref_id: str = Field(default="", max_length=120)
+    workspace_path: str = Field(default="", max_length=512)
+    day: str = Field(default="", max_length=32)
+
+
+class RadarDismissRequest(BaseModel):
+    dismissed: bool = True
+
+
 def _raise_http(error: Exception) -> None:
-    if isinstance(error, (DotsMissionNotFound, DotsApprovalNotFound, DotsFileNotFound)):
+    if isinstance(error, (DotsMissionNotFound, DotsApprovalNotFound, DotsFileNotFound, RadarNotFoundError)):
         raise HTTPException(status_code=404, detail=str(error)) from error
     if isinstance(
         error,
@@ -203,6 +245,7 @@ def _raise_http(error: Exception) -> None:
             BoundaryViolation,
             HarnessMemoryError,
             HandoffError,
+            RadarError,
             TriggerError,
             ConnectorError,
             DotsRuntimeError,
@@ -779,5 +822,141 @@ def dots_router(state: Any) -> APIRouter:
     @router.get("/connectors")
     def list_connectors() -> dict[str, Any]:
         return {"connectors": _dots().connectors.list_connectors()}
+
+    # ---------------------------------------------- activity radar & yesterday report
+    @router.get("/radar")
+    def get_radar(
+        scan: bool = Query(default=False),
+        fetch_remote: bool = Query(default=False),
+        day: str = Query(default=""),
+        source_kind: str = Query(default=""),
+        status: str = Query(default=""),
+        include_dismissed: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return _dots().get_radar_snapshot(
+                scan=scan,
+                include_remote=fetch_remote,
+                day_iso=day,
+                source_kind=source_kind,
+                status=status,
+                include_dismissed=include_dismissed,
+            )
+        except Exception as error:
+            _raise_http(error)
+
+    @router.get("/radar/sources")
+    def list_radar_sources() -> dict[str, Any]:
+        return {"sources": _dots().radar.list_sources()}
+
+    @router.post("/radar/sources", status_code=201)
+    def add_radar_source(body: RadarSourceCreateRequest) -> dict[str, Any]:
+        try:
+            source = _dots().radar.add_source(
+                kind=body.kind,
+                label=body.label,
+                path=body.path,
+                agent_type=body.agent_type,
+                fetch_remote=body.fetch_remote,
+                enabled=body.enabled,
+            )
+            _dots().radar.scan(include_remote=body.fetch_remote)
+            return {"source": source}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/radar/sources/{source_id}/toggle")
+    def toggle_radar_source(source_id: str, body: RadarSourceToggleRequest) -> dict[str, Any]:
+        try:
+            source = _dots().radar.update_source(
+                source_id,
+                enabled=body.enabled,
+                fetch_remote=body.fetch_remote,
+                label=body.label,
+            )
+            return {"source": source}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.delete("/radar/sources/{source_id}")
+    def delete_radar_source(source_id: str) -> dict[str, Any]:
+        removed = _dots().radar.delete_source(source_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"未找到监控源：{source_id!r}")
+        return {"deleted": True, "source_id": source_id}
+
+    @router.post("/radar/discover")
+    def discover_radar_sources(body: RadarDiscoverRequest) -> dict[str, Any]:
+        try:
+            candidates = _dots().radar.discover_local_candidates(auto_add=body.auto_add)
+            if body.auto_add:
+                _dots().radar.scan(include_remote=False)
+            return {"candidates": candidates, "sources": _dots().radar.list_sources()}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/radar/scan")
+    def scan_radar_sources(body: RadarScanRequest) -> dict[str, Any]:
+        try:
+            scan_result = _dots().radar.scan(
+                include_remote=body.fetch_remote,
+                lookback_days=body.lookback_days,
+            )
+            snapshot = _dots().get_radar_snapshot(scan=False)
+            return {"scan_result": scan_result, **snapshot}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/radar/ingest", status_code=201)
+    def ingest_radar_item(body: RadarIngestRequest) -> dict[str, Any]:
+        try:
+            item = _dots().radar.ingest_item(
+                title=body.title,
+                summary=body.summary,
+                status=body.status,
+                outcome=body.outcome,
+                deliverables=body.deliverables,
+                source_kind=body.source_kind,
+                source_label=body.source_label,
+                ref_id=body.ref_id,
+                workspace_path=body.workspace_path,
+                day_iso=body.day,
+            )
+            return {"item": item}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/radar/items/{item_id}/dismiss")
+    def dismiss_radar_item(item_id: str, body: RadarDismissRequest) -> dict[str, Any]:
+        try:
+            item = _dots().radar.dismiss_item(item_id, dismissed=body.dismissed)
+            return {"item": item}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/radar/items/{item_id}/promote")
+    def promote_radar_item(item_id: str) -> dict[str, Any]:
+        try:
+            return _dots().promote_radar_item_to_mission(item_id)
+        except Exception as error:
+            _raise_http(error)
+
+    @router.get("/radar/daily-report")
+    def get_daily_radar_report(
+        day: str = Query(default="yesterday"),
+        scan: bool = Query(default=False),
+        fetch_remote: bool = Query(default=False),
+        push: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            report = _dots().build_daily_report(
+                day_iso=day,
+                scan=scan,
+                include_remote=fetch_remote,
+                push=push,
+            )
+            return {"report": report}
+        except Exception as error:
+            _raise_http(error)
 
     return router

@@ -1800,6 +1800,241 @@
     );
   }
 
+  function clampFloatingOrbPos(x, y, vw, vh, orbW, orbH) {
+    var margin = 14;
+    var w = Math.max(44, Number(orbW || 118));
+    var h = Math.max(32, Number(orbH || 38));
+    var maxX = Math.max(margin, Number(vw || 1280) - w - margin);
+    var maxY = Math.max(margin, Number(vh || 800) - h - margin);
+    var nx = Number(x);
+    var ny = Number(y);
+    if (!Number.isFinite(nx)) nx = maxX;
+    if (!Number.isFinite(ny)) ny = maxY - 82;
+    return {
+      x: Math.round(Math.min(maxX, Math.max(margin, nx))),
+      y: Math.round(Math.min(maxY, Math.max(margin, ny))),
+    };
+  }
+
+  function computeRadarPanelAnchor(orbRect, vw, vh, panelW, panelH) {
+    var gap = 10;
+    var margin = 12;
+    var pw = Math.min(Number(panelW || 410), Math.max(240, Number(vw || 1280) - margin * 2));
+    var ph = Math.min(Number(panelH || 500), Math.max(220, Number(vh || 800) - margin * 2));
+    var orb = orbRect || { left: (vw || 1280) - 140, top: (vh || 800) - 140, right: (vw || 1280) - 20, bottom: (vh || 800) - 102 };
+    var left = orb.right - pw;
+    if (left < margin) left = orb.left;
+    left = Math.min(Math.max(margin, left), Math.max(margin, (vw || 1280) - pw - margin));
+
+    var top = orb.top - ph - gap;
+    if (top < margin) {
+      top = orb.bottom + gap;
+    }
+    top = Math.min(Math.max(margin, top), Math.max(margin, (vh || 800) - ph - margin));
+    return { left: Math.round(left), top: Math.round(top) };
+  }
+
+  function radarSourceLabel(kind) {
+    var map = {
+      local_git: "本地 Git",
+      remote_git: "线上 Git",
+      local_agent: "本机 Agent",
+      dots_mission: "Dae-Wings",
+    };
+    return map[kind] || kind || "本地";
+  }
+
+  function radarStatusMeta(status) {
+    var map = {
+      running: { label: "进行中", tone: "ok" },
+      attention: { label: "需关注", tone: "warn" },
+      pending_sync: { label: "待推送", tone: "neutral" },
+      completed: { label: "已完成", tone: "ok" },
+    };
+    return map[status] || { label: status || "动态", tone: "neutral" };
+  }
+
+  function renderRadarItems(items) {
+    if (!items || !items.length) {
+      return '<div class="dots-empty">暂无任务摘要；点上方「⚙️ → 一键发现」授权仓库或 Agent 目录，或点「↻ 扫描」。</div>';
+    }
+    return items
+      .map(function (it) {
+        var meta = radarStatusMeta(it.status);
+        var delivs = (it.deliverables || [])
+          .slice(0, 6)
+          .map(function (d) {
+            return '<span class="wings-radar-deliv-chip">' + esc(d) + "</span>";
+          })
+          .join("");
+        var isMission = it.source_kind === "dots_mission";
+        var actionHtml = isMission
+          ? '<button type="button" class="wings-btn ghost small" data-radar-open-mission="' +
+            esc(it.ref_id || it.promoted_mission_id) +
+            '">查看对话 →</button>'
+          : (it.promoted_mission_id
+              ? '<button type="button" class="wings-btn ghost small" data-radar-open-mission="' +
+                esc(it.promoted_mission_id) +
+                '">已转任务 ↗</button>'
+              : '<button type="button" class="wings-btn ghost small" data-radar-promote="' +
+                esc(it.item_id) +
+                '">转为任务</button>') +
+            '<button type="button" class="wings-btn ghost small" data-radar-dismiss="' +
+            esc(it.item_id) +
+            '">忽略</button>';
+
+        return (
+          '<article class="wings-radar-item status-' +
+          esc(it.status) +
+          '">' +
+          '<div class="wings-radar-item-head">' +
+          '<span class="dots-pill ' +
+          esc(meta.tone) +
+          '">' +
+          esc(meta.label) +
+          "</span>" +
+          '<span class="dots-pill neutral">' +
+          esc(radarSourceLabel(it.source_kind)) +
+          " · " +
+          esc(it.source_label || "") +
+          "</span></div>" +
+          '<div class="wings-radar-item-title">' +
+          esc(it.title) +
+          "</div>" +
+          (it.summary ? '<div class="wings-sub">' + esc(it.summary) + "</div>" : "") +
+          (it.outcome ? '<div class="wings-radar-item-outcome">' + esc(it.outcome) + "</div>" : "") +
+          (delivs ? '<div class="wings-radar-delivs">' + delivs + "</div>" : "") +
+          '<div class="wings-radar-item-actions">' +
+          actionHtml +
+          "</div></article>"
+        );
+      })
+      .join("");
+  }
+
+  function renderRadarSources(sources) {
+    if (!sources || !sources.length) {
+      return '<div class="dots-empty">还没有授权任何仓库或 Agent 目录。</div>';
+    }
+    return sources
+      .map(function (s) {
+        var kindTxt = s.kind === "git_repo" ? "Git" : s.kind === "agent_dir" ? "Agent" : "上报";
+        return (
+          '<div class="wings-radar-src-row">' +
+          '<div class="wings-radar-src-meta"><strong>' +
+          esc(kindTxt) +
+          " · " +
+          esc(s.label) +
+          (s.fetch_remote ? " (含线上)" : "") +
+          "</strong><span>" +
+          esc(s.path || "") +
+          (s.last_error ? " · ⚠ " + esc(s.last_error) : "") +
+          "</span></div>" +
+          '<div class="dots-toolbar-btns">' +
+          '<button type="button" class="wings-btn ghost small" data-radar-toggle-src="' +
+          esc(s.source_id) +
+          '" data-next-enabled="' +
+          (s.enabled ? "false" : "true") +
+          '">' +
+          (s.enabled ? "暂停" : "启用") +
+          "</button>" +
+          '<button type="button" class="wings-btn ghost small" data-radar-del-src="' +
+          esc(s.source_id) +
+          '">删除</button></div></div>'
+        );
+      })
+      .join("");
+  }
+
+  function renderDailyRadarReport(report) {
+    if (!report || !report.summary) {
+      return '<div class="dots-empty">暂无复盘报告数据。</div>';
+    }
+    var s = report.summary;
+    var hlHtml = (report.highlights || [])
+      .map(function (h) {
+        return '<span class="dots-pill neutral">' + esc(h) + "</span>";
+      })
+      .join("");
+
+    function renderGroup(title, list, emptyMsg) {
+      if (!list || !list.length) {
+        return (
+          '<div class="wings-radar-report-col"><h4><span>' +
+          esc(title) +
+          '</span><span class="dots-pill neutral">0</span></h4><div class="wings-sub">' +
+          esc(emptyMsg) +
+          "</div></div>"
+        );
+      }
+      var rows = list
+        .slice(0, 6)
+        .map(function (it) {
+          var meta = radarStatusMeta(it.status);
+          var act =
+            it.source_kind === "dots_mission" || it.promoted_mission_id
+              ? ""
+              : ' <button type="button" class="wings-btn ghost small" data-radar-promote="' +
+                esc(it.item_id) +
+                '">转为任务</button>';
+          return (
+            '<article class="wings-radar-item status-' +
+            esc(it.status) +
+            '"><div class="wings-radar-item-head"><span class="dots-pill ' +
+            esc(meta.tone) +
+            '">' +
+            esc(meta.label) +
+            '</span><span class="wings-sub">' +
+            esc(it.source_label || "") +
+            '</span></div><div class="wings-radar-item-title">' +
+            esc(it.title) +
+            "</div>" +
+            (it.outcome
+              ? '<div class="wings-radar-item-outcome">' + esc(it.outcome) + "</div>"
+              : "") +
+            (act ? '<div class="wings-radar-item-actions">' + act + "</div>" : "") +
+            "</article>"
+          );
+        })
+        .join("");
+      return (
+        '<div class="wings-radar-report-col"><h4><span>' +
+        esc(title) +
+        '</span><span class="dots-pill neutral">' +
+        esc(list.length) +
+        "</span></h4>" +
+        rows +
+        "</div>"
+      );
+    }
+
+    var followupsList = (report.open_followups || []).map(function (f) {
+      return {
+        item_id: f.item_id || "",
+        source_kind: f.source_kind || "dots_mission",
+        source_label: f.kind === "approval" ? "敏感签批" : "待跟进",
+        status: f.status || "attention",
+        title: f.title,
+        outcome: f.detail || "",
+        promoted_mission_id: f.mission_id || "",
+      };
+    });
+
+    return (
+      (hlHtml ? '<div class="wings-radar-report-highlights">' + hlHtml + "</div>" : "") +
+      '<div class="wings-radar-report-grid">' +
+      renderGroup("💻 本地 Git 改动与提交", report.local_git, "该日无本地 Git 改动记录") +
+      renderGroup("☁️ 线上 Git 动态", report.remote_git, "该日无线上仓库未拉取或新分支更新") +
+      renderGroup("🤖 本机 Agent 任务成果", report.local_agents, "该日无已授权的本机 Agent 任务") +
+      renderGroup(
+        "📌 待跟进事项（含未推送/待审批）",
+        followupsList,
+        s.total_activities ? "该日全部已闭环，无遗留待办" : "暂无待跟进事项"
+      ) +
+      "</div>"
+    );
+  }
+
   var exportsObj = {
     esc: esc,
     renderMd: renderMd,
@@ -1837,6 +2072,13 @@
     groupTimelineItems: groupTimelineItems,
     renderWorkspaceFiles: renderWorkspaceFiles,
     renderVerificationReport: renderVerificationReport,
+    clampFloatingOrbPos: clampFloatingOrbPos,
+    computeRadarPanelAnchor: computeRadarPanelAnchor,
+    radarSourceLabel: radarSourceLabel,
+    radarStatusMeta: radarStatusMeta,
+    renderRadarItems: renderRadarItems,
+    renderRadarSources: renderRadarSources,
+    renderDailyRadarReport: renderDailyRadarReport,
   };
 
   if (typeof module !== "undefined" && module.exports) {
@@ -1932,6 +2174,12 @@
       citeRequestSeq: 0,
       lastCiteTrigger: null,
       drawerOpenedByCite: false,
+      radarSnapshot: null,
+      radarFilter: "",
+      radarPanelOpen: false,
+      briefDayMode: "yesterday",
+      briefCustomDay: "",
+      lastDailyReport: null,
     };
 
     var elMissions = document.getElementById("dots-missions");
@@ -1965,6 +2213,22 @@
     var elBriefSources = document.getElementById("wings-brief-sources");
     var elBriefBody = document.getElementById("wings-brief-body");
     var elBriefMeta = document.getElementById("wings-brief-meta");
+    var elBriefRadarTitle = document.getElementById("wings-brief-radar-title");
+    var elBriefRadarBody = document.getElementById("wings-brief-radar-body");
+    var elBriefDayInput = document.getElementById("wings-brief-day-input");
+    var btnBriefYesterday = document.getElementById("wings-brief-day-yesterday");
+    var btnBriefToday = document.getElementById("wings-brief-day-today");
+    var elRadarOrb = document.getElementById("wings-radar-orb");
+    var elRadarOrbDot = document.getElementById("wings-radar-orb-dot");
+    var elRadarOrbLabel = document.getElementById("wings-radar-orb-label");
+    var elRadarOrbCount = document.getElementById("wings-radar-orb-count");
+    var elRadarPanel = document.getElementById("wings-radar-panel");
+    var elRadarSummary = document.getElementById("wings-radar-summary");
+    var elRadarConfig = document.getElementById("wings-radar-config");
+    var elRadarDiscoverResults = document.getElementById("wings-radar-discover-results");
+    var elRadarSourcesList = document.getElementById("wings-radar-sources-list");
+    var elRadarItems = document.getElementById("wings-radar-items");
+    var elRadarStatusMsg = document.getElementById("wings-radar-status-msg");
     var elAttachChips = document.getElementById("wings-attach-chips");
     var elRevisionBar = document.getElementById("wings-revision-bar");
     var elSavePrefCheck = document.getElementById("wings-save-pref-check");
@@ -3579,13 +3843,44 @@
       }
     });
 
-    function refreshBrief(push) {
-      var url = push ? "/api/dots/work-brief?push=true" : "/api/dots/work-brief";
-      return api(url).then(function (res) {
-        var brief = res && res.brief;
+    function syncBriefDayButtons() {
+      if (btnBriefYesterday) {
+        btnBriefYesterday.classList.toggle("active", state.briefDayMode === "yesterday");
+      }
+      if (btnBriefToday) {
+        btnBriefToday.classList.toggle("active", state.briefDayMode === "today");
+      }
+    }
+
+    function refreshBrief(push, scanNow) {
+      var dayParam =
+        state.briefDayMode === "custom" && state.briefCustomDay
+          ? state.briefCustomDay
+          : state.briefDayMode || "yesterday";
+      var q = "?day=" + encodeURIComponent(dayParam);
+      if (push) q += "&push=true";
+      if (scanNow) q += "&scan=true&fetch_remote=true";
+      return api("/api/dots/radar/daily-report" + q).then(function (res) {
+        var report = res && res.report;
+        var brief = report && report.work_brief;
         var diag = (brief && brief.diagnostics) || null;
+        state.lastDailyReport = report || null;
         state.lastWorkBrief = brief || null;
         state.lastDigest = diag;
+
+        if (elBriefDayInput && report && report.day && elBriefDayInput.value !== report.day) {
+          elBriefDayInput.value = report.day;
+        }
+        if (elBriefRadarTitle && report) {
+          elBriefRadarTitle.textContent =
+            (report.is_yesterday ? "🛰️ 昨日工作全景报告 · " : "🛰️ 全域工作复盘 · ") +
+            (report.day || "") +
+            "（本地/线上 Git · 本机 Agent · 协作）";
+        }
+        if (elBriefRadarBody) {
+          elBriefRadarBody.innerHTML = renderDailyRadarReport(report);
+        }
+
         elBriefKpis.innerHTML = renderWorkBriefKpis(brief);
         if (elBriefDrafts) elBriefDrafts.innerHTML = renderWorkBriefDrafts(brief && brief.recent_drafts);
         if (elBriefDecisions) elBriefDecisions.innerHTML = renderWorkBriefDecisions(brief && brief.pending_decisions);
@@ -3593,10 +3888,10 @@
         if (elBriefSources) elBriefSources.innerHTML = renderWorkBriefSources(brief && brief.changed_sources);
         if (elBriefDiagKpis) elBriefDiagKpis.innerHTML = renderBriefKpis(diag);
         var pushNote = " · 点击展开运行指标";
-        if (push && brief) {
-          if (brief.push_status === "sent") {
-            pushNote = " · 已推送工作简报通知";
-          } else if (brief.push_status === "failed") {
+        if (push && report) {
+          if (report.push_status === "sent") {
+            pushNote = " · 已推送工作复盘通知";
+          } else if (report.push_status === "failed") {
             pushNote = " · 通知推送失败，请检查渠道配置";
           } else {
             pushNote = " · 未启用通知渠道（未外发）";
@@ -4172,7 +4467,61 @@
       }
     });
 
-    // Brief
+    // Brief & Yesterday Full Review Report
+    if (btnBriefYesterday) {
+      btnBriefYesterday.addEventListener("click", function () {
+        state.briefDayMode = "yesterday";
+        syncBriefDayButtons();
+        refreshBrief(false);
+      });
+    }
+    if (btnBriefToday) {
+      btnBriefToday.addEventListener("click", function () {
+        state.briefDayMode = "today";
+        syncBriefDayButtons();
+        refreshBrief(false);
+      });
+    }
+    if (elBriefDayInput) {
+      elBriefDayInput.addEventListener("change", function () {
+        if (!elBriefDayInput.value) return;
+        state.briefDayMode = "custom";
+        state.briefCustomDay = elBriefDayInput.value;
+        syncBriefDayButtons();
+        refreshBrief(false);
+      });
+    }
+    var btnBriefRadarSync = document.getElementById("wings-brief-radar-sync");
+    if (btnBriefRadarSync) {
+      btnBriefRadarSync.addEventListener("click", function () {
+        btnBriefRadarSync.disabled = true;
+        refreshBrief(false, true).finally(function () {
+          btnBriefRadarSync.disabled = false;
+          refreshRadar(false, false);
+        });
+      });
+    }
+    if (elBriefRadarBody) {
+      elBriefRadarBody.addEventListener("click", function (ev) {
+        var promoteBtn = ev.target.closest("[data-radar-promote]");
+        if (!promoteBtn) return;
+        promoteBtn.disabled = true;
+        api("/api/dots/radar/items/" + encodeURIComponent(promoteBtn.dataset.radarPromote) + "/promote", {
+          method: "POST",
+        })
+          .then(function (res) {
+            if (res && res.mission) {
+              state.activeMissionId = res.mission.mission_id;
+              switchView("chat");
+              refreshMissions();
+              loadMissionDetail(res.mission.mission_id, false);
+            }
+          })
+          .finally(function () {
+            promoteBtn.disabled = false;
+          });
+      });
+    }
     document.getElementById("wings-brief-refresh").addEventListener("click", function () {
       refreshBrief(false);
     });
@@ -4181,15 +4530,17 @@
     });
     document.getElementById("wings-brief-export").addEventListener("click", function () {
       var md =
+        (state.lastDailyReport && state.lastDailyReport.rendered_markdown) ||
         (state.lastWorkBrief && state.lastWorkBrief.rendered_markdown) ||
         (state.lastDigest && state.lastDigest.rendered_summary) ||
         "";
       if (!md) return;
       var day =
+        (state.lastDailyReport && state.lastDailyReport.day) ||
         (state.lastWorkBrief && state.lastWorkBrief.day) ||
         (state.lastDigest && state.lastDigest.day) ||
-        "today";
-      triggerDownload("dae-wings-work-brief-" + day + ".md", md);
+        "yesterday";
+      triggerDownload("dae-wings-daily-report-" + day + ".md", md);
     });
 
     // Followups / Triggers / Kill Switch
@@ -4437,6 +4788,381 @@
       runPrune(false);
     });
 
+    // --------------------------------------------------------- Floating Radar Orb & Panel
+    function positionRadarOrb(nx, ny, savePos) {
+      if (!elRadarOrb) return;
+      var pos = clampFloatingOrbPos(
+        nx,
+        ny,
+        window.innerWidth,
+        window.innerHeight,
+        elRadarOrb.offsetWidth || 120,
+        elRadarOrb.offsetHeight || 38
+      );
+      elRadarOrb.style.left = pos.x + "px";
+      elRadarOrb.style.top = pos.y + "px";
+      if (savePos) {
+        try {
+          localStorage.setItem("dae_wings_radar_orb_pos", JSON.stringify(pos));
+        } catch (_err) {
+          /* ignore */
+        }
+      }
+      if (state.radarPanelOpen && elRadarPanel) {
+        var anchor = computeRadarPanelAnchor(
+          elRadarOrb.getBoundingClientRect(),
+          window.innerWidth,
+          window.innerHeight,
+          410,
+          520
+        );
+        elRadarPanel.style.left = anchor.left + "px";
+        elRadarPanel.style.top = anchor.top + "px";
+      }
+    }
+
+    function setRadarPanelOpen(open) {
+      state.radarPanelOpen = Boolean(open);
+      if (elRadarPanel) elRadarPanel.hidden = !state.radarPanelOpen;
+      if (elRadarOrb) elRadarOrb.setAttribute("aria-expanded", state.radarPanelOpen ? "true" : "false");
+      if (state.radarPanelOpen && elRadarOrb && elRadarPanel) {
+        var anchor = computeRadarPanelAnchor(
+          elRadarOrb.getBoundingClientRect(),
+          window.innerWidth,
+          window.innerHeight,
+          410,
+          520
+        );
+        elRadarPanel.style.left = anchor.left + "px";
+        elRadarPanel.style.top = anchor.top + "px";
+        refreshRadar(false, false);
+      }
+    }
+
+    function applyRadarSnapshot(snap) {
+      state.radarSnapshot = snap || null;
+      var summary = (snap && snap.summary) || {};
+      var runningCount = Number(summary.running || 0);
+      var attnCount = Number(summary.attention || 0) + Number(summary.pending_sync || 0);
+      if (elRadarOrbDot) {
+        elRadarOrbDot.className =
+          "wings-radar-orb-dot " +
+          (runningCount > 0 ? "running" : attnCount > 0 ? "attention" : "idle");
+      }
+      if (elRadarOrbLabel) {
+        elRadarOrbLabel.textContent =
+          runningCount > 0
+            ? "进行中 " + runningCount
+            : attnCount > 0
+              ? "待关注 " + attnCount
+              : "本地雷达";
+      }
+      if (elRadarOrbCount) {
+        elRadarOrbCount.textContent = String(summary.total || 0);
+      }
+      if (elRadarSummary) {
+        elRadarSummary.textContent =
+          "进行中 " +
+          runningCount +
+          " · 本地Git " +
+          (summary.local_git || 0) +
+          " · 线上 " +
+          (summary.remote_git || 0) +
+          " · Agent " +
+          (summary.local_agent || 0);
+      }
+      var items = (snap && snap.items) || [];
+      var filtered = items.filter(function (it) {
+        if (!state.radarFilter) return true;
+        if (state.radarFilter === "running") {
+          return it.status === "running" || it.status === "attention" || it.status === "pending_sync";
+        }
+        return it.source_kind === state.radarFilter;
+      });
+      if (elRadarItems) elRadarItems.innerHTML = renderRadarItems(filtered);
+      if (elRadarSourcesList) elRadarSourcesList.innerHTML = renderRadarSources(snap && snap.sources);
+    }
+
+    function refreshRadar(scanNow, fetchRemote) {
+      var parts = [];
+      if (scanNow) parts.push("scan=true");
+      if (fetchRemote) parts.push("fetch_remote=true");
+      var url = "/api/dots/radar" + (parts.length ? "?" + parts.join("&") : "");
+      return api(url)
+        .then(function (snap) {
+          applyRadarSnapshot(snap);
+          if (elRadarStatusMsg) {
+            elRadarStatusMsg.textContent = scanNow
+              ? fetchRemote
+                ? "已扫描本地与线上"
+                : "已完成本地扫描"
+              : "已同步";
+          }
+        })
+        .catch(function (err) {
+          if (elRadarStatusMsg) elRadarStatusMsg.textContent = "雷达同步失败：" + err.message;
+        });
+    }
+
+    if (elRadarOrb) {
+      var savedOrbPos = null;
+      try {
+        var rawPos = localStorage.getItem("dae_wings_radar_orb_pos");
+        if (rawPos) savedOrbPos = JSON.parse(rawPos);
+      } catch (_err) {
+        savedOrbPos = null;
+      }
+      positionRadarOrb(
+        savedOrbPos ? savedOrbPos.x : window.innerWidth - 150,
+        savedOrbPos ? savedOrbPos.y : window.innerHeight - 135,
+        false
+      );
+      window.addEventListener("resize", function () {
+        positionRadarOrb(parseFloat(elRadarOrb.style.left), parseFloat(elRadarOrb.style.top), false);
+      });
+
+      var orbDrag = { active: false, moved: false, startX: 0, startY: 0, origLeft: 0, origTop: 0 };
+      elRadarOrb.addEventListener("pointerdown", function (ev) {
+        if (ev.button !== 0) return;
+        orbDrag.active = true;
+        orbDrag.moved = false;
+        orbDrag.startX = ev.clientX;
+        orbDrag.startY = ev.clientY;
+        orbDrag.origLeft = parseFloat(elRadarOrb.style.left) || 0;
+        orbDrag.origTop = parseFloat(elRadarOrb.style.top) || 0;
+        if (elRadarOrb.setPointerCapture) {
+          try {
+            elRadarOrb.setPointerCapture(ev.pointerId);
+          } catch (_err) {
+            /* ignore */
+          }
+        }
+      });
+      window.addEventListener("pointermove", function (ev) {
+        if (!orbDrag.active) return;
+        var dx = ev.clientX - orbDrag.startX;
+        var dy = ev.clientY - orbDrag.startY;
+        if (Math.hypot(dx, dy) > 5) {
+          orbDrag.moved = true;
+          elRadarOrb.classList.add("is-dragging");
+        }
+        if (orbDrag.moved) {
+          positionRadarOrb(orbDrag.origLeft + dx, orbDrag.origTop + dy, false);
+        }
+      });
+      window.addEventListener("pointerup", function () {
+        if (!orbDrag.active) return;
+        var wasDrag = orbDrag.moved;
+        orbDrag.active = false;
+        orbDrag.moved = false;
+        elRadarOrb.classList.remove("is-dragging");
+        if (wasDrag) {
+          positionRadarOrb(
+            parseFloat(elRadarOrb.style.left),
+            parseFloat(elRadarOrb.style.top),
+            true
+          );
+        } else {
+          setRadarPanelOpen(!state.radarPanelOpen);
+        }
+      });
+    }
+
+    if (elRadarPanel) {
+      document.getElementById("wings-radar-close").addEventListener("click", function () {
+        setRadarPanelOpen(false);
+      });
+      document.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" && state.radarPanelOpen) {
+          setRadarPanelOpen(false);
+        }
+      });
+      document.getElementById("wings-radar-scan-btn").addEventListener("click", function () {
+        if (elRadarStatusMsg) elRadarStatusMsg.textContent = "正在扫描本地...";
+        refreshRadar(true, false);
+      });
+      document.getElementById("wings-radar-remote-btn").addEventListener("click", function () {
+        if (elRadarStatusMsg) elRadarStatusMsg.textContent = "正在拉取线上 Git...";
+        refreshRadar(true, true);
+      });
+      document.getElementById("wings-radar-cfg-toggle").addEventListener("click", function () {
+        if (elRadarConfig) elRadarConfig.hidden = !elRadarConfig.hidden;
+      });
+      document.getElementById("wings-radar-open-yesterday").addEventListener("click", function () {
+        state.briefDayMode = "yesterday";
+        syncBriefDayButtons();
+        setRadarPanelOpen(false);
+        switchView("brief");
+      });
+
+      elRadarPanel.querySelectorAll("[data-radar-filter]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          state.radarFilter = btn.dataset.radarFilter || "";
+          elRadarPanel.querySelectorAll("[data-radar-filter]").forEach(function (b) {
+            b.classList.toggle("active", b === btn);
+          });
+          if (state.radarSnapshot) applyRadarSnapshot(state.radarSnapshot);
+        });
+      });
+
+      document.getElementById("wings-radar-discover-btn").addEventListener("click", function () {
+        api("/api/dots/radar/discover", {
+          method: "POST",
+          body: JSON.stringify({ auto_add: false }),
+        }).then(function (res) {
+          var list = (res && res.candidates) || [];
+          if (!elRadarDiscoverResults) return;
+          elRadarDiscoverResults.hidden = false;
+          if (!list.length) {
+            elRadarDiscoverResults.innerHTML = '<div class="dots-empty">未检测到更多常见本地仓库或 Agent 目录。</div>';
+            return;
+          }
+          elRadarDiscoverResults.innerHTML = list
+            .map(function (c) {
+              return (
+                '<div class="wings-radar-src-row"><div class="wings-radar-src-meta"><strong>' +
+                esc(c.label) +
+                "</strong><span>" +
+                esc(c.path) +
+                "</span></div>" +
+                (c.already_added
+                  ? '<span class="dots-pill ok">已监控</span>'
+                  : '<button type="button" class="wings-btn primary small" data-radar-quick-add="true" data-kind="' +
+                    esc(c.kind) +
+                    '" data-label="' +
+                    esc(c.label) +
+                    '" data-path="' +
+                    esc(c.path) +
+                    '" data-agent-type="' +
+                    esc(c.agent_type || "auto") +
+                    '">加入</button>') +
+                "</div>"
+              );
+            })
+            .join("");
+        });
+      });
+
+      if (elRadarDiscoverResults) {
+        elRadarDiscoverResults.addEventListener("click", function (ev) {
+          var addBtn = ev.target.closest("[data-radar-quick-add]");
+          if (!addBtn) return;
+          addBtn.disabled = true;
+          api("/api/dots/radar/sources", {
+            method: "POST",
+            body: JSON.stringify({
+              kind: addBtn.dataset.kind,
+              label: addBtn.dataset.label,
+              path: addBtn.dataset.path,
+              agent_type: addBtn.dataset.agentType || "auto",
+              fetch_remote: addBtn.dataset.kind === "git_repo",
+            }),
+          })
+            .then(function () {
+              addBtn.outerHTML = '<span class="dots-pill ok">已加入</span>';
+              refreshRadar(true, false);
+            })
+            .catch(function (err) {
+              addBtn.disabled = false;
+              if (elRadarStatusMsg) elRadarStatusMsg.textContent = "添加失败：" + err.message;
+            });
+        });
+      }
+
+      document.getElementById("wings-radar-add-form").addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var kind = document.getElementById("wings-radar-src-kind").value;
+        var label = document.getElementById("wings-radar-src-label").value.trim();
+        var pathVal = document.getElementById("wings-radar-src-path").value.trim();
+        var fetchRemote = document.getElementById("wings-radar-src-remote").checked;
+        if (!pathVal) return;
+        api("/api/dots/radar/sources", {
+          method: "POST",
+          body: JSON.stringify({
+            kind: kind,
+            label: label,
+            path: pathVal,
+            fetch_remote: fetchRemote,
+          }),
+        })
+          .then(function () {
+            document.getElementById("wings-radar-add-form").reset();
+            refreshRadar(true, fetchRemote);
+          })
+          .catch(function (err) {
+            if (elRadarStatusMsg) elRadarStatusMsg.textContent = "添加失败：" + err.message;
+          });
+      });
+
+      if (elRadarSourcesList) {
+        elRadarSourcesList.addEventListener("click", function (ev) {
+          var toggleBtn = ev.target.closest("[data-radar-toggle-src]");
+          if (toggleBtn) {
+            api("/api/dots/radar/sources/" + encodeURIComponent(toggleBtn.dataset.radarToggleSrc) + "/toggle", {
+              method: "POST",
+              body: JSON.stringify({ enabled: toggleBtn.dataset.nextEnabled === "true" }),
+            }).then(function () {
+              refreshRadar(false, false);
+            });
+            return;
+          }
+          var delBtn = ev.target.closest("[data-radar-del-src]");
+          if (delBtn) {
+            api("/api/dots/radar/sources/" + encodeURIComponent(delBtn.dataset.radarDelSrc), {
+              method: "DELETE",
+            }).then(function () {
+              refreshRadar(false, false);
+            });
+          }
+        });
+      }
+
+      if (elRadarItems) {
+        elRadarItems.addEventListener("click", function (ev) {
+          var openBtn = ev.target.closest("[data-radar-open-mission]");
+          if (openBtn) {
+            var mid = openBtn.dataset.radarOpenMission;
+            state.activeMissionId = mid;
+            setRadarPanelOpen(false);
+            switchView("chat");
+            loadMissionDetail(mid, false);
+            return;
+          }
+          var promoteBtn = ev.target.closest("[data-radar-promote]");
+          if (promoteBtn) {
+            promoteBtn.disabled = true;
+            api("/api/dots/radar/items/" + encodeURIComponent(promoteBtn.dataset.radarPromote) + "/promote", {
+              method: "POST",
+            })
+              .then(function (res) {
+                if (res && res.mission) {
+                  state.activeMissionId = res.mission.mission_id;
+                  setRadarPanelOpen(false);
+                  switchView("chat");
+                  refreshMissions();
+                  loadMissionDetail(res.mission.mission_id, false);
+                  refreshRadar(false, false);
+                }
+              })
+              .catch(function (err) {
+                promoteBtn.disabled = false;
+                if (elRadarStatusMsg) elRadarStatusMsg.textContent = "转任务失败：" + err.message;
+              });
+            return;
+          }
+          var disBtn = ev.target.closest("[data-radar-dismiss]");
+          if (disBtn) {
+            api("/api/dots/radar/items/" + encodeURIComponent(disBtn.dataset.radarDismiss) + "/dismiss", {
+              method: "POST",
+              body: JSON.stringify({ dismissed: true }),
+            }).then(function () {
+              refreshRadar(false, false);
+            });
+          }
+        });
+      }
+    }
+
     // Initial load
     refreshMissions().then(function () {
       if (state.activeMissionId) loadMissionDetail(state.activeMissionId, false);
@@ -4447,5 +5173,11 @@
     refreshChannels();
     refreshConnectors();
     refreshModelStatus();
+    refreshRadar(false, false);
+    setInterval(function () {
+      if (document.visibilityState === "visible") {
+        refreshRadar(true, false);
+      }
+    }, 45000);
   });
 })(typeof window !== "undefined" ? window : globalThis);

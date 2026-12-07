@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Dae-Wings</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-16" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-16" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-17" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-17" />
 </head>
 <body data-page="wings">
   <section
@@ -219,10 +219,27 @@
             <h2>✨ 今日简报</h2>
             <p class="wings-sub">一眼看清今日变动素材、最新草稿出处覆盖、待你决定事项与缺证据提醒。</p>
           </div>
-          <div class="dots-head-actions">
+          <div class="dots-head-actions wings-brief-actions">
+            <div class="wings-effort-seg" role="group" aria-label="简报日期">
+              <button type="button" id="wings-brief-day-yesterday" class="wings-effort-btn active" data-brief-day-mode="yesterday">📅 昨日复盘</button>
+              <button type="button" id="wings-brief-day-today" class="wings-effort-btn" data-brief-day-mode="today">今日动态</button>
+            </div>
+            <input type="date" id="wings-brief-day-input" class="wings-brief-date" aria-label="选择复盘日期" />
             <button type="button" id="wings-brief-refresh" class="wings-btn ghost small">刷新</button>
             <button type="button" id="wings-brief-push" class="wings-btn ghost small">发到通知</button>
             <button type="button" id="wings-brief-export" class="wings-btn primary small">导出 .md</button>
+          </div>
+        </div>
+        <div id="wings-brief-radar-panel" class="wings-card-panel wings-brief-radar-panel">
+          <div class="wings-panel-head">
+            <div>
+              <strong id="wings-brief-radar-title">🛰️ 昨日工作全景报告（本地 / 线上 Git · 本机 Agent · 协作）</strong>
+              <span class="wings-sub">自动归集昨日真实改动、任务成果与未闭环跟进事项，支持一键转为 Dae-Wings 任务</span>
+            </div>
+            <button type="button" id="wings-brief-radar-sync" class="wings-btn ghost small">↻ 捕捉本地与线上</button>
+          </div>
+          <div id="wings-brief-radar-body" class="wings-brief-radar-body">
+            <div class="dots-empty">正在汇总本地 Git、线上仓库与本机 Agent 任务成果...</div>
           </div>
         </div>
         <div id="wings-brief-kpis" class="wings-kpi-grid">
@@ -665,9 +682,77 @@
         </form>
       </div>
     </dialog>
+
+    <!-- 6. Draggable Floating Radar Orb & Live Observer Panel -->
+    <button
+      type="button"
+      id="wings-radar-orb"
+      class="wings-radar-orb"
+      aria-expanded="false"
+      aria-controls="wings-radar-panel"
+      title="拖动调整位置，点击观察本地/线上 Git 与本机 Agent 任务成果"
+    >
+      <span id="wings-radar-orb-dot" class="wings-radar-orb-dot idle" aria-hidden="true"></span>
+      <span id="wings-radar-orb-label" class="wings-radar-orb-label">本地雷达</span>
+      <span id="wings-radar-orb-count" class="wings-radar-orb-count">0</span>
+    </button>
+
+    <aside id="wings-radar-panel" class="wings-radar-panel" aria-label="本地与线上工作雷达观察浮窗" hidden>
+      <header class="wings-radar-head">
+        <div>
+          <strong>🛰️ 任务成果雷达</strong>
+          <div id="wings-radar-summary" class="wings-sub">只捕捉任务与成果摘要</div>
+        </div>
+        <div class="dots-toolbar-btns">
+          <button type="button" id="wings-radar-scan-btn" class="wings-btn ghost small" title="扫描已授权本地 Git 与 Agent 目录">↻ 扫描</button>
+          <button type="button" id="wings-radar-remote-btn" class="wings-btn ghost small" title="联网 fetch 线上 Git 远端改动">☁️ 线上</button>
+          <button type="button" id="wings-radar-cfg-toggle" class="wings-btn ghost small" title="管理监控的仓库与 Agent 目录">⚙️</button>
+          <button type="button" id="wings-radar-close" class="wings-icon-close" aria-label="收起浮窗">✕</button>
+        </div>
+      </header>
+
+      <div class="wings-radar-filters" role="tablist" aria-label="雷达筛选">
+        <button type="button" class="wings-chip-btn active" data-radar-filter="">全部</button>
+        <button type="button" class="wings-chip-btn" data-radar-filter="running">进行中</button>
+        <button type="button" class="wings-chip-btn" data-radar-filter="local_git">本地 Git</button>
+        <button type="button" class="wings-chip-btn" data-radar-filter="remote_git">线上 Git</button>
+        <button type="button" class="wings-chip-btn" data-radar-filter="local_agent">本机 Agent</button>
+      </div>
+
+      <div id="wings-radar-config" class="wings-radar-config" hidden>
+        <div class="wings-radar-cfg-top">
+          <span class="wings-sub">授权要观察的本地仓库或 Agent 日志目录</span>
+          <button type="button" id="wings-radar-discover-btn" class="wings-btn ghost small">🔍 一键发现</button>
+        </div>
+        <div id="wings-radar-discover-results" class="wings-radar-discover-results" hidden></div>
+        <form id="wings-radar-add-form" class="wings-radar-add-form">
+          <select id="wings-radar-src-kind" aria-label="监控类型">
+            <option value="git_repo">Git 仓库</option>
+            <option value="agent_dir">Agent 会话目录</option>
+          </select>
+          <input id="wings-radar-src-label" type="text" placeholder="名称（可选，如 dae-wings）" />
+          <input id="wings-radar-src-path" type="text" required placeholder="本地绝对路径，如 /Users/.../repo" />
+          <label class="dots-check wings-radar-remote-chk">
+            <input type="checkbox" id="wings-radar-src-remote" checked />
+            <span>联网拉取线上 Git 动态（git fetch）</span>
+          </label>
+          <button type="submit" class="wings-btn primary small">添加并扫描</button>
+        </form>
+        <div id="wings-radar-sources-list" class="wings-radar-sources-list"></div>
+      </div>
+
+      <div id="wings-radar-items" class="wings-radar-items">
+        <div class="dots-empty">点击「⚙️ → 一键发现」添加仓库或 Agent 目录，即可在这里静态/动态观察任务成果。</div>
+      </div>
+
+      <footer class="wings-radar-foot">
+        <span id="wings-radar-status-msg" class="wings-sub">未干扰主视图</span>
+        <button type="button" id="wings-radar-open-yesterday" class="wings-btn ghost small">📊 昨日复盘报告 →</button>
+      </footer>
+    </aside>
   </section>
 
-  <script src="/static/wings-md.js?v=wings-p5-16"></script>
-  <script src="/static/dots.js?v=wings-p5-16"></script>
+  <script src="/static/wings-md.js?v=wings-p5-17"></script>
+  <script src="/static/dots.js?v=wings-p5-17"></script>
 </body>
 </html>
