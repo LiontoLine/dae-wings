@@ -273,11 +273,33 @@ def test_radar_http_api_promote_and_yesterday_daily_report(tmp_path: Path) -> No
         assert ing_t.status_code == 201
         ing_t_id = ing_t.json()["item"]["item_id"]
 
-        # 3. Get live radar snapshot
+        # 3. Also ensure a real Dae-Wings mission with a ProgressArtifact projects cleanly
+        from daedalus.harness.contracts import ProgressArtifact
+
+        rt = app.state.daedalus.dots
+        real_mission = rt.create_mission(title="真实任务进度映射", objective="测试进度卡片映射")
+        sess, _ = rt.missions.start_session(real_mission.mission_id)
+        rt.missions.checkpoint_turn(
+            sess.session_id,
+            turn_count=1,
+            tokens_delta=0,
+            tainted=False,
+            progress=ProgressArtifact(
+                mission_id=real_mission.mission_id,
+                session_id=sess.session_id,
+                completed_items=("已核对接口字段",),
+                pending_items=("补充回归测试",),
+            ),
+        )
         snap = client.get("/api/dots/radar").json()
         assert snap["summary"]["local_git"] >= 1
         assert snap["summary"]["local_agent"] == 2
         assert snap["summary"]["running"] >= 1
+        assert snap["summary"]["dots_mission"] >= 1
+        assert any(
+            it["source_kind"] == "dots_mission" and "已核对接口字段" in it["summary"]
+            for it in snap["items"]
+        )
 
         # 4. Yesterday full daily report (defaults to day=yesterday, excludes today's items from main groups)
         rep = client.get("/api/dots/radar/daily-report", params={"day": "yesterday"}).json()["report"]

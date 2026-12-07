@@ -2349,9 +2349,14 @@ class DotsRuntime:
             sessions = self.missions.list_sessions(mid)
             for sess in reversed(sessions):
                 prog = self.missions.load_progress(sess)
-                if prog is not None and prog.summary.strip():
-                    latest_summary = prog.summary.strip()[:160]
-                    break
+                if prog is not None:
+                    parts = [
+                        *(f"已完成：{x}" for x in prog.completed_items[:2]),
+                        *(f"待办：{x}" for x in prog.pending_items[:2]),
+                    ]
+                    if parts:
+                        latest_summary = " · ".join(parts)[:160]
+                        break
 
             if radar_status == "attention":
                 outcome = (
