@@ -354,7 +354,7 @@ const trgHtml = ui.renderTriggersList([{{
   fires_today: 1,
   max_fires_per_day: 12,
 }}]);
-assert(trgHtml.includes("Cron 定时") && trgHtml.includes("data-trigger-toggle"));
+assert(trgHtml.includes("每个工作日 09:00") && trgHtml.includes("data-trigger-toggle"));
 
 const fileHtml = ui.renderWorkspaceFiles([{{
   path: "reports/weekly.md",

@@ -962,47 +962,60 @@
       .join("");
   }
 
+  function humanizeSchedule(kind, spec) {
+    var k = String(kind || "");
+    var raw = String(spec || "").trim();
+    if (k === "cron") {
+      if (raw === "0 9 * * 1-5") return "每个工作日 09:00";
+      if (raw === "0 17 * * 5") return "每周五 17:00";
+      if (raw === "0 9 * * *") return "每天早上 09:00";
+      return "按日历定时（" + raw + "）";
+    }
+    if (k === "interval") {
+      if (raw === "1h") return "每小时巡检";
+      if (raw === "30m") return "每 30 分钟巡检";
+      return "每 " + raw + " 自动巡检";
+    }
+    if (k === "file_watch") return "文件夹更新时自动提醒";
+    if (k === "webhook") return "收到外部通知时触发";
+    return raw || k || "定时助手";
+  }
+
   function renderTriggersList(triggers) {
     if (!Array.isArray(triggers) || !triggers.length) {
-      return '<div class="dots-empty">暂无常驻跟进计划，点击右上角「+ 新增跟进计划」创建。</div>';
+      return '<div class="dots-empty">还没有开启定时跟进，上方点一张卡片即可快速启用。</div>';
     }
     return triggers
       .map(function (t) {
-        var kindLabel = {
-          cron: "Cron 定时",
-          interval: "周期巡检",
-          file_watch: "文件监听",
-          webhook: "Webhook",
-        }[t.kind] || t.kind;
+        var kindBadge = {
+          cron: "☀️ 定时助手",
+          interval: "🫧 周期巡检",
+          file_watch: "📂 目录守望",
+          webhook: "🔔 外部联动",
+        }[t.kind] || "📌 跟进助手";
         return (
           '<article class="dots-card" data-trigger-id="' +
           esc(t.trigger_id) +
           '">' +
           '<div class="dots-card-head"><strong>' +
-          esc(kindLabel) +
-          " · " +
-          esc(t.schedule_or_pattern) +
+          esc(humanizeSchedule(t.kind, t.schedule_or_pattern)) +
           '</strong><span class="dots-pill ' +
           (t.enabled ? "ok" : "neutral") +
           '">' +
           (t.enabled ? "运行中" : "已暂停") +
           "</span></div>" +
-          '<div class="dots-kv mono">' +
-          "<span>mission: " +
-          esc(t.mission_id) +
-          "</span>" +
-          "<span>今日触发：" +
+          '<div class="dots-kv"><span>' +
+          esc(kindBadge) +
+          "</span><span>今日已执行 " +
           esc(t.fires_today || 0) +
-          " / " +
-          esc(t.max_fires_per_day || 0) +
-          "</span></div>" +
+          " 次</span></div>" +
           '<div class="dots-card-actions">' +
           '<button type="button" class="wings-btn ghost small" data-trigger-toggle="' +
           esc(t.trigger_id) +
           '" data-next-enabled="' +
           (t.enabled ? "false" : "true") +
           '">' +
-          (t.enabled ? "暂停此计划" : "恢复运行") +
+          (t.enabled ? "暂停一下" : "重新开启") +
           "</button></div></article>"
         );
       })
@@ -2035,6 +2048,146 @@
     );
   }
 
+  function snapBubbleToEdge(x, y, vw, vh, size) {
+    var sz = Math.max(40, Number(size || 50));
+    var width = Math.max(320, Number(vw || 1280));
+    var height = Math.max(320, Number(vh || 800));
+    var nx = Number(x);
+    var edge = Number.isFinite(nx) && nx + sz * 0.5 < width * 0.5 ? "left" : "right";
+    var clampedX = edge === "left" ? 0 : Math.round(width - sz);
+    var minY = 64;
+    var maxY = Math.max(minY, Math.round(height - sz - 24));
+    var ny = Number.isFinite(Number(y))
+      ? Math.round(Math.min(maxY, Math.max(minY, Number(y))))
+      : Math.round(height * 0.56);
+    return { edge: edge, x: clampedX, y: ny };
+  }
+
+  function renderBriefVisualHero(report, brief) {
+    var s = (report && report.summary) || {};
+    var bs = (brief && brief.summary) || {};
+    var lg = Number(s.local_git_count || 0);
+    var rg = Number(s.remote_git_count || 0);
+    var la = Number(s.local_agent_count || 0);
+    var dw = Number(s.dots_mission_count || 0) + Number(bs.recent_drafts_count || 0);
+    var total = lg + rg + la + dw;
+    var openCount = Number(s.open_followups_count || bs.pending_decisions_count || 0);
+    var closedRatio = total > 0 ? Math.max(0, Math.min(1, (total - Math.min(total, openCount)) / total)) : 1;
+    var pct = total > 0 ? Math.round(closedRatio * 100) : 100;
+    var circ = 238.76;
+    var dashOffset = (circ * (1 - closedRatio)).toFixed(2);
+    var denom = Math.max(1, total);
+    var wLg = total ? ((lg / denom) * 100).toFixed(1) : "0";
+    var wRg = total ? ((rg / denom) * 100).toFixed(1) : "0";
+    var wLa = total ? ((la / denom) * 100).toFixed(1) : "0";
+    var wDw = total ? ((dw / denom) * 100).toFixed(1) : "0";
+    var dayTxt = (report && report.day) || (brief && brief.day) || "";
+    var headTitle =
+      report && report.is_yesterday
+        ? "昨日共推进 " + total + " 项成果"
+        : dayTxt + " 共推进 " + total + " 项成果";
+    var subText =
+      openCount > 0
+        ? "还有 " + openCount + " 项待你跟进或拍板"
+        : total > 0
+          ? "已整理清晰，当前无阻塞事项"
+          : "这一天暂时清净；开启泡泡监听即可自动汇总本机成果";
+
+    return (
+      '<div class="wings-hero-ring-wrap" aria-hidden="true">' +
+      '<svg class="wings-hero-ring" viewBox="0 0 96 96">' +
+      '<circle class="wings-hero-ring-track" cx="48" cy="48" r="38" />' +
+      '<circle class="wings-hero-ring-seg" cx="48" cy="48" r="38" stroke="#4c66ff" ' +
+      'stroke-dasharray="' +
+      circ +
+      '" stroke-dashoffset="' +
+      dashOffset +
+      '" />' +
+      "</svg>" +
+      '<div class="wings-hero-ring-center"><strong>' +
+      esc(pct) +
+      '%</strong><span>闭环度</span></div></div>' +
+      '<div class="wings-hero-main">' +
+      '<div class="wings-hero-head"><strong>' +
+      esc(headTitle) +
+      '</strong><span class="wings-sub">' +
+      esc(subText) +
+      "</span></div>" +
+      '<div class="wings-stack-bar" role="img" aria-label="成果分布比例">' +
+      '<span class="wings-stack-seg git" style="width:' +
+      wLg +
+      '%"></span>' +
+      '<span class="wings-stack-seg remote" style="width:' +
+      wRg +
+      '%"></span>' +
+      '<span class="wings-stack-seg agent" style="width:' +
+      wLa +
+      '%"></span>' +
+      '<span class="wings-stack-seg wings" style="width:' +
+      wDw +
+      '%"></span></div>' +
+      '<div class="wings-hero-legend">' +
+      '<span><i class="wings-legend-dot" style="background:#4c66ff"></i>本地代码 ' +
+      esc(lg) +
+      "</span>" +
+      '<span><i class="wings-legend-dot" style="background:#17b897"></i>线上动态 ' +
+      esc(rg) +
+      "</span>" +
+      '<span><i class="wings-legend-dot" style="background:#f59e0b"></i>本机助手 ' +
+      esc(la) +
+      "</span>" +
+      '<span><i class="wings-legend-dot" style="background:#8b5cf6"></i>对话与草稿 ' +
+      esc(dw) +
+      "</span></div></div>"
+    );
+  }
+
+  function renderMemoryPortrait(memories) {
+    var list = Array.isArray(memories) ? memories : [];
+    var hot = 0,
+      warm = 0,
+      cold = 0;
+    list.forEach(function (m) {
+      if (m.temperature_band === "hot" || m.pinned) hot++;
+      else if (m.temperature_band === "warm") warm++;
+      else cold++;
+    });
+    var total = list.length;
+    var denom = Math.max(1, total);
+    var pHot = ((hot / denom) * 100).toFixed(1);
+    var pWarm = ((warm / denom) * 100).toFixed(1);
+    var pCold = ((cold / denom) * 100).toFixed(1);
+    var caption = total
+      ? "共记住 " + total + " 条 · " + hot + " 条核心习惯长期保底，" + warm + " 条随常用升温"
+      : "还没有记下偏好；平时正常聊天，我会自动认识你的工作习惯";
+
+    return (
+      '<div class="wings-portrait-counts"><strong>🧠 个人记忆温度分布</strong><span class="wings-sub">' +
+      esc(caption) +
+      "</span></div>" +
+      '<div class="wings-portrait-bar" role="img" aria-label="记忆温度占比">' +
+      '<span class="wings-portrait-seg hot" style="width:' +
+      pHot +
+      '%"></span>' +
+      '<span class="wings-portrait-seg warm" style="width:' +
+      pWarm +
+      '%"></span>' +
+      '<span class="wings-portrait-seg cold" style="width:' +
+      pCold +
+      '%"></span></div>' +
+      '<div class="wings-hero-legend">' +
+      '<span><i class="wings-legend-dot" style="background:#f25f4c"></i>🔥 核心底色 ' +
+      esc(hot) +
+      "</span>" +
+      '<span><i class="wings-legend-dot" style="background:#f59e0b"></i>🌤️ 习得偏好 ' +
+      esc(warm) +
+      "</span>" +
+      '<span><i class="wings-legend-dot" style="background:#68a8ff"></i>❄️ 可淡忘 ' +
+      esc(cold) +
+      "</span></div>"
+    );
+  }
+
   var exportsObj = {
     esc: esc,
     renderMd: renderMd,
@@ -2079,6 +2232,10 @@
     renderRadarItems: renderRadarItems,
     renderRadarSources: renderRadarSources,
     renderDailyRadarReport: renderDailyRadarReport,
+    snapBubbleToEdge: snapBubbleToEdge,
+    humanizeSchedule: humanizeSchedule,
+    renderBriefVisualHero: renderBriefVisualHero,
+    renderMemoryPortrait: renderMemoryPortrait,
   };
 
   if (typeof module !== "undefined" && module.exports) {
@@ -2213,18 +2370,22 @@
     var elBriefSources = document.getElementById("wings-brief-sources");
     var elBriefBody = document.getElementById("wings-brief-body");
     var elBriefMeta = document.getElementById("wings-brief-meta");
+    var elBriefHero = document.getElementById("wings-brief-hero");
     var elBriefRadarTitle = document.getElementById("wings-brief-radar-title");
     var elBriefRadarBody = document.getElementById("wings-brief-radar-body");
+    var elBriefGapsDetails = document.getElementById("wings-brief-gaps-details");
+    var elBriefSourcesDetails = document.getElementById("wings-brief-sources-details");
     var elBriefDayInput = document.getElementById("wings-brief-day-input");
     var btnBriefYesterday = document.getElementById("wings-brief-day-yesterday");
     var btnBriefToday = document.getElementById("wings-brief-day-today");
+    var elAboutPortrait = document.getElementById("wings-about-portrait");
+    var elFollowupsStatusPill = document.getElementById("wings-followups-status-pill");
     var elRadarOrb = document.getElementById("wings-radar-orb");
     var elRadarOrbDot = document.getElementById("wings-radar-orb-dot");
     var elRadarOrbLabel = document.getElementById("wings-radar-orb-label");
     var elRadarOrbCount = document.getElementById("wings-radar-orb-count");
     var elRadarPanel = document.getElementById("wings-radar-panel");
     var elRadarSummary = document.getElementById("wings-radar-summary");
-    var elRadarConfig = document.getElementById("wings-radar-config");
     var elRadarDiscoverResults = document.getElementById("wings-radar-discover-results");
     var elRadarSourcesList = document.getElementById("wings-radar-sources-list");
     var elRadarItems = document.getElementById("wings-radar-items");
@@ -2388,7 +2549,7 @@
       setDrawerOpen(false);
     });
     document.getElementById("wings-nav-kill-indicator").addEventListener("click", function () {
-      switchView("followups");
+      openAdvancedDialog("system");
     });
     document.querySelectorAll(".dots-tab").forEach(function (tab) {
       tab.addEventListener("click", function () {
@@ -2746,7 +2907,19 @@
       renderAttachmentChips();
     });
 
-    function openAdvancedDialog() {
+    function switchAdvancedTab(tabName) {
+      var target = tabName || "chat";
+      document.querySelectorAll(".wings-adv-tab").forEach(function (t) {
+        var on = t.dataset.advTab === target;
+        t.classList.toggle("active", on);
+        t.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      document.querySelectorAll(".wings-adv-panel").forEach(function (p) {
+        p.classList.toggle("active", p.dataset.advPanel === target);
+      });
+    }
+    function openAdvancedDialog(tabName) {
+      switchAdvancedTab(typeof tabName === "string" ? tabName : "chat");
       if (advDialog && typeof advDialog.showModal === "function") {
         advDialog.showModal();
       }
@@ -2755,7 +2928,19 @@
       if (advDialog && advDialog.open) advDialog.close();
       syncAdvancedBadge();
     }
-    moreBtn.addEventListener("click", openAdvancedDialog);
+    moreBtn.addEventListener("click", function () {
+      openAdvancedDialog("chat");
+    });
+    document.querySelectorAll(".wings-adv-tab").forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        switchAdvancedTab(tab.dataset.advTab);
+      });
+    });
+    document.addEventListener("click", function (ev) {
+      var trigger = ev.target.closest("[data-open-adv]");
+      if (!trigger) return;
+      openAdvancedDialog(trigger.dataset.openAdv || "chat");
+    });
     document.getElementById("wings-adv-close").addEventListener("click", closeAdvancedDialog);
     document.getElementById("wings-adv-done").addEventListener("click", closeAdvancedDialog);
     if (advDialog) {
@@ -3676,6 +3861,9 @@
           elMemSuggestions.innerHTML = sugHtml;
           elMemSuggestions.hidden = !sugHtml;
         }
+        if (elAboutPortrait) {
+          elAboutPortrait.innerHTML = renderMemoryPortrait(state.allMemories);
+        }
         renderFilteredMemories();
       });
     }
@@ -3705,6 +3893,15 @@
       var desc = document.getElementById("wings-kill-desc");
       var btn = document.getElementById("wings-kill-toggle-btn");
       if (dot) dot.className = "wings-kill-dot " + (active ? "bad" : running ? "ok" : "warn");
+      if (elFollowupsStatusPill) {
+        elFollowupsStatusPill.textContent = active
+          ? "已全局暂停"
+          : running
+            ? "后台守护中"
+            : "手动巡检模式";
+        elFollowupsStatusPill.className =
+          "dots-pill " + (active ? "bad" : running ? "ok" : "neutral");
+      }
       if (card) card.classList.toggle("active", active);
       if (title) {
         title.textContent = active
@@ -3868,17 +4065,28 @@
         state.lastWorkBrief = brief || null;
         state.lastDigest = diag;
 
+        if (elBriefHero) {
+          elBriefHero.innerHTML = renderBriefVisualHero(report, brief);
+        }
         if (elBriefDayInput && report && report.day && elBriefDayInput.value !== report.day) {
           elBriefDayInput.value = report.day;
         }
         if (elBriefRadarTitle && report) {
           elBriefRadarTitle.textContent =
-            (report.is_yesterday ? "🛰️ 昨日工作全景报告 · " : "🛰️ 全域工作复盘 · ") +
-            (report.day || "") +
-            "（本地/线上 Git · 本机 Agent · 协作）";
+            (report.is_yesterday ? "🏆 昨日成果与进展 · " : "🏆 成果与进展 · ") + (report.day || "");
         }
         if (elBriefRadarBody) {
           elBriefRadarBody.innerHTML = renderDailyRadarReport(report);
+        }
+        if (elBriefGapsDetails && brief && brief.summary) {
+          var gapsN = Number(brief.summary.evidence_gaps_count || 0);
+          var gapsSum = elBriefGapsDetails.querySelector("summary");
+          if (gapsSum) gapsSum.textContent = "🔍 出处待核验提醒（" + gapsN + " 项）";
+        }
+        if (elBriefSourcesDetails && brief && brief.summary) {
+          var srcN = Number(brief.summary.changed_sources_count || 0);
+          var srcSum = elBriefSourcesDetails.querySelector("summary");
+          if (srcSum) srcSum.textContent = "📂 参考过的只读素材（" + srcN + " 份）";
         }
 
         elBriefKpis.innerHTML = renderWorkBriefKpis(brief);
@@ -4543,7 +4751,63 @@
       triggerDownload("dae-wings-daily-report-" + day + ".md", md);
     });
 
-    // Followups / Triggers / Kill Switch
+    // 1-Click Visual Routine Presets on Followups view
+    document.querySelectorAll("[data-oneclick-routine]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var parts = String(btn.dataset.oneclickRoutine || "").split("|");
+        if (parts.length < 2) return;
+        var kind = parts[0];
+        var spec = parts[1];
+        var label = parts[2] || spec;
+        btn.disabled = true;
+
+        var ensureMission =
+          state.activeMissionId || (state.missions[0] && state.missions[0].mission_id)
+            ? Promise.resolve(
+                state.activeMissionId || state.missions[0].mission_id
+              )
+            : api("/api/dots/missions", {
+                method: "POST",
+                body: JSON.stringify({
+                  title: "日常自动跟进",
+                  objective: "按设定周期自动整理工作简报与待办跟进事项",
+                  actor: "owner",
+                }),
+              }).then(function (created) {
+                return created.mission && created.mission.mission_id;
+              });
+
+        ensureMission
+          .then(function (mid) {
+            if (!mid) throw new Error("无法创建跟进对话");
+            return api("/api/dots/triggers", {
+              method: "POST",
+              body: JSON.stringify({
+                mission_id: mid,
+                kind: kind,
+                schedule_or_pattern: spec,
+                max_fires_per_day: 12,
+                actor: "owner",
+              }),
+            });
+          })
+          .then(function () {
+            elTickBanner.hidden = false;
+            elTickBanner.textContent = "已为你开启「" + label + "」，可在下方卡片随时暂停。";
+            refreshTriggers();
+            refreshMissions();
+          })
+          .catch(function (err) {
+            elTickBanner.hidden = false;
+            elTickBanner.textContent = "开启失败：" + err.message;
+          })
+          .finally(function () {
+            btn.disabled = false;
+          });
+      });
+    });
+
+    // Followups / Triggers / Kill Switch (Custom Rules inside Advanced Hub)
     var trgForm = document.getElementById("wings-trigger-form");
     document.getElementById("wings-trigger-new-toggle").addEventListener("click", function () {
       trgForm.hidden = !trgForm.hidden;
@@ -4788,22 +5052,18 @@
       runPrune(false);
     });
 
-    // --------------------------------------------------------- Floating Radar Orb & Panel
-    function positionRadarOrb(nx, ny, savePos) {
+    // --------------------------------------------------------- 🫧 Edge-Tucked Translucent Bubble & Popover
+    function applyBubbleGeometry(x, y, edge, savePos) {
       if (!elRadarOrb) return;
-      var pos = clampFloatingOrbPos(
-        nx,
-        ny,
-        window.innerWidth,
-        window.innerHeight,
-        elRadarOrb.offsetWidth || 120,
-        elRadarOrb.offsetHeight || 38
-      );
-      elRadarOrb.style.left = pos.x + "px";
-      elRadarOrb.style.top = pos.y + "px";
+      elRadarOrb.style.left = x + "px";
+      elRadarOrb.style.top = y + "px";
+      if (edge) elRadarOrb.dataset.edge = edge;
       if (savePos) {
         try {
-          localStorage.setItem("dae_wings_radar_orb_pos", JSON.stringify(pos));
+          localStorage.setItem(
+            "dae_wings_radar_orb_pos",
+            JSON.stringify({ edge: edge || elRadarOrb.dataset.edge || "right", y: y })
+          );
         } catch (_err) {
           /* ignore */
         }
@@ -4844,21 +5104,22 @@
       var summary = (snap && snap.summary) || {};
       var runningCount = Number(summary.running || 0);
       var attnCount = Number(summary.attention || 0) + Number(summary.pending_sync || 0);
+      var orbState = runningCount > 0 ? "running" : attnCount > 0 ? "attention" : "idle";
+      if (elRadarOrb) elRadarOrb.dataset.state = orbState;
       if (elRadarOrbDot) {
-        elRadarOrbDot.className =
-          "wings-radar-orb-dot " +
-          (runningCount > 0 ? "running" : attnCount > 0 ? "attention" : "idle");
+        elRadarOrbDot.className = "wings-radar-orb-dot " + orbState;
       }
       if (elRadarOrbLabel) {
         elRadarOrbLabel.textContent =
           runningCount > 0
-            ? "进行中 " + runningCount
+            ? "进行中 " + runningCount + " 项"
             : attnCount > 0
-              ? "待关注 " + attnCount
-              : "本地雷达";
+              ? "需关注 " + attnCount + " 项"
+              : "实时泡泡 · " + Number(summary.total || 0) + " 条成果";
       }
       if (elRadarOrbCount) {
         elRadarOrbCount.textContent = String(summary.total || 0);
+        elRadarOrbCount.hidden = Number(summary.total || 0) === 0;
       }
       if (elRadarSummary) {
         elRadarSummary.textContent =
@@ -4894,13 +5155,13 @@
           if (elRadarStatusMsg) {
             elRadarStatusMsg.textContent = scanNow
               ? fetchRemote
-                ? "已扫描本地与线上"
-                : "已完成本地扫描"
-              : "已同步";
+                ? "已同步本地与线上"
+                : "已更新本地任务成果"
+              : "侧栏轻贴 · 不打扰聊天";
           }
         })
         .catch(function (err) {
-          if (elRadarStatusMsg) elRadarStatusMsg.textContent = "雷达同步失败：" + err.message;
+          if (elRadarStatusMsg) elRadarStatusMsg.textContent = "同步失败：" + err.message;
         });
     }
 
@@ -4912,13 +5173,28 @@
       } catch (_err) {
         savedOrbPos = null;
       }
-      positionRadarOrb(
-        savedOrbPos ? savedOrbPos.x : window.innerWidth - 150,
-        savedOrbPos ? savedOrbPos.y : window.innerHeight - 135,
-        false
+      var initEdge = savedOrbPos && savedOrbPos.edge === "left" ? "left" : "right";
+      var initX = initEdge === "left" ? 0 : window.innerWidth - 50;
+      var initSnap = snapBubbleToEdge(
+        initX,
+        savedOrbPos && typeof savedOrbPos.y === "number" ? savedOrbPos.y : window.innerHeight * 0.56,
+        window.innerWidth,
+        window.innerHeight,
+        50
       );
+      applyBubbleGeometry(initSnap.x, initSnap.y, initSnap.edge, false);
+
       window.addEventListener("resize", function () {
-        positionRadarOrb(parseFloat(elRadarOrb.style.left), parseFloat(elRadarOrb.style.top), false);
+        var edgeNow = elRadarOrb.dataset.edge === "left" ? "left" : "right";
+        var rx = edgeNow === "left" ? 0 : window.innerWidth - 50;
+        var resnap = snapBubbleToEdge(
+          rx,
+          parseFloat(elRadarOrb.style.top),
+          window.innerWidth,
+          window.innerHeight,
+          50
+        );
+        applyBubbleGeometry(resnap.x, resnap.y, resnap.edge, false);
       });
 
       var orbDrag = { active: false, moved: false, startX: 0, startY: 0, origLeft: 0, origTop: 0 };
@@ -4930,6 +5206,7 @@
         orbDrag.startY = ev.clientY;
         orbDrag.origLeft = parseFloat(elRadarOrb.style.left) || 0;
         orbDrag.origTop = parseFloat(elRadarOrb.style.top) || 0;
+        elRadarOrb.classList.remove("is-snapping");
         if (elRadarOrb.setPointerCapture) {
           try {
             elRadarOrb.setPointerCapture(ev.pointerId);
@@ -4947,7 +5224,15 @@
           elRadarOrb.classList.add("is-dragging");
         }
         if (orbDrag.moved) {
-          positionRadarOrb(orbDrag.origLeft + dx, orbDrag.origTop + dy, false);
+          var freePos = clampFloatingOrbPos(
+            orbDrag.origLeft + dx,
+            orbDrag.origTop + dy,
+            window.innerWidth,
+            window.innerHeight,
+            50,
+            50
+          );
+          applyBubbleGeometry(freePos.x, freePos.y, elRadarOrb.dataset.edge, false);
         }
       });
       window.addEventListener("pointerup", function () {
@@ -4957,11 +5242,18 @@
         orbDrag.moved = false;
         elRadarOrb.classList.remove("is-dragging");
         if (wasDrag) {
-          positionRadarOrb(
+          var snapped = snapBubbleToEdge(
             parseFloat(elRadarOrb.style.left),
             parseFloat(elRadarOrb.style.top),
-            true
+            window.innerWidth,
+            window.innerHeight,
+            50
           );
+          elRadarOrb.classList.add("is-snapping");
+          applyBubbleGeometry(snapped.x, snapped.y, snapped.edge, true);
+          setTimeout(function () {
+            elRadarOrb.classList.remove("is-snapping");
+          }, 300);
         } else {
           setRadarPanelOpen(!state.radarPanelOpen);
         }
@@ -4986,7 +5278,8 @@
         refreshRadar(true, true);
       });
       document.getElementById("wings-radar-cfg-toggle").addEventListener("click", function () {
-        if (elRadarConfig) elRadarConfig.hidden = !elRadarConfig.hidden;
+        setRadarPanelOpen(false);
+        openAdvancedDialog("radar");
       });
       document.getElementById("wings-radar-open-yesterday").addEventListener("click", function () {
         state.briefDayMode = "yesterday";

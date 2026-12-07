@@ -366,17 +366,50 @@ assert(itemsHtml.includes('data-radar-promote="r1"'));
 assert(itemsHtml.includes('data-radar-dismiss="r1"'));
 
 // 3. Render daily report groups local_git, remote_git, local_agents, open_followups
-const repHtml = ui.renderDailyRadarReport({{
+const repSample = {{
   day: "2026-12-06",
-  summary: {{ total_activities: 2 }},
+  is_yesterday: true,
+  summary: {{
+    total_activities: 4,
+    local_git_count: 1,
+    remote_git_count: 1,
+    local_agent_count: 1,
+    dots_mission_count: 1,
+    open_followups_count: 1,
+  }},
   highlights: ["[repo] 昨日交付"],
   local_git: [{{ item_id: "g1", source_kind: "local_git", source_label: "repo", status: "completed", title: "昨日提交", outcome: "完成" }}],
   remote_git: [],
   local_agents: [{{ item_id: "a1", source_kind: "local_agent", source_label: "Codex", status: "completed", title: "跑通单测", outcome: "通过" }}],
   open_followups: [],
-}});
+}};
+const repHtml = ui.renderDailyRadarReport(repSample);
 assert(repHtml.includes("昨日提交") && repHtml.includes("跑通单测"));
 assert(repHtml.includes("本地 Git 改动与提交") && repHtml.includes("待跟进事项"));
+
+// 4. Translucent bubble edge-snap, humanized schedule, brief visual hero SVG, and memory portrait bar
+const snapLeft = ui.snapBubbleToEdge(180, 12, 1280, 800, 50);
+assert.strictEqual(snapLeft.edge, "left");
+assert.strictEqual(snapLeft.x, 0);
+assert(snapLeft.y >= 64, "bubble y must stay clear of top header");
+
+const snapRight = ui.snapBubbleToEdge(980, 9999, 1280, 800, 50);
+assert.strictEqual(snapRight.edge, "right");
+assert.strictEqual(snapRight.x, 1280 - 50);
+assert.strictEqual(snapRight.y, 800 - 50 - 24);
+
+assert.strictEqual(ui.humanizeSchedule("cron", "0 9 * * 1-5"), "每个工作日 09:00");
+assert.strictEqual(ui.humanizeSchedule("interval", "1h"), "每小时巡检");
+
+const heroHtml = ui.renderBriefVisualHero(repSample, {{ summary: {{ recent_drafts_count: 1, pending_decisions_count: 0 }} }});
+assert(heroHtml.includes("<svg") && heroHtml.includes("wings-stack-bar") && heroHtml.includes("昨日共推进 5 项成果"));
+
+const portraitHtml = ui.renderMemoryPortrait([
+  {{ temperature_band: "hot", pinned: true }},
+  {{ temperature_band: "warm", pinned: false }},
+  {{ temperature_band: "cold", pinned: false }},
+]);
+assert(portraitHtml.includes("wings-portrait-bar") && portraitHtml.includes("共记住 3 条"));
 """
     proc = subprocess.run([node, "-e", js_body], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, f"node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
