@@ -44,8 +44,9 @@ def configure_access(settings, *, lan):
     AccessControl(proposed).validate_bind()
     fd, temporary = tempfile.mkstemp(prefix=".access-config-", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as output:
-            os.fchmod(output.fileno(), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            if hasattr(os, "fchmod"):
+                os.fchmod(output.fileno(), 0o600)
             output.write(updated)
             output.flush()
             os.fsync(output.fileno())
@@ -70,7 +71,8 @@ def access_change(settings, *, lan):
             fd, temporary = tempfile.mkstemp(prefix=".access-rollback-", dir=path.parent)
             try:
                 with os.fdopen(fd, "wb") as output:
-                    os.fchmod(output.fileno(), mode)
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(output.fileno(), mode)
                     output.write(original)
                     output.flush()
                     os.fsync(output.fileno())

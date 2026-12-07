@@ -78,7 +78,8 @@ class SQLiteVectorIndex:
     def _connect(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.fchmod(descriptor, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, 0o600)
         os.close(descriptor)
         connection = sqlite3.connect(self.path, timeout=20)
         connection.execute("PRAGMA foreign_keys=ON")

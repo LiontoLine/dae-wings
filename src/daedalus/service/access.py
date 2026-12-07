@@ -65,19 +65,21 @@ def _allowed_peer(host):
 
 def _record(settings):
     path = settings.workspace.root_path / ".service" / "access.json"
-    if path.parent.is_symlink():
+    if path.parent.is_symlink() or path.is_symlink():
         raise ConfigError("访问凭据目录不能是符号链接")
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return None
     except OSError as error:
         raise ConfigError("访问凭据不可安全读取") from error
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        if not stat.S_ISREG(info.st_mode):
             raise ConfigError("访问凭据必须为当前用户所有的 0600 普通文件")
-        with os.fdopen(fd, "r") as source:
+        if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise ConfigError("访问凭据必须为当前用户所有的 0600 普通文件")
+        with os.fdopen(fd, "r", encoding="utf-8") as source:
             fd = -1
             row = json.loads(source.read(65537))
         if (
@@ -183,14 +185,16 @@ class AccessControl:
         if path.parent.is_symlink() or path.is_symlink():
             raise ConfigError("设备凭据路径不能是符号链接")
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except FileNotFoundError:
             return []
         except OSError as error:
             raise ConfigError("无法安全读取已配对设备") from error
         try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            if not stat.S_ISREG(info.st_mode):
+                raise ConfigError("设备凭据文件必须为当前用户所有的 0600 普通文件")
+            if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
                 raise ConfigError("设备凭据文件必须为当前用户所有的 0600 普通文件")
             with os.fdopen(fd, "r", encoding="utf-8") as source:
                 fd = -1

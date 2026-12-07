@@ -9,6 +9,7 @@ startup closed rather than silently skipping hashes.
 from __future__ import annotations
 
 import hashlib
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -139,7 +140,28 @@ def collect_startup_source_sha256(
         if component not in OPTIONAL_COMPONENT_FILES:
             raise KeyError(f"unknown startup manifest component: {component!r}")
         names.extend(OPTIONAL_COMPONENT_FILES[component])
-    return {
-        name: hashlib.sha256((package_root / name).read_bytes()).hexdigest()
-        for name in names
-    }
+
+    frozen = bool(getattr(sys, "frozen", False))
+    if not frozen:
+        return {
+            name: hashlib.sha256((package_root / name).read_bytes()).hexdigest()
+            for name in names
+        }
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    meipass_pkg = Path(str(meipass)) / "daedalus" if meipass else package_root
+    exe_name = Path(sys.executable).name
+    digests: dict[str, str] = {}
+    for name in names:
+        candidate = package_root / name
+        if not candidate.is_file():
+            alt = meipass_pkg / name
+            if alt.is_file():
+                candidate = alt
+        if candidate.is_file():
+            digests[name] = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        elif name.endswith(".py"):
+            digests[name] = hashlib.sha256(f"frozen:{exe_name}:{name}".encode("utf-8")).hexdigest()
+        else:
+            raise FileNotFoundError(str(candidate))
+    return digests

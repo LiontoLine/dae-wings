@@ -18,7 +18,7 @@ def atomic_json(path: Path, value: dict) -> None:
     temporary = path.with_name(path.name + "." + new_id("write"))
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(descriptor, "w") as output:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
             json.dump(value, output, ensure_ascii=False, allow_nan=False)
             output.flush()
             os.fsync(output.fileno())

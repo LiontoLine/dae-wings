@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 import stat
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
+
+import pytest
 
 from fastapi.testclient import TestClient
 
@@ -305,3 +309,25 @@ def test_mobile_frontend_android_and_release_contracts() -> None:
     ]
     for rel in required_android_files:
         assert (REPO_ROOT / rel).is_file(), f"missing required release file: {rel}"
+
+
+def test_frozen_startup_manifest_hashes_bundle_assets_and_rejects_missing_static(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daedalus.service.startup_manifest import CORE_SOURCE_FILES, collect_startup_source_sha256
+
+    bundle_svc = tmp_path / "daedalus" / "service"
+    shutil.copytree(REPO_ROOT / "src" / "daedalus" / "service" / "templates", bundle_svc / "templates")
+    shutil.copytree(REPO_ROOT / "src" / "daedalus" / "service" / "static", bundle_svc / "static")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+
+    digests = collect_startup_source_sha256(tmp_path / "daedalus", ())
+    assert set(digests.keys()) == set(CORE_SOURCE_FILES)
+    assert all(isinstance(v, str) and len(v) == 64 for v in digests.values())
+
+    # Removing a non-Python static bundle asset must still fail closed
+    (bundle_svc / "static" / "manifest.json").unlink()
+    with pytest.raises(FileNotFoundError):
+        collect_startup_source_sha256(tmp_path / "daedalus", ())
