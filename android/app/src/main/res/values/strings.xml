@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Dae-Wings</string>
+    <string name="settings_title">连接与权限设置</string>
+    <string name="share_label">交给 Dae-Wings</string>
+    <string name="notif_listener_label">Dae-Wings 白名单通知捕捉</string>
+    <string name="accessibility_service_label">Dae-Wings 跨 App 助手（须签批）</string>
+    <string name="accessibility_service_desc">仅在你在工作台明确批准动作后，协助跨 App 跳转、读取摘要或填写已核准草稿，自动跳过密码输入框。</string>
+</resources>

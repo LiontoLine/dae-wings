@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -60,8 +61,18 @@ from daedalus.service.run_read_routes import run_commits
 
 logger = get_logger("service")
 
-TEMPLATES_DIR = Path(__file__).parent / "templates"
-STATIC_DIR = Path(__file__).parent / "static"
+def _service_asset_base() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and meipass:
+        candidate = Path(str(meipass)) / "daedalus" / "service"
+        if candidate.exists():
+            return candidate
+    return Path(__file__).parent
+
+
+_SERVICE_BASE = _service_asset_base()
+TEMPLATES_DIR = _SERVICE_BASE / "templates"
+STATIC_DIR = _SERVICE_BASE / "static"
 
 # ---------------------------------------------------------------------------
 # Request models

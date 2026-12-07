@@ -26,6 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from daedalus.config import ConfigError
+from daedalus.domain.ids import new_id, utc_now
 from daedalus.infrastructure.knowledge import atomic_json
 
 COOKIE = "daedalus_session"
@@ -39,6 +40,7 @@ LAN = tuple(
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
+        "100.64.0.0/10",
         "fc00::/7",
     )
 )
@@ -167,8 +169,140 @@ class AccessControl:
 
     def authenticated(self, request):
         header = request.headers.get("authorization", "")
-        token = header[7:] if header.startswith("Bearer ") else request.cookies.get(COOKIE)
-        return self.valid(token)
+        if header.startswith("Bearer "):
+            tok = header[7:]
+            return self.valid(tok) or self.valid_device_token(tok)
+        return self.valid(request.cookies.get(COOKIE))
+
+    # ------------------------------------------------- Mobile / Companion device bearer tokens
+    def _devices_path(self):
+        return self.settings.workspace.root_path / ".service" / "mobile_devices.json"
+
+    def _load_devices_locked(self) -> list[dict]:
+        path = self._devices_path()
+        if path.parent.is_symlink() or path.is_symlink():
+            raise ConfigError("设备凭据路径不能是符号链接")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return []
+        except OSError as error:
+            raise ConfigError("无法安全读取已配对设备") from error
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ConfigError("设备凭据文件必须为当前用户所有的 0600 普通文件")
+            with os.fdopen(fd, "r", encoding="utf-8") as source:
+                fd = -1
+                data = json.loads(source.read(262_144) or "[]")
+            return data if isinstance(data, list) else []
+        except (ValueError, TypeError) as error:
+            raise ConfigError("设备凭据格式无效") from error
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    def _save_devices_locked(self, rows: list[dict]) -> None:
+        path = self._devices_path()
+        if path.parent.is_symlink() or path.is_symlink():
+            raise ConfigError("设备凭据路径不能是符号链接")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_json(path, rows)
+
+    def list_devices(self) -> list[dict]:
+        with self._lock:
+            rows = self._load_devices_locked()
+        return [
+            {
+                "device_id": str(r.get("device_id") or ""),
+                "name": str(r.get("name") or ""),
+                "platform": str(r.get("platform") or "android"),
+                "capabilities": list(r.get("capabilities") or ()),
+                "token_prefix": str(r.get("token_prefix") or ""),
+                "created_at": str(r.get("created_at") or ""),
+                "last_seen_at": str(r.get("last_seen_at") or ""),
+                "revoked": bool(r.get("revoked")),
+            }
+            for r in rows
+            if not r.get("revoked")
+        ]
+
+    def issue_device_token(
+        self,
+        name: str = "Android 手机",
+        platform: str = "android",
+        capabilities: list[str] | None = None,
+    ) -> dict:
+        clean_name = (name or "").strip()[:60] or "Android 手机"
+        clean_plat = (platform or "android").strip().lower()[:24]
+        caps = [str(c).strip() for c in (capabilities or ["share", "notifications", "bubble", "accessibility"]) if str(c).strip()][:12]
+        raw_token = "dwdev_" + secrets.token_hex(24)
+        tok_sha = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        now = utc_now()
+        device_id = new_id("dev")
+        record = {
+            "device_id": device_id,
+            "name": clean_name,
+            "platform": clean_plat,
+            "capabilities": caps,
+            "token_sha256": tok_sha,
+            "token_prefix": raw_token[:12] + "…",
+            "created_at": now,
+            "last_seen_at": "",
+            "revoked": False,
+        }
+        with self._lock:
+            rows = [r for r in self._load_devices_locked() if not r.get("revoked")]
+            rows.append(record)
+            self._save_devices_locked(rows)
+        public_device = {k: v for k, v in record.items() if k != "token_sha256"}
+        return {"device": public_device, "token": raw_token}
+
+    def revoke_device(self, device_id: str) -> bool:
+        target = str(device_id or "").strip()
+        if not target:
+            return False
+        with self._lock:
+            rows = self._load_devices_locked()
+            found = False
+            kept = []
+            for row in rows:
+                if str(row.get("device_id") or "") == target and not row.get("revoked"):
+                    found = True
+                    continue
+                kept.append(row)
+            if found:
+                self._save_devices_locked(kept)
+            return found
+
+    def valid_device_token(self, token: str) -> bool:
+        if not isinstance(token, str) or not token.startswith("dwdev_") or len(token) > 128:
+            return False
+        cand_sha = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self._lock:
+            try:
+                rows = self._load_devices_locked()
+            except ConfigError:
+                return False
+            matched_idx = -1
+            for idx, row in enumerate(rows):
+                if row.get("revoked"):
+                    continue
+                stored = str(row.get("token_sha256") or "")
+                if len(stored) == 64 and hmac.compare_digest(cand_sha, stored):
+                    matched_idx = idx
+                    break
+            if matched_idx < 0:
+                return False
+            last_seen = str(rows[matched_idx].get("last_seen_at") or "")
+            now_iso = utc_now()
+            if last_seen[:16] != now_iso[:16]:
+                rows[matched_idx]["last_seen_at"] = now_iso
+                try:
+                    self._save_devices_locked(rows)
+                except ConfigError:
+                    pass
+            return True
 
     @staticmethod
     def local(request):

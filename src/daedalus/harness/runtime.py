@@ -71,6 +71,7 @@ from daedalus.harness.memory_nebula import (
 )
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
+from daedalus.harness.mobile_bridge import MobileBridge, MobileBridgeError, MobileNotFoundError
 from daedalus.harness.radar import (
     ActivityRadar,
     RadarError,
@@ -565,6 +566,10 @@ class DotsRuntime:
             self.workspace_root,
             scrubber=self.connectors.scrub_text,
         )
+        self.mobile = MobileBridge(
+            self.workspace_root,
+            scrubber=self.connectors.scrub_text,
+        )
         if os.environ.get("DAEDALUS_DOTS_TRIGGERS_ENABLED", "").strip().lower() in {
             "1",
             "true",
@@ -612,6 +617,7 @@ class DotsRuntime:
         self.triggers.stop()
         self._pool.shutdown(wait=True)
         self.radar.close()
+        self.mobile.close()
 
     # ----------------------------------------------------- pending approval call persistence
     def _pending_call_path(self, outbox_id: str) -> Path:
@@ -2664,3 +2670,134 @@ class DotsRuntime:
             )
             report["push_receipts"] = [r.to_dict() for r in receipts]
         return report
+
+    # ------------------------------------------------- Android Companion & Cross-App Bridge
+    def handle_mobile_share(
+        self,
+        *,
+        title: str = "",
+        text: str = "",
+        url: str = "",
+        filename: str = "",
+        content_base64: str = "",
+        source_app: str = "Android",
+        auto_chat: bool = True,
+        mission_id: str = "",
+        actor: str = "mobile",
+    ) -> dict[str, Any]:
+        """Receive Android Share Sheet payload -> store in read-only sources/ + radar (+ optional chat)."""
+        import base64 as _b64
+
+        decoded_body = ""
+        if content_base64.strip():
+            try:
+                raw_bytes = _b64.b64decode(content_base64.strip(), validate=True)
+                decoded_body = raw_bytes[:524_288].decode("utf-8", errors="replace")
+            except (ValueError, UnicodeDecodeError) as error:
+                raise DotsRuntimeError(f"分享文件内容解码失败：{error}") from error
+
+        parts = []
+        clean_title = self.connectors.scrub_text(title.strip())[:120]
+        clean_url = self.connectors.scrub_text(url.strip())[:500]
+        clean_text = self.connectors.scrub_text(text.strip())
+        if clean_title:
+            parts.append(f"# {clean_title}\n")
+        parts.append(f"- 来源设备/应用：{self.connectors.scrub_text(source_app.strip() or 'Android')[:60]}")
+        if clean_url:
+            parts.append(f"- 来源链接：{clean_url}")
+        parts.append("")
+        if clean_text:
+            parts.append(clean_text)
+        if decoded_body:
+            parts.append("\n" + decoded_body)
+        doc_content = "\n".join(parts).strip()
+        if not doc_content:
+            raise DotsRuntimeError("分享内容不能为空")
+
+        target_mid = mission_id.strip()
+        if not target_mid:
+            inbox_missions = [
+                m for m in self.list_missions(limit=30) if m.get("title") == "📱 手机分享收件箱"
+            ]
+            if inbox_missions:
+                target_mid = str(inbox_missions[0]["mission_id"])
+            else:
+                created = self.create_mission(
+                    title="📱 手机分享收件箱",
+                    objective="接收并整理从手机各 App 分享过来的网页、文本与文件，提炼重点与待办事项。",
+                    actor=actor,
+                )
+                target_mid = created.mission_id
+
+        app_slug = "".join(ch for ch in (source_app or "android").lower() if ch.isalnum() or ch in "-_")[:14] or "android"
+        raw_name = filename.strip() or f"share-{app_slug}-{new_id('f')[-6:]}.md"
+        if not Path(raw_name).suffix:
+            raw_name += ".md"
+        ingested_report = self.ingest_sources(
+            target_mid,
+            [{"name": raw_name, "content": doc_content}],
+            actor=actor,
+        )
+        ingested_list = ingested_report.get("sources") or []
+        saved_file = ingested_list[0] if ingested_list else {"path": f"sources/{raw_name}"}
+        saved_name = Path(saved_file["path"]).name
+
+        headline = clean_title or (clean_text.splitlines()[0][:60] if clean_text else saved_name)
+        radar_item = self.radar.ingest_item(
+            title=f"[手机分享] {headline}"[:120],
+            summary=clean_text[:160] or clean_url[:160] or f"来自 {source_app}",
+            status="running" if auto_chat else "completed",
+            outcome=f"已存入只读素材 sources/{saved_name}",
+            deliverables=[saved_name],
+            source_kind="local_agent",
+            source_label=f"📱 {source_app[:24]}",
+            ref_id=target_mid,
+            day_iso=local_day_iso(0),
+        )
+
+        dispatched = False
+        if auto_chat:
+            prompt = (
+                f"我刚从手机（{source_app}）分享了一份内容，已存入只读素材 `{saved_name}`。"
+                "请帮我快速提炼核心重点、行动建议或待确认事项（标注出处）。"
+            )
+            self.run_chat(target_mid, message=prompt, wait=False, actor=actor)
+            dispatched = True
+
+        return {
+            "mission_id": target_mid,
+            "mission_url": f"/wings?mission={target_mid}",
+            "saved_file": saved_file,
+            "radar_item": radar_item,
+            "dispatched": dispatched,
+        }
+
+    def get_mobile_status(self) -> dict[str, Any]:
+        """Compact live status payload tailored for the Android edge bubble 🫧 & companion client."""
+        snap = self.get_radar_snapshot(scan=False)
+        summary = snap["summary"]
+        pending_approvals = len(
+            self.list_approvals(status=OutboxStatus.AWAITING_APPROVAL.value, limit=30)
+        )
+        pending_actions = self.mobile.list_actions(status="AWAITING_APPROVAL", limit=20)
+        approved_actions = self.mobile.list_actions(status="APPROVED", limit=20)
+        running_n = int(summary.get("running") or 0)
+        attn_n = int(summary.get("attention") or 0) + int(summary.get("pending_sync") or 0) + pending_approvals + len(pending_actions)
+        if running_n > 0:
+            headline = f"正在推进 {running_n} 项任务"
+        elif attn_n > 0:
+            headline = f"有 {attn_n} 项动态等你留意"
+        else:
+            headline = f"共记录 {int(summary.get('total') or 0)} 项成果"
+        return {
+            "running_count": running_n,
+            "attention_count": attn_n,
+            "total_count": int(summary.get("total") or 0),
+            "pending_approvals": pending_approvals,
+            "pending_actions_count": len(pending_actions),
+            "approved_actions_count": len(approved_actions),
+            "headline": headline,
+            "top_items": snap["items"][:8],
+            "yesterday_day": snap["yesterday_day"],
+            "today_day": snap["today_day"],
+        }

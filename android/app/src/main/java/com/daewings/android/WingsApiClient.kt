@@ -1,0 +1,120 @@
+package com.daewings.android
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+class WingsApiClient(private val store: PrefsStore) {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
+
+    private fun baseUrl(): String {
+        val url = store.serverUrl
+        require(WingsProtocol.isAllowedServerUrl(url)) {
+            "仅支持 HTTPS 或局域网 / Tailscale 内网 HTTP 地址"
+        }
+        return url
+    }
+
+    private fun buildRequest(path: String): Request.Builder {
+        val builder = Request.Builder().url(baseUrl() + path)
+        val token = store.deviceToken
+        if (token.isNotBlank()) {
+            builder.header("Authorization", "Bearer $token")
+        }
+        return builder
+    }
+
+    fun getStatus(): JSONObject? {
+        return try {
+            val req = buildRequest("/api/dots/mobile/status").get().build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                JSONObject(resp.body?.string() ?: "{}")
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun postShare(
+        title: String,
+        text: String,
+        url: String,
+        sourceApp: String,
+        autoChat: Boolean = true,
+    ): Boolean {
+        return try {
+            val payload = JSONObject()
+                .put("title", title)
+                .put("text", text)
+                .put("url", url)
+                .put("source_app", sourceApp)
+                .put("auto_chat", autoChat)
+            val req = buildRequest("/api/dots/mobile/share")
+                .post(payload.toString().toRequestBody(jsonType))
+                .build()
+            client.newCall(req).execute().use { it.isSuccessful }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun postNotification(
+        appPackage: String,
+        appLabel: String,
+        title: String,
+        body: String,
+    ): Boolean {
+        return try {
+            val payload = JSONObject()
+                .put("device_id", store.deviceName)
+                .put("app_package", appPackage)
+                .put("app_label", appLabel)
+                .put("title", title)
+                .put("body", body)
+            val req = buildRequest("/api/dots/mobile/notifications")
+                .post(payload.toString().toRequestBody(jsonType))
+                .build()
+            client.newCall(req).execute().use { it.isSuccessful }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getApprovedActions(): JSONArray {
+        return try {
+            val req = buildRequest("/api/dots/mobile/actions?status=APPROVED").get().build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return JSONArray()
+                val obj = JSONObject(resp.body?.string() ?: "{}")
+                obj.optJSONArray("actions") ?: JSONArray()
+            }
+        } catch (_: Exception) {
+            JSONArray()
+        }
+    }
+
+    fun reportActionResult(actionId: String, ok: Boolean, resultSummary: String, error: String = "") {
+        try {
+            val payload = JSONObject()
+                .put("ok", ok)
+                .put("result_summary", resultSummary)
+                .put("error", error)
+            val req = buildRequest("/api/dots/mobile/actions/$actionId/result")
+                .post(payload.toString().toRequestBody(jsonType))
+                .build()
+            client.newCall(req).execute().close()
+        } catch (_: Exception) {
+            // Best-effort result callback
+        }
+    }
+}

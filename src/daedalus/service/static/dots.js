@@ -2188,6 +2188,73 @@
     );
   }
 
+  function renderMobileDevices(devices) {
+    if (!Array.isArray(devices) || !devices.length) {
+      return '<div class="dots-empty">还没有已配对的安卓设备；输入名字后点「生成配对令牌」。</div>';
+    }
+    return devices
+      .map(function (d) {
+        return (
+          '<article class="dots-card"><div class="dots-card-head"><strong>📱 ' +
+          esc(d.name || d.device_id) +
+          '</strong><span class="dots-pill ok">' +
+          esc(d.token_prefix || "已绑定") +
+          '</span></div><div class="dots-kv"><span>平台：' +
+          esc(d.platform || "android") +
+          "</span><span>最近同步：" +
+          esc(d.last_seen_at ? String(d.last_seen_at).replace("T", " ").replace("Z", "") : "尚未连接") +
+          '</span></div><div class="dots-card-actions">' +
+          '<button type="button" class="wings-btn ghost small" data-mobile-revoke="' +
+          esc(d.device_id) +
+          '">吊销令牌</button></div></article>'
+        );
+      })
+      .join("");
+  }
+
+  function renderMobileActions(actions) {
+    if (!Array.isArray(actions) || !actions.length) {
+      return '<div class="dots-empty">暂无跨 App 无障碍操作队列。</div>';
+    }
+    return actions
+      .map(function (a) {
+        var tone =
+          a.status === "EXECUTED"
+            ? "ok"
+            : a.status === "AWAITING_APPROVAL"
+              ? "warn"
+              : a.status === "FAILED" || a.status === "REJECTED"
+                ? "bad"
+                : "neutral";
+        var btns =
+          a.status === "AWAITING_APPROVAL"
+            ? '<button type="button" class="wings-btn primary small" data-ma-approve="' +
+              esc(a.action_id) +
+              '">批准在手机执行</button>' +
+              '<button type="button" class="wings-btn ghost small" data-ma-reject="' +
+              esc(a.action_id) +
+              '">拒绝</button>'
+            : "";
+        return (
+          '<article class="dots-card"><div class="dots-card-head"><strong>' +
+          esc(a.target_app) +
+          " · " +
+          esc(a.action_kind) +
+          '</strong><span class="dots-pill ' +
+          tone +
+          '">' +
+          esc(a.status) +
+          '</span></div><div class="dots-kv">' +
+          esc(a.reason || (a.payload && (a.payload.text || a.payload.url)) || "跨 App 协助请求") +
+          (a.result_summary ? " · 结果：" + esc(a.result_summary) : "") +
+          "</div>" +
+          (btns ? '<div class="dots-card-actions">' + btns + "</div>" : "") +
+          "</article>"
+        );
+      })
+      .join("");
+  }
+
   var exportsObj = {
     esc: esc,
     renderMd: renderMd,
@@ -2236,6 +2303,8 @@
     humanizeSchedule: humanizeSchedule,
     renderBriefVisualHero: renderBriefVisualHero,
     renderMemoryPortrait: renderMemoryPortrait,
+    renderMobileDevices: renderMobileDevices,
+    renderMobileActions: renderMobileActions,
   };
 
   if (typeof module !== "undefined" && module.exports) {
@@ -2390,6 +2459,9 @@
     var elRadarSourcesList = document.getElementById("wings-radar-sources-list");
     var elRadarItems = document.getElementById("wings-radar-items");
     var elRadarStatusMsg = document.getElementById("wings-radar-status-msg");
+    var elMobilePairResult = document.getElementById("wings-mobile-pair-result");
+    var elMobileDevicesList = document.getElementById("wings-mobile-devices-list");
+    var elMobileActionsList = document.getElementById("wings-mobile-actions-list");
     var elAttachChips = document.getElementById("wings-attach-chips");
     var elRevisionBar = document.getElementById("wings-revision-bar");
     var elSavePrefCheck = document.getElementById("wings-save-pref-check");
@@ -2919,7 +2991,9 @@
       });
     }
     function openAdvancedDialog(tabName) {
-      switchAdvancedTab(typeof tabName === "string" ? tabName : "chat");
+      var target = typeof tabName === "string" ? tabName : "chat";
+      switchAdvancedTab(target);
+      if (target === "mobile") refreshMobileBridge();
       if (advDialog && typeof advDialog.showModal === "function") {
         advDialog.showModal();
       }
@@ -2934,6 +3008,7 @@
     document.querySelectorAll(".wings-adv-tab").forEach(function (tab) {
       tab.addEventListener("click", function () {
         switchAdvancedTab(tab.dataset.advTab);
+        if (tab.dataset.advTab === "mobile") refreshMobileBridge();
       });
     });
     document.addEventListener("click", function (ev) {
@@ -5454,6 +5529,108 @@
           }
         });
       }
+    }
+
+    // --------------------------------------------------------- Android Companion Pairing & Actions
+    function refreshMobileBridge() {
+      if (!elMobileDevicesList && !elMobileActionsList) return Promise.resolve();
+      return Promise.all([
+        api("/api/dots/mobile/devices"),
+        api("/api/dots/mobile/actions"),
+      ])
+        .then(function (results) {
+          var devs = results[0] && results[0].devices;
+          var acts = results[1] && results[1].actions;
+          if (elMobileDevicesList) elMobileDevicesList.innerHTML = renderMobileDevices(devs);
+          if (elMobileActionsList) elMobileActionsList.innerHTML = renderMobileActions(acts);
+        })
+        .catch(function (_err) {
+          /* ignore */
+        });
+    }
+
+    var mobilePairForm = document.getElementById("wings-mobile-pair-form");
+    if (mobilePairForm) {
+      mobilePairForm.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var devName = document.getElementById("wings-mobile-dev-name").value.trim() || "我的安卓手机";
+        api("/api/dots/mobile/devices", {
+          method: "POST",
+          body: JSON.stringify({ name: devName, platform: "android" }),
+        })
+          .then(function (res) {
+            if (elMobilePairResult) {
+              elMobilePairResult.hidden = false;
+              elMobilePairResult.textContent =
+                "服务器：" +
+                res.server_url +
+                " ｜ 一次性配对令牌（请立即复制进安卓端设置）：" +
+                res.token;
+            }
+            mobilePairForm.reset();
+            refreshMobileBridge();
+          })
+          .catch(function (err) {
+            if (elMobilePairResult) {
+              elMobilePairResult.hidden = false;
+              elMobilePairResult.textContent = "生成配对令牌失败：" + err.message;
+            }
+          });
+      });
+    }
+
+    if (elMobileDevicesList) {
+      elMobileDevicesList.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-mobile-revoke]");
+        if (!btn) return;
+        api("/api/dots/mobile/devices/" + encodeURIComponent(btn.dataset.mobileRevoke), {
+          method: "DELETE",
+        }).then(refreshMobileBridge);
+      });
+    }
+
+    var mobileActionForm = document.getElementById("wings-mobile-action-form");
+    if (mobileActionForm) {
+      mobileActionForm.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var targetApp = document.getElementById("wings-ma-app").value.trim();
+        var actionKind = document.getElementById("wings-ma-kind").value;
+        var textVal = document.getElementById("wings-ma-text").value.trim();
+        var reasonVal = document.getElementById("wings-ma-reason").value.trim();
+        if (!targetApp) return;
+        api("/api/dots/mobile/actions", {
+          method: "POST",
+          body: JSON.stringify({
+            target_app: targetApp,
+            action_kind: actionKind,
+            payload: textVal ? { text: textVal } : {},
+            reason: reasonVal,
+          }),
+        }).then(function () {
+          mobileActionForm.reset();
+          refreshMobileBridge();
+        });
+      });
+    }
+
+    if (elMobileActionsList) {
+      elMobileActionsList.addEventListener("click", function (ev) {
+        var appBtn = ev.target.closest("[data-ma-approve]");
+        if (appBtn) {
+          api("/api/dots/mobile/actions/" + encodeURIComponent(appBtn.dataset.maApprove) + "/approve", {
+            method: "POST",
+            body: JSON.stringify({ approved_by: "owner" }),
+          }).then(refreshMobileBridge);
+          return;
+        }
+        var rejBtn = ev.target.closest("[data-ma-reject]");
+        if (rejBtn) {
+          api("/api/dots/mobile/actions/" + encodeURIComponent(rejBtn.dataset.maReject) + "/reject", {
+            method: "POST",
+            body: JSON.stringify({ rejected_by: "owner", reason: "rejected_in_workbench" }),
+          }).then(refreshMobileBridge);
+        }
+      });
     }
 
     // Initial load

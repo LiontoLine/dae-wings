@@ -11,6 +11,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
+from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -29,6 +30,7 @@ from daedalus.harness.evidence import SourceEvidenceError
 from daedalus.harness.handoff import DailyBudgetExhausted, HandoffDriftError, HandoffError
 from daedalus.harness.memory import MemoryError as HarnessMemoryError
 from daedalus.harness.memory import MemoryPoisoningBlocked
+from daedalus.harness.mobile_bridge import MobileBridgeError, MobileNotFoundError
 from daedalus.harness.outbox import OutboxError
 from daedalus.harness.radar import RadarError, RadarNotFoundError
 from daedalus.harness.runtime import (
@@ -227,8 +229,71 @@ class RadarDismissRequest(BaseModel):
     dismissed: bool = True
 
 
+class MobilePairDeviceRequest(BaseModel):
+    name: str = Field(default="Android 手机", max_length=60)
+    platform: str = Field(default="android", max_length=24)
+    capabilities: list[str] = Field(
+        default_factory=lambda: ["share", "notifications", "bubble", "accessibility"]
+    )
+
+
+class MobileShareRequest(BaseModel):
+    title: str = Field(default="", max_length=200)
+    text: str = Field(default="", max_length=32_000)
+    url: str = Field(default="", max_length=1000)
+    filename: str = Field(default="", max_length=160)
+    content_base64: str = Field(default="", max_length=720_000)
+    source_app: str = Field(default="Android", max_length=60)
+    auto_chat: bool = True
+    mission_id: str = Field(default="", max_length=120)
+    actor: str = Field(default="mobile", max_length=60)
+
+
+class MobileNotificationRequest(BaseModel):
+    device_id: str = Field(default="android-default", max_length=64)
+    app_package: str = Field(min_length=1, max_length=120)
+    app_label: str = Field(default="", max_length=48)
+    title: str = Field(default="", max_length=160)
+    body: str = Field(default="", max_length=400)
+    posted_at: str = Field(default="", max_length=48)
+
+
+class MobileActionCreateRequest(BaseModel):
+    device_id: str = Field(default="android-default", max_length=64)
+    target_app: str = Field(min_length=1, max_length=80)
+    action_kind: Literal[
+        "open_app",
+        "share_text",
+        "tap_text",
+        "input_text",
+        "scroll",
+        "global_back",
+        "read_screen_summary",
+    ]
+    payload: dict[str, Any] = Field(default_factory=dict)
+    reason: str = Field(default="", max_length=200)
+
+
+class MobileActionApproveRequest(BaseModel):
+    approved_by: str = Field(default="owner", min_length=1, max_length=60)
+
+
+class MobileActionRejectRequest(BaseModel):
+    rejected_by: str = Field(default="owner", min_length=1, max_length=60)
+    reason: str = Field(default="rejected_by_owner", max_length=160)
+
+
+class MobileActionResultRequest(BaseModel):
+    ok: bool = True
+    result_summary: str = Field(default="", max_length=300)
+    error: str = Field(default="", max_length=200)
+
+
 def _raise_http(error: Exception) -> None:
-    if isinstance(error, (DotsMissionNotFound, DotsApprovalNotFound, DotsFileNotFound, RadarNotFoundError)):
+    if isinstance(
+        error,
+        (DotsMissionNotFound, DotsApprovalNotFound, DotsFileNotFound, RadarNotFoundError, MobileNotFoundError),
+    ):
         raise HTTPException(status_code=404, detail=str(error)) from error
     if isinstance(
         error,
@@ -246,6 +311,7 @@ def _raise_http(error: Exception) -> None:
             HarnessMemoryError,
             HandoffError,
             RadarError,
+            MobileBridgeError,
             TriggerError,
             ConnectorError,
             DotsRuntimeError,
@@ -956,6 +1022,135 @@ def dots_router(state: Any) -> APIRouter:
                 push=push,
             )
             return {"report": report}
+        except Exception as error:
+            _raise_http(error)
+
+    # ---------------------------------------------- Android Companion & Cross-App Bridge
+    @router.get("/mobile/status")
+    def get_mobile_status() -> dict[str, Any]:
+        return _dots().get_mobile_status()
+
+    @router.get("/mobile/devices")
+    def list_mobile_devices(request: Request) -> dict[str, Any]:
+        guard = getattr(request.app.state, "access", None)
+        return {"devices": guard.list_devices() if guard is not None else []}
+
+    @router.post("/mobile/devices", status_code=201)
+    def issue_mobile_device(body: MobilePairDeviceRequest, request: Request) -> dict[str, Any]:
+        guard = getattr(request.app.state, "access", None)
+        if guard is None:
+            raise HTTPException(status_code=503, detail="access_control_unavailable")
+        issued = guard.issue_device_token(
+            name=body.name,
+            platform=body.platform,
+            capabilities=body.capabilities,
+        )
+        base_url = str(request.base_url).rstrip("/")
+        pair_uri = (
+            f"daewings://pair?server={quote(base_url, safe='')}"
+            f"&token={quote(issued['token'], safe='')}"
+            f"&name={quote(issued['device']['name'], safe='')}"
+        )
+        return {**issued, "server_url": base_url, "pair_uri": pair_uri}
+
+    @router.delete("/mobile/devices/{device_id}")
+    def revoke_mobile_device(device_id: str, request: Request) -> dict[str, Any]:
+        guard = getattr(request.app.state, "access", None)
+        if guard is None or not guard.revoke_device(device_id):
+            raise HTTPException(status_code=404, detail=f"未找到设备：{device_id!r}")
+        return {"revoked": True, "device_id": device_id}
+
+    @router.post("/mobile/share", status_code=201)
+    def ingest_mobile_share(body: MobileShareRequest) -> dict[str, Any]:
+        try:
+            return _dots().handle_mobile_share(
+                title=body.title,
+                text=body.text,
+                url=body.url,
+                filename=body.filename,
+                content_base64=body.content_base64,
+                source_app=body.source_app,
+                auto_chat=body.auto_chat,
+                mission_id=body.mission_id,
+                actor=body.actor,
+            )
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/mobile/notifications", status_code=201)
+    def ingest_mobile_notification(body: MobileNotificationRequest) -> dict[str, Any]:
+        try:
+            rt = _dots()
+            return rt.mobile.ingest_notification(
+                device_id=body.device_id,
+                app_package=body.app_package,
+                app_label=body.app_label,
+                title=body.title,
+                body=body.body,
+                posted_at=body.posted_at,
+                radar=rt.radar,
+            )
+        except Exception as error:
+            _raise_http(error)
+
+    @router.get("/mobile/actions")
+    def list_mobile_actions(
+        status: str = Query(default=""),
+        limit: int = Query(default=40, ge=1, le=200),
+    ) -> dict[str, Any]:
+        try:
+            return {"actions": _dots().mobile.list_actions(status=status, limit=limit)}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/mobile/actions", status_code=201)
+    def queue_mobile_action(body: MobileActionCreateRequest) -> dict[str, Any]:
+        try:
+            action = _dots().mobile.queue_action(
+                target_app=body.target_app,
+                action_kind=body.action_kind,
+                payload=body.payload,
+                reason=body.reason,
+                device_id=body.device_id,
+            )
+            return {"action": action}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/mobile/actions/{action_id}/approve")
+    def approve_mobile_action(action_id: str, body: MobileActionApproveRequest) -> dict[str, Any]:
+        try:
+            return {"action": _dots().mobile.approve_action(action_id, approved_by=body.approved_by)}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/mobile/actions/{action_id}/reject")
+    def reject_mobile_action(action_id: str, body: MobileActionRejectRequest) -> dict[str, Any]:
+        try:
+            return {
+                "action": _dots().mobile.reject_action(
+                    action_id,
+                    rejected_by=body.rejected_by,
+                    reason=body.reason,
+                )
+            }
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/mobile/actions/{action_id}/result")
+    def report_mobile_action_result(
+        action_id: str, body: MobileActionResultRequest
+    ) -> dict[str, Any]:
+        try:
+            rt = _dots()
+            action = rt.mobile.report_action_result(
+                action_id,
+                ok=body.ok,
+                result_summary=body.result_summary,
+                error=body.error,
+                radar=rt.radar,
+            )
+            return {"action": action}
         except Exception as error:
             _raise_http(error)
 

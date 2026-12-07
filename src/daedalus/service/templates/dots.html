@@ -2,10 +2,12 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#4c66ff" />
   <title>Dae-Wings</title>
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-18" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-18" />
+  <link rel="manifest" href="/static/manifest.json?v=wings-p5-19" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p5-19" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p5-19" />
 </head>
 <body data-page="wings">
   <section
@@ -476,6 +478,7 @@
         <div id="wings-adv-tabs" class="wings-adv-tabs" role="tablist" aria-label="高级配置分页">
           <button type="button" class="wings-adv-tab active" data-adv-tab="chat" role="tab" aria-selected="true">💬 对话与权限</button>
           <button type="button" class="wings-adv-tab" data-adv-tab="radar" role="tab" aria-selected="false">🫧 动态监听源</button>
+          <button type="button" class="wings-adv-tab" data-adv-tab="mobile" role="tab" aria-selected="false">📱 安卓联动</button>
           <button type="button" class="wings-adv-tab" data-adv-tab="system" role="tab" aria-selected="false">🛠️ 自动化与系统</button>
         </div>
 
@@ -680,6 +683,45 @@
               </div>
             </details>
           </div>
+
+          <!-- Tab 4: Android Companion Pairing & Cross-App Accessibility Actions -->
+          <div class="wings-adv-body wings-adv-panel" data-adv-panel="mobile">
+            <div class="wings-adv-section">
+              <div class="wings-panel-head">
+                <strong>📱 绑定安卓手机端（Route A · Tailscale / 局域网直连）</strong>
+              </div>
+              <p class="wings-sub">安卓 App 安装后支持：① 系统分享喂给 Dae-Wings、② 白名单通知捕捉汇总、③ 系统级透明贴边泡泡 🫧、④ 经人工批准的跨 App 无障碍操作。</p>
+              <form id="wings-mobile-pair-form" class="wings-mobile-pair-form">
+                <input id="wings-mobile-dev-name" type="text" placeholder="设备名称（如：我的安卓手机）" />
+                <button type="submit" class="wings-btn primary small">生成配对令牌</button>
+              </form>
+              <div id="wings-mobile-pair-result" class="dots-banner" hidden></div>
+              <div id="wings-mobile-devices-list" class="dots-card-stack">
+                <div class="dots-empty">还没有已配对的安卓设备。</div>
+              </div>
+            </div>
+
+            <div class="wings-adv-section">
+              <div class="wings-panel-head">
+                <strong>🤖 跨 App 无障碍待办队列（须人工确认后手机才执行）</strong>
+              </div>
+              <form id="wings-mobile-action-form" class="wings-mobile-action-form">
+                <input id="wings-ma-app" type="text" required placeholder="目标 App（如：飞书、微信、日历）" />
+                <select id="wings-ma-kind" aria-label="动作类型">
+                  <option value="open_app">打开目标 App</option>
+                  <option value="tap_text">点击界面文字</option>
+                  <option value="input_text">输入草稿文本</option>
+                  <option value="read_screen_summary">读取屏幕摘要</option>
+                </select>
+                <input id="wings-ma-text" type="text" placeholder="目标文字或输入内容（可选）" />
+                <input id="wings-ma-reason" type="text" placeholder="说明原因（供人工签批核对）" />
+                <button type="submit" class="wings-btn ghost small">加入待确认队列</button>
+              </form>
+              <div id="wings-mobile-actions-list" class="dots-card-stack">
+                <div class="dots-empty">暂无跨 App 无障碍操作请求。</div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="wings-modal-actions">
@@ -816,7 +858,7 @@
     </aside>
   </section>
 
-  <script src="/static/wings-md.js?v=wings-p5-18"></script>
-  <script src="/static/dots.js?v=wings-p5-18"></script>
+  <script src="/static/wings-md.js?v=wings-p5-19"></script>
+  <script src="/static/dots.js?v=wings-p5-19"></script>
 </body>
 </html>

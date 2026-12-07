@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.DaeWings" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#4C66FF</item>
+        <item name="colorSecondary">#17B897</item>
+    </style>
+
+    <style name="Theme.DaeWings.Translucent" parent="Theme.Material3.DayNight.Dialog">
+        <item name="windowNoTitle">true</item>
+    </style>
+</resources>
