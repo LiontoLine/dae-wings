@@ -357,3 +357,51 @@ def test_frozen_startup_manifest_hashes_bundle_assets_and_rejects_missing_static
     (bundle_svc / "static" / "manifest.json").unlink()
     with pytest.raises(FileNotFoundError):
         collect_startup_source_sha256(tmp_path / "daedalus", ())
+
+
+def test_mobile_preview_studio_loopback_framing_and_security(tmp_path: Path) -> None:
+    # 1. Loopback requests get preview studio + SAMEORIGIN only when ?android_preview=1
+    settings = _make_settings(tmp_path, host="127.0.0.1", auth_required=False)
+    app = create_app(settings)
+    with TestClient(app, client=("127.0.0.1", 50100)) as client:
+        studio = client.get("/wings/mobile-preview")
+        assert studio.status_code == 200
+        for preset in ("360", "390", "412", "768"):
+            assert preset in studio.text
+
+        # Standard /wings keeps strict anti-clickjacking headers and NO native mock
+        prod_page = client.get("/wings")
+        assert prod_page.status_code == 200
+        assert prod_page.headers.get("x-frame-options") == "DENY"
+        assert "frame-ancestors 'none'" in prod_page.headers.get("content-security-policy", "")
+        assert "daewings_preview_open_settings" not in prod_page.text
+
+        # Loopback ?android_preview=1 permits same-origin framing inside the preview studio
+        prev_page = client.get("/wings", params={"android_preview": 1})
+        assert prev_page.status_code == 200
+        assert prev_page.headers.get("x-frame-options") == "SAMEORIGIN"
+        assert "frame-ancestors 'self'" in prev_page.headers.get("content-security-policy", "")
+        assert "daewings_preview_open_settings" in prev_page.text
+
+    # 2. Non-loopback client (e.g. Tailscale peer) CANNOT open preview studio or weaken frame headers
+    remote_settings = _make_settings(tmp_path / "remote", host="0.0.0.0", auth_required=True)
+    guard = AccessControl(remote_settings)
+    guard.save_password("SuperSecretPass123!")
+    tok = guard.issue_device_token(name="Phone", platform="android")["token"]
+    remote_app = create_app(remote_settings)
+    with TestClient(remote_app, client=("100.64.12.34", 50101)) as remote_client:
+        res_studio = remote_client.get(
+            "/wings/mobile-preview",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert res_studio.status_code == 403
+
+        res_wings = remote_client.get(
+            "/wings",
+            params={"android_preview": 1},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert res_wings.status_code == 200
+        assert res_wings.headers.get("x-frame-options") == "DENY"
+        assert "frame-ancestors 'none'" in res_wings.headers.get("content-security-policy", "")
+        assert "daewings_preview_open_settings" not in res_wings.text

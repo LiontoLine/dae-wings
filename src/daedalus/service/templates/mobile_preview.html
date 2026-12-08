@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dae-Wings · 本地安卓多尺寸预览台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p6-1" />
+  <style>
+    :root {
+      color-scheme: dark;
+      --mp-bg: #0e131e;
+      --mp-panel: #171f2f;
+      --mp-border: #2a354d;
+      --mp-ink: #edf2fb;
+      --mp-dim: #95a3bd;
+      --mp-accent: #5572ff;
+      --mp-accent-soft: rgba(85, 114, 255, 0.18);
+      --mp-ok: #19c389;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: radial-gradient(circle at top center, #1a2440 0%, var(--mp-bg) 58%);
+      color: var(--mp-ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      overflow: hidden;
+    }
+    .mp-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+    }
+    .mp-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 16px;
+      background: rgba(23, 31, 47, 0.92);
+      border-bottom: 1px solid var(--mp-border);
+      backdrop-filter: blur(10px);
+      z-index: 20;
+    }
+    .mp-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 0.92rem;
+      margin-right: 6px;
+    }
+    .mp-brand img {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+    }
+    .mp-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .mp-btn {
+      border: 1px solid var(--mp-border);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--mp-ink);
+      border-radius: 9px;
+      padding: 5px 10px;
+      font: inherit;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 140ms ease, border-color 140ms ease;
+    }
+    .mp-btn:hover {
+      background: rgba(255, 255, 255, 0.1);
+      border-color: #46577b;
+    }
+    .mp-btn.active {
+      background: var(--mp-accent-soft);
+      border-color: var(--mp-accent);
+      color: #c5d2ff;
+    }
+    .mp-dim-inputs {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 0.78rem;
+      color: var(--mp-dim);
+    }
+    .mp-dim-inputs input {
+      width: 60px;
+      padding: 4px 6px;
+      border-radius: 7px;
+      border: 1px solid var(--mp-border);
+      background: #0d121c;
+      color: var(--mp-ink);
+      font: inherit;
+      font-size: 0.78rem;
+      text-align: center;
+    }
+    .mp-spacer {
+      margin-left: auto;
+    }
+    .mp-stage {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      overflow: auto;
+      position: relative;
+    }
+    .mp-device-wrap {
+      transform-origin: center center;
+      transition: transform 150ms ease;
+    }
+    .mp-device {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      border-radius: 36px;
+      padding: 10px;
+      background: linear-gradient(155deg, #2b354b, #141a26);
+      border: 2px solid #3a4763;
+      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.58), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+      transition: width 200ms ease, height 200ms ease;
+    }
+    .mp-screen {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      border-radius: 26px;
+      overflow: hidden;
+      background: #f5f7fb;
+      position: relative;
+    }
+    .mp-statusbar {
+      height: 30px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      background: #f5f7fb;
+      color: #172033;
+      transition: background 180ms ease, color 180ms ease;
+      position: relative;
+    }
+    .mp-statusbar.dark {
+      background: #0f131c;
+      color: #e9eef8;
+    }
+    .mp-camera {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      width: 11px;
+      height: 11px;
+      border-radius: 999px;
+      background: #070a10;
+      box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.14);
+    }
+    .mp-frame {
+      flex: 1;
+      width: 100%;
+      min-height: 0;
+      border: none;
+      display: block;
+      background: #f5f7fb;
+    }
+    .mp-ime {
+      height: 250px;
+      flex-shrink: 0;
+      background: #e2e8f3;
+      border-top: 1px solid #cbd5e1;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      color: #475569;
+      font-size: 0.8rem;
+      user-select: none;
+    }
+    .mp-ime.open {
+      display: flex;
+    }
+    .mp-ime-rows {
+      display: flex;
+      gap: 6px;
+    }
+    .mp-ime-key {
+      padding: 7px 10px;
+      border-radius: 7px;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+      font-weight: 600;
+      color: #1e293b;
+    }
+    .mp-navbar {
+      height: 22px;
+      flex-shrink: 0;
+      display: grid;
+      place-items: center;
+      background: #ffffff;
+      transition: background 180ms ease;
+    }
+    .mp-navbar.dark {
+      background: #151a24;
+    }
+    .mp-pill {
+      width: 108px;
+      height: 4px;
+      border-radius: 999px;
+      background: rgba(23, 32, 51, 0.28);
+    }
+    .mp-navbar.dark .mp-pill {
+      background: rgba(233, 238, 248, 0.34);
+    }
+    .mp-native-sheet {
+      position: absolute;
+      inset: 0;
+      z-index: 30;
+      background: rgba(10, 14, 24, 0.56);
+      display: none;
+      align-items: flex-end;
+    }
+    .mp-native-sheet.open {
+      display: flex;
+    }
+    .mp-sheet-card {
+      width: 100%;
+      background: #ffffff;
+      color: #172033;
+      border-radius: 20px 20px 0 0;
+      padding: 18px 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.25);
+    }
+    .mp-sheet-card h4 {
+      margin: 0;
+      font-size: 0.98rem;
+    }
+    .mp-sheet-card p {
+      margin: 0;
+      font-size: 0.8rem;
+      color: #55637d;
+      line-height: 1.5;
+    }
+    .mp-sheet-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-top: 4px;
+    }
+    .mp-sheet-btn {
+      padding: 9px 12px;
+      border-radius: 10px;
+      border: 1px solid #dbe3f0;
+      background: #f6f8fc;
+      color: #172033;
+      font: inherit;
+      font-size: 0.82rem;
+      font-weight: 600;
+      text-align: left;
+      cursor: pointer;
+    }
+    .mp-sheet-btn.primary {
+      background: #4c66ff;
+      color: #ffffff;
+      border-color: #4c66ff;
+      text-align: center;
+    }
+    .mp-toast {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      background: #172033;
+      border: 1px solid var(--mp-accent);
+      color: #ffffff;
+      padding: 9px 14px;
+      border-radius: 10px;
+      font-size: 0.8rem;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 160ms ease;
+      z-index: 40;
+    }
+    .mp-toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="mp-shell">
+    <header class="mp-toolbar">
+      <div class="mp-brand">
+        <img src="/static/wings-icon.svg?v=wings-p6-1" alt="Dae-Wings" />
+        <span>📱 安卓多尺寸本地调试台</span>
+      </div>
+
+      <div class="mp-group" id="mp-presets">
+        <button type="button" class="mp-btn" data-w="360" data-h="800">小屏 360×800</button>
+        <button type="button" class="mp-btn active" data-w="390" data-h="844">标准 390×844</button>
+        <button type="button" class="mp-btn" data-w="412" data-h="915">大屏 412×915</button>
+        <button type="button" class="mp-btn" data-w="768" data-h="1024">折叠屏 768×1024</button>
+        <button type="button" class="mp-btn" data-w="1024" data-h="768">桌面分屏 1024×768</button>
+      </div>
+
+      <div class="mp-dim-inputs">
+        <input type="number" id="mp-width" value="390" min="280" max="1600" aria-label="屏幕宽度" />
+        <span>×</span>
+        <input type="number" id="mp-height" value="844" min="480" max="1400" aria-label="屏幕高度" />
+      </div>
+
+      <div class="mp-group">
+        <button type="button" class="mp-btn" id="mp-rotate">🔄 横竖屏</button>
+        <button type="button" class="mp-btn" id="mp-keyboard">⌨️ 软键盘</button>
+        <button type="button" class="mp-btn active" id="mp-fit">📐 自动缩放</button>
+        <button type="button" class="mp-btn" id="mp-reload">↻ 刷新样式</button>
+      </div>
+
+      <div class="mp-group mp-spacer">
+        <button type="button" class="mp-btn" id="mp-sim-share">📤 模拟分享喂入</button>
+        <button type="button" class="mp-btn" id="mp-sim-notif">🔔 模拟通知采集</button>
+        <a href="/wings" class="mp-btn">↗ 桌面工作台</a>
+      </div>
+    </header>
+
+    <main class="mp-stage" id="mp-stage">
+      <div class="mp-device-wrap" id="mp-wrap">
+        <div class="mp-device" id="mp-device" style="width: 414px; height: 868px;">
+          <div class="mp-screen">
+            <div class="mp-statusbar" id="mp-statusbar">
+              <span id="mp-clock">20:30</span>
+              <span class="mp-camera" aria-hidden="true"></span>
+              <span>5G · 96%</span>
+            </div>
+
+            <iframe
+              id="mp-frame"
+              class="mp-frame"
+              src="/wings?android_preview=1"
+              title="Dae-Wings 安卓真机调试视图"
+            ></iframe>
+
+            <div class="mp-ime" id="mp-ime">
+              <div>模拟安卓系统软键盘（adjustResize）</div>
+              <div class="mp-ime-rows">
+                <span class="mp-ime-key">Q</span><span class="mp-ime-key">W</span><span class="mp-ime-key">E</span>
+                <span class="mp-ime-key">R</span><span class="mp-ime-key">T</span><span class="mp-ime-key">Y</span>
+                <span class="mp-ime-key">U</span><span class="mp-ime-key">I</span><span class="mp-ime-key">O</span>
+              </div>
+              <div class="mp-ime-rows">
+                <span class="mp-ime-key">A</span><span class="mp-ime-key">S</span><span class="mp-ime-key">D</span>
+                <span class="mp-ime-key">F</span><span class="mp-ime-key">G</span><span class="mp-ime-key">H</span>
+                <span class="mp-ime-key">J</span><span class="mp-ime-key">K</span><span class="mp-ime-key">L</span>
+              </div>
+              <button type="button" class="mp-btn active" id="mp-ime-close">收起软键盘</button>
+            </div>
+
+            <div class="mp-navbar" id="mp-navbar">
+              <span class="mp-pill" aria-hidden="true"></span>
+            </div>
+
+            <div class="mp-native-sheet" id="mp-native-sheet">
+              <div class="mp-sheet-card">
+                <h4>📱 安卓原生设置与权限（预览模拟）</h4>
+                <p>在真实 APK 中此弹窗对应原生 <strong>SettingsActivity</strong>。当前运行模式：<strong>本机独立内核（Standalone）</strong>。</p>
+                <div class="mp-sheet-actions">
+                  <button type="button" class="mp-sheet-btn" id="mp-sheet-notif">🔔 模拟发一条微信白名单通知到昨日复盘</button>
+                  <button type="button" class="mp-sheet-btn" id="mp-sheet-share">📤 模拟系统分享内容到手机收件箱</button>
+                  <button type="button" class="mp-sheet-btn primary" id="mp-sheet-close">返回预览界面</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div class="mp-toast" id="mp-toast"></div>
+
+  <script>
+    (function () {
+      var deviceEl = document.getElementById("mp-device");
+      var wrapEl = document.getElementById("mp-wrap");
+      var stageEl = document.getElementById("mp-stage");
+      var frameEl = document.getElementById("mp-frame");
+      var statusEl = document.getElementById("mp-statusbar");
+      var navbarEl = document.getElementById("mp-navbar");
+      var widthInput = document.getElementById("mp-width");
+      var heightInput = document.getElementById("mp-height");
+      var imeEl = document.getElementById("mp-ime");
+      var imeBtn = document.getElementById("mp-keyboard");
+      var fitBtn = document.getElementById("mp-fit");
+      var sheetEl = document.getElementById("mp-native-sheet");
+      var toastEl = document.getElementById("mp-toast");
+      var autoFit = true;
+
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add("show");
+        setTimeout(function () { toastEl.classList.remove("show"); }, 2600);
+      }
+
+      function applySize(w, h) {
+        var cw = Math.max(280, Math.min(1600, Number(w) || 390));
+        var ch = Math.max(480, Math.min(1400, Number(h) || 844));
+        widthInput.value = String(cw);
+        heightInput.value = String(ch);
+        // Add 24px horizontal bezel + 76px vertical bezel/status/gesture bar so inner iframe equals exact cw x ch
+        var outerW = cw + 24;
+        var outerH = ch + 76;
+        deviceEl.style.width = outerW + "px";
+        deviceEl.style.height = outerH + "px";
+        updateScale(outerW, outerH);
+      }
+
+      function updateScale(outerW, outerH) {
+        if (!autoFit) {
+          wrapEl.style.transform = "scale(1)";
+          return;
+        }
+        var availW = stageEl.clientWidth - 24;
+        var availH = stageEl.clientHeight - 24;
+        var ow = outerW || parseFloat(deviceEl.style.width) || 414;
+        var oh = outerH || parseFloat(deviceEl.style.height) || 920;
+        var scale = Math.min(1, availW / ow, availH / oh);
+        wrapEl.style.transform = "scale(" + scale.toFixed(4) + ")";
+      }
+
+      document.getElementById("mp-presets").addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-w]");
+        if (!btn) return;
+        document.querySelectorAll("#mp-presets .mp-btn").forEach(function (b) {
+          b.classList.toggle("active", b === btn);
+        });
+        applySize(btn.dataset.w, btn.dataset.h);
+      });
+
+      widthInput.addEventListener("change", function () { applySize(widthInput.value, heightInput.value); });
+      heightInput.addEventListener("change", function () { applySize(widthInput.value, heightInput.value); });
+
+      document.getElementById("mp-rotate").addEventListener("click", function () {
+        applySize(heightInput.value, widthInput.value);
+      });
+
+      imeBtn.addEventListener("click", function () {
+        var next = !imeEl.classList.contains("open");
+        imeEl.classList.toggle("open", next);
+        imeBtn.classList.toggle("active", next);
+      });
+      document.getElementById("mp-ime-close").addEventListener("click", function () {
+        imeEl.classList.remove("open");
+        imeBtn.classList.remove("active");
+      });
+
+      fitBtn.addEventListener("click", function () {
+        autoFit = !autoFit;
+        fitBtn.classList.toggle("active", autoFit);
+        updateScale();
+      });
+
+      document.getElementById("mp-reload").addEventListener("click", function () {
+        frameEl.src = "/wings?android_preview=1&t=" + Date.now();
+        showToast("已重新加载最新前端文件");
+      });
+
+      function simShare() {
+        fetch("/api/dots/mobile/share", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: "手机端调试分享条目",
+            text: "来自本地安卓调试台的快速分享测试，验证收件箱与成果雷达联动。",
+            source_app: "微信（调试模拟）",
+            auto_chat: false
+          })
+        })
+          .then(function (r) { return r.json(); })
+          .then(function () { showToast("已模拟分享入库，可在收件箱或泡泡查看"); })
+          .catch(function () { showToast("模拟分享失败"); });
+      }
+
+      function simNotif() {
+        fetch("/api/dots/mobile/notifications", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            app_package: "com.tencent.mm",
+            app_label: "微信",
+            title: "团队群：请确认今晚版本发布节点",
+            body: "待办确认：测试通过即可发布 v0.6.x。"
+          })
+        })
+          .then(function (r) { return r.json(); })
+          .then(function () { showToast("已模拟捕捉白名单通知至动态雷达"); })
+          .catch(function () { showToast("模拟通知失败"); });
+      }
+
+      document.getElementById("mp-sim-share").addEventListener("click", simShare);
+      document.getElementById("mp-sim-notif").addEventListener("click", simNotif);
+      document.getElementById("mp-sheet-share").addEventListener("click", function () {
+        sheetEl.classList.remove("open");
+        simShare();
+      });
+      document.getElementById("mp-sheet-notif").addEventListener("click", function () {
+        sheetEl.classList.remove("open");
+        simNotif();
+      });
+      document.getElementById("mp-sheet-close").addEventListener("click", function () {
+        sheetEl.classList.remove("open");
+      });
+
+      window.addEventListener("message", function (ev) {
+        if (ev.origin !== window.location.origin || !ev.data) return;
+        if (ev.data.type === "daewings_preview_theme") {
+          var isDark = ev.data.theme === "dark";
+          statusEl.classList.toggle("dark", isDark);
+          navbarEl.classList.toggle("dark", isDark);
+        } else if (ev.data.type === "daewings_preview_open_settings") {
+          sheetEl.classList.add("open");
+        }
+      });
+
+      window.addEventListener("resize", function () { updateScale(); });
+      applySize(390, 844);
+    })();
+  </script>
+</body>
+</html>

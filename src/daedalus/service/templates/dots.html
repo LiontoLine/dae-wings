@@ -60,7 +60,7 @@
           <span class="wings-nav-lbl">关于你</span>
           <span id="dots-tab-memories-count" class="wings-nav-badge neutral" hidden>0</span>
         </button>
-        <a href="/wings/nebula" id="wings-nav-nebula" class="wings-nav-btn" title="在 3D 体积星云数据观察台中旋转、平移与放大查看记忆星云团、亮核与关联证据">
+        <a href="/wings/nebula{% if android_preview %}?android_preview=1{% endif %}" id="wings-nav-nebula" class="wings-nav-btn" title="在 3D 体积星云数据观察台中旋转、平移与放大查看记忆星云团、亮核与关联证据">
           <span class="wings-nav-ico" aria-hidden="true">🌌</span>
           <span class="wings-nav-lbl">星云</span>
         </a>
@@ -884,6 +884,20 @@
     </aside>
   </section>
 
+  {% if android_preview %}
+  <script>
+    window.DaeWingsNative = {
+      isAndroidApp: function () { return true; },
+      getMode: function () { return "standalone"; },
+      openSettings: function () {
+        try { window.parent.postMessage({ type: "daewings_preview_open_settings" }, window.location.origin); } catch (_e) {}
+      },
+      setTheme: function (theme) {
+        try { window.parent.postMessage({ type: "daewings_preview_theme", theme: theme }, window.location.origin); } catch (_e) {}
+      }
+    };
+  </script>
+  {% endif %}
   <script src="/static/wings-md.js?v=wings-p6-1"></script>
   <script src="/static/dots.js?v=wings-p6-1"></script>
 </body>

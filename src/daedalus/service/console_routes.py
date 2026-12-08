@@ -4,19 +4,40 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from daedalus import __version__
 from daedalus.application.observability import log_context
+from daedalus.service.access import loopback
+
+
+def _allow_local_preview_framing(request: Request, enabled: bool) -> bool:
+    if not enabled or request.client is None:
+        return False
+    return bool(loopback(request.client.host))
+
+
+def _apply_preview_frame_headers(response: HTMLResponse) -> None:
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Content-Security-Policy"] = (
+        "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
+    )
 
 
 def console_router(state: Any, templates: Any) -> APIRouter:
     """Mount standalone Dae-Wings frontend entry routes (`/`, `/wings`, `/dots`)."""
     router = APIRouter()
 
-    def _render_wings(request: Request, *, mission: str = "", outbox: str = "") -> HTMLResponse:
-        return templates.TemplateResponse(
+    def _render_wings(
+        request: Request,
+        *,
+        mission: str = "",
+        outbox: str = "",
+        android_preview: bool = False,
+    ) -> HTMLResponse:
+        is_preview = _allow_local_preview_framing(request, android_preview)
+        response = templates.TemplateResponse(
             request,
             "dots.html",
             {
@@ -24,29 +45,59 @@ def console_router(state: Any, templates: Any) -> APIRouter:
                 "workspace": str(state.settings.workspace.root_path),
                 "initial_mission_id": mission,
                 "initial_outbox_id": outbox,
+                "android_preview": is_preview,
             },
         )
+        if is_preview:
+            _apply_preview_frame_headers(response)
+        return response
 
     @router.get("/", response_class=HTMLResponse)
     @router.get("/wings", response_class=HTMLResponse)
     @router.get("/dots", response_class=HTMLResponse)
-    def console_wings(request: Request, mission: str = "", outbox: str = "") -> HTMLResponse:
+    def console_wings(
+        request: Request,
+        mission: str = "",
+        outbox: str = "",
+        android_preview: int = 0,
+    ) -> HTMLResponse:
         """Dae-Wings personal agent workbench: standalone full-viewport UI."""
         with log_context(component="wings"):
-            return _render_wings(request, mission=mission, outbox=outbox)
+            return _render_wings(
+                request,
+                mission=mission,
+                outbox=outbox,
+                android_preview=bool(android_preview),
+            )
 
     @router.get("/wings/nebula", response_class=HTMLResponse)
     @router.get("/nebula", response_class=HTMLResponse)
-    def console_nebula(request: Request) -> HTMLResponse:
+    def console_nebula(request: Request, android_preview: int = 0) -> HTMLResponse:
         """Dae-Wings Memory Nebula observatory: interactive starfield graph."""
+        is_preview = _allow_local_preview_framing(request, bool(android_preview))
         with log_context(component="wings_nebula"):
-            return templates.TemplateResponse(
+            response = templates.TemplateResponse(
                 request,
                 "nebula.html",
                 {
                     "version": __version__,
                     "workspace": str(state.settings.workspace.root_path),
                 },
+            )
+            if is_preview:
+                _apply_preview_frame_headers(response)
+            return response
+
+    @router.get("/wings/mobile-preview", response_class=HTMLResponse)
+    def console_mobile_preview(request: Request) -> HTMLResponse:
+        """Local loopback-only multi-screen Android layout & native bridge preview studio."""
+        if not (request.client and loopback(request.client.host)):
+            raise HTTPException(status_code=403, detail="手机多尺寸调试台仅限本机访问")
+        with log_context(component="wings_mobile_preview"):
+            return templates.TemplateResponse(
+                request,
+                "mobile_preview.html",
+                {"version": __version__},
             )
 
     return router
