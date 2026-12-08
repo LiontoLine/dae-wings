@@ -13,4 +13,4 @@ Layering (strict, one direction only):
 `domain` must never import `application`, `infrastructure` or `interfaces`.
 """
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"

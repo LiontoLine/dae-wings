@@ -1,6 +1,6 @@
 [project]
 name = "daedalus"
-version = "0.6.0"
+version = "0.6.1"
 description = "Dae-Wings (powered by Daedalus) — local-sovereign personal agent harness and deterministic control plane with verifiable safety, cross-session consistency, and thermodynamic memory."
 readme = "README.md"
 requires-python = ">=3.12"

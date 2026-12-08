@@ -2504,8 +2504,17 @@
       document.body.style.background = t === "dark" ? "#0f131c" : "#f5f7fb";
       var ico = document.getElementById("wings-theme-ico");
       var lbl = document.getElementById("wings-theme-lbl");
+      var railThemeBtn = document.getElementById("wings-rail-theme-btn");
       if (ico) ico.textContent = t === "dark" ? "☀️" : "🌙";
       if (lbl) lbl.textContent = t === "dark" ? "浅色" : "深色";
+      if (railThemeBtn) railThemeBtn.textContent = t === "dark" ? "☀️ 浅色外观" : "🌙 深色外观";
+      if (window.DaeWingsNative && typeof window.DaeWingsNative.setTheme === "function") {
+        try {
+          window.DaeWingsNative.setTheme(t);
+        } catch (_nativeErr) {
+          /* ignore */
+        }
+      }
       try {
         localStorage.setItem("dae_wings_theme", t);
       } catch (_err) {
@@ -4425,14 +4434,93 @@
       }
     });
 
-    // "+ 新对话" jumps cleanly to fresh welcome canvas (zero forms!)
+    // "+ 新对话" & Responsive Sidebar (Desktop Collapsible / Mobile Slide-Over)
+    var elSidebarBackdrop = document.getElementById("wings-sidebar-backdrop");
+    var elSidebarToggle = document.getElementById("wings-sidebar-toggle");
+    var elMobileNewBtn = document.getElementById("wings-mobile-new-btn");
+    var elRailModelBtn = document.getElementById("wings-rail-model-btn");
+    var elRailThemeBtn = document.getElementById("wings-rail-theme-btn");
+    var elRailAndroidBtn = document.getElementById("wings-rail-android-btn");
+    var elTopAndroidBtn = document.getElementById("wings-android-native-btn");
+
+    function setMobileSidebarOpen(open) {
+      var isOpen = Boolean(open);
+      shell.dataset.mobileSidebar = isOpen ? "open" : "closed";
+      if (elSidebarBackdrop) elSidebarBackdrop.hidden = !isOpen;
+    }
+
+    try {
+      if (window.innerWidth > 900 && localStorage.getItem("dae_wings_sidebar_collapsed") === "true") {
+        shell.dataset.sidebarCollapsed = "true";
+      }
+    } catch (_sbErr) {
+      /* ignore */
+    }
+
+    if (elSidebarToggle) {
+      elSidebarToggle.addEventListener("click", function () {
+        if (window.innerWidth <= 900) {
+          setMobileSidebarOpen(shell.dataset.mobileSidebar !== "open");
+        } else {
+          var nextCollapsed = shell.dataset.sidebarCollapsed !== "true";
+          shell.dataset.sidebarCollapsed = nextCollapsed ? "true" : "false";
+          try {
+            localStorage.setItem("dae_wings_sidebar_collapsed", nextCollapsed ? "true" : "false");
+          } catch (_sbSaveErr) {
+            /* ignore */
+          }
+        }
+      });
+    }
+    if (elSidebarBackdrop) {
+      elSidebarBackdrop.addEventListener("click", function () {
+        setMobileSidebarOpen(false);
+      });
+    }
+    if (elMobileNewBtn) {
+      elMobileNewBtn.addEventListener("click", function () {
+        setMobileSidebarOpen(false);
+        resetToNewChat();
+      });
+    }
+    if (elRailModelBtn) {
+      elRailModelBtn.addEventListener("click", function () {
+        setMobileSidebarOpen(false);
+        openModelDialog();
+      });
+    }
+    if (elRailThemeBtn) {
+      elRailThemeBtn.addEventListener("click", function () {
+        applyTheme(shell.dataset.wingsTheme === "dark" ? "light" : "dark");
+      });
+    }
+    if (window.DaeWingsNative && typeof window.DaeWingsNative.openSettings === "function") {
+      if (elTopAndroidBtn) {
+        elTopAndroidBtn.hidden = false;
+        elTopAndroidBtn.addEventListener("click", function () {
+          window.DaeWingsNative.openSettings();
+        });
+      }
+      if (elRailAndroidBtn) {
+        elRailAndroidBtn.hidden = false;
+        elRailAndroidBtn.addEventListener("click", function () {
+          setMobileSidebarOpen(false);
+          window.DaeWingsNative.openSettings();
+        });
+      }
+    }
+
     document.getElementById("dots-toggle-new").addEventListener("click", function () {
+      setMobileSidebarOpen(false);
       resetToNewChat();
     });
 
     elMissions.addEventListener("click", function (ev) {
       var btn = ev.target.closest("[data-mission-id]");
-      if (btn) loadMissionDetail(btn.dataset.missionId, false);
+      if (btn) {
+        setMobileSidebarOpen(false);
+        loadMissionDetail(btn.dataset.missionId, false);
+      }
     });
 
     // Composer submit (防重提交 + 逐文件真实入库反馈 + 失败保留原输入与附件)

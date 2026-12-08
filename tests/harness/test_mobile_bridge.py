@@ -249,12 +249,20 @@ def test_mobile_companion_end_to_end_flows(tmp_path: Path) -> None:
         assert del_res.status_code == 200
         assert del_res.json()["revoked"] is True
 
-        # PWA manifest & mobile-ready HTML headers
+        # PWA manifest & mobile-ready responsive drawer headers
         html = client.get("/wings").text
         assert 'rel="manifest" href="/static/manifest.json' in html
         assert "wings-mobile-pair-form" in html
+        assert "wings-sidebar-toggle" in html
+        assert "wings-sidebar-backdrop" in html
+        assert "wings-android-native-btn" in html
         manifest = client.get("/static/manifest.json").json()
         assert manifest["start_url"] == "/wings"
+
+        css = client.get("/static/dots.css").text
+        assert "@media (max-width: 900px)" in css
+        assert "@media (max-width: 600px)" in css
+        assert "DaeWingsNative" in (REPO_ROOT / "src" / "daedalus" / "service" / "static" / "dots.js").read_text("utf-8")
 
 
 def test_mobile_frontend_android_and_release_contracts() -> None:

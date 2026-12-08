@@ -391,9 +391,10 @@ pre,
 /* ---------------------------------------------------------------- Main Stage & Views */
 .wings-stage {
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  height: 100dvh;
+  height: 100%;
   overflow: hidden;
 }
 
@@ -402,7 +403,16 @@ pre,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 22px 28px;
+  padding: clamp(14px, 2.4vw, 24px) clamp(14px, 3vw, 32px);
+}
+
+.wings-view[data-view-panel="brief"] > *,
+.wings-view[data-view-panel="followups"] > *,
+.wings-view[data-view-panel="about"] > * {
+  width: 100%;
+  max-width: 1120px;
+  margin-left: auto;
+  margin-right: auto;
 }
 
 .wings-view.active {
@@ -422,11 +432,31 @@ pre,
 }
 
 .wings-view[data-view-panel="chat"].active {
+  position: relative;
   display: grid;
-  grid-template-columns: 262px minmax(0, 1fr);
+  grid-template-columns: 264px minmax(0, 1fr);
   padding: 0;
   gap: 0;
   overflow: hidden;
+  transition: grid-template-columns 180ms var(--w-ease-out);
+}
+
+.wings-shell[data-sidebar-collapsed="true"] .wings-view[data-view-panel="chat"].active {
+  grid-template-columns: 0px minmax(0, 1fr);
+}
+
+.wings-shell[data-sidebar-collapsed="true"] .wings-sessions-rail {
+  border-right: none;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.wings-sidebar-backdrop {
+  display: none;
+}
+
+.wings-sidebar-backdrop[hidden] {
+  display: none !important;
 }
 
 /* ---------------------------------------------------------------- Sessions Rail */
@@ -437,6 +467,20 @@ pre,
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+  transition: opacity 150ms ease, transform 220ms var(--w-ease-out);
+}
+
+.wings-rail-foot {
+  display: none;
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--w-border);
+  background: var(--w-surface);
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wings-rail-foot:has(#wings-rail-android-btn:not([hidden])) {
+  display: flex;
 }
 
 .wings-rail-head {
@@ -585,30 +629,77 @@ pre,
   display: none;
 }
 
+.wings-icon-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid var(--w-border);
+  background: var(--w-surface-soft);
+  color: var(--w-ink-dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--w-t-state) ease, border-color var(--w-t-state) ease, color var(--w-t-state) ease;
+}
+
+.wings-icon-btn svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+.wings-icon-btn:hover {
+  background: var(--w-surface-hover);
+  border-color: var(--w-border-strong);
+  color: var(--w-ink);
+}
+
+.wings-icon-btn[hidden] {
+  display: none !important;
+}
+
+.wings-mobile-only {
+  display: none;
+}
+
 .wings-chat-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 22px;
-  background: var(--w-surface);
+  gap: 10px;
+  min-height: 52px;
+  padding: 8px 18px;
+  background: color-mix(in srgb, var(--w-surface) 90%, transparent);
+  backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--w-border);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .wings-roles-bar {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  min-width: 0;
+  -webkit-overflow-scrolling: touch;
+}
+
+.wings-roles-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .wings-topbar-right {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   margin-left: auto;
+  flex-shrink: 0;
 }
 
 .wings-active-crumb {
@@ -696,7 +787,7 @@ pre,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 22px 28px;
+  padding: 20px clamp(14px, 3vw, 32px) 16px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -704,9 +795,10 @@ pre,
 
 .wings-welcome {
   margin: auto;
-  max-width: 700px;
+  width: 100%;
+  max-width: 720px;
   text-align: center;
-  padding: 16px 10px;
+  padding: 14px 8px;
 }
 
 .wings-welcome-logo {
@@ -759,21 +851,26 @@ pre,
 }
 
 .dots-event {
-  border-radius: 15px;
+  border-radius: 16px;
   padding: 12px 16px;
   background: var(--w-surface);
   border: 1px solid var(--w-border);
   box-shadow: var(--w-shadow-sm);
-  max-width: 880px;
+  width: min(100%, 780px);
+  margin-left: auto;
+  margin-right: auto;
 }
 
 .dots-event.user {
   align-self: flex-end;
+  width: auto;
   background: var(--w-bubble-user);
   color: var(--w-bubble-user-ink);
   border: none;
-  border-bottom-right-radius: 4px;
-  max-width: 76%;
+  border-radius: 18px 18px 5px 18px;
+  max-width: min(76%, 600px);
+  margin-left: auto;
+  margin-right: max(0px, calc((100% - 780px) / 2));
 }
 
 .dots-event.user .dots-event-head,
@@ -789,15 +886,20 @@ pre,
 
 .dots-event.assistant {
   align-self: flex-start;
-  width: min(100%, 840px);
-  border-bottom-left-radius: 4px;
+  width: min(100%, 780px);
+  margin-left: max(0px, calc((100% - 780px) / 2));
+  margin-right: max(0px, calc((100% - 780px) / 2));
+  border-bottom-left-radius: 5px;
 }
 
 .dots-event.steering {
   align-self: flex-end;
+  width: auto;
   background: var(--w-warn-soft);
   border-color: rgba(230, 155, 56, 0.35);
-  max-width: 78%;
+  max-width: min(78%, 600px);
+  margin-left: auto;
+  margin-right: max(0px, calc((100% - 780px) / 2));
 }
 
 .dots-event.approval {
@@ -813,7 +915,7 @@ pre,
   padding: 8px 13px;
   background: var(--w-surface-soft);
   box-shadow: none;
-  max-width: 760px;
+  width: min(100%, 780px);
 }
 
 .wings-step-details summary {
@@ -870,20 +972,25 @@ pre,
   flex-wrap: wrap;
 }
 
-/* ---------------------------------------------------------------- Gemini-Style Minimal Composer */
+/* ---------------------------------------------------------------- ChatGPT / Grok / Muse Capsule Composer */
 .dots-composer {
-  margin: 0 auto 14px;
-  width: min(820px, calc(100% - 36px));
+  margin: 4px auto 16px;
+  width: min(780px, calc(100% - 32px));
   background: var(--w-surface);
   border: 1px solid var(--w-border-strong);
   border-radius: 22px;
-  padding: 10px 14px 8px;
-  box-shadow: var(--w-shadow);
+  padding: 11px 14px 9px;
+  box-shadow: 0 6px 24px rgba(24, 39, 75, 0.065);
   display: flex;
   flex-direction: column;
   gap: 6px;
   flex-shrink: 0;
   transition: border-color var(--w-t-state) ease, box-shadow var(--w-t-state) ease;
+}
+
+.dots-composer:focus-within {
+  border-color: var(--w-accent);
+  box-shadow: 0 0 0 3px var(--w-accent-soft), 0 8px 28px rgba(24, 39, 75, 0.09);
 }
 
 .dots-composer.drag-over {
@@ -2613,14 +2720,40 @@ pre,
   }
 }
 
-@media (max-width: 820px) {
+@media (max-width: 900px) {
   .wings-view[data-view-panel="chat"].active {
-    grid-template-columns: 1fr;
+    grid-template-columns: 1fr !important;
   }
   .wings-sessions-rail {
-    max-height: 210px;
-    border-right: none;
-    border-bottom: 1px solid var(--w-border);
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(304px, 84vw);
+    max-height: none;
+    z-index: 75;
+    border-right: 1px solid var(--w-border-strong);
+    box-shadow: var(--w-shadow);
+    transform: translateX(-104%);
+    opacity: 1 !important;
+    pointer-events: auto !important;
+  }
+  .wings-shell[data-mobile-sidebar="open"] .wings-sessions-rail {
+    transform: translateX(0);
+  }
+  .wings-shell[data-mobile-sidebar="open"] .wings-sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    background: rgba(15, 19, 28, 0.44);
+    backdrop-filter: blur(2px);
+  }
+  .wings-rail-foot {
+    display: flex;
+  }
+  .wings-mobile-only {
+    display: inline-flex;
   }
   .wings-quick-grid,
   .wings-tpl-grid,
@@ -3486,9 +3619,11 @@ pre,
     order: 2;
     flex-direction: row;
     justify-content: space-around;
-    padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+    padding: 5px 6px calc(5px + env(safe-area-inset-bottom, 0px));
     border-right: none;
     border-top: 1px solid var(--w-border);
+    background: color-mix(in srgb, var(--w-surface) 92%, transparent);
+    backdrop-filter: blur(12px);
   }
   .wings-nav-brand,
   .wings-nav-foot {
@@ -3498,12 +3633,28 @@ pre,
     flex-direction: row;
     width: 100%;
     justify-content: space-around;
+    gap: 2px;
+  }
+  .wings-nav-btn {
+    min-width: 0;
+    padding: 5px 8px;
+  }
+  .wings-nav-lbl {
+    font-size: 0.67rem;
   }
   .wings-nav-indicator {
     display: none;
   }
   .wings-stage {
     order: 1;
+  }
+  .wings-view {
+    padding: 14px 12px;
+  }
+  .wings-page-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
   }
   .wings-brief-hero {
     grid-template-columns: 1fr;
@@ -3514,6 +3665,102 @@ pre,
   .wings-mobile-pair-form,
   .wings-mobile-action-form {
     grid-template-columns: 1fr;
+  }
+  .wings-modal,
+  .wings-adv-dialog {
+    width: calc(100vw - 18px);
+    max-width: none;
+  }
+  .wings-modal-card,
+  .wings-adv-card {
+    max-height: 86dvh;
+    padding: 14px;
+    border-radius: 16px;
+  }
+  .wings-radar-panel {
+    width: min(350px, calc(100vw - 18px));
+    max-height: 62dvh;
+  }
+}
+
+@media (max-width: 600px) {
+  .wings-chat-topbar {
+    padding: 6px 10px;
+    gap: 6px;
+    min-height: 46px;
+  }
+  .wings-role-pill {
+    padding: 4px 10px;
+    font-size: 0.76rem;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .wings-active-crumb,
+  .dots-badges,
+  .wings-btn-lbl,
+  .wings-effort-lbl,
+  .wings-divider,
+  #dots-composer-status {
+    display: none !important;
+  }
+  .dots-stream {
+    padding: 12px 10px 10px;
+    gap: 10px;
+  }
+  .wings-welcome {
+    padding: 6px 4px;
+  }
+  .wings-welcome-logo {
+    width: 44px;
+    height: 44px;
+    margin-bottom: 8px;
+  }
+  .wings-welcome h3 {
+    font-size: 1.12rem;
+  }
+  .wings-quick-grid {
+    margin-top: 12px;
+    gap: 8px;
+  }
+  .wings-quick-card {
+    padding: 10px 12px;
+    border-radius: 12px;
+  }
+  .dots-event {
+    padding: 10px 12px;
+    border-radius: 14px;
+  }
+  .dots-event.user,
+  .dots-event.steering {
+    max-width: 88%;
+  }
+  .dots-composer {
+    width: calc(100% - 16px);
+    margin: 4px auto 8px;
+    padding: 9px 10px 7px;
+    border-radius: 20px;
+  }
+  .dots-composer textarea {
+    font-size: 16px !important;
+    min-height: 34px;
+  }
+  .wings-effort-btn {
+    padding: 4px 7px;
+    font-size: 0.84rem;
+  }
+  .wings-tool-btn {
+    padding: 4px 7px;
+  }
+  .wings-model-pill {
+    max-width: 112px;
+    padding: 4px 8px;
+    font-size: 0.73rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #wings-open-artifacts-btn {
+    padding: 5px 9px;
   }
 }
 

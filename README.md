@@ -10,10 +10,10 @@
 [![CI](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml/badge.svg)](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-4C66FF?logo=python&logoColor=white)
 ![Local-First](https://img.shields.io/badge/local--first-zero--CDN-17B897)
-![Version v0.6.0](https://img.shields.io/badge/version-v0.6.0-5364FF)
+![Version v0.6.1](https://img.shields.io/badge/version-v0.6.1-5364FF)
 [![License: MIT](https://img.shields.io/badge/license-MIT-E69B38)](LICENSE)
 
-[🚀 最新更新亮点](#-最新更新亮点v060) · [📦 全平台独立安装包](#-安装与下载v060-全平台独立同构版) · [📸 实机截图](#-实机截图展示) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
+[🚀 最新更新亮点](#-最新更新亮点v061) · [📦 全平台独立安装包](#-安装与下载v061-全平台独立同构版) · [📸 实机截图](#-实机截图展示) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
 
 </div>
 
@@ -24,8 +24,11 @@
 
 ---
 
-## 🚀 最新更新亮点（v0.6.0）
+## 🚀 最新更新亮点（v0.6.1）
 
+- **全尺寸自适应与桌面主流排版（ChatGPT / Grok / Meta Muse 风格比例）**：
+  - **安卓端真正全面屏沉浸体验**：彻底移除原生硬编码顶部大按钮栏，改由系统沉浸式状态栏/导航栏 + 键盘避让自适应与 Web 工作台原生融合（通过 `DaeWingsNative` 桥接同步深浅色状态栏与手机权限入口）。
+  - **全屏幕尺寸流体布局**：桌面端采用 `780px` 居中阅读流 + 悬浮胶囊输入框 + 可一键折叠历史侧栏；平板与手机窄屏下历史侧栏自动转为左滑抽屉（不再上下挤压对话框），修复了底部导航遮挡问题，并在超窄屏下自动将输入框与顶栏收拢为紧凑图标胶囊、杜绝横向裁切或溢出。
 - **全平台真正独立同构运行（No Browser Wrapper · 无需连接电脑也能跑）**：macOS、Windows、Linux 与 Android 四端运行同一套 `daedalus` 确定性引擎、SQLite 存储、热力学记忆、3D 记忆星云与安全门禁：
   - **macOS / Windows / Linux 原生独立桌面应用**：内置完整 Python 运行时与 `pywebview` 原生系统窗口（macOS WKWebView / Windows Edge WebView2 / Linux WebKit2GTK），双击即开专属应用窗口（不再弹出系统外部浏览器），同时保留 `--server` 无头模式供 Tailscale/局域网联动。
   - **Android 独立嵌入式内核 APK（默认本机运行，不依赖电脑）**：通过 Chaquopy 16.1 在 APK 内直嵌完整 **Python 3.12 + FastAPI + `daedalus` 内核**，手机装上即可直接在本机读写工作区、使用全部功能；同时也完整保留 4 项跨 App 能力与可选的电脑端联动切换：
@@ -35,14 +38,14 @@
     4. **审批制跨 App 无障碍操作**：所有点击/输入需经明确审批后执行，自动跳过密码框。
 - **本地/线上 Git 与本机 Agent 成果雷达 + 透明贴边泡泡 🫧 + C 端可视化重构**：精简「今日简报 / 自动跟进 / 关于你」为直观图文卡片，开发者向控制收拢至「⚙️ 高级配置中心」。
 
-## 📦 安装与下载（v0.6.0 全平台独立同构版）
+## 📦 安装与下载（v0.6.1 全平台独立同构版）
 
-前往 [GitHub Releases v0.6.0](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.0) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
+前往 [GitHub Releases v0.6.1](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.1) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
 
-- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.6.0-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
-- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.6.0-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
-- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.6.0-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
-- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.6.0-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
+- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.6.1-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
+- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.6.1-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
+- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.6.1-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
+- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.6.1-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
 
 ### 📱 （可选）跨设备与电脑联动配对
 
@@ -142,7 +145,7 @@ flowchart LR
 ## ⚡ 30 秒本地上手
 
 ### 环境要求
-- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.6.0](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.0) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
+- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.6.1](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.1) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
 
 ### 1. 克隆并安装
 
@@ -193,10 +196,10 @@ daedalus serve --config daedalus.toml --host 127.0.0.1 --port 13475
   - C 端轻盈可视化「今日简报 / 跟进 / 关于你」重构、统一「⚙️ 高级配置中心」与侧边动态透明贴边泡泡 🫧
   - 路线 A 原生 Kotlin 安卓伴侣 App（系统分享一键喂入、白名单通知雷达、系统级透明贴边泡泡、审批制无障碍跨 App 协作）与 `/wings` PWA 移动端适配
   - Tailscale `100.64.0.0/10` + 哈希 `dwdev_` 设备令牌认证，以及 Android APK / macOS / Linux / Windows / Python 四端 Release 自动化发布流水线
-- [x] **v0.6.0（全平台真正独立同构运行架构）**：
-  - 桌面三端（macOS / Windows / Linux）全面升级为内置 `pywebview` 原生桌面应用窗口，彻底告别外跳系统浏览器，双击即运行完整独立工作台
-  - Android 端引入 Chaquopy 16.1 在 APK 内直嵌完整 Python 3.12 + `daedalus` 引擎，默认免电脑独立运行（并保留一键切换远程主机联动）
-  - 新增 Pydantic v1/v2 兼容层（`_pydantic_compat.py`）与嵌入式清单校验，保证四端共享 100% 同一套确定性后端内核与工作流
+- [x] **v0.6.0–v0.6.1（全平台独立同构运行 + ChatGPT/Grok/Muse 级多屏响应式与安卓全面屏升级）**：
+  - 桌面三端（macOS / Windows / Linux）全面升级为内置 `pywebview` 原生桌面应用窗口，采用 `780px` 居中阅读流与悬浮胶囊输入框，支持一键折叠/展开历史侧栏
+  - Android 端通过 Chaquopy 16.1 直嵌完整 Python 3.12 + `daedalus` 引擎免电脑独立运行，并彻底移除原生突兀顶栏、升级为全面屏 `WindowInsets` 沉浸适配与滑出式历史抽屉
+  - 新增 Pydantic v1/v2 兼容层（`_pydantic_compat.py`）与全屏幕尺寸流体断点，保证手机/平板/宽屏零遮挡、零裁切一致体验
 - [ ] **Phase 5.4**：可靠主动跟进与本地时区调度（`Schedule` 与执行解耦、IANA 本地时区与休眠补跑、基于待确认事项的克制提醒）
 - [ ] **Phase 5.5**：单点外部交付闭环（飞书优先：绑定正文版本哈希的最小授权审批、远端 `message_id` 回执对账与长连接回调；验证后再按需扩展 Office / Notion / 企微 / 钉钉）
 
