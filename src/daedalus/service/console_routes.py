@@ -100,4 +100,16 @@ def console_router(state: Any, templates: Any) -> APIRouter:
                 {"version": __version__},
             )
 
+    @router.get("/wings/mascot-preview", response_class=HTMLResponse)
+    def console_mascot_preview(request: Request) -> HTMLResponse:
+        """Local loopback-only interactive 3D mascot concept gallery (Options A-D)."""
+        if not (request.client and loopback(request.client.host)):
+            raise HTTPException(status_code=403, detail="形象设计预览页仅限本机访问")
+        with log_context(component="wings_mascot_preview"):
+            return templates.TemplateResponse(
+                request,
+                "mascot_preview.html",
+                {"version": __version__},
+            )
+
     return router
