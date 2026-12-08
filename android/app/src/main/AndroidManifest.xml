@@ -69,6 +69,17 @@
             </intent-filter>
         </service>
 
+        <!-- Embedded Isomorphic Standalone Python Kernel -->
+        <service
+            android:name=".EmbeddedWingsService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local embedded Dae-Wings Python runtime" />
+        </service>
+
         <!-- Capability 3: System-Wide Translucent Edge-Tucked Glass Bubble -->
         <service
             android:name=".FloatingBubbleService"

@@ -766,7 +766,7 @@ def test_double_submit_slot_failed_reopen_brief_push_model_roles_and_manifest(
 
         # 4. Version & startup manifest sync!
         pyproject_ver = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
-        assert pyproject_ver == daedalus.__version__ == "0.5.5"
+        assert pyproject_ver == daedalus.__version__ == "0.6.0"
         for expected_file in (
             "harness/context_engine.py",
             "harness/evidence.py",

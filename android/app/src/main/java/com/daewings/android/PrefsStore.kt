@@ -5,8 +5,13 @@ import android.content.Context
 class PrefsStore(context: Context) {
     private val prefs = context.getSharedPreferences("dae_wings_companion", Context.MODE_PRIVATE)
 
+    /** Standalone isomorphic mode (default true): runs full daedalus runtime on-device with no PC required. */
+    var standaloneMode: Boolean
+        get() = prefs.getBoolean("standalone_mode", true)
+        set(value) = prefs.edit().putBoolean("standalone_mode", value).apply()
+
     var serverUrl: String
-        get() = prefs.getString("server_url", "http://10.0.2.2:13475") ?: "http://10.0.2.2:13475"
+        get() = prefs.getString("server_url", "") ?: ""
         set(value) = prefs.edit().putString("server_url", value.trim().trimEnd('/')).apply()
 
     var deviceToken: String
@@ -36,5 +41,9 @@ class PrefsStore(context: Context) {
         get() = prefs.getInt("bubble_pos_y", 520)
         set(value) = prefs.edit().putInt("bubble_pos_y", value).apply()
 
-    fun isConfigured(): Boolean = serverUrl.isNotBlank() && WingsProtocol.isAllowedServerUrl(serverUrl)
+    fun activeBaseUrl(): String = if (standaloneMode) EmbeddedRuntimeState.localBaseUrl() else serverUrl
+
+    fun activeToken(): String = if (standaloneMode) "" else deviceToken
+
+    fun isConfigured(): Boolean = standaloneMode || (serverUrl.isNotBlank() && WingsProtocol.isAllowedServerUrl(serverUrl))
 }

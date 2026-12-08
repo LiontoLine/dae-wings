@@ -27,6 +27,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from daedalus import __version__
+from daedalus.service._pydantic_compat import list_field
 from daedalus.application import model_settings
 from daedalus.application.approvals import ApprovalError, ApprovalService, NotEscalated
 from daedalus.application.backup import BackupError, create_backup, restore_backup
@@ -83,7 +84,7 @@ class RunRequest(BaseModel):
     repo_path: str = Field(min_length=1)
     objective: str = Field(min_length=1)
     goal_id: str = "GOAL-001"
-    target_paths: list[str] = Field(min_length=1)
+    target_paths: list[str] = list_field(min_items=1)
     test_command: str = Field(min_length=1)
     risk_level: RiskLevel = RiskLevel.NORMAL
     invariants: list[str] = Field(default_factory=list)

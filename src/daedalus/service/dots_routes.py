@@ -16,6 +16,8 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from daedalus.service._pydantic_compat import list_field
+
 from daedalus.application.identity import IdentityRequired
 from daedalus.domain.fsm import RUN_TERMINAL
 from daedalus.domain.identity import IdentityError
@@ -96,7 +98,7 @@ class SourceFileUpload(BaseModel):
 
 
 class IngestSourcesRequest(BaseModel):
-    files: list[SourceFileUpload] = Field(min_length=1, max_length=20)
+    files: list[SourceFileUpload] = list_field(min_items=1, max_items=20)
     actor: str = Field(default="user", min_length=1, max_length=80)
 
 

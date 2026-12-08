@@ -58,6 +58,9 @@ class FloatingBubbleService : Service() {
         super.onCreate()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         store = PrefsStore(this)
+        if (store.standaloneMode) {
+            EmbeddedWingsService.ensureStarted(this)
+        }
         api = WingsApiClient(store)
         startForegroundOverlay()
         createBubbleOverlay()

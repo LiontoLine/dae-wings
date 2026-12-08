@@ -26,6 +26,7 @@ from daedalus.application.trunk_view import trunk_view
 from daedalus.domain.spec import SpecBundle
 from daedalus.infrastructure.knowledge import atomic_json
 from daedalus.infrastructure.store.event_store import EventStore
+from daedalus.service._pydantic_compat import StrictModel, dump_model
 from daedalus.service.evidence_projection import (
     public_event_payload,
     public_goal_audit,
@@ -36,15 +37,13 @@ from daedalus.service.evidence_projection import (
 from daedalus.service.intake_routes import build_spec_cards
 
 
-class ValidationAssessmentRequest(BaseModel):
-    model_config = {"extra": "forbid"}
+class ValidationAssessmentRequest(StrictModel):
     criterion_id: str
     status: str
     evidence: str = Field(min_length=1, max_length=4000)
 
 
-class ValidationAttestationRequest(BaseModel):
-    model_config = {"extra": "forbid"}
+class ValidationAttestationRequest(StrictModel):
     validator_id: str = Field(min_length=1)
     signature: str = Field(min_length=1)
     decision: str = "APPROVE"
@@ -660,7 +659,7 @@ def run_read_router(state: Any) -> APIRouter:
             signature=request.signature,
             decision=request.decision,
             review_notes=request.review_notes,
-            assessments=[row.model_dump() for row in request.natural_language_assessments],
+            assessments=[dump_model(row) for row in request.natural_language_assessments],
         )
 
     @router.get("/api/runs/{run_id}/goal-audit")

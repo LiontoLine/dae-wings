@@ -8,6 +8,8 @@ import android.provider.Settings
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -27,20 +29,33 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         val header = TextView(this).apply {
-            text = "📱 Dae-Wings 安卓联动设置"
+            text = "🪽 Dae-Wings 运行模式与系统权限"
             textSize = 20f
         }
         val sub = TextView(this).apply {
-            text = "在电脑打开 /wings → 高级配置中心 → 「📱 安卓联动」生成配对令牌，支持 Tailscale 或局域网直连。"
-            setPadding(0, 8, 0, 24)
+            text = "默认启用【本机独立运行】：直接在手机内置完整 Python + Dae-Wings 内核工作，无需连接电脑；如需与电脑同步也可切换远程主机。"
+            setPadding(0, 8, 0, 20)
         }
 
+        val modeGroup = RadioGroup(this)
+        val rbStandalone = RadioButton(this).apply {
+            id = 1001
+            text = "📱 本机独立运行（完整内核 · 无需电脑）"
+        }
+        val rbRemote = RadioButton(this).apply {
+            id = 1002
+            text = "🖥️ 连接电脑主机（Tailscale / 局域网协同）"
+        }
+        modeGroup.addView(rbStandalone)
+        modeGroup.addView(rbRemote)
+        modeGroup.check(if (store.standaloneMode) rbStandalone.id else rbRemote.id)
+
         val urlInput = EditText(this).apply {
-            hint = "电脑服务地址（如 http://100.x.x.x:13475）"
+            hint = "（可选）电脑主机地址，如 http://100.x.x.x:13475"
             setText(store.serverUrl)
         }
         val tokenInput = EditText(this).apply {
-            hint = "设备配对令牌（dwdev_...）"
+            hint = "（可选）设备配对令牌（dwdev_...）"
             setText(store.deviceToken)
         }
         val whitelistInput = EditText(this).apply {
@@ -49,28 +64,46 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         val saveBtn = Button(this).apply {
-            text = "保存并测试连接"
+            text = "保存配置并检测运行状态"
             setOnClickListener {
+                val useStandalone = modeGroup.checkedRadioButtonId == rbStandalone.id
                 val url = urlInput.text.toString().trim().trimEnd('/')
-                if (!WingsProtocol.isAllowedServerUrl(url)) {
-                    Toast.makeText(this@SettingsActivity, "仅允许 HTTPS 或局域网/Tailscale 内网地址", Toast.LENGTH_LONG).show()
+                if (!useStandalone && !WingsProtocol.isAllowedServerUrl(url)) {
+                    Toast.makeText(
+                        this@SettingsActivity,
+                        "远程模式仅允许 HTTPS 或局域网/Tailscale 内网地址",
+                        Toast.LENGTH_LONG
+                    ).show()
                     return@setOnClickListener
                 }
+                store.standaloneMode = useStandalone
                 store.serverUrl = url
                 store.deviceToken = tokenInput.text.toString().trim()
                 store.notifWhitelistCsv = whitelistInput.text.toString().trim()
+
+                if (useStandalone) {
+                    EmbeddedWingsService.ensureStarted(this@SettingsActivity)
+                    Toast.makeText(this@SettingsActivity, "已切换为本机独立内核运行", Toast.LENGTH_SHORT).show()
+                    finish()
+                    return@setOnClickListener
+                }
+
                 thread {
                     val status = WingsApiClient(store).getStatus()
                     runOnUiThread {
                         if (status != null) {
                             Toast.makeText(
                                 this@SettingsActivity,
-                                "连接成功：" + status.optString("headline", "已同步"),
+                                "远程连接成功：" + status.optString("headline", "已同步"),
                                 Toast.LENGTH_SHORT
                             ).show()
                             finish()
                         } else {
-                            Toast.makeText(this@SettingsActivity, "暂未连上主机，请确认服务地址或网络", Toast.LENGTH_LONG).show()
+                            Toast.makeText(
+                                this@SettingsActivity,
+                                "暂未连上电脑主机，请检查地址或 Tailscale",
+                                Toast.LENGTH_LONG
+                            ).show()
                         }
                     }
                 }
@@ -121,8 +154,18 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
-        listOf(header, sub, urlInput, tokenInput, whitelistInput, saveBtn, bubbleBtn, notifPermBtn, accPermBtn)
-            .forEach { layout.addView(it) }
+        listOf(
+            header,
+            sub,
+            modeGroup,
+            urlInput,
+            tokenInput,
+            whitelistInput,
+            saveBtn,
+            bubbleBtn,
+            notifPermBtn,
+            accPermBtn
+        ).forEach { layout.addView(it) }
 
         val scroll = ScrollView(this).apply { addView(layout) }
         setContentView(scroll)

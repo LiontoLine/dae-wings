@@ -12,6 +12,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from daedalus.service._pydantic_compat import dump_model
+
 from daedalus.application import model_settings
 from daedalus.application.observability import get_logger
 from daedalus.application.replay import run_repo_path
@@ -303,7 +305,7 @@ def model_router(state: Any) -> APIRouter:
             raise HTTPException(status_code=409, detail="任务未记录原仓库")
         with repository_lock(Path(repo)):
             return review_checkpoint(
-                state.store, run_id, identity=state.identity, **request.model_dump()
+                state.store, run_id, identity=state.identity, **dump_model(request)
             )
 
     @router.get("/api/model/catalog")

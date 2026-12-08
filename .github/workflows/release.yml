@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag label (e.g. v0.5.5)"
+        description: "Release tag label (e.g. v0.6.0)"
         required: false
         default: ""
 
@@ -16,10 +16,34 @@ permissions:
 
 jobs:
   build-android:
-    name: Android APK
+    name: Android APK (Standalone Embedded)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (for Chaquopy & Pydantic v1 parity smoke check)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify embedded Android Python dependency compatibility (pydantic 1.10 + fastapi)
+        shell: bash
+        run: |
+          python3 -m venv /tmp/android-py-check
+          /tmp/android-py-check/bin/pip install --upgrade pip
+          /tmp/android-py-check/bin/pip install \
+            typing-extensions==4.12.2 \
+            pydantic==1.10.22 \
+            starlette==0.46.2 \
+            fastapi==0.115.12 \
+            h11==0.16.0 \
+            click==8.1.8 \
+            anyio==4.9.0 \
+            uvicorn==0.34.2 \
+            jinja2==3.1.6 \
+            certifi==2025.4.26 \
+            packaging==25.0
+          DAEDALUS_ANDROID_EMBEDDED=1 /tmp/android-py-check/bin/python scripts/wings_launcher.py --smoke-test
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -39,9 +63,11 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Build and test Android Companion APK
+      - name: Build and test standalone Android APK
         working-directory: android
+        shell: bash
         run: |
+          export CHAQUOPY_BUILD_PYTHON="$(command -v python3)"
           gradle testDebugUnitTest assembleDebug assembleRelease
 
       - name: Stage APK assets
@@ -59,7 +85,7 @@ jobs:
           path: release-assets/*
 
   build-desktop:
-    name: Desktop (${{ matrix.platform }})
+    name: Desktop Native (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
@@ -78,12 +104,30 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Linux WebKit2GTK system dependencies for standalone pywebview
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libglib2.0-dev \
+            libgirepository1.0-dev \
+            libcairo2-dev \
+            pkg-config \
+            python3-dev \
+            gir1.2-gtk-3.0 \
+            gir1.2-webkit2-4.1
+
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install . pyinstaller
+          pip install . pyinstaller pywebview
 
-      - name: Build and smoke-test installer
+      - name: Install PyGObject on Linux
+        if: matrix.platform == 'linux'
+        run: |
+          pip install PyGObject
+
+      - name: Build and smoke-test standalone native desktop installer
         run: |
           python scripts/build_release.py --platform ${{ matrix.platform }} --output-dir release-assets
 
@@ -138,12 +182,14 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            ## Dae-Wings Multi-Platform Installers
+            ## Dae-Wings v0.6.0 Standalone Isomorphic Multi-Platform Apps
 
-            - **Android (APK)**: `Dae-Wings-v*-android-release.apk` (System Share Sheet, Whitelist Notification Radar, Edge-Tucked Bubble, Approval-Gated Accessibility Automation)
-            - **macOS (Apple Silicon)**: `.dmg` or `.zip` (`Dae-Wings.app`)
-            - **Linux (x86_64)**: `.tar.gz` (includes `install.sh` + `.desktop`)
-            - **Windows (x86_64)**: `.zip` (includes `Launch-Dae-Wings.bat` & `Launch-Dae-Wings-LAN.bat`)
+            Every platform runs the **complete, isomorphic `daedalus` runtime locally on-device** with zero external browser wrapper or PC host required:
+
+            - **Android (`Dae-Wings-v*-android-release.apk`)**: Embedded Python 3.12 + full Dae-Wings local kernel (standalone on-device workspace, 3D Memory Nebula, Activity Radar, Share Sheet intake, Whitelist Notification capture, Edge-Tucked Bubble, and Approval-Gated Accessibility Automation; optional PC sync)
+            - **macOS (`Dae-Wings-v*-macos-arm64.dmg` / `.zip`)**: Native `pywebview` Cocoa desktop window app (`Dae-Wings.app`) with bundled Python & runtime
+            - **Windows (`Dae-Wings-v*-windows-x86_64.zip`)**: Native `pywebview` Edge WebView2 windowed desktop app (`Dae-Wings.exe`, plus optional headless LAN launcher)
+            - **Linux (`Dae-Wings-v*-linux-x86_64.tar.gz`)**: Native `pywebview` GTK/WebKit2GTK desktop app (`install.sh` + `.desktop`)
             - **Python**: `.whl` / `.tar.gz`
             - Checksums: `SHA256SUMS.txt`
           files: all-assets/*

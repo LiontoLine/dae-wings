@@ -10,7 +10,9 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import Field, StrictBool
+
+from daedalus.service._pydantic_compat import StrictModel, dump_model, list_field, pattern_field
 
 from daedalus.application.requirement_evidence import (
     MAX_PATH_STEPS,
@@ -29,41 +31,37 @@ from daedalus.infrastructure.sandbox import SeatbeltDriver
 from daedalus.security.outbound import SecretInPayload
 
 
-class Requirement(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class Requirement(StrictModel):
     id: str = Field(min_length=1, max_length=64)
     statement: str = Field(min_length=1, max_length=1200)
 
 
-class BehaviorCheck(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class BehaviorCheck(StrictModel):
     test_name: str = Field(min_length=1, max_length=85)
     requirement_id: str = Field(min_length=1, max_length=64)
-    role: str = Field(pattern=r"^(change|invariant)$")
+    role: str = pattern_field(r"^(change|invariant)$")
     path_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
-class BehaviorPath(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class BehaviorPath(StrictModel):
     id: str = Field(min_length=1, max_length=64)
     requirement_id: str = Field(min_length=1, max_length=64)
     role: Literal["change", "invariant"]
     entry: str = Field(min_length=1, max_length=240)
-    steps: list[str] = Field(min_length=1, max_length=MAX_PATH_STEPS)
+    steps: list[str] = list_field(min_items=1, max_items=MAX_PATH_STEPS)
     outcome: str = Field(min_length=1, max_length=240)
 
 
-class RequirementRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class RequirementRequest(StrictModel):
     repo_path: str = Field(min_length=1, max_length=1000)
     objective: str = Field(min_length=1, max_length=10000)
-    target_paths: list[str] = Field(min_length=1, max_length=12)
-    requirements: list[Requirement] = Field(min_length=1, max_length=12)
-    checks: list[BehaviorCheck] = Field(min_length=1, max_length=12)
-    behavior_paths: list[BehaviorPath] | None = Field(default=None, max_length=12)
+    target_paths: list[str] = list_field(min_items=1, max_items=12)
+    requirements: list[Requirement] = list_field(min_items=1, max_items=12)
+    checks: list[BehaviorCheck] = list_field(min_items=1, max_items=12)
+    behavior_paths: list[BehaviorPath] | None = list_field(default=None, max_items=12)
     repair_path: str | None = Field(default=None, min_length=1, max_length=512)
     source: str = Field(min_length=1, max_length=16000)
-    open_questions: list[str] = Field(default_factory=list, max_length=5)
+    open_questions: list[str] = list_field(default_factory=list, max_items=5)
     confirm_operator_tests: StrictBool = False
 
 
@@ -101,10 +99,10 @@ def requirement_router(state):
             raise HTTPException(422, "operator-frozen tests must be explicitly confirmed")
         paths = body.behavior_paths
         contract = seal({"version": 2 if paths is not None else 1, "objective": body.objective,
-                         "requirements": [r.model_dump() for r in body.requirements],
-                         "checks": [c.model_dump(exclude_none=True) for c in body.checks],
+                         "requirements": [dump_model(r) for r in body.requirements],
+                         "checks": [dump_model(c, exclude_none=True) for c in body.checks],
                          "source": body.source, "open_questions": body.open_questions,
-                         **({"behavior_paths": [p.model_dump() for p in paths]}
+                         **({"behavior_paths": [dump_model(p) for p in paths]}
                             if paths is not None else {}),
                          **({"repair_path": body.repair_path} if body.repair_path is not None else {})})
         try:

@@ -1,4 +1,4 @@
-"""Build distributable desktop packages for Dae-Wings across macOS, Linux, and Windows."""
+"""Build standalone native desktop packages for Dae-Wings across macOS, Linux, and Windows."""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ def _write_linux_extras(bundle_dir: Path) -> None:
         "[Desktop Entry]\n"
         "Type=Application\n"
         "Name=Dae-Wings\n"
-        "Comment=Local-first Agent OS & Memory Nebula\n"
+        "Comment=Standalone Local-first Personal Agent & Memory Nebula\n"
         "Exec=%h/.local/bin/dae-wings\n"
         "Terminal=false\n"
         "Categories=Utility;Development;\n",
@@ -84,7 +84,7 @@ def _write_linux_extras(bundle_dir: Path) -> None:
         'mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"\n'
         'ln -sf "$DIR/Dae-Wings" "$HOME/.local/bin/dae-wings"\n'
         'cp "$DIR/dae-wings.desktop" "$HOME/.local/share/applications/dae-wings.desktop"\n'
-        'echo "Installed Dae-Wings launcher to $HOME/.local/bin/dae-wings"\n',
+        'echo "Installed standalone Dae-Wings desktop app to $HOME/.local/bin/dae-wings"\n',
         encoding="utf-8",
     )
     install_sh.chmod(0o755)
@@ -94,14 +94,14 @@ def _write_windows_extras(bundle_dir: Path) -> None:
     (bundle_dir / "Launch-Dae-Wings.bat").write_text(
         "@echo off\r\n"
         "cd /d \"%~dp0\"\r\n"
-        "start \"\" \"%~dp0Dae-Wings.exe\" --host 127.0.0.1 --port 13475\r\n",
+        "start \"\" \"%~dp0Dae-Wings.exe\"\r\n",
         encoding="utf-8",
     )
-    (bundle_dir / "Launch-Dae-Wings-LAN.bat").write_text(
+    (bundle_dir / "Launch-Dae-Wings-LAN-Server.bat").write_text(
         "@echo off\r\n"
         "cd /d \"%~dp0\"\r\n"
-        "echo Starting Dae-Wings on 0.0.0.0:13475 for Android Tailscale/LAN pairing...\r\n"
-        "\"%~dp0Dae-Wings.exe\" --host 0.0.0.0 --port 13475\r\n",
+        "echo Starting headless Dae-Wings server on 0.0.0.0:13475 for LAN/Tailscale sync...\r\n"
+        "\"%~dp0Dae-Wings.exe\" --server --host 0.0.0.0 --port 13475\r\n",
         encoding="utf-8",
     )
 
@@ -145,6 +145,10 @@ def build_desktop(target_platform: str, version: str, output_dir: Path, *, skip_
         "daedalus",
         "--collect-submodules",
         "uvicorn",
+        "--collect-submodules",
+        "webview",
+        "--collect-data",
+        "webview",
         "--hidden-import",
         "fastapi",
         "--hidden-import",
@@ -155,7 +159,43 @@ def build_desktop(target_platform: str, version: str, output_dir: Path, *, skip_
         "pydantic",
     ]
     if target_platform == "macos":
-        cmd.extend(["--windowed", "--osx-bundle-identifier", "com.daewings.desktop"])
+        cmd.extend([
+            "--windowed",
+            "--osx-bundle-identifier",
+            "com.daewings.desktop",
+            "--hidden-import",
+            "webview.platforms.cocoa",
+            "--hidden-import",
+            "objc",
+            "--hidden-import",
+            "WebKit",
+            "--hidden-import",
+            "Cocoa",
+        ])
+    elif target_platform == "windows":
+        cmd.extend([
+            "--windowed",
+            "--hidden-import",
+            "webview.platforms.edgechromium",
+            "--hidden-import",
+            "webview.platforms.winforms",
+            "--hidden-import",
+            "clr",
+            "--collect-all",
+            "pythonnet",
+            "--collect-all",
+            "clr_loader",
+        ])
+    elif target_platform == "linux":
+        cmd.extend([
+            "--hidden-import",
+            "webview.platforms.gtk",
+            "--hidden-import",
+            "gi",
+            "--hidden-import",
+            "gi.repository",
+        ])
+
     cmd.append(str(REPO_ROOT / "scripts" / "wings_launcher.py"))
     _run(cmd)
 
@@ -173,7 +213,7 @@ def build_desktop(target_platform: str, version: str, output_dir: Path, *, skip_
         raise FileNotFoundError(f"built executable not found: {exe_path}")
 
     if not skip_smoke_test:
-        _run([str(exe_path), "--smoke-test"])
+        _run([str(exe_path), "--smoke-test", "--check-webview"])
 
     artifacts: list[Path] = []
     stem = f"Dae-Wings-v{version}-{target_platform}-{arch}"
@@ -222,7 +262,7 @@ def build_desktop(target_platform: str, version: str, output_dir: Path, *, skip_
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Package Dae-Wings desktop installers")
+    parser = argparse.ArgumentParser(description="Package Dae-Wings standalone desktop installers")
     parser.add_argument("--platform", default=None, help="macos | linux | windows")
     parser.add_argument("--version", default=None)
     parser.add_argument("--output-dir", default="release-assets")

@@ -10,10 +10,10 @@
 [![CI](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml/badge.svg)](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-4C66FF?logo=python&logoColor=white)
 ![Local-First](https://img.shields.io/badge/local--first-zero--CDN-17B897)
-![Version v0.5.5](https://img.shields.io/badge/version-v0.5.5-5364FF)
+![Version v0.6.0](https://img.shields.io/badge/version-v0.6.0-5364FF)
 [![License: MIT](https://img.shields.io/badge/license-MIT-E69B38)](LICENSE)
 
-[🚀 最新更新亮点](#-最新更新亮点v055) · [📦 全平台安装包](#-安装与下载v055-全平台) · [📸 实机截图](#-实机截图展示) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
+[🚀 最新更新亮点](#-最新更新亮点v060) · [📦 全平台独立安装包](#-安装与下载v060-全平台独立同构版) · [📸 实机截图](#-实机截图展示) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
 
 </div>
 
@@ -24,31 +24,31 @@
 
 ---
 
-## 🚀 最新更新亮点（v0.5.5）
+## 🚀 最新更新亮点（v0.6.0）
 
-- **本地/线上 Git 与本机 Agent 成果雷达 + 昨日全量复盘**：自动扫描本地与远端 Git 提交推送差异及本机 Agent 任务执行记录，提炼任务导向、成果导向摘要与进行中状态，并在每日汇总中自动生成结构化「昨日复盘」报告。
-- **面向普通用户的可视工作台重构 & 透明贴边泡泡 🫧**：精简「今日简报 / 自动跟进 / 关于你」为直观图文卡片与进展条，将触发器脚本、监控源与系统细节统一收拢至独立「⚙️ 高级配置中心」；侧边可拖动透明毛玻璃泡泡支持悬停探出、实时角标提醒与轻触展开动态面板。
-- **安卓伴侣 App（路线 A：宿主大脑 + 安卓伴侣）**：新增原生 Kotlin 安卓应用（`android/`）与移动端响应式 `/wings` PWA 控制台，经由 Tailscale `100.64.0.0/10` / 局域网安全配对（`Bearer dwdev_...` 哈希设备令牌）：
-  1. **系统分享一键喂给 Dae-Wings**：在微信、浏览器、笔记等任意 App 点击系统「分享」即可直接写入本地工作区记忆与待办。
-  2. **白名单通知自动捕捉并汇总进昨日复盘**：通知监听器过滤高频噪声与敏感密钥，安全聚合至本地动态雷达并在「昨日复盘」生成跨端报告。
-  3. **安卓系统级透明贴边泡泡 🫧**：基于悬浮窗权限的可拖动毛玻璃半透明贴边气泡，轻触展开实时动态与快捷操作。
-  4. **审批制跨 App 无障碍操作**：无障碍服务受严格审批流保护，高风险点击/输入动作需先在主机端批准后再执行。
-- **全平台 Release 安装包**：新增 [`.github/workflows/release.yml`](.github/workflows/release.yml) 与 [`scripts/build_release.py`](scripts/build_release.py)，自动发布 Android `.apk`、macOS `.dmg`/`.zip`、Linux `.tar.gz`、Windows `.zip` 与 Python `.whl`。
+- **全平台真正独立同构运行（No Browser Wrapper · 无需连接电脑也能跑）**：macOS、Windows、Linux 与 Android 四端运行同一套 `daedalus` 确定性引擎、SQLite 存储、热力学记忆、3D 记忆星云与安全门禁：
+  - **macOS / Windows / Linux 原生独立桌面应用**：内置完整 Python 运行时与 `pywebview` 原生系统窗口（macOS WKWebView / Windows Edge WebView2 / Linux WebKit2GTK），双击即开专属应用窗口（不再弹出系统外部浏览器），同时保留 `--server` 无头模式供 Tailscale/局域网联动。
+  - **Android 独立嵌入式内核 APK（默认本机运行，不依赖电脑）**：通过 Chaquopy 16.1 在 APK 内直嵌完整 **Python 3.12 + FastAPI + `daedalus` 内核**，手机装上即可直接在本机读写工作区、使用全部功能；同时也完整保留 4 项跨 App 能力与可选的电脑端联动切换：
+    1. **系统分享一键喂给 Dae-Wings**：直接投递给本机（或已绑定主机）工作区与收件箱。
+    2. **白名单通知自动捕捉并汇总进昨日复盘**：脱敏去重后汇总进入手机本地或同步后的「昨日复盘」。
+    3. **安卓系统级透明贴边泡泡 🫧**：系统级悬浮毛玻璃泡泡，轻触查看实时状态与快速跳转。
+    4. **审批制跨 App 无障碍操作**：所有点击/输入需经明确审批后执行，自动跳过密码框。
+- **本地/线上 Git 与本机 Agent 成果雷达 + 透明贴边泡泡 🫧 + C 端可视化重构**：精简「今日简报 / 自动跟进 / 关于你」为直观图文卡片，开发者向控制收拢至「⚙️ 高级配置中心」。
 
-## 📦 安装与下载（v0.5.5 全平台）
+## 📦 安装与下载（v0.6.0 全平台独立同构版）
 
-前往 [GitHub Releases v0.5.5](https://github.com/LiontoLine/dae-wings/releases/tag/v0.5.5) 下载对应平台安装包：
+前往 [GitHub Releases v0.6.0](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.0) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
 
-- **Android**：`Dae-Wings-v0.5.5-android-release.apk`（含系统分享接收、白名单通知雷达、贴边透明泡泡与审批制无障碍执行）
-- **macOS (Apple Silicon)**：`Dae-Wings-v0.5.5-macos-arm64.dmg` / `.zip`（拖入 Applications 即可一键启动）
-- **Linux (x86_64)**：`Dae-Wings-v0.5.5-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings`）
-- **Windows (x86_64)**：`Dae-Wings-v0.5.5-windows-x86_64.zip`（双击 `Launch-Dae-Wings.bat` 本机启动，或 `Launch-Dae-Wings-LAN.bat` 开启手机联动）
+- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.6.0-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
+- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.6.0-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
+- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.6.0-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
+- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.6.0-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
 
-### 📱 安卓手机联动 3 步快速配对
+### 📱 （可选）跨设备与电脑联动配对
 
-1. **开启主机监听**：电脑端以局域网/Tailscale 可达方式启动服务（如 `daedalus serve --host 0.0.0.0 --port 13475` 或 Windows 下运行 `Launch-Dae-Wings-LAN.bat`）。
-2. **签发设备令牌**：在电脑端打开 `/wings` → **「⚙️ 高级配置中心」→「📱 安卓联动」**，输入设备名签发只保存哈希、权限受控的 `dwdev_...` 配对令牌。
-3. **手机扫码或粘贴绑定**：安装 Android APK 后打开联动设置填入电脑内网/Tailscale 地址与 `dwdev_...` 令牌测试连通，按需授予「悬浮窗（透明泡泡 🫧）」、「通知使用权」与「无障碍（仅执行主机批准动作）」。
+Android 版**默认纯本机独立运行**；如果你也希望把手机动态汇总到电脑主机：
+1. 在电脑端启动无头联机端口（`Dae-Wings.exe --server --host 0.0.0.0 --port 13475` 或 `daedalus serve --host 0.0.0.0`），并在 `/wings` → **「⚙️ 高级配置中心」→「📱 安卓联动」** 签发 `dwdev_...` 令牌。
+2. 在手机端右上角 **「设置与权限」** 将运行模式切为「🖥️ 连接电脑主机」，填入电脑局域网 / Tailscale 地址与令牌即可。
 
 ## 🧭 之前版本亮点（v0.5.4）
 
@@ -142,7 +142,7 @@ flowchart LR
 ## ⚡ 30 秒本地上手
 
 ### 环境要求
-- **macOS / Linux / Windows 均可**（源码运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖；也可直接下载上方 [Releases v0.5.5](https://github.com/LiontoLine/dae-wings/releases/tag/v0.5.5) 免环境全平台安装包）
+- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.6.0](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.0) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
 
 ### 1. 克隆并安装
 
@@ -193,6 +193,10 @@ daedalus serve --config daedalus.toml --host 127.0.0.1 --port 13475
   - C 端轻盈可视化「今日简报 / 跟进 / 关于你」重构、统一「⚙️ 高级配置中心」与侧边动态透明贴边泡泡 🫧
   - 路线 A 原生 Kotlin 安卓伴侣 App（系统分享一键喂入、白名单通知雷达、系统级透明贴边泡泡、审批制无障碍跨 App 协作）与 `/wings` PWA 移动端适配
   - Tailscale `100.64.0.0/10` + 哈希 `dwdev_` 设备令牌认证，以及 Android APK / macOS / Linux / Windows / Python 四端 Release 自动化发布流水线
+- [x] **v0.6.0（全平台真正独立同构运行架构）**：
+  - 桌面三端（macOS / Windows / Linux）全面升级为内置 `pywebview` 原生桌面应用窗口，彻底告别外跳系统浏览器，双击即运行完整独立工作台
+  - Android 端引入 Chaquopy 16.1 在 APK 内直嵌完整 Python 3.12 + `daedalus` 引擎，默认免电脑独立运行（并保留一键切换远程主机联动）
+  - 新增 Pydantic v1/v2 兼容层（`_pydantic_compat.py`）与嵌入式清单校验，保证四端共享 100% 同一套确定性后端内核与工作流
 - [ ] **Phase 5.4**：可靠主动跟进与本地时区调度（`Schedule` 与执行解耦、IANA 本地时区与休眠补跑、基于待确认事项的克制提醒）
 - [ ] **Phase 5.5**：单点外部交付闭环（飞书优先：绑定正文版本哈希的最小授权审批、远端 `message_id` 回执对账与长连接回调；验证后再按需扩展 Office / Notion / 企微 / 钉钉）
 

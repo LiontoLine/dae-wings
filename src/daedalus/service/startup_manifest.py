@@ -9,6 +9,7 @@ startup closed rather than silently skipping hashes.
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -81,6 +82,7 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "harness/tools/web.py",
     "harness/tools/browser.py",
     "harness/tools/coding_repo.py",
+    "service/_pydantic_compat.py",
     "service/app.py",
     "service/console_routes.py",
     "service/dots_routes.py",
@@ -141,7 +143,12 @@ def collect_startup_source_sha256(
             raise KeyError(f"unknown startup manifest component: {component!r}")
         names.extend(OPTIONAL_COMPONENT_FILES[component])
 
-    frozen = bool(getattr(sys, "frozen", False))
+    frozen = (
+        bool(getattr(sys, "frozen", False))
+        or bool(os.environ.get("DAEDALUS_ANDROID_EMBEDDED"))
+        or "com.chaquo.python" in sys.modules
+        or "java" in sys.modules
+    )
     if not frozen:
         return {
             name: hashlib.sha256((package_root / name).read_bytes()).hexdigest()

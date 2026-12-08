@@ -15,6 +15,9 @@ class ShareReceiverActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val store = PrefsStore(this)
+        if (store.standaloneMode) {
+            EmbeddedWingsService.ensureStarted(this)
+        }
 
         val sharedText = intent?.getStringExtra(Intent.EXTRA_TEXT) ?: ""
         val sharedSubject = intent?.getStringExtra(Intent.EXTRA_SUBJECT) ?: ""
@@ -41,6 +44,12 @@ class ShareReceiverActivity : AppCompatActivity() {
             setOnClickListener {
                 isEnabled = false
                 thread {
+                    if (store.standaloneMode && !EmbeddedRuntimeState.ready) {
+                        val deadline = System.currentTimeMillis() + 15_000L
+                        while (!EmbeddedRuntimeState.ready && EmbeddedRuntimeState.lastError.isBlank() && System.currentTimeMillis() < deadline) {
+                            Thread.sleep(200)
+                        }
+                    }
                     val ok = WingsApiClient(store).postShare(
                         title = sharedSubject,
                         text = sharedText,

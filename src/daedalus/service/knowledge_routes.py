@@ -3,6 +3,8 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from daedalus.service._pydantic_compat import dump_model, pattern_field
+
 from daedalus.application.agentic_rag import route_query
 from daedalus.application.replay import run_repo_path
 from daedalus.errors import DaedalusError
@@ -21,7 +23,7 @@ class RetrievalRequest(BaseModel):
     repo_path: str
     query: str = Field(min_length=1, max_length=1000)
     use_model: bool = False
-    mode: str = Field(default="auto", pattern="^(auto|grep|lexical|hybrid|deep)$")
+    mode: str = pattern_field(r"^(auto|grep|lexical|hybrid|deep)$", default="auto")
 
 
 class RetrievalSetupRequest(BaseModel):
@@ -63,7 +65,7 @@ def knowledge_router(state) -> APIRouter:
     def add_knowledge(request: KnowledgeRequest):
         try:
             record = state.knowledge.add(
-                **request.model_dump(exclude={"repo_path"}), repo=request.repo_path
+                **dump_model(request, exclude={"repo_path"}), repo=request.repo_path
             )
             return {"record": record}
         except DaedalusError as error:

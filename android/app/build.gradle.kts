@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("com.chaquo.python")
 }
 
 android {
@@ -11,8 +12,12 @@ android {
         applicationId = "com.daewings.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 505
-        versionName = "0.5.5"
+        versionCode = 600
+        versionName = "0.6.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
     }
 
     signingConfigs {
@@ -50,6 +55,35 @@ android {
     }
     kotlinOptions {
         jvmTarget = "17"
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        val bp = System.getenv("CHAQUOPY_BUILD_PYTHON")
+        if (!bp.isNullOrBlank()) {
+            buildPython(bp)
+        }
+        pip {
+            install("typing-extensions==4.12.2")
+            install("pydantic==1.10.22")
+            install("starlette==0.46.2")
+            install("fastapi==0.115.12")
+            install("h11==0.16.0")
+            install("click==8.1.8")
+            install("anyio==4.9.0")
+            install("uvicorn==0.34.2")
+            install("jinja2==3.1.6")
+            install("certifi==2025.4.26")
+            install("packaging==25.0")
+        }
+    }
+    sourceSets {
+        getByName("main") {
+            srcDir("src/main/python")
+            srcDir("../../src")
+        }
     }
 }
 

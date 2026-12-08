@@ -17,16 +17,16 @@ class WingsApiClient(private val store: PrefsStore) {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
 
     private fun baseUrl(): String {
-        val url = store.serverUrl
+        val url = store.activeBaseUrl()
         require(WingsProtocol.isAllowedServerUrl(url)) {
-            "仅支持 HTTPS 或局域网 / Tailscale 内网 HTTP 地址"
+            "仅支持本机内核、HTTPS 或局域网 / Tailscale 内网 HTTP 地址"
         }
         return url
     }
 
     private fun buildRequest(path: String): Request.Builder {
         val builder = Request.Builder().url(baseUrl() + path)
-        val token = store.deviceToken
+        val token = store.activeToken()
         if (token.isNotBlank()) {
             builder.header("Authorization", "Bearer $token")
         }

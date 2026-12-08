@@ -296,6 +296,8 @@ def test_mobile_frontend_android_and_release_contracts() -> None:
         "android/gradle.properties",
         "android/app/proguard-rules.pro",
         "android/app/src/main/AndroidManifest.xml",
+        "android/app/src/main/python/wings_android_entry.py",
+        "android/app/src/main/java/com/daewings/android/EmbeddedWingsService.kt",
         "android/app/src/main/java/com/daewings/android/MainActivity.kt",
         "android/app/src/main/java/com/daewings/android/SettingsActivity.kt",
         "android/app/src/main/java/com/daewings/android/ShareReceiverActivity.kt",
@@ -303,6 +305,7 @@ def test_mobile_frontend_android_and_release_contracts() -> None:
         "android/app/src/main/java/com/daewings/android/FloatingBubbleService.kt",
         "android/app/src/main/java/com/daewings/android/WingsAccessibilityService.kt",
         "android/app/src/test/java/com/daewings/android/WingsProtocolTest.kt",
+        "src/daedalus/service/_pydantic_compat.py",
         ".github/workflows/release.yml",
         "scripts/wings_launcher.py",
         "scripts/build_release.py",
@@ -314,7 +317,15 @@ def test_mobile_frontend_android_and_release_contracts() -> None:
 def test_frozen_startup_manifest_hashes_bundle_assets_and_rejects_missing_static(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from daedalus.service._pydantic_compat import StrictModel, dump_model, list_field, pattern_field
     from daedalus.service.startup_manifest import CORE_SOURCE_FILES, collect_startup_source_sha256
+
+    class _SampleItem(StrictModel):
+        tag: str = pattern_field(r"^(alpha|beta)$", default="alpha")
+        items: list[str] = list_field(min_items=1, max_items=3)
+
+    sample = _SampleItem(items=["one"])
+    assert dump_model(sample) == {"tag": "alpha", "items": ["one"]}
 
     bundle_svc = tmp_path / "daedalus" / "service"
     shutil.copytree(REPO_ROOT / "src" / "daedalus" / "service" / "templates", bundle_svc / "templates")
@@ -326,6 +337,13 @@ def test_frozen_startup_manifest_hashes_bundle_assets_and_rejects_missing_static
     digests = collect_startup_source_sha256(tmp_path / "daedalus", ())
     assert set(digests.keys()) == set(CORE_SOURCE_FILES)
     assert all(isinstance(v, str) and len(v) == 64 for v in digests.values())
+
+    # Embedded Android env var triggers the same non-.py-strict manifest mode
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    monkeypatch.setenv("DAEDALUS_ANDROID_EMBEDDED", "1")
+    digests_android = collect_startup_source_sha256(tmp_path / "daedalus", ())
+    assert set(digests_android.keys()) == set(CORE_SOURCE_FILES)
 
     # Removing a non-Python static bundle asset must still fail closed
     (bundle_svc / "static" / "manifest.json").unlink()
