@@ -262,6 +262,8 @@ def test_mobile_companion_end_to_end_flows(tmp_path: Path) -> None:
         css = client.get("/static/dots.css").text
         assert "@media (max-width: 900px)" in css
         assert "@media (max-width: 600px)" in css
+        assert "flex-direction: column !important;" in css
+        assert ".wings-drawer," in css
         assert "DaeWingsNative" in (REPO_ROOT / "src" / "daedalus" / "service" / "static" / "dots.js").read_text("utf-8")
 
 
