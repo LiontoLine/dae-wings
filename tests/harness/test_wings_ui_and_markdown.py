@@ -375,18 +375,50 @@ const verHtml = ui.renderVerificationReport({{
 }});
 assert(verHtml.includes("核验通过"));
 
-// 4. Interactive 3D Owlet Mascot reaction & dialogue deck
+// 4. Interactive 3D Owlet Mascot reaction, tips & personalized memory/reminder engine
 assert(Array.isArray(ui.MASCOT_ACTIONS) && ui.MASCOT_ACTIONS.length >= 6);
+assert(Array.isArray(ui.MASCOT_TIPS) && ui.MASCOT_TIPS.length >= 6);
 assert(Array.isArray(ui.MASCOT_DIALOGUES) && ui.MASCOT_DIALOGUES.some((d) => d.quickPrompt));
-assert(ui.MASCOT_DIALOGUES.some((d) => d.action === "brief"));
-assert(ui.MASCOT_DIALOGUES.some((d) => d.action === "nebula"));
 
-const r1 = ui.pickMascotReaction({{ lastActionId: "", lastDialogueId: "" }}, {{ randFn: () => 0.1 }});
-const r2 = ui.pickMascotReaction(r1.nextState, {{ randFn: () => 0.1 }});
+const personalDeck = ui.buildPersonalizedMascotDeck({{
+  memories: [
+    {{ memory_id: "mem-1", memory_key: "writing_style", content: "喜欢结论先行的三段式结构", temperature: 0.95 }},
+    {{ memory_id: "mem-2", memory_key: "weekly_focus", content: "重点推进 Android 同构版本打磨", temperature: 0.6 }},
+  ],
+  promotionCandidates: [{{ memory_id: "cand-1" }}],
+  missions: [
+    {{ mission_id: "m-running", title: "季度 OKR 复盘", status: "RUNNING" }},
+  ],
+  approvals: [
+    {{ approval_id: "ap-1", status: "AWAITING_APPROVAL", summary: "同步本周日报到 Obsidian" }},
+  ],
+  triggers: [
+    {{ trigger_id: "tr-1", enabled: true, schedule_or_pattern: "0 9 * * 1-5" }},
+  ],
+  radarItems: [
+    {{ title: "dae-wings/main 新增提交", status: "attention" }},
+  ],
+  hour: 10,
+}});
+assert(personalDeck.personal.some((d) => d.category === "memory" && d.speech.includes("喜欢结论先行的三段式结构")));
+assert(personalDeck.personal.some((d) => d.action === "drawer-approvals" && d.speech.includes("1 项待签批")));
+assert(personalDeck.personal.some((d) => d.action === "open-mission" && d.missionId === "m-running"));
+assert(personalDeck.personal.some((d) => d.action === "followups" && d.speech.includes("每个工作日 09:00")));
+assert(personalDeck.personal.some((d) => d.action === "brief" && d.speech.includes("dae-wings/main")));
+assert(personalDeck.tips.some((d) => d.category === "tip" && d.action === "attach"));
+
+const personalCtx = {{
+  memories: [{{ memory_id: "m1", memory_key: "pref", content: "输出要简洁直接", temperature: 0.9 }}],
+  approvals: [{{ approval_id: "a1", status: "AWAITING_APPROVAL", summary: "写出周报" }}],
+  missions: [{{ mission_id: "m-run", title: "线上联调", status: "RUNNING" }}],
+}};
+const r1 = ui.pickMascotReaction({{ lastActionId: "", lastDialogueId: "" }}, {{ randFn: () => 0.1, context: personalCtx }});
+assert(r1.dialogue.category === "reminder" || r1.dialogue.category === "memory", "first poke should surface personalized item");
+const r2 = ui.pickMascotReaction(r1.nextState, {{ randFn: () => 0.62, context: personalCtx }});
 assert(r1.action.id !== r2.action.id, "consecutive actions should not repeat");
 assert(r1.dialogue.id !== r2.dialogue.id, "consecutive dialogues should not repeat");
 
-const rSuper = ui.pickMascotReaction(r2.nextState, {{ comboCount: 3, randFn: () => 0.5 }});
+const rSuper = ui.pickMascotReaction(r2.nextState, {{ comboCount: 3, randFn: () => 0.5, context: personalCtx }});
 assert.strictEqual(rSuper.action.id, "super-star");
 assert.strictEqual(rSuper.dialogue.superOnly, true);
 

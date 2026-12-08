@@ -2318,6 +2318,8 @@
   var MASCOT_DIALOGUES = [
     {
       id: "weekly-report",
+      category: "task",
+      badge: "✨ 灵感推荐",
       speech: "本周做了好多事吧？把零散产出丢给我，几分钟帮你攒成结论先行的周报！",
       ctaLabel: "📊 写一份本周周报",
       quickRole: "report",
@@ -2328,6 +2330,8 @@
     },
     {
       id: "meeting-notes",
+      category: "task",
+      badge: "✨ 灵感推荐",
       speech: "刚开完会脑子嗡嗡的？聊天记录糊上来，我立刻给你抓出决议和负责人清单～",
       ctaLabel: "📝 提炼会议纪要",
       quickRole: "notes",
@@ -2338,6 +2342,8 @@
     },
     {
       id: "today-plan",
+      category: "task",
+      badge: "✨ 灵感推荐",
       speech: "事情多的时候先别慌，跟我一起把今天最关键的三件事排出来，逐个击破！",
       ctaLabel: "📌 梳理今日待办",
       quickRole: "general",
@@ -2348,6 +2354,8 @@
     },
     {
       id: "research-digest",
+      category: "task",
+      badge: "✨ 灵感推荐",
       speech: "想吃透一个新主题？让我戴上小眼镜做对比调研，结论表格直接给你端上来。",
       ctaLabel: "🔍 整理调研综述",
       quickRole: "report",
@@ -2357,13 +2365,9 @@
       quickPrompt: "请帮我做一份专题资料汇总：先明确对比维度，再整理成直观的结论表格和行动建议。",
     },
     {
-      id: "yesterday-brief",
-      speech: "昨晚悄悄把仓库提交和跨端消息都盯好啦，要不要一起看看「昨日复盘」？",
-      ctaLabel: "✨ 打开昨日复盘",
-      action: "brief",
-    },
-    {
       id: "coder-pair",
+      category: "task",
+      badge: "✨ 灵感推荐",
       speech: "代码卡壳还是报错刷屏了？喊工程官上场，带你一起把 Bug 揪出来修漂亮！",
       ctaLabel: "💻 喊工程官搭把手",
       quickRole: "coder",
@@ -2374,6 +2378,8 @@
     },
     {
       id: "copywriting-spark",
+      category: "task",
+      badge: "✨ 灵感推荐",
       speech: "写汇报或发消息找不到好措辞？把草稿念给我，帮你润色得既干脆又有温度！",
       ctaLabel: "🪄 帮我润色表达",
       quickRole: "general",
@@ -2383,19 +2389,17 @@
       quickPrompt: "下面是我写的一段草稿，请帮我分别润色成「简洁直给版」和「温和有说服力版」，并指出可以补强的细节。",
     },
     {
-      id: "nebula-visit",
-      speech: "你知道嘛？你记过的偏好和证据都在宇宙里发着光呢，去「3D 星云」转转？",
-      ctaLabel: "🌌 逛逛 3D 记忆星云",
-      action: "nebula",
-    },
-    {
       id: "just-chat",
-      speech: "不一定非得派活儿，今天心情怎么样？有什么随手记下的碎碎念都可以直接跟我说～",
+      category: "chat",
+      badge: "🪶 轻声陪聊",
+      speech: "不一定非得派活儿，今天状态怎么样？有零碎想法也可以直接丢进下面的输入框～",
       ctaLabel: "💬 随口聊两句",
       action: "focus-input",
     },
     {
       id: "combo-super",
+      category: "super",
+      badge: "🌟 精力爆棚",
       superOnly: true,
       speech: "哇呀连戳三下触发星光模式啦！今天能量满格，交给我哪个大工程我都接得住！",
       ctaLabel: "🚀 马上开一个高效任务",
@@ -2406,6 +2410,307 @@
       quickPrompt: "我们来推一个重点任务：先帮我拆解目标和交付标准，再一起按步骤落地并核验结果。",
     },
   ];
+
+  var MASCOT_TIPS = [
+    {
+      id: "tip-drag-sources",
+      category: "tip",
+      badge: "💡 操作小技巧",
+      speech: "小技巧：把 `.md`、笔记或表格直接拖进聊天区，会自动存进只读 `sources/`，我只参考不改原件哦～",
+      ctaLabel: "📎 试试挂载本地素材",
+      action: "attach",
+    },
+    {
+      id: "tip-role-pills",
+      category: "tip",
+      badge: "💡 操作小技巧",
+      speech: "小技巧：顶部可随时切换主助理、汇报官、纪要官或工程官，不同岗位会用更对味的口径接话！",
+      ctaLabel: "💻 切到工程官试试",
+      action: "role-coder",
+    },
+    {
+      id: "tip-effort-depth",
+      category: "tip",
+      badge: "💡 操作小技巧",
+      speech: "小技巧：赶时间点「⚡ 快速」，遇到复杂架构或严谨汇总切到「🧠 深度」，思考步数和仔细程度都会拉满。",
+      ctaLabel: "🧠 开启深度思考模式",
+      action: "effort-high",
+    },
+    {
+      id: "tip-steer-midrun",
+      category: "tip",
+      badge: "💡 操作小技巧",
+      speech: "小技巧：任务跑一半突然想改需求？不用等结束，点「⚙️ 高级」勾选插话纠偏就能随时改航向。",
+      ctaLabel: "💬 回到底部输入框",
+      action: "focus-input",
+    },
+    {
+      id: "tip-save-pref",
+      category: "tip",
+      badge: "💡 操作小技巧",
+      speech: "小技巧：在「关于你」里留下一两条写作偏好或常用背景，以后每次新对话我都会悄悄顺着你的习惯来！",
+      ctaLabel: "🪪 看看关于你的记忆",
+      action: "about",
+    },
+    {
+      id: "tip-nebula",
+      category: "tip",
+      badge: "💡 操作小技巧",
+      speech: "小技巧：你积累的偏好和线索都会在「3D 星云」里亮成星团，有空可以去旋转放大转一圈～",
+      ctaLabel: "🌌 逛逛 3D 记忆星云",
+      action: "nebula",
+    },
+    {
+      id: "tip-export-md",
+      category: "tip",
+      badge: "💡 操作小技巧",
+      speech: "小技巧：长按 `Enter` 直接发送，`Shift + Enter` 换行；长篇汇报生成后点卡片右上角就能一键导出 `.md`。",
+      ctaLabel: "💬 我去试试",
+      action: "focus-input",
+    },
+  ];
+
+  function shortenMascotSnippet(text, maxLen) {
+    var clean = String(text || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    var limit = Math.max(8, Number(maxLen || 28));
+    if (clean.length <= limit) return clean;
+    return clean.slice(0, limit - 1) + "…";
+  }
+
+  function buildPersonalizedMascotDeck(ctx) {
+    var data = ctx || {};
+    var memories = Array.isArray(data.memories) ? data.memories : [];
+    var candidates = Array.isArray(data.promotionCandidates) ? data.promotionCandidates : [];
+    var missions = Array.isArray(data.missions) ? data.missions : [];
+    var approvals = Array.isArray(data.approvals) ? data.approvals : [];
+    var triggers = Array.isArray(data.triggers) ? data.triggers : [];
+    var radarItems = Array.isArray(data.radarItems) ? data.radarItems : [];
+    var hour = typeof data.hour === "number" ? data.hour : new Date().getHours();
+
+    var personal = [];
+
+    // 1. Live Pending Approvals (highest-priority reminder)
+    var pendingApprovals = approvals.filter(function (a) {
+      return a && a.status === "AWAITING_APPROVAL";
+    });
+    if (pendingApprovals.length > 0) {
+      var firstApp = pendingApprovals[0];
+      var appDesc = shortenMascotSnippet(firstApp.summary || firstApp.tool_name || firstApp.action || "待拍板操作", 20);
+      personal.push({
+        id: "rem-approvals-" + pendingApprovals.length,
+        category: "reminder",
+        priority: 100,
+        badge: "🔔 贴心提醒",
+        speech:
+          "提醒一下～你有 " +
+          pendingApprovals.length +
+          " 项待签批操作正等着拍板（如「" +
+          appDesc +
+          "」），别让它晾在抽屉里啦！",
+        ctaLabel: "📂 立即去签批确认",
+        action: "drawer-approvals",
+      });
+    }
+
+    // 2. Live User Memories (sorted hottest first)
+    var sortedMemories = memories
+      .filter(function (m) {
+        return m && (m.content || m.memory_key);
+      })
+      .slice()
+      .sort(function (a, b) {
+        return Number(b.temperature || 0) - Number(a.temperature || 0);
+      });
+
+    sortedMemories.slice(0, 3).forEach(function (mem, idx) {
+      var snippet = shortenMascotSnippet(mem.content || mem.memory_key, 26);
+      var keyLabel = shortenMascotSnippet(mem.memory_key || "", 12);
+      var memId = "mem-" + (mem.memory_id || mem.memory_key || idx);
+      if (idx === 0) {
+        personal.push({
+          id: memId,
+          category: "memory",
+          priority: 85,
+          badge: "🧠 懂你的记忆",
+          speech:
+            "我还记着你提到的「" +
+            snippet +
+            "」呢！今天要继续按这个习惯推进，还是顺手微调一下？",
+          ctaLabel: "💬 接着这条记忆开聊",
+          action: "prefill-input",
+          prefill: "关于我之前记住的「" + snippet + "」，我想接着推进：",
+        });
+      } else if (idx === 1) {
+        personal.push({
+          id: memId,
+          category: "memory",
+          priority: 75,
+          badge: "🧠 懂你的记忆",
+          speech:
+            "翻了翻你的记忆小本本" +
+            (keyLabel ? "（" + keyLabel + "）" : "") +
+            "：「" +
+            snippet +
+            "」。放心，我这次协作也会继续按这个来～",
+          ctaLabel: "🪪 查看关于你的记忆",
+          action: "about",
+        });
+      } else {
+        personal.push({
+          id: memId,
+          category: "memory",
+          priority: 65,
+          badge: "🧠 记忆星标",
+          speech:
+            "你的专属知识库里一共亮着 " +
+            sortedMemories.length +
+            " 条记忆，像「" +
+            snippet +
+            "」还在持续帮我更懂你呢。",
+          ctaLabel: "🌌 去 3D 星云看看",
+          action: "nebula",
+        });
+      }
+    });
+
+    if (candidates.length > 0) {
+      personal.push({
+        id: "mem-promote-" + candidates.length,
+        category: "memory",
+        priority: 72,
+        badge: "🧠 记忆整理",
+        speech:
+          "我发现有 " +
+          candidates.length +
+          " 条近期习惯很值得升级成长期记忆，有空去「关于你」点一下确认？",
+        ctaLabel: "🪪 去确认记忆推荐",
+        action: "about",
+      });
+    } else if (sortedMemories.length === 0) {
+      personal.push({
+        id: "mem-cold-start",
+        category: "memory",
+        priority: 40,
+        badge: "🧠 认识彼此",
+        speech:
+          "你还没告诉我太多习惯呢～去「关于你」写下称呼、写作风格或关注方向，我就会越来越懂你！",
+        ctaLabel: "🪪 写第一条个人偏好",
+        action: "about",
+      });
+    }
+
+    // 3. Active & Recent Missions
+    var activeMissions = missions.filter(function (m) {
+      return (
+        m &&
+        (m.status === "RUNNING" ||
+          m.status === "PAUSED" ||
+          m.status === "AWAITING_APPROVAL")
+      );
+    });
+    var chosenMissions = (activeMissions.length ? activeMissions : missions).slice(0, 2);
+    chosenMissions.forEach(function (ms, idx) {
+      if (!ms || !ms.mission_id) return;
+      var mTitle = shortenMascotSnippet(ms.title || ms.objective || "未命名事项", 18);
+      var statusNote =
+        ms.status === "RUNNING"
+          ? "还在后台推进中"
+          : ms.status === "AWAITING_APPROVAL"
+            ? "等你确认关键步骤"
+            : ms.status === "PAUSED"
+              ? "之前先暂停在这儿"
+              : "你最近刚刚聊过";
+      personal.push({
+        id: "mission-" + ms.mission_id,
+        category: "reminder",
+        priority: ms.status === "RUNNING" || ms.status === "AWAITING_APPROVAL" ? 88 : 68 - idx * 5,
+        badge: "📌 你的事项",
+        speech:
+          "挂念着你的「" +
+          mTitle +
+          "」（" +
+          statusNote +
+          "），要不要直接切回去接着收个尾？",
+        ctaLabel: "💬 接着做「" + shortenMascotSnippet(mTitle, 11) + "」",
+        action: "open-mission",
+        missionId: ms.mission_id,
+      });
+    });
+
+    // 4. Enabled Triggers / Scheduled Follow-ups
+    var enabledTriggers = triggers.filter(function (t) {
+      return t && t.enabled !== false;
+    });
+    if (enabledTriggers.length > 0) {
+      var tr = enabledTriggers[0];
+      var sched = humanizeSchedule(tr.kind || "cron", tr.schedule_or_pattern || "");
+      personal.push({
+        id: "rem-trigger-" + (tr.trigger_id || enabledTriggers.length),
+        category: "reminder",
+        priority: 74,
+        badge: "🔔 定时跟进",
+        speech:
+          "小闹钟提醒：你有 " +
+          enabledTriggers.length +
+          " 条定时跟进计划正在守着（例如「" +
+          shortenMascotSnippet(sched, 18) +
+          "」），随时可以查看或暂停。",
+        ctaLabel: "📌 打开定时跟进",
+        action: "followups",
+      });
+    }
+
+    // 5. Cross-Repo / Agent Radar Attention
+    var radarAttn = radarItems.filter(function (it) {
+      return it && (it.status === "attention" || it.status === "running" || it.status === "pending_sync");
+    });
+    if (radarAttn.length > 0) {
+      var rTitle = shortenMascotSnippet(radarAttn[0].title || radarAttn[0].source_label || "本地动态", 18);
+      personal.push({
+        id: "rem-radar-" + radarAttn.length,
+        category: "reminder",
+        priority: 78,
+        badge: "🔔 动态雷达",
+        speech:
+          "跨端雷达捕获到 " +
+          radarAttn.length +
+          " 项新动向（如「" +
+          rTitle +
+          "」），顺手去工作复盘汇总一下？",
+        ctaLabel: "✨ 打开工作复盘",
+        action: "brief",
+      });
+    } else if (hour < 11) {
+      personal.push({
+        id: "rem-morning-brief",
+        category: "reminder",
+        priority: 52,
+        badge: "☀️ 早间提醒",
+        speech: "早安！昨晚我把本地提交和白名单通知都汇总好啦，先花十秒看眼「昨日复盘」吧～",
+        ctaLabel: "✨ 打开昨日复盘",
+        action: "brief",
+      });
+    } else if (hour >= 19) {
+      personal.push({
+        id: "rem-evening-wrap",
+        category: "reminder",
+        priority: 52,
+        badge: "🌙 晚间提醒",
+        speech: "忙了一天辛苦啦！点进「今日动态」瞄一眼今天的产出与未完成项，安心收尾～",
+        ctaLabel: "✨ 看看今日工作复盘",
+        action: "brief",
+      });
+    }
+
+    return {
+      personal: personal,
+      tips: MASCOT_TIPS.slice(),
+      tasks: MASCOT_DIALOGUES.filter(function (d) {
+        return !d.superOnly;
+      }),
+    };
+  }
 
   function pickMascotReaction(prevState, opts) {
     var prev = prevState || {};
@@ -2433,12 +2738,52 @@
           return Boolean(d.superOnly);
         }) || MASCOT_DIALOGUES[0];
     } else {
-      var dialoguePool = MASCOT_DIALOGUES.filter(function (item) {
-        return !item.superOnly && item.id !== prev.lastDialogueId;
+      var deck = buildPersonalizedMascotDeck(cfg.context);
+      var allChoices = deck.personal.concat(deck.tips, deck.tasks);
+      var noRepeat = allChoices.filter(function (item) {
+        return item.id !== prev.lastDialogueId;
       });
-      if (!dialoguePool.length) dialoguePool = MASCOT_DIALOGUES;
-      var dIdx = Math.floor(Math.max(0, Math.min(0.999999, randFn())) * dialoguePool.length);
-      dialogue = dialoguePool[dIdx];
+      if (!noRepeat.length) noRepeat = allChoices;
+
+      // On first poke with real personal memory/reminder/mission context, prioritize personal awareness.
+      var highPersonal = deck.personal.filter(function (item) {
+        return item.priority >= 60 && item.id !== prev.lastDialogueId;
+      });
+      if (!prev.lastDialogueId && highPersonal.length) {
+        highPersonal.sort(function (a, b) {
+          return Number(b.priority || 0) - Number(a.priority || 0);
+        });
+        dialogue = highPersonal[0];
+      } else {
+        // Weighted category mix: ~48% personal (when available), ~28% tips, ~24% tasks/chat,
+        // avoiding two items from the exact same category back-to-back.
+        var candidatePool = noRepeat.filter(function (item) {
+          return item.category !== prev.lastCategory;
+        });
+        if (!candidatePool.length) candidatePool = noRepeat;
+
+        var pPool = candidatePool.filter(function (item) {
+          return item.category === "memory" || item.category === "reminder";
+        });
+        var tipPool = candidatePool.filter(function (item) {
+          return item.category === "tip";
+        });
+        var taskPool = candidatePool.filter(function (item) {
+          return item.category === "task" || item.category === "chat";
+        });
+
+        var roll = Math.max(0, Math.min(0.999999, randFn()));
+        var chosenBucket = candidatePool;
+        if (pPool.length && roll < 0.48) {
+          chosenBucket = pPool;
+        } else if (tipPool.length && roll < (pPool.length ? 0.76 : 0.45)) {
+          chosenBucket = tipPool;
+        } else if (taskPool.length) {
+          chosenBucket = taskPool;
+        }
+        var dIdx = Math.floor(Math.max(0, Math.min(0.999999, randFn())) * chosenBucket.length);
+        dialogue = chosenBucket[dIdx] || candidatePool[0];
+      }
     }
 
     return {
@@ -2447,6 +2792,7 @@
       nextState: {
         lastActionId: action.id,
         lastDialogueId: dialogue.id,
+        lastCategory: dialogue.category || "task",
       },
     };
   }
@@ -2504,6 +2850,8 @@
     MASCOT_ACTIONS: MASCOT_ACTIONS,
     MASCOT_SUPER_ACTION: MASCOT_SUPER_ACTION,
     MASCOT_DIALOGUES: MASCOT_DIALOGUES,
+    MASCOT_TIPS: MASCOT_TIPS,
+    buildPersonalizedMascotDeck: buildPersonalizedMascotDeck,
     pickMascotReaction: pickMascotReaction,
   };
 
@@ -2588,6 +2936,10 @@
       source: null,
       lastSeq: 0,
       missions: [],
+      approvals: [],
+      triggers: [],
+      radarItems: [],
+      radarSummary: null,
       autoFollow: true,
       unreadBelowCount: 0,
       scrollRafId: 0,
@@ -3900,6 +4252,7 @@
     var mascotState = {
       lastActionId: "",
       lastDialogueId: "",
+      lastCategory: "",
       lastTapAt: 0,
       comboCount: 0,
       actionTimer: null,
@@ -3912,7 +4265,50 @@
       );
     }
 
-    function applyMascotDialogue(dialogue, moodLabel, animateBubble) {
+    function openMascotBubble() {
+      var stageEl = document.getElementById("wings-mascot-stage");
+      var bubbleEl = document.getElementById("wings-mascot-bubble");
+      if (bubbleEl) bubbleEl.hidden = false;
+      if (stageEl) stageEl.dataset.bubbleOpen = "true";
+    }
+
+    function closeMascotBubble() {
+      var stageEl = document.getElementById("wings-mascot-stage");
+      var bubbleEl = document.getElementById("wings-mascot-bubble");
+      if (bubbleEl) bubbleEl.hidden = true;
+      if (stageEl) stageEl.dataset.bubbleOpen = "false";
+    }
+
+    function refreshMascotHintNotice() {
+      var hintEl = document.getElementById("wings-mascot-hint");
+      if (!hintEl) return;
+      var pendingCount = (state.approvals || []).filter(function (a) {
+        return a && a.status === "AWAITING_APPROVAL";
+      }).length;
+      var memCount = (state.allMemories || []).length;
+      var runningMissions = (state.missions || []).filter(function (m) {
+        return m && (m.status === "RUNNING" || m.status === "AWAITING_APPROVAL");
+      }).length;
+      var attnRadar = (state.radarItems || []).filter(function (it) {
+        return it && (it.status === "attention" || it.status === "running");
+      }).length;
+
+      if (pendingCount > 0) {
+        hintEl.textContent = "点一下小鸮聊聊 · 有 " + pendingCount + " 条待确认提醒想告诉你";
+        hintEl.classList.add("has-notice");
+      } else if (runningMissions > 0 || attnRadar > 0) {
+        hintEl.textContent = "点一下小鸮聊聊 · 刚留意到手头有新动态，点我汇报";
+        hintEl.classList.add("has-notice");
+      } else if (memCount > 0) {
+        hintEl.textContent = "点一下小鸮聊聊 · 我记着你的 " + memCount + " 条记忆与事项，也可下方开聊";
+        hintEl.classList.remove("has-notice");
+      } else {
+        hintEl.textContent = "点一下小鸮聊聊 · 会分享小技巧与记忆陪伴，也可下方直接开聊";
+        hintEl.classList.remove("has-notice");
+      }
+    }
+
+    function applyMascotDialogue(dialogue, action, animateBubble) {
       var speechEl = document.getElementById("wings-mascot-speech");
       var moodEl = document.getElementById("wings-mascot-mood");
       var ctaEl = document.getElementById("wings-mascot-cta");
@@ -3920,8 +4316,9 @@
       if (speechEl && dialogue && dialogue.speech) {
         speechEl.textContent = dialogue.speech;
       }
-      if (moodEl && moodLabel) {
-        moodEl.textContent = moodLabel;
+      if (moodEl && dialogue) {
+        moodEl.textContent = dialogue.badge || (action && action.moodLabel) || "🪶 随时待命";
+        moodEl.dataset.cat = dialogue.category || "task";
       }
       if (ctaEl && dialogue) {
         var labelSpan = ctaEl.querySelector("span:first-child");
@@ -3934,6 +4331,8 @@
         delete ctaEl.dataset.quickTitle;
         delete ctaEl.dataset.quickPrompt;
         delete ctaEl.dataset.mascotAction;
+        delete ctaEl.dataset.mascotMissionId;
+        delete ctaEl.dataset.mascotPrefill;
         if (dialogue.quickPrompt) {
           ctaEl.dataset.quickRole = dialogue.quickRole || "general";
           ctaEl.dataset.quickEffort = dialogue.quickEffort || "medium";
@@ -3942,8 +4341,11 @@
           ctaEl.dataset.quickPrompt = dialogue.quickPrompt;
         } else if (dialogue.action) {
           ctaEl.dataset.mascotAction = dialogue.action;
+          if (dialogue.missionId) ctaEl.dataset.mascotMissionId = dialogue.missionId;
+          if (dialogue.prefill) ctaEl.dataset.mascotPrefill = dialogue.prefill;
         }
       }
+      openMascotBubble();
       if (bubbleEl && animateBubble && !prefersReducedMotion()) {
         bubbleEl.classList.remove("is-popping");
         void bubbleEl.offsetWidth;
@@ -4000,14 +4402,24 @@
       var reaction = pickMascotReaction(mascotState, {
         isReroll: Boolean(cfg.isReroll),
         comboCount: mascotState.comboCount,
+        context: {
+          memories: state.allMemories,
+          promotionCandidates: state.promotionCandidates,
+          missions: state.missions,
+          approvals: state.approvals,
+          triggers: state.triggers,
+          radarItems: state.radarItems,
+          hour: new Date().getHours(),
+        },
       });
       mascotState.lastActionId = reaction.nextState.lastActionId;
       mascotState.lastDialogueId = reaction.nextState.lastDialogueId;
+      mascotState.lastCategory = reaction.nextState.lastCategory;
       if (reaction.action.id === "super-star") {
         mascotState.comboCount = 0;
       }
 
-      applyMascotDialogue(reaction.dialogue, reaction.action.moodLabel, true);
+      applyMascotDialogue(reaction.dialogue, reaction.action, true);
 
       if (rigEl && vpEl && !prefersReducedMotion()) {
         var allClasses = MASCOT_ACTIONS.map(function (a) {
@@ -4035,19 +4447,7 @@
       var stageEl = document.getElementById("wings-mascot-stage");
       var vpEl = document.getElementById("wings-mascot-viewport");
       var tiltEl = document.getElementById("wings-mascot-tilt");
-      var hintEl = document.getElementById("wings-mascot-hint");
-      if (hintEl) {
-        var hour = new Date().getHours();
-        var greet =
-          hour < 11
-            ? "早安，戳戳小鸮开启今天第一份灵感"
-            : hour < 14
-            ? "午安，戳戳小鸮换换脑子或拆个小任务"
-            : hour < 19
-            ? "下午好，戳戳小鸮解锁小动作与待办推荐"
-            : "夜深啦，小鸮陪你轻松收尾 · 也可直接下方开聊";
-        hintEl.textContent = greet;
-      }
+      refreshMascotHintNotice();
       if (!vpEl || !tiltEl || vpEl.dataset.parallaxBound === "true") return;
       vpEl.dataset.parallaxBound = "true";
       if (
@@ -4098,6 +4498,7 @@
       syncMissionScopeInputs(null);
       elStream.innerHTML = initialWelcomeHtml;
       mascotState.comboCount = 0;
+      closeMascotBubble();
       bindWelcomeMascotParallax();
       elMissions.innerHTML = renderMissionList(state.missions, "");
       if (inputBox) inputBox.focus();
@@ -4261,6 +4662,7 @@
         state.missions = data.missions || [];
         elMissions.innerHTML = renderMissionList(state.missions, state.activeMissionId);
         syncTriggerMissionSelect();
+        refreshMascotHintNotice();
         if (state.activeMissionId) {
           var exists = state.missions.some(function (m) {
             return m.mission_id === state.activeMissionId;
@@ -4273,6 +4675,8 @@
     function refreshApprovals() {
       return api("/api/dots/approvals").then(function (data) {
         var list = data.approvals || [];
+        state.approvals = list;
+        refreshMascotHintNotice();
         var pending = list.filter(function (a) {
           return a.status === "AWAITING_APPROVAL";
         }).length;
@@ -4325,6 +4729,7 @@
           elAboutPortrait.innerHTML = renderMemoryPortrait(state.allMemories);
         }
         renderFilteredMemories();
+        refreshMascotHintNotice();
       });
     }
 
@@ -4386,6 +4791,8 @@
     function refreshTriggers() {
       return api("/api/dots/triggers").then(function (data) {
         var list = data.triggers || [];
+        state.triggers = list;
+        refreshMascotHintNotice();
         elTriggersList.innerHTML = renderTriggersList(list);
         elTriggersSummary.textContent = list.length + " 条计划";
         var navTrg = document.getElementById("wings-nav-triggers-count");
@@ -4748,6 +5155,11 @@
           });
         return;
       }
+      var closeTarget = ev.target.closest("[data-mascot-close]");
+      if (closeTarget) {
+        closeMascotBubble();
+        return;
+      }
       var pokeTarget = ev.target.closest("[data-mascot-poke]");
       if (pokeTarget) {
         triggerMascotPoke({ isReroll: false });
@@ -4761,11 +5173,37 @@
       var mascotActionBtn = ev.target.closest("[data-mascot-action]");
       if (mascotActionBtn) {
         var mAct = mascotActionBtn.dataset.mascotAction;
+        var mMissionId = mascotActionBtn.dataset.mascotMissionId || "";
+        var mPrefill = mascotActionBtn.dataset.mascotPrefill || "";
+        closeMascotBubble();
         if (mAct === "brief") {
           switchView("brief");
+        } else if (mAct === "followups") {
+          switchView("followups");
+        } else if (mAct === "about") {
+          switchView("about");
         } else if (mAct === "nebula") {
           var nebulaLink = document.getElementById("wings-nav-nebula");
           if (nebulaLink) nebulaLink.click();
+        } else if (mAct === "drawer-approvals") {
+          setDrawerOpen(true, "approvals");
+        } else if (mAct === "open-mission" && mMissionId) {
+          loadMissionDetail(mMissionId, false);
+        } else if (mAct === "attach") {
+          var attachBtn = document.getElementById("wings-attach-btn");
+          if (attachBtn) attachBtn.click();
+        } else if (mAct === "role-coder") {
+          selectRole("coder");
+          if (inputBox) inputBox.focus();
+          elComposerStatus.textContent = "已切换到工程官，遇到报错或需求尽管甩过来～";
+        } else if (mAct === "effort-high") {
+          setThinkingEffort("high");
+          if (inputBox) inputBox.focus();
+          elComposerStatus.textContent = "已切换为深度思考模式";
+        } else if (mAct === "prefill-input" && inputBox) {
+          inputBox.value = mPrefill;
+          autoResizeInput();
+          inputBox.focus();
         } else if (mAct === "focus-input" && inputBox) {
           inputBox.focus();
           elComposerStatus.textContent = "小鸮竖起耳朵在听，随时输入就好～";
@@ -5117,6 +5555,23 @@
       if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
         ev.preventDefault();
         submitComposer();
+      }
+    });
+    inputBox.addEventListener("input", function () {
+      closeMascotBubble();
+    });
+    document.addEventListener("click", function (ev) {
+      var bEl = document.getElementById("wings-mascot-bubble");
+      if (!bEl || bEl.hidden) return;
+      if (!ev.target.closest("#wings-mascot-stage")) {
+        closeMascotBubble();
+      }
+    });
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Escape") return;
+      var bEl = document.getElementById("wings-mascot-bubble");
+      if (bEl && !bEl.hidden) {
+        closeMascotBubble();
       }
     });
 
@@ -5665,6 +6120,9 @@
     function applyRadarSnapshot(snap) {
       state.radarSnapshot = snap || null;
       var summary = (snap && snap.summary) || {};
+      state.radarItems = (snap && snap.items) || [];
+      state.radarSummary = summary;
+      refreshMascotHintNotice();
       var runningCount = Number(summary.running || 0);
       var attnCount = Number(summary.attention || 0) + Number(summary.pending_sync || 0);
       var orbState = runningCount > 0 ? "running" : attnCount > 0 ? "attention" : "idle";

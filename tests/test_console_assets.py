@@ -222,9 +222,10 @@ def test_wings_owlet_mascot_asset_and_stage_markup() -> None:
     html = DOTS_HTML.read_text(encoding="utf-8")
     for marker in (
         'id="wings-mascot-stage"',
-        'id="wings-mascot-bubble"',
+        'id="wings-mascot-bubble" role="status" aria-live="polite" hidden',
+        'data-mascot-close',
         'id="wings-mascot-btn"',
         'id="wings-mascot-cta"',
-        "/static/wings-owlet.png?v=wings-p6-3",
+        "/static/wings-owlet.png?v=wings-p6-4",
     ):
         assert marker in html, f"dots.html missing mascot marker: {marker}"

@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#4c66ff" />
   <title>Dae-Wings</title>
-  <link rel="manifest" href="/static/manifest.json?v=wings-p6-3" />
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p6-3" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p6-3" />
+  <link rel="manifest" href="/static/manifest.json?v=wings-p6-4" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p6-4" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p6-4" />
 </head>
 <body data-page="wings">
   <section
@@ -162,20 +162,31 @@
           <div class="wings-stream-wrap">
             <div id="dots-stream" class="dots-stream" aria-live="polite">
               <div class="wings-welcome" id="wings-welcome">
-                <div class="wings-mascot-stage" id="wings-mascot-stage">
-                  <!-- Floating Youthful Speech Bubble + Clickable Work Recommendation -->
-                  <div class="wings-mascot-bubble" id="wings-mascot-bubble" role="status" aria-live="polite">
+                <div class="wings-mascot-stage" id="wings-mascot-stage" data-bubble-open="false">
+                  <!-- Floating Youthful Speech Bubble (hidden by default; shown on click) -->
+                  <div class="wings-mascot-bubble" id="wings-mascot-bubble" role="status" aria-live="polite" hidden>
                     <div class="wings-mascot-bubble-top">
-                      <span class="wings-mascot-mood" id="wings-mascot-mood">🪶 随时待命</span>
-                      <button
-                        type="button"
-                        class="wings-mascot-reroll"
-                        data-mascot-reroll
-                        title="换一个灵感与动作"
-                        aria-label="换一句推荐语并互动"
-                      >
-                        ↻ 换一句
-                      </button>
+                      <span class="wings-mascot-mood" id="wings-mascot-mood" data-cat="task">🪶 随时待命</span>
+                      <div class="wings-mascot-bubble-actions">
+                        <button
+                          type="button"
+                          class="wings-mascot-reroll"
+                          data-mascot-reroll
+                          title="换一个灵感与动作"
+                          aria-label="换一句推荐语并互动"
+                        >
+                          ↻ 换一句
+                        </button>
+                        <button
+                          type="button"
+                          class="wings-mascot-close"
+                          data-mascot-close
+                          title="收起"
+                          aria-label="收起对话气泡"
+                        >
+                          ✕
+                        </button>
+                      </div>
                     </div>
                     <p class="wings-mascot-speech" id="wings-mascot-speech">
                       早安呀！点一下我看看有什么小动作，或者顺手帮你把今天最重的一件事先拿下来？
@@ -212,7 +223,7 @@
                       <span class="wings-mascot-tilt" id="wings-mascot-tilt">
                         <span class="wings-mascot-rig" id="wings-mascot-rig">
                           <img
-                            src="/static/wings-owlet.png?v=wings-p6-3"
+                            src="/static/wings-owlet.png?v=wings-p6-4"
                             alt="Dae-Wings 立体小鸮"
                             class="wings-mascot-img"
                             width="210"
@@ -231,7 +242,7 @@
                   </div>
 
                   <p class="wings-mascot-hint" id="wings-mascot-hint">
-                    戳戳小鸮解锁专属动作与灵感 · 也可以直接在下方开聊
+                    点一下小鸮聊聊 · 或直接在下方开聊
                   </p>
                 </div>
               </div>
@@ -949,7 +960,7 @@
     };
   </script>
   {% endif %}
-  <script src="/static/wings-md.js?v=wings-p6-3"></script>
-  <script src="/static/dots.js?v=wings-p6-3"></script>
+  <script src="/static/wings-md.js?v=wings-p6-4"></script>
+  <script src="/static/dots.js?v=wings-p6-4"></script>
 </body>
 </html>

@@ -802,28 +802,39 @@ pre,
 }
 
 .wings-mascot-stage {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
+  justify-content: flex-end;
+  gap: 8px;
   width: 100%;
   max-width: 520px;
   margin: 0 auto;
+  padding-top: clamp(128px, 18vh, 166px);
 }
 
 .wings-mascot-bubble {
-  position: relative;
-  width: min(100%, 440px);
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% - clamp(120px, 16.5vh, 156px));
+  margin: 0 auto;
+  width: min(100%, 432px);
   padding: 13px 16px 14px;
   border-radius: 20px;
-  background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--w-border);
-  box-shadow: 0 12px 32px rgba(42, 74, 158, 0.1), 0 2px 8px rgba(24, 39, 75, 0.04);
+  box-shadow: 0 14px 36px rgba(42, 74, 158, 0.13), 0 3px 10px rgba(24, 39, 75, 0.05);
   text-align: left;
+  z-index: 8;
   transition: border-color 160ms ease, box-shadow 180ms ease;
+}
+
+.wings-mascot-bubble[hidden] {
+  display: none !important;
 }
 
 .wings-mascot-bubble::after {
@@ -845,15 +856,15 @@ pre,
 }
 
 .wings-shell[data-wings-theme="dark"] .wings-mascot-bubble {
-  background: rgba(24, 31, 46, 0.92);
-  border-color: rgba(114, 150, 255, 0.24);
-  box-shadow: 0 14px 36px rgba(4, 9, 20, 0.45), 0 0 0 1px rgba(72, 198, 255, 0.08) inset;
+  background: rgba(24, 31, 46, 0.94);
+  border-color: rgba(114, 150, 255, 0.28);
+  box-shadow: 0 16px 40px rgba(4, 9, 20, 0.52), 0 0 0 1px rgba(72, 198, 255, 0.1) inset;
 }
 
 .wings-shell[data-wings-theme="dark"] .wings-mascot-bubble::after {
   background: rgba(24, 31, 46, 0.96);
-  border-right-color: rgba(114, 150, 255, 0.24);
-  border-bottom-color: rgba(114, 150, 255, 0.24);
+  border-right-color: rgba(114, 150, 255, 0.28);
+  border-bottom-color: rgba(114, 150, 255, 0.28);
 }
 
 .wings-mascot-bubble-top {
@@ -862,6 +873,12 @@ pre,
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 6px;
+}
+
+.wings-mascot-bubble-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .wings-mascot-mood {
@@ -876,7 +893,48 @@ pre,
   background: var(--w-accent-soft);
 }
 
-.wings-mascot-reroll {
+.wings-mascot-mood[data-cat="memory"] {
+  color: #5b3cc4;
+  background: rgba(116, 86, 255, 0.12);
+}
+
+.wings-mascot-mood[data-cat="reminder"] {
+  color: #a65c00;
+  background: rgba(245, 166, 35, 0.16);
+}
+
+.wings-mascot-mood[data-cat="tip"] {
+  color: #0e7c61;
+  background: rgba(23, 184, 151, 0.14);
+}
+
+.wings-mascot-mood[data-cat="super"] {
+  color: #9e5300;
+  background: linear-gradient(135deg, rgba(255, 204, 86, 0.34), rgba(76, 102, 255, 0.16));
+}
+
+.wings-shell[data-wings-theme="dark"] .wings-mascot-mood[data-cat="memory"] {
+  color: #cbb8ff;
+  background: rgba(132, 102, 255, 0.24);
+}
+
+.wings-shell[data-wings-theme="dark"] .wings-mascot-mood[data-cat="reminder"] {
+  color: #ffd384;
+  background: rgba(245, 166, 35, 0.22);
+}
+
+.wings-shell[data-wings-theme="dark"] .wings-mascot-mood[data-cat="tip"] {
+  color: #7eead0;
+  background: rgba(23, 184, 151, 0.2);
+}
+
+.wings-shell[data-wings-theme="dark"] .wings-mascot-mood[data-cat="super"] {
+  color: #ffe299;
+  background: linear-gradient(135deg, rgba(255, 196, 68, 0.28), rgba(76, 102, 255, 0.24));
+}
+
+.wings-mascot-reroll,
+.wings-mascot-close {
   border: 1px solid transparent;
   background: transparent;
   color: var(--w-ink-dim);
@@ -889,22 +947,34 @@ pre,
   transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 140ms ease;
 }
 
-.wings-mascot-reroll:hover {
+.wings-mascot-close {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.78rem;
+}
+
+.wings-mascot-reroll:hover,
+.wings-mascot-close:hover {
   background: var(--w-surface-hover);
   color: var(--w-accent);
   border-color: var(--w-border);
 }
 
-.wings-mascot-reroll:active {
+.wings-mascot-reroll:active,
+.wings-mascot-close:active {
   transform: scale(0.95);
 }
 
 .wings-mascot-speech {
   margin: 0;
-  font-size: 0.92rem;
-  line-height: 1.55;
+  font-size: 0.91rem;
+  line-height: 1.54;
   color: var(--w-ink);
-  min-height: 2.6em;
+  min-height: 2.3em;
 }
 
 .wings-mascot-bubble-foot {
@@ -1088,8 +1158,8 @@ pre,
     transparent 74%
   );
   background-size: 220% 220%;
-  -webkit-mask-image: url("/static/wings-owlet.png?v=wings-p6-3");
-  mask-image: url("/static/wings-owlet.png?v=wings-p6-3");
+  -webkit-mask-image: url("/static/wings-owlet.png?v=wings-p6-4");
+  mask-image: url("/static/wings-owlet.png?v=wings-p6-4");
   -webkit-mask-size: contain;
   mask-size: contain;
   -webkit-mask-repeat: no-repeat;
@@ -1183,9 +1253,27 @@ pre,
 
 .wings-mascot-hint {
   margin: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   font-size: 0.76rem;
   color: var(--w-ink-faint);
   letter-spacing: 0.01em;
+}
+
+.wings-mascot-hint.has-notice {
+  color: var(--w-ink-dim);
+}
+
+.wings-mascot-hint.has-notice::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--w-gold);
+  box-shadow: 0 0 0 3px rgba(230, 155, 56, 0.22);
+  flex-shrink: 0;
 }
 
 /* 7 Character-Fitting 3D Action Animations */
@@ -4505,14 +4593,17 @@ pre,
   }
   .wings-mascot-stage {
     gap: 6px;
+    padding-top: clamp(112px, 16vh, 144px);
   }
   .wings-mascot-bubble {
+    bottom: calc(100% - clamp(106px, 15vh, 136px));
+    width: min(calc(100vw - 28px), 400px);
     padding: 10px 12px 11px;
     border-radius: 16px;
   }
   .wings-mascot-speech {
-    font-size: 0.86rem;
-    min-height: 2.2em;
+    font-size: 0.85rem;
+    min-height: 2.1em;
   }
   .wings-mascot-viewport {
     width: clamp(142px, 38vw, 178px);
@@ -4607,8 +4698,14 @@ pre,
 @media (max-height: 560px) {
   .wings-mascot-stage {
     gap: 4px;
+    padding-top: 0;
   }
   .wings-mascot-bubble {
+    position: relative;
+    bottom: auto;
+    left: auto;
+    right: auto;
+    margin-bottom: 2px;
     padding: 8px 11px;
   }
   .wings-mascot-speech {
