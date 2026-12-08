@@ -796,58 +796,822 @@ pre,
 .wings-welcome {
   margin: auto;
   width: 100%;
-  max-width: 720px;
+  max-width: 620px;
   text-align: center;
-  padding: 14px 8px;
+  padding: 10px 8px;
 }
 
-.wings-welcome-logo {
-  border-radius: 18px;
-  box-shadow: var(--w-shadow);
-  margin-bottom: 12px;
-}
-
-.wings-welcome h3 {
-  margin: 4px 0 6px;
-  font-size: 1.32rem;
-  letter-spacing: -0.02em;
-}
-
-.wings-quick-grid {
-  margin-top: 22px;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  text-align: left;
-}
-
-.wings-quick-card {
-  background: var(--w-surface);
-  border: 1px solid var(--w-border);
-  border-radius: 14px;
-  padding: 14px 16px;
-  cursor: pointer;
-  color: var(--w-ink);
-  font: inherit;
+.wings-mascot-stage {
   display: flex;
   flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  max-width: 520px;
+  margin: 0 auto;
+}
+
+.wings-mascot-bubble {
+  position: relative;
+  width: min(100%, 440px);
+  padding: 13px 16px 14px;
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--w-border);
+  box-shadow: 0 12px 32px rgba(42, 74, 158, 0.1), 0 2px 8px rgba(24, 39, 75, 0.04);
+  text-align: left;
+  transition: border-color 160ms ease, box-shadow 180ms ease;
+}
+
+.wings-mascot-bubble::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -7px;
+  width: 14px;
+  height: 14px;
+  transform: translateX(-50%) rotate(45deg);
+  background: rgba(255, 255, 255, 0.96);
+  border-right: 1px solid var(--w-border);
+  border-bottom: 1px solid var(--w-border);
+  border-bottom-right-radius: 3px;
+}
+
+.wings-mascot-bubble.is-popping {
+  animation: wings-bubble-pop 380ms var(--w-ease-spring);
+}
+
+.wings-shell[data-wings-theme="dark"] .wings-mascot-bubble {
+  background: rgba(24, 31, 46, 0.92);
+  border-color: rgba(114, 150, 255, 0.24);
+  box-shadow: 0 14px 36px rgba(4, 9, 20, 0.45), 0 0 0 1px rgba(72, 198, 255, 0.08) inset;
+}
+
+.wings-shell[data-wings-theme="dark"] .wings-mascot-bubble::after {
+  background: rgba(24, 31, 46, 0.96);
+  border-right-color: rgba(114, 150, 255, 0.24);
+  border-bottom-color: rgba(114, 150, 255, 0.24);
+}
+
+.wings-mascot-bubble-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.wings-mascot-mood {
+  display: inline-flex;
+  align-items: center;
   gap: 4px;
-  box-shadow: var(--w-shadow-sm);
-  transition: border-color 140ms ease, transform 140ms ease;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--w-accent-ink);
+  background: var(--w-accent-soft);
 }
 
-.wings-quick-card:hover {
-  border-color: var(--w-accent);
-  transform: translateY(-1px);
-}
-
-.wings-quick-card strong {
-  font-size: 0.89rem;
-}
-
-.wings-quick-card span {
-  font-size: 0.76rem;
+.wings-mascot-reroll {
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--w-ink-dim);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+
+.wings-mascot-reroll:hover {
+  background: var(--w-surface-hover);
+  color: var(--w-accent);
+  border-color: var(--w-border);
+}
+
+.wings-mascot-reroll:active {
+  transform: scale(0.95);
+}
+
+.wings-mascot-speech {
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--w-ink);
+  min-height: 2.6em;
+}
+
+.wings-mascot-bubble-foot {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.wings-mascot-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(76, 102, 255, 0.26);
+  background: linear-gradient(135deg, rgba(76, 102, 255, 0.11), rgba(46, 200, 236, 0.13));
+  color: var(--w-accent-ink);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 150ms var(--w-ease-spring), box-shadow 160ms ease, border-color 150ms ease, background 150ms ease;
+}
+
+.wings-mascot-cta:hover {
+  transform: translateY(-1px);
+  border-color: var(--w-accent);
+  box-shadow: 0 6px 18px rgba(76, 102, 255, 0.2);
+}
+
+.wings-mascot-cta:active {
+  transform: scale(0.97);
+}
+
+.wings-shell[data-wings-theme="dark"] .wings-mascot-cta {
+  color: #dbe6ff;
+  border-color: rgba(88, 178, 255, 0.34);
+  background: linear-gradient(135deg, rgba(76, 102, 255, 0.25), rgba(46, 200, 236, 0.2));
+}
+
+.wings-mascot-cta-arrow {
+  font-size: 0.9rem;
+  transition: transform 160ms ease;
+}
+
+.wings-mascot-cta:hover .wings-mascot-cta-arrow {
+  transform: translateX(3px);
+}
+
+/* 3D Perspective Chibi Owlet Viewport */
+.wings-mascot-viewport {
+  position: relative;
+  width: clamp(190px, 28vw, 248px);
+  height: clamp(188px, 27vw, 242px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  perspective: 900px;
+  perspective-origin: 50% 45%;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.wings-mascot-aura {
+  position: absolute;
+  inset: 14% 12% 18%;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 50% 48%,
+    rgba(65, 198, 245, 0.24) 0%,
+    rgba(76, 102, 255, 0.14) 48%,
+    transparent 74%
+  );
+  filter: blur(14px);
+  pointer-events: none;
+  transition: transform 280ms ease, opacity 280ms ease;
+  animation: wings-aura-pulse 4.4s ease-in-out infinite;
+}
+
+.wings-mascot-viewport.is-acting .wings-mascot-aura {
+  transform: scale(1.22);
+  opacity: 0.95;
+}
+
+.wings-mascot-viewport.is-acting.act-super-star .wings-mascot-aura {
+  background: radial-gradient(
+    circle at 50% 48%,
+    rgba(255, 204, 86, 0.38) 0%,
+    rgba(65, 198, 245, 0.28) 46%,
+    transparent 74%
+  );
+  transform: scale(1.32);
+}
+
+.wings-mascot-fx {
+  position: absolute;
+  inset: -16px;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 4;
+}
+
+.wings-mascot-particle {
+  position: absolute;
+  left: 50%;
+  top: 44%;
+  font-size: var(--psize, 16px);
+  line-height: 1;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: wings-particle-burst var(--dur, 920ms) cubic-bezier(0.16, 0.88, 0.32, 1) forwards;
+}
+
+.wings-mascot-btn {
+  position: relative;
+  z-index: 2;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  transform-style: preserve-3d;
+  outline: none;
+}
+
+.wings-mascot-btn:focus-visible .wings-mascot-img {
+  filter: drop-shadow(0 0 0 rgba(0, 0, 0, 0)) drop-shadow(0 0 12px rgba(76, 102, 255, 0.65));
+}
+
+.wings-mascot-tilt {
+  display: inline-block;
+  transform-style: preserve-3d;
+  transform: rotateX(var(--my, 0deg)) rotateY(var(--mx, 0deg));
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.wings-mascot-rig {
+  position: relative;
+  display: inline-block;
+  transform-style: preserve-3d;
+  transform-origin: 50% 78%;
+  animation: wings-owlet-idle 4.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+.wings-mascot-btn:hover .wings-mascot-rig:not(.is-busy) {
+  transform: translateY(-4px) scale(1.03);
+}
+
+.wings-mascot-img {
+  display: block;
+  width: clamp(156px, 22vw, 206px);
+  height: auto;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+  pointer-events: none;
+  filter: drop-shadow(0 12px 18px rgba(45, 76, 165, 0.18));
+  transition: filter 200ms ease;
+}
+
+.wings-shell[data-wings-theme="dark"] .wings-mascot-img {
+  filter: drop-shadow(0 14px 24px rgba(10, 18, 38, 0.56)) drop-shadow(0 0 14px rgba(56, 208, 240, 0.16));
+}
+
+/* Specular volumetric sheen masked cleanly to owlet silhouette */
+.wings-mascot-gloss {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  background: linear-gradient(
+    115deg,
+    transparent 24%,
+    rgba(255, 255, 255, 0.42) 48%,
+    rgba(255, 255, 255, 0.12) 56%,
+    transparent 74%
+  );
+  background-size: 220% 220%;
+  -webkit-mask-image: url("/static/wings-owlet.png?v=wings-p6-3");
+  mask-image: url("/static/wings-owlet.png?v=wings-p6-3");
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+}
+
+.wings-mascot-rig.act-3d-twirl .wings-mascot-gloss,
+.wings-mascot-rig.act-peek-swoop .wings-mascot-gloss,
+.wings-mascot-rig.act-super-star .wings-mascot-gloss {
+  opacity: 1;
+  animation: wings-gloss-sweep 820ms ease-out forwards;
+}
+
+/* Eye star sparkle glints synced to measured iris star coordinates */
+.wings-mascot-glint {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(circle, rgba(255, 244, 178, 0.96) 0%, rgba(255, 210, 90, 0.45) 45%, transparent 72%);
+  transform: translate(-50%, -50%) scale(0.45);
+  opacity: 0;
+  animation: wings-eye-twinkle 4.8s ease-in-out infinite;
+}
+
+.wings-mascot-glint.g-left {
+  left: 25.5%;
+  top: 38.5%;
+}
+
+.wings-mascot-glint.g-right {
+  left: 53.5%;
+  top: 38.0%;
+  animation-delay: 0.45s;
+}
+
+.wings-mascot-rig.act-owl-headtilt .wings-mascot-glint,
+.wings-mascot-rig.act-peek-swoop .wings-mascot-glint,
+.wings-mascot-rig.act-super-star .wings-mascot-glint {
+  animation: wings-eye-sparkle-pop 860ms ease-out;
+}
+
+/* Rosy cheeks shown on shy squish, forward peek & combo celebration */
+.wings-mascot-blush {
+  position: absolute;
+  width: 14%;
+  height: 8%;
+  border-radius: 999px;
+  pointer-events: none;
+  background: radial-gradient(circle, rgba(255, 118, 154, 0.64) 0%, rgba(255, 118, 154, 0) 74%);
+  transform: translate(-50%, -50%) scale(0.8);
+  opacity: 0;
+  transition: opacity 220ms ease, transform 220ms ease;
+}
+
+.wings-mascot-blush.b-left {
+  left: 21%;
+  top: 50%;
+}
+
+.wings-mascot-blush.b-right {
+  left: 55%;
+  top: 50%;
+}
+
+.wings-mascot-rig.act-shy-squish .wings-mascot-blush,
+.wings-mascot-rig.act-peek-swoop .wings-mascot-blush,
+.wings-mascot-rig.act-super-star .wings-mascot-blush {
+  opacity: 0.95;
+  transform: translate(-50%, -50%) scale(1.12);
+}
+
+/* Dynamic ground shadow synchronized with every character motion */
+.wings-mascot-shadow {
+  width: clamp(92px, 14vw, 126px);
+  height: 15px;
+  margin-top: -10px;
+  border-radius: 999px;
+  background: radial-gradient(ellipse at center, rgba(39, 64, 140, 0.24) 0%, rgba(39, 64, 140, 0) 74%);
+  pointer-events: none;
+  animation: wings-shadow-idle 4.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.wings-shell[data-wings-theme="dark"] .wings-mascot-shadow {
+  background: radial-gradient(ellipse at center, rgba(5, 10, 24, 0.72) 0%, rgba(5, 10, 24, 0) 75%);
+}
+
+.wings-mascot-hint {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--w-ink-faint);
+  letter-spacing: 0.01em;
+}
+
+/* 7 Character-Fitting 3D Action Animations */
+.wings-mascot-rig.act-flutter-hop {
+  animation: wings-act-flutter-hop 920ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.wings-mascot-viewport.is-acting.act-flutter-hop .wings-mascot-shadow {
+  animation: wings-shadow-flutter 920ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.wings-mascot-rig.act-owl-headtilt {
+  transform-origin: 48% 58%;
+  animation: wings-act-owl-headtilt 980ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.wings-mascot-viewport.is-acting.act-owl-headtilt .wings-mascot-shadow {
+  animation: wings-shadow-headtilt 980ms ease forwards;
+}
+
+.wings-mascot-rig.act-3d-twirl {
+  transform-origin: 48% 60%;
+  animation: wings-act-3d-twirl 980ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.wings-mascot-viewport.is-acting.act-3d-twirl .wings-mascot-shadow {
+  animation: wings-shadow-twirl 980ms ease forwards;
+}
+
+.wings-mascot-rig.act-wing-shimmy {
+  transform-origin: 48% 72%;
+  animation: wings-act-wing-shimmy 860ms ease-in-out forwards;
+}
+
+.wings-mascot-viewport.is-acting.act-wing-shimmy .wings-mascot-shadow {
+  animation: wings-shadow-shimmy 860ms ease-in-out forwards;
+}
+
+.wings-mascot-rig.act-peek-swoop {
+  transform-origin: 48% 64%;
+  animation: wings-act-peek-swoop 960ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.wings-mascot-viewport.is-acting.act-peek-swoop .wings-mascot-shadow {
+  animation: wings-shadow-peek 960ms ease forwards;
+}
+
+.wings-mascot-rig.act-shy-squish {
+  transform-origin: 48% 90%;
+  animation: wings-act-shy-squish 840ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.wings-mascot-viewport.is-acting.act-shy-squish .wings-mascot-shadow {
+  animation: wings-shadow-squish 840ms ease forwards;
+}
+
+.wings-mascot-rig.act-super-star {
+  transform-origin: 48% 66%;
+  animation: wings-act-super-star 1120ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.wings-mascot-viewport.is-acting.act-super-star .wings-mascot-shadow {
+  animation: wings-shadow-super 1120ms ease forwards;
+}
+
+@keyframes wings-bubble-pop {
+  0% {
+    opacity: 0.72;
+    transform: translateY(6px) scale(0.95);
+  }
+  58% {
+    opacity: 1;
+    transform: translateY(-3px) scale(1.018);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes wings-aura-pulse {
+  0%,
+  100% {
+    transform: scale(0.96);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.95;
+  }
+}
+
+@keyframes wings-owlet-idle {
+  0%,
+  100% {
+    transform: translateY(0) rotateZ(0deg) rotateY(-2deg);
+  }
+  50% {
+    transform: translateY(-7px) rotateZ(1.2deg) rotateY(3deg);
+  }
+}
+
+@keyframes wings-shadow-idle {
+  0%,
+  100% {
+    transform: scaleX(1) scaleY(1);
+    opacity: 0.86;
+  }
+  50% {
+    transform: scaleX(0.86) scaleY(0.88);
+    opacity: 0.58;
+  }
+}
+
+@keyframes wings-eye-twinkle {
+  0%,
+  78%,
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.45);
+  }
+  84% {
+    opacity: 0.92;
+    transform: translate(-50%, -50%) scale(1.15);
+  }
+  92% {
+    opacity: 0.3;
+    transform: translate(-50%, -50%) scale(0.7);
+  }
+}
+
+@keyframes wings-eye-sparkle-pop {
+  0% {
+    opacity: 0.2;
+    transform: translate(-50%, -50%) scale(0.6);
+  }
+  40% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.45);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.5);
+  }
+}
+
+@keyframes wings-gloss-sweep {
+  0% {
+    background-position: 160% 160%;
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.9;
+  }
+  100% {
+    background-position: -60% -60%;
+    opacity: 0;
+  }
+}
+
+@keyframes wings-particle-burst {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.35) rotate(0deg);
+  }
+  20% {
+    opacity: 1;
+    transform: translate(calc(-50% + var(--dx, 0px) * 0.38), calc(-50% + var(--dy, -24px) * 0.38))
+      scale(1.1) rotate(calc(var(--rot, 12deg) * 0.4));
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, -52px))) scale(0.65)
+      rotate(var(--rot, 24deg));
+  }
+}
+
+@keyframes wings-act-flutter-hop {
+  0% {
+    transform: translateY(0) scale(1, 1) rotateZ(0deg);
+  }
+  16% {
+    transform: translateY(7px) scale(1.1, 0.88) rotateZ(-3deg);
+  }
+  42% {
+    transform: translateY(-34px) scale(0.95, 1.07) rotateZ(6deg) rotateY(-14deg);
+  }
+  56% {
+    transform: translateY(-24px) scale(1.03, 0.97) rotateZ(-6deg) rotateY(10deg);
+  }
+  70% {
+    transform: translateY(-30px) scale(0.97, 1.04) rotateZ(4deg);
+  }
+  86% {
+    transform: translateY(5px) scale(1.08, 0.92) rotateZ(-1deg);
+  }
+  100% {
+    transform: translateY(0) scale(1, 1) rotateZ(0deg);
+  }
+}
+
+@keyframes wings-shadow-flutter {
+  0%,
+  100% {
+    transform: scaleX(1) scaleY(1);
+    opacity: 0.85;
+  }
+  16% {
+    transform: scaleX(1.14) scaleY(1.08);
+    opacity: 0.95;
+  }
+  48% {
+    transform: scaleX(0.62) scaleY(0.72);
+    opacity: 0.38;
+  }
+  86% {
+    transform: scaleX(1.08) scaleY(1.04);
+    opacity: 0.9;
+  }
+}
+
+@keyframes wings-act-owl-headtilt {
+  0% {
+    transform: rotateZ(0deg) rotateY(0deg);
+  }
+  24% {
+    transform: translateY(-4px) rotateZ(-18deg) rotateY(18deg) scale(1.04);
+  }
+  50% {
+    transform: translateY(-6px) rotateZ(-15deg) rotateY(14deg) scale(1.05);
+  }
+  76% {
+    transform: translateY(-2px) rotateZ(14deg) rotateY(-14deg) scale(1.02);
+  }
+  100% {
+    transform: rotateZ(0deg) rotateY(0deg);
+  }
+}
+
+@keyframes wings-shadow-headtilt {
+  0%,
+  100% {
+    transform: translateX(0) scaleX(1);
+    opacity: 0.85;
+  }
+  34% {
+    transform: translateX(-6px) scaleX(0.92);
+    opacity: 0.72;
+  }
+  76% {
+    transform: translateX(5px) scaleX(0.94);
+    opacity: 0.74;
+  }
+}
+
+@keyframes wings-act-3d-twirl {
+  0% {
+    transform: translateY(0) rotateY(0deg) scale(1);
+  }
+  18% {
+    transform: translateY(5px) scale(1.07, 0.93) rotateY(22deg);
+  }
+  54% {
+    transform: translateY(-24px) scale(1.04) rotateY(200deg) rotateZ(4deg);
+  }
+  86% {
+    transform: translateY(3px) scale(1.05, 0.95) rotateY(360deg);
+  }
+  100% {
+    transform: translateY(0) rotateY(360deg) scale(1);
+  }
+}
+
+@keyframes wings-shadow-twirl {
+  0%,
+  100% {
+    transform: scaleX(1);
+    opacity: 0.85;
+  }
+  54% {
+    transform: scaleX(0.68);
+    opacity: 0.44;
+  }
+}
+
+@keyframes wings-act-wing-shimmy {
+  0% {
+    transform: scale(1) rotateZ(0deg);
+  }
+  18% {
+    transform: scale(1.1, 0.92) rotateZ(-10deg) rotateY(14deg);
+  }
+  34% {
+    transform: translateY(-8px) scale(1.04, 1.02) rotateZ(11deg) rotateY(-16deg);
+  }
+  50% {
+    transform: translateY(-4px) scale(1.08, 0.94) rotateZ(-10deg) rotateY(16deg);
+  }
+  66% {
+    transform: translateY(-10px) scale(1.03, 1.04) rotateZ(8deg) rotateY(-12deg);
+  }
+  82% {
+    transform: translateY(3px) scale(1.06, 0.94) rotateZ(-4deg);
+  }
+  100% {
+    transform: scale(1) rotateZ(0deg);
+  }
+}
+
+@keyframes wings-shadow-shimmy {
+  0%,
+  100% {
+    transform: scaleX(1);
+    opacity: 0.85;
+  }
+  34%,
+  66% {
+    transform: scaleX(0.84);
+    opacity: 0.62;
+  }
+  50% {
+    transform: scaleX(1.06);
+    opacity: 0.88;
+  }
+}
+
+@keyframes wings-act-peek-swoop {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1) rotateX(0deg);
+  }
+  34% {
+    transform: translate3d(-4px, -10px, 46px) scale(1.13) rotateX(-9deg) rotateY(12deg) rotateZ(-5deg);
+  }
+  66% {
+    transform: translate3d(2px, -8px, 38px) scale(1.11) rotateX(-7deg) rotateY(-8deg) rotateZ(4deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1) rotateX(0deg);
+  }
+}
+
+@keyframes wings-shadow-peek {
+  0%,
+  100% {
+    transform: scaleX(1);
+    opacity: 0.85;
+  }
+  46% {
+    transform: scaleX(1.16) scaleY(1.1);
+    opacity: 0.56;
+  }
+}
+
+@keyframes wings-act-shy-squish {
+  0% {
+    transform: scale(1, 1) translateY(0);
+  }
+  26% {
+    transform: scale(1.2, 0.77) translateY(13px) rotateZ(-5deg);
+  }
+  52% {
+    transform: scale(0.94, 1.08) translateY(-11px) rotateZ(4deg);
+  }
+  74% {
+    transform: scale(1.07, 0.93) translateY(4px) rotateZ(-2deg);
+  }
+  100% {
+    transform: scale(1, 1) translateY(0);
+  }
+}
+
+@keyframes wings-shadow-squish {
+  0%,
+  100% {
+    transform: scaleX(1) scaleY(1);
+    opacity: 0.85;
+  }
+  26% {
+    transform: scaleX(1.28) scaleY(1.14);
+    opacity: 0.96;
+  }
+  52% {
+    transform: scaleX(0.8) scaleY(0.84);
+    opacity: 0.54;
+  }
+}
+
+@keyframes wings-act-super-star {
+  0% {
+    transform: translateY(0) scale(1) rotateY(0deg);
+  }
+  14% {
+    transform: translateY(8px) scale(1.14, 0.86);
+  }
+  38% {
+    transform: translateY(-38px) scale(1.06) rotateY(190deg) rotateZ(-6deg);
+  }
+  62% {
+    transform: translateY(-18px) scale(1.12, 0.95) rotateY(360deg) rotateZ(6deg);
+  }
+  80% {
+    transform: translateY(6px) scale(1.09, 0.92) rotateY(360deg);
+  }
+  100% {
+    transform: translateY(0) scale(1) rotateY(360deg);
+  }
+}
+
+@keyframes wings-shadow-super {
+  0%,
+  100% {
+    transform: scaleX(1);
+    opacity: 0.85;
+  }
+  14% {
+    transform: scaleX(1.2);
+    opacity: 0.96;
+  }
+  38% {
+    transform: scaleX(0.56);
+    opacity: 0.34;
+  }
+  62% {
+    transform: scaleX(0.78);
+    opacity: 0.52;
+  }
 }
 
 .dots-event {
@@ -3735,25 +4499,35 @@ pre,
     gap: 10px;
   }
   .wings-welcome {
-    padding: 6px 4px;
+    padding: 4px 4px;
     margin: auto;
     flex-shrink: 0;
   }
-  .wings-welcome-logo {
-    width: 44px;
-    height: 44px;
-    margin-bottom: 8px;
+  .wings-mascot-stage {
+    gap: 6px;
   }
-  .wings-welcome h3 {
-    font-size: 1.12rem;
+  .wings-mascot-bubble {
+    padding: 10px 12px 11px;
+    border-radius: 16px;
   }
-  .wings-quick-grid {
-    margin-top: 12px;
-    gap: 8px;
+  .wings-mascot-speech {
+    font-size: 0.86rem;
+    min-height: 2.2em;
   }
-  .wings-quick-card {
-    padding: 10px 12px;
-    border-radius: 12px;
+  .wings-mascot-viewport {
+    width: clamp(142px, 38vw, 178px);
+    height: clamp(140px, 37vw, 174px);
+  }
+  .wings-mascot-img {
+    width: clamp(120px, 33vw, 152px);
+  }
+  .wings-mascot-shadow {
+    width: clamp(74px, 21vw, 96px);
+    height: 12px;
+    margin-top: -8px;
+  }
+  .wings-mascot-hint {
+    font-size: 0.71rem;
   }
   .dots-event {
     padding: 10px 12px;
@@ -3830,14 +4604,48 @@ pre,
   font-size: 0.8rem;
 }
 
+@media (max-height: 560px) {
+  .wings-mascot-stage {
+    gap: 4px;
+  }
+  .wings-mascot-bubble {
+    padding: 8px 11px;
+  }
+  .wings-mascot-speech {
+    min-height: 0;
+    font-size: 0.82rem;
+  }
+  .wings-mascot-viewport {
+    width: 112px;
+    height: 110px;
+  }
+  .wings-mascot-img {
+    width: 92px;
+  }
+  .wings-mascot-hint {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wings-radar-orb,
   .wings-radar-orb-label,
   .wings-radar-panel,
   .wings-bubble-ripple,
   .wings-hero-ring-seg,
-  .wings-stack-seg {
+  .wings-stack-seg,
+  .wings-mascot-rig,
+  .wings-mascot-shadow,
+  .wings-mascot-aura,
+  .wings-mascot-glint,
+  .wings-mascot-gloss,
+  .wings-mascot-bubble,
+  .wings-mascot-particle {
     animation: none !important;
+    transition: none !important;
+  }
+  .wings-mascot-tilt {
+    transform: none !important;
     transition: none !important;
   }
 }

@@ -2255,6 +2255,202 @@
       .join("");
   }
 
+  var MASCOT_ACTIONS = [
+    {
+      id: "flutter-hop",
+      className: "act-flutter-hop",
+      durationMs: 920,
+      moodLabel: "🪶 扑棱起飞",
+      particles: ["🪶", "✨", "☁️", "💙"],
+      particleCount: 7,
+    },
+    {
+      id: "owl-headtilt",
+      className: "act-owl-headtilt",
+      durationMs: 980,
+      moodLabel: "🦉 歪头好奇",
+      particles: ["✨", "❓", "💡", "⭐"],
+      particleCount: 6,
+    },
+    {
+      id: "3d-twirl",
+      className: "act-3d-twirl",
+      durationMs: 980,
+      moodLabel: "🌀 立体转圈",
+      particles: ["✨", "💫", "🌟", "🔹"],
+      particleCount: 8,
+    },
+    {
+      id: "wing-shimmy",
+      className: "act-wing-shimmy",
+      durationMs: 860,
+      moodLabel: "🪽 抖抖羽毛",
+      particles: ["🪶", "🎵", "✨", "🫧"],
+      particleCount: 7,
+    },
+    {
+      id: "peek-swoop",
+      className: "act-peek-swoop",
+      durationMs: 960,
+      moodLabel: "👀 凑近看你",
+      particles: ["💗", "✨", "⭐", "🤍"],
+      particleCount: 7,
+    },
+    {
+      id: "shy-squish",
+      className: "act-shy-squish",
+      durationMs: 840,
+      moodLabel: "🍡 软糯回弹",
+      particles: ["🌸", "💗", "✨", "🍡"],
+      particleCount: 6,
+    },
+  ];
+
+  var MASCOT_SUPER_ACTION = {
+    id: "super-star",
+    className: "act-super-star",
+    durationMs: 1120,
+    moodLabel: "🌟 精力爆棚",
+    particles: ["🌟", "✨", "💫", "🪶", "💙", "⭐"],
+    particleCount: 12,
+  };
+
+  var MASCOT_DIALOGUES = [
+    {
+      id: "weekly-report",
+      speech: "本周做了好多事吧？把零散产出丢给我，几分钟帮你攒成结论先行的周报！",
+      ctaLabel: "📊 写一份本周周报",
+      quickRole: "report",
+      quickEffort: "high",
+      quickCaps: "files_read,files_write,memory",
+      quickTitle: "本周工作周报",
+      quickPrompt: "请帮我整理一份本周工作周报：结论先行，列出本周核心产出（表格）、关键风险和下周计划，并顺手保存成 weekly-report.md。",
+    },
+    {
+      id: "meeting-notes",
+      speech: "刚开完会脑子嗡嗡的？聊天记录糊上来，我立刻给你抓出决议和负责人清单～",
+      ctaLabel: "📝 提炼会议纪要",
+      quickRole: "notes",
+      quickEffort: "medium",
+      quickCaps: "files_read,files_write,memory",
+      quickTitle: "会议纪要整理",
+      quickPrompt: "下面我会发给你一段会议记录，请帮我提炼核心结论、已定决策、带负责人的待办勾选清单，以及待确认事项。",
+    },
+    {
+      id: "today-plan",
+      speech: "事情多的时候先别慌，跟我一起把今天最关键的三件事排出来，逐个击破！",
+      ctaLabel: "📌 梳理今日待办",
+      quickRole: "general",
+      quickEffort: "medium",
+      quickCaps: "files_read,files_write,memory",
+      quickTitle: "今日工作规划",
+      quickPrompt: "帮我把今天要做的事情排一下优先级，拆成清晰的步骤和检查清单，方便我逐项推进。",
+    },
+    {
+      id: "research-digest",
+      speech: "想吃透一个新主题？让我戴上小眼镜做对比调研，结论表格直接给你端上来。",
+      ctaLabel: "🔍 整理调研综述",
+      quickRole: "report",
+      quickEffort: "high",
+      quickCaps: "files_read,files_write,memory,web",
+      quickTitle: "资料对比与调研汇总",
+      quickPrompt: "请帮我做一份专题资料汇总：先明确对比维度，再整理成直观的结论表格和行动建议。",
+    },
+    {
+      id: "yesterday-brief",
+      speech: "昨晚悄悄把仓库提交和跨端消息都盯好啦，要不要一起看看「昨日复盘」？",
+      ctaLabel: "✨ 打开昨日复盘",
+      action: "brief",
+    },
+    {
+      id: "coder-pair",
+      speech: "代码卡壳还是报错刷屏了？喊工程官上场，带你一起把 Bug 揪出来修漂亮！",
+      ctaLabel: "💻 喊工程官搭把手",
+      quickRole: "coder",
+      quickEffort: "high",
+      quickCaps: "files_read,files_write,memory",
+      quickTitle: "代码排查与实现",
+      quickPrompt: "请帮我排查下面这段问题/代码，先给出根因定位，再提供最小可验证的修改方案。",
+    },
+    {
+      id: "copywriting-spark",
+      speech: "写汇报或发消息找不到好措辞？把草稿念给我，帮你润色得既干脆又有温度！",
+      ctaLabel: "🪄 帮我润色表达",
+      quickRole: "general",
+      quickEffort: "medium",
+      quickCaps: "files_read,memory",
+      quickTitle: "文案润色与结构优化",
+      quickPrompt: "下面是我写的一段草稿，请帮我分别润色成「简洁直给版」和「温和有说服力版」，并指出可以补强的细节。",
+    },
+    {
+      id: "nebula-visit",
+      speech: "你知道嘛？你记过的偏好和证据都在宇宙里发着光呢，去「3D 星云」转转？",
+      ctaLabel: "🌌 逛逛 3D 记忆星云",
+      action: "nebula",
+    },
+    {
+      id: "just-chat",
+      speech: "不一定非得派活儿，今天心情怎么样？有什么随手记下的碎碎念都可以直接跟我说～",
+      ctaLabel: "💬 随口聊两句",
+      action: "focus-input",
+    },
+    {
+      id: "combo-super",
+      superOnly: true,
+      speech: "哇呀连戳三下触发星光模式啦！今天能量满格，交给我哪个大工程我都接得住！",
+      ctaLabel: "🚀 马上开一个高效任务",
+      quickRole: "general",
+      quickEffort: "high",
+      quickCaps: "files_read,files_write,memory",
+      quickTitle: "高效攻坚任务",
+      quickPrompt: "我们来推一个重点任务：先帮我拆解目标和交付标准，再一起按步骤落地并核验结果。",
+    },
+  ];
+
+  function pickMascotReaction(prevState, opts) {
+    var prev = prevState || {};
+    var cfg = opts || {};
+    var randFn = typeof cfg.randFn === "function" ? cfg.randFn : Math.random;
+    var comboCount = Number(cfg.comboCount || 0);
+    var isSuper = comboCount >= 3 && !cfg.isReroll;
+
+    var action;
+    if (isSuper) {
+      action = MASCOT_SUPER_ACTION;
+    } else {
+      var actionPool = MASCOT_ACTIONS.filter(function (item) {
+        return item.id !== prev.lastActionId;
+      });
+      if (!actionPool.length) actionPool = MASCOT_ACTIONS;
+      var aIdx = Math.floor(Math.max(0, Math.min(0.999999, randFn())) * actionPool.length);
+      action = actionPool[aIdx];
+    }
+
+    var dialogue;
+    if (isSuper) {
+      dialogue =
+        MASCOT_DIALOGUES.find(function (d) {
+          return Boolean(d.superOnly);
+        }) || MASCOT_DIALOGUES[0];
+    } else {
+      var dialoguePool = MASCOT_DIALOGUES.filter(function (item) {
+        return !item.superOnly && item.id !== prev.lastDialogueId;
+      });
+      if (!dialoguePool.length) dialoguePool = MASCOT_DIALOGUES;
+      var dIdx = Math.floor(Math.max(0, Math.min(0.999999, randFn())) * dialoguePool.length);
+      dialogue = dialoguePool[dIdx];
+    }
+
+    return {
+      action: action,
+      dialogue: dialogue,
+      nextState: {
+        lastActionId: action.id,
+        lastDialogueId: dialogue.id,
+      },
+    };
+  }
+
   var exportsObj = {
     esc: esc,
     renderMd: renderMd,
@@ -2305,6 +2501,10 @@
     renderMemoryPortrait: renderMemoryPortrait,
     renderMobileDevices: renderMobileDevices,
     renderMobileActions: renderMobileActions,
+    MASCOT_ACTIONS: MASCOT_ACTIONS,
+    MASCOT_SUPER_ACTION: MASCOT_SUPER_ACTION,
+    MASCOT_DIALOGUES: MASCOT_DIALOGUES,
+    pickMascotReaction: pickMascotReaction,
   };
 
   if (typeof module !== "undefined" && module.exports) {
@@ -3697,6 +3897,180 @@
       closeCitationPreview(false);
     }
 
+    var mascotState = {
+      lastActionId: "",
+      lastDialogueId: "",
+      lastTapAt: 0,
+      comboCount: 0,
+      actionTimer: null,
+      bubbleTimer: null,
+    };
+
+    function prefersReducedMotion() {
+      return Boolean(
+        window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      );
+    }
+
+    function applyMascotDialogue(dialogue, moodLabel, animateBubble) {
+      var speechEl = document.getElementById("wings-mascot-speech");
+      var moodEl = document.getElementById("wings-mascot-mood");
+      var ctaEl = document.getElementById("wings-mascot-cta");
+      var bubbleEl = document.getElementById("wings-mascot-bubble");
+      if (speechEl && dialogue && dialogue.speech) {
+        speechEl.textContent = dialogue.speech;
+      }
+      if (moodEl && moodLabel) {
+        moodEl.textContent = moodLabel;
+      }
+      if (ctaEl && dialogue) {
+        var labelSpan = ctaEl.querySelector("span:first-child");
+        if (labelSpan) {
+          labelSpan.textContent = dialogue.ctaLabel || "📌 开始协作";
+        }
+        delete ctaEl.dataset.quickRole;
+        delete ctaEl.dataset.quickEffort;
+        delete ctaEl.dataset.quickCaps;
+        delete ctaEl.dataset.quickTitle;
+        delete ctaEl.dataset.quickPrompt;
+        delete ctaEl.dataset.mascotAction;
+        if (dialogue.quickPrompt) {
+          ctaEl.dataset.quickRole = dialogue.quickRole || "general";
+          ctaEl.dataset.quickEffort = dialogue.quickEffort || "medium";
+          ctaEl.dataset.quickCaps = dialogue.quickCaps || "files_read,files_write,memory";
+          ctaEl.dataset.quickTitle = dialogue.quickTitle || "日常协作会话";
+          ctaEl.dataset.quickPrompt = dialogue.quickPrompt;
+        } else if (dialogue.action) {
+          ctaEl.dataset.mascotAction = dialogue.action;
+        }
+      }
+      if (bubbleEl && animateBubble && !prefersReducedMotion()) {
+        bubbleEl.classList.remove("is-popping");
+        void bubbleEl.offsetWidth;
+        bubbleEl.classList.add("is-popping");
+        if (mascotState.bubbleTimer) clearTimeout(mascotState.bubbleTimer);
+        mascotState.bubbleTimer = setTimeout(function () {
+          bubbleEl.classList.remove("is-popping");
+        }, 420);
+      }
+    }
+
+    function spawnMascotParticles(fxEl, particles, count) {
+      if (!fxEl || prefersReducedMotion()) return;
+      var list = Array.isArray(particles) && particles.length ? particles : ["✨", "🪶"];
+      var total = Math.max(3, Math.min(14, Number(count || 6)));
+      for (var i = 0; i < total; i++) {
+        var node = document.createElement("span");
+        node.className = "wings-mascot-particle";
+        node.textContent = list[i % list.length];
+        var angle = ((Math.PI * 2) / total) * i + (Math.random() - 0.5) * 0.45;
+        var radius = 58 + Math.random() * 52;
+        var dx = Math.cos(angle) * radius;
+        var dy = Math.sin(angle) * radius - 22;
+        node.style.setProperty("--dx", dx.toFixed(1) + "px");
+        node.style.setProperty("--dy", dy.toFixed(1) + "px");
+        node.style.setProperty("--rot", Math.round((Math.random() - 0.5) * 70) + "deg");
+        node.style.setProperty("--psize", Math.round(13 + Math.random() * 8) + "px");
+        node.style.setProperty("--dur", Math.round(760 + Math.random() * 280) + "ms");
+        node.style.animationDelay = i * 24 + "ms";
+        fxEl.appendChild(node);
+        (function (el) {
+          setTimeout(function () {
+            if (el.parentNode) el.parentNode.removeChild(el);
+          }, 1250);
+        })(node);
+      }
+    }
+
+    function triggerMascotPoke(opts) {
+      var cfg = opts || {};
+      var rigEl = document.getElementById("wings-mascot-rig");
+      var vpEl = document.getElementById("wings-mascot-viewport");
+      var fxEl = document.getElementById("wings-mascot-fx");
+      var now = Date.now();
+      if (!cfg.isReroll) {
+        if (now - mascotState.lastTapAt <= 2400) {
+          mascotState.comboCount += 1;
+        } else {
+          mascotState.comboCount = 1;
+        }
+        mascotState.lastTapAt = now;
+      }
+
+      var reaction = pickMascotReaction(mascotState, {
+        isReroll: Boolean(cfg.isReroll),
+        comboCount: mascotState.comboCount,
+      });
+      mascotState.lastActionId = reaction.nextState.lastActionId;
+      mascotState.lastDialogueId = reaction.nextState.lastDialogueId;
+      if (reaction.action.id === "super-star") {
+        mascotState.comboCount = 0;
+      }
+
+      applyMascotDialogue(reaction.dialogue, reaction.action.moodLabel, true);
+
+      if (rigEl && vpEl && !prefersReducedMotion()) {
+        var allClasses = MASCOT_ACTIONS.map(function (a) {
+          return a.className;
+        }).concat([MASCOT_SUPER_ACTION.className]);
+        allClasses.forEach(function (cls) {
+          rigEl.classList.remove(cls);
+          vpEl.classList.remove(cls);
+        });
+        rigEl.classList.add("is-busy");
+        vpEl.classList.add("is-acting");
+        void rigEl.offsetWidth;
+        rigEl.classList.add(reaction.action.className);
+        vpEl.classList.add(reaction.action.className);
+        if (mascotState.actionTimer) clearTimeout(mascotState.actionTimer);
+        mascotState.actionTimer = setTimeout(function () {
+          rigEl.classList.remove(reaction.action.className, "is-busy");
+          vpEl.classList.remove(reaction.action.className, "is-acting");
+        }, reaction.action.durationMs + 40);
+      }
+      spawnMascotParticles(fxEl, reaction.action.particles, reaction.action.particleCount);
+    }
+
+    function bindWelcomeMascotParallax() {
+      var stageEl = document.getElementById("wings-mascot-stage");
+      var vpEl = document.getElementById("wings-mascot-viewport");
+      var tiltEl = document.getElementById("wings-mascot-tilt");
+      var hintEl = document.getElementById("wings-mascot-hint");
+      if (hintEl) {
+        var hour = new Date().getHours();
+        var greet =
+          hour < 11
+            ? "早安，戳戳小鸮开启今天第一份灵感"
+            : hour < 14
+            ? "午安，戳戳小鸮换换脑子或拆个小任务"
+            : hour < 19
+            ? "下午好，戳戳小鸮解锁小动作与待办推荐"
+            : "夜深啦，小鸮陪你轻松收尾 · 也可直接下方开聊";
+        hintEl.textContent = greet;
+      }
+      if (!vpEl || !tiltEl || vpEl.dataset.parallaxBound === "true") return;
+      vpEl.dataset.parallaxBound = "true";
+      if (
+        prefersReducedMotion() ||
+        (window.matchMedia && window.matchMedia("(pointer: coarse)").matches)
+      ) {
+        return;
+      }
+      var targetEl = stageEl || vpEl;
+      targetEl.addEventListener("pointermove", function (ev) {
+        var rect = vpEl.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        var nx = Math.max(-1.4, Math.min(1.4, (ev.clientX - (rect.left + rect.width / 2)) / (rect.width * 0.75)));
+        var ny = Math.max(-1.4, Math.min(1.4, (ev.clientY - (rect.top + rect.height / 2)) / (rect.height * 0.75)));
+        tiltEl.style.setProperty("--mx", (nx * 10).toFixed(2) + "deg");
+        tiltEl.style.setProperty("--my", (-ny * 8).toFixed(2) + "deg");
+      });
+      targetEl.addEventListener("pointerleave", function () {
+        tiltEl.style.setProperty("--mx", "0deg");
+        tiltEl.style.setProperty("--my", "0deg");
+      });
+    }
+
     function resetToNewChat() {
       if (state.source) {
         state.source.close();
@@ -3723,6 +4097,8 @@
       if (elFilesList) elFilesList.innerHTML = '<div class="dots-empty">本次对话还没有生成文件。</div>';
       syncMissionScopeInputs(null);
       elStream.innerHTML = initialWelcomeHtml;
+      mascotState.comboCount = 0;
+      bindWelcomeMascotParallax();
       elMissions.innerHTML = renderMissionList(state.missions, "");
       if (inputBox) inputBox.focus();
     }
@@ -4370,6 +4746,30 @@
             streamMemDelete.disabled = false;
             elComposerStatus.textContent = "撤销记忆失败：" + err.message;
           });
+        return;
+      }
+      var pokeTarget = ev.target.closest("[data-mascot-poke]");
+      if (pokeTarget) {
+        triggerMascotPoke({ isReroll: false });
+        return;
+      }
+      var rerollTarget = ev.target.closest("[data-mascot-reroll]");
+      if (rerollTarget) {
+        triggerMascotPoke({ isReroll: true });
+        return;
+      }
+      var mascotActionBtn = ev.target.closest("[data-mascot-action]");
+      if (mascotActionBtn) {
+        var mAct = mascotActionBtn.dataset.mascotAction;
+        if (mAct === "brief") {
+          switchView("brief");
+        } else if (mAct === "nebula") {
+          var nebulaLink = document.getElementById("wings-nav-nebula");
+          if (nebulaLink) nebulaLink.click();
+        } else if (mAct === "focus-input" && inputBox) {
+          inputBox.focus();
+          elComposerStatus.textContent = "小鸮竖起耳朵在听，随时输入就好～";
+        }
         return;
       }
       var quick = ev.target.closest("[data-quick-prompt]");
@@ -5722,6 +6122,7 @@
     }
 
     // Initial load
+    bindWelcomeMascotParallax();
     refreshMissions().then(function () {
       if (state.activeMissionId) loadMissionDetail(state.activeMissionId, false);
     });

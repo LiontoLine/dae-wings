@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#4c66ff" />
   <title>Dae-Wings</title>
-  <link rel="manifest" href="/static/manifest.json?v=wings-p6-2" />
-  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p6-2" />
-  <link rel="stylesheet" href="/static/dots.css?v=wings-p6-2" />
+  <link rel="manifest" href="/static/manifest.json?v=wings-p6-3" />
+  <link rel="icon" type="image/svg+xml" href="/static/wings-icon.svg?v=wings-p6-3" />
+  <link rel="stylesheet" href="/static/dots.css?v=wings-p6-3" />
 </head>
 <body data-page="wings">
   <section
@@ -162,26 +162,77 @@
           <div class="wings-stream-wrap">
             <div id="dots-stream" class="dots-stream" aria-live="polite">
               <div class="wings-welcome" id="wings-welcome">
-                <img src="/static/wings-icon.svg?v=wings-p6-2" alt="Dae-Wings" class="wings-welcome-logo" width="62" height="62" />
-                <h3>今天想一起搞定什么？</h3>
-                <p class="wings-sub">点下面一张卡片直接开始，或在底部输入框随口交代就好</p>
-                <div class="wings-quick-grid">
-                  <button type="button" class="wings-quick-card" data-quick-role="report" data-quick-effort="high" data-quick-caps="files_read,files_write,memory" data-quick-title="本周工作周报" data-quick-prompt="请帮我整理一份本周工作周报：结论先行，列出本周核心产出（表格）、关键风险和下周计划，并顺手保存成 weekly-report.md。">
-                    <strong>📊 写一份本周周报</strong>
-                    <span>结论先行 · 表格量化 · 一键导出 Markdown</span>
-                  </button>
-                  <button type="button" class="wings-quick-card" data-quick-role="notes" data-quick-effort="medium" data-quick-caps="files_read,files_write,memory" data-quick-title="会议纪要整理" data-quick-prompt="下面我会发给你一段会议记录，请帮我提炼核心结论、已定决策、带负责人的待办勾选清单，以及待确认事项。">
-                    <strong>📝 提炼会议纪要</strong>
-                    <span>自动抓重点 · 生成可勾选待办清单</span>
-                  </button>
-                  <button type="button" class="wings-quick-card" data-quick-role="general" data-quick-effort="medium" data-quick-caps="files_read,files_write,memory" data-quick-title="今日工作规划" data-quick-prompt="帮我把今天要做的事情排一下优先级，拆成清晰的步骤和检查清单，方便我逐项推进。">
-                    <strong>📌 梳理今日待办</strong>
-                    <span>按轻重缓急拆解 · 随时插话调整</span>
-                  </button>
-                  <button type="button" class="wings-quick-card" data-quick-role="report" data-quick-effort="high" data-quick-caps="files_read,files_write,memory,web" data-quick-title="资料对比与调研汇总" data-quick-prompt="请帮我做一份专题资料汇总：先明确对比维度，再整理成直观的结论表格和行动建议。">
-                    <strong>🔍 整理调研综述</strong>
-                    <span>深度思考 · 结构对比 · 外部网页安全隔离</span>
-                  </button>
+                <div class="wings-mascot-stage" id="wings-mascot-stage">
+                  <!-- Floating Youthful Speech Bubble + Clickable Work Recommendation -->
+                  <div class="wings-mascot-bubble" id="wings-mascot-bubble" role="status" aria-live="polite">
+                    <div class="wings-mascot-bubble-top">
+                      <span class="wings-mascot-mood" id="wings-mascot-mood">🪶 随时待命</span>
+                      <button
+                        type="button"
+                        class="wings-mascot-reroll"
+                        data-mascot-reroll
+                        title="换一个灵感与动作"
+                        aria-label="换一句推荐语并互动"
+                      >
+                        ↻ 换一句
+                      </button>
+                    </div>
+                    <p class="wings-mascot-speech" id="wings-mascot-speech">
+                      早安呀！点一下我看看有什么小动作，或者顺手帮你把今天最重的一件事先拿下来？
+                    </p>
+                    <div class="wings-mascot-bubble-foot">
+                      <button
+                        type="button"
+                        id="wings-mascot-cta"
+                        class="wings-mascot-cta"
+                        data-quick-role="general"
+                        data-quick-effort="medium"
+                        data-quick-caps="files_read,files_write,memory"
+                        data-quick-title="今日工作规划"
+                        data-quick-prompt="帮我把今天要做的事情排一下优先级，拆成清晰的步骤和检查清单，方便我逐项推进。"
+                      >
+                        <span>📌 梳理今日待办</span>
+                        <span class="wings-mascot-cta-arrow" aria-hidden="true">→</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- 3D Perspective Chibi Owlet Viewport -->
+                  <div class="wings-mascot-viewport" id="wings-mascot-viewport">
+                    <div class="wings-mascot-aura" aria-hidden="true"></div>
+                    <div class="wings-mascot-fx" id="wings-mascot-fx" aria-hidden="true"></div>
+                    <button
+                      type="button"
+                      id="wings-mascot-btn"
+                      class="wings-mascot-btn"
+                      data-mascot-poke
+                      aria-label="点击 Dae-Wings 立体小鸮互动，解锁动作与随机工作推荐"
+                      title="戳戳我！"
+                    >
+                      <span class="wings-mascot-tilt" id="wings-mascot-tilt">
+                        <span class="wings-mascot-rig" id="wings-mascot-rig">
+                          <img
+                            src="/static/wings-owlet.png?v=wings-p6-3"
+                            alt="Dae-Wings 立体小鸮"
+                            class="wings-mascot-img"
+                            width="210"
+                            height="210"
+                            draggable="false"
+                          />
+                          <span class="wings-mascot-gloss" aria-hidden="true"></span>
+                          <span class="wings-mascot-glint g-left" aria-hidden="true"></span>
+                          <span class="wings-mascot-glint g-right" aria-hidden="true"></span>
+                          <span class="wings-mascot-blush b-left" aria-hidden="true"></span>
+                          <span class="wings-mascot-blush b-right" aria-hidden="true"></span>
+                        </span>
+                      </span>
+                    </button>
+                    <div class="wings-mascot-shadow" id="wings-mascot-shadow" aria-hidden="true"></div>
+                  </div>
+
+                  <p class="wings-mascot-hint" id="wings-mascot-hint">
+                    戳戳小鸮解锁专属动作与灵感 · 也可以直接在下方开聊
+                  </p>
                 </div>
               </div>
             </div>
@@ -898,7 +949,7 @@
     };
   </script>
   {% endif %}
-  <script src="/static/wings-md.js?v=wings-p6-2"></script>
-  <script src="/static/dots.js?v=wings-p6-2"></script>
+  <script src="/static/wings-md.js?v=wings-p6-3"></script>
+  <script src="/static/dots.js?v=wings-p6-3"></script>
 </body>
 </html>

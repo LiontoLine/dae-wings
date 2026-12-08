@@ -182,3 +182,49 @@ def test_vendored_manifest_digests_match_disk() -> None:
         assert target.is_file(), f"missing vendored asset {entry['file']}"
         actual = hashlib.sha256(target.read_bytes()).hexdigest()
         assert actual == entry["sha256"], f"digest mismatch for {entry['file']}"
+
+
+def test_wings_owlet_mascot_asset_and_stage_markup() -> None:
+    """Bundled 3D owlet mascot PNG is lightweight RGBA with transparent corners and wired in dots.html."""
+    import struct
+    import zlib
+
+    owlet = STATIC / "wings-owlet.png"
+    assert owlet.is_file(), "wings-owlet.png missing"
+    raw = owlet.read_bytes()
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+    assert 10_000 < len(raw) < 400_000
+
+    # Parse IHDR + IDAT via stdlib only (no PIL runtime dependency in .venv)
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat_chunks: list[bytes] = []
+    while pos < len(raw):
+        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        ctype = raw[pos + 4 : pos + 8]
+        data = raw[pos + 8 : pos + 8 + length]
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", data[:10])
+        elif ctype == b"IDAT":
+            idat_chunks.append(data)
+        elif ctype == b"IEND":
+            break
+        pos += 12 + length
+
+    assert (width, height) == (512, 512)
+    assert bit_depth == 8 and color_type == 6, "owlet PNG must be 8-bit RGBA"
+    decompressed = zlib.decompress(b"".join(idat_chunks))
+    # First scanline: filter_type=0 means pixel (0,0) RGBA alpha is at byte index 4
+    filter_type = decompressed[0]
+    if filter_type == 0:
+        assert decompressed[4] == 0, "top-left corner pixel must be transparent"
+
+    html = DOTS_HTML.read_text(encoding="utf-8")
+    for marker in (
+        'id="wings-mascot-stage"',
+        'id="wings-mascot-bubble"',
+        'id="wings-mascot-btn"',
+        'id="wings-mascot-cta"',
+        "/static/wings-owlet.png?v=wings-p6-3",
+    ):
+        assert marker in html, f"dots.html missing mascot marker: {marker}"

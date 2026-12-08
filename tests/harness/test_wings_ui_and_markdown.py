@@ -375,6 +375,21 @@ const verHtml = ui.renderVerificationReport({{
 }});
 assert(verHtml.includes("核验通过"));
 
+// 4. Interactive 3D Owlet Mascot reaction & dialogue deck
+assert(Array.isArray(ui.MASCOT_ACTIONS) && ui.MASCOT_ACTIONS.length >= 6);
+assert(Array.isArray(ui.MASCOT_DIALOGUES) && ui.MASCOT_DIALOGUES.some((d) => d.quickPrompt));
+assert(ui.MASCOT_DIALOGUES.some((d) => d.action === "brief"));
+assert(ui.MASCOT_DIALOGUES.some((d) => d.action === "nebula"));
+
+const r1 = ui.pickMascotReaction({{ lastActionId: "", lastDialogueId: "" }}, {{ randFn: () => 0.1 }});
+const r2 = ui.pickMascotReaction(r1.nextState, {{ randFn: () => 0.1 }});
+assert(r1.action.id !== r2.action.id, "consecutive actions should not repeat");
+assert(r1.dialogue.id !== r2.dialogue.id, "consecutive dialogues should not repeat");
+
+const rSuper = ui.pickMascotReaction(r2.nextState, {{ comboCount: 3, randFn: () => 0.5 }});
+assert.strictEqual(rSuper.action.id, "super-star");
+assert.strictEqual(rSuper.dialogue.superOnly, true);
+
 console.log("wings_p5_1_node_ok");
 """
     proc = subprocess.run(
