@@ -10,10 +10,10 @@
 [![CI](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml/badge.svg)](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-4C66FF?logo=python&logoColor=white)
 ![Local-First](https://img.shields.io/badge/local--first-zero--CDN-17B897)
-![Version v0.6.1](https://img.shields.io/badge/version-v0.6.1-5364FF)
+![Version v0.6.2](https://img.shields.io/badge/version-v0.6.2-5364FF)
 [![License: MIT](https://img.shields.io/badge/license-MIT-E69B38)](LICENSE)
 
-[🚀 最新更新亮点](#-最新更新亮点v061) · [📦 全平台独立安装包](#-安装与下载v061-全平台独立同构版) · [📸 动态演示与截图](#-动态演示与实机截图) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
+[🚀 最新更新亮点](#-最新更新亮点v062) · [📦 全平台独立安装包](#-安装与下载v062-全平台独立同构版) · [📸 动态演示与截图](#-动态演示与实机截图) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
 
 </div>
 
@@ -24,7 +24,7 @@
 
 ---
 
-## 🚀 最新更新亮点（v0.6.1）
+## 🚀 最新更新亮点（v0.6.2）
 
 - **🦉 立体小鸮 3D 互动搭子（默认极简 · 点击弹出 · 记忆/提醒/小技巧联动）**：
   - **默认无框极简舞台**：以纯手工去背的透明 3D 立体小鸮取代静态四宫格卡片，日常保持干净留白；**仅在点击小鸮时**于其上方无位移弹出毛玻璃气泡（点击 `✕`、点空白、按 `Esc` 或在输入框打字即自动收起，不遮挡、不顶跑页面）。
@@ -43,14 +43,14 @@
     4. **审批制跨 App 无障碍操作**：所有点击/输入需经明确审批后执行，自动跳过密码框。
 - **本地/线上 Git 与本机 Agent 成果雷达 + 透明贴边泡泡 🫧 + C 端可视化重构**：精简「今日简报 / 自动跟进 / 关于你」为直观图文卡片，开发者向控制收拢至「⚙️ 高级配置中心」。
 
-## 📦 安装与下载（v0.6.1 全平台独立同构版）
+## 📦 安装与下载（v0.6.2 全平台独立同构版）
 
-前往 [GitHub Releases v0.6.1](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.1) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
+前往 [GitHub Releases v0.6.2](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.2) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
 
-- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.6.1-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
-- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.6.1-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
-- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.6.1-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
-- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.6.1-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
+- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.6.2-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
+- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.6.2-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
+- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.6.2-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
+- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.6.2-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
 
 ### 📱 （可选）跨设备与电脑联动配对
 
@@ -159,7 +159,7 @@ flowchart LR
 ## ⚡ 30 秒本地上手
 
 ### 环境要求
-- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.6.1](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.1) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
+- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.6.2](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.2) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
 
 ### 1. 克隆并安装
 
@@ -210,7 +210,7 @@ daedalus serve --config daedalus.toml --host 127.0.0.1 --port 13475
   - C 端轻盈可视化「今日简报 / 跟进 / 关于你」重构、统一「⚙️ 高级配置中心」与侧边动态透明贴边泡泡 🫧
   - 路线 A 原生 Kotlin 安卓伴侣 App（系统分享一键喂入、白名单通知雷达、系统级透明贴边泡泡、审批制无障碍跨 App 协作）与 `/wings` PWA 移动端适配
   - Tailscale `100.64.0.0/10` + 哈希 `dwdev_` 设备令牌认证，以及 Android APK / macOS / Linux / Windows / Python 四端 Release 自动化发布流水线
-- [x] **v0.6.0–v0.6.1（全平台独立同构运行 + ChatGPT/Grok/Muse 级多屏响应式与安卓全面屏升级）**：
+- [x] **v0.6.0–v0.6.2（全平台独立同构运行 + ChatGPT/Grok/Muse 级多屏响应式与安卓全面屏升级）**：
   - 桌面三端（macOS / Windows / Linux）全面升级为内置 `pywebview` 原生桌面应用窗口，采用 `780px` 居中阅读流与悬浮胶囊输入框，支持一键折叠/展开历史侧栏
   - Android 端通过 Chaquopy 16.1 直嵌完整 Python 3.12 + `daedalus` 引擎免电脑独立运行，并彻底移除原生突兀顶栏、升级为全面屏 `WindowInsets` 沉浸适配与滑出式历史抽屉
   - 新增 Pydantic v1/v2 兼容层（`_pydantic_compat.py`）与全屏幕尺寸流体断点，保证手机/平板/宽屏零遮挡、零裁切一致体验
