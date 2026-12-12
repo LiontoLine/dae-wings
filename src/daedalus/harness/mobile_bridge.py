@@ -42,6 +42,12 @@ class MobileNotFoundError(MobileBridgeError):
     code = "mobile_not_found"
 
 
+class MobileConflictError(MobileBridgeError):
+    """Raised on concurrent or illegal mobile action state transitions (HTTP 409)."""
+
+    code = "mobile_conflict"
+
+
 class MobileBridge:
     """Thread-safe SQLite store coordinating Android companion events & gated actions."""
 
@@ -339,19 +345,42 @@ class MobileBridge:
         assert row is not None
         return self._row_to_action(row)
 
-    def get_action(self, action_id: str) -> dict[str, Any] | None:
-        with self._lock:
+    def _sweep_expired_claims_in_tx(self, now_str: str = "") -> int:
+        """Authoritative lease expiry sweep: expired CLAIMED rows transition to RECONCILE_REQUIRED."""
+        ts = str(now_str or "").strip() or utc_now()
+        cur = self._conn.execute(
+            """
+            UPDATE mobile_actions
+            SET status = 'RECONCILE_REQUIRED',
+                error = CASE WHEN error = '' THEN 'claim_lease_expired_outcome_unknown' ELSE error END,
+                updated_at = ?
+            WHERE status = 'CLAIMED' AND lease_expires_at != '' AND lease_expires_at < ?
+            """,
+            (ts, ts),
+        )
+        return int(cur.rowcount or 0)
+
+    def get_action(self, action_id: str, *, now_iso: str = "") -> dict[str, Any] | None:
+        with self._lock, self._conn:
+            self._sweep_expired_claims_in_tx(now_iso)
             row = self._conn.execute(
                 "SELECT * FROM mobile_actions WHERE action_id = ?",
                 (action_id,),
             ).fetchone()
         return self._row_to_action(row) if row is not None else None
 
-    def list_actions(self, *, status: str = "", limit: int = 40) -> list[dict[str, Any]]:
+    def list_actions(
+        self,
+        *,
+        status: str = "",
+        limit: int = 40,
+        now_iso: str = "",
+    ) -> list[dict[str, Any]]:
         clean_status = str(status or "").strip().upper()
         if clean_status and clean_status not in _ACTION_STATUSES:
             raise MobileBridgeError(f"无效动作状态：{clean_status!r}")
-        with self._lock:
+        with self._lock, self._conn:
+            self._sweep_expired_claims_in_tx(now_iso)
             if clean_status:
                 rows = self._conn.execute(
                     "SELECT * FROM mobile_actions WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
@@ -365,39 +394,59 @@ class MobileBridge:
         return [self._row_to_action(r) for r in rows]
 
     def approve_action(self, action_id: str, *, approved_by: str = "owner") -> dict[str, Any]:
-        existing = self.get_action(action_id)
-        if existing is None:
-            raise MobileNotFoundError(f"未找到跨 App 动作：{action_id!r}")
-        if existing["status"] not in {"AWAITING_APPROVAL", "APPROVED"}:
-            raise MobileBridgeError(f"动作状态 {existing['status']} 不可批准")
         now = utc_now()
+        clean_actor = self._scrub_clean(approved_by or "owner", 60)
         with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE mobile_actions SET status = 'APPROVED', approved_by = ?, updated_at = ? WHERE action_id = ?",
-                (self._scrub_clean(approved_by or "owner", 60), now, action_id),
+            self._sweep_expired_claims_in_tx(now)
+            cur = self._conn.execute(
+                """
+                UPDATE mobile_actions
+                SET status = 'APPROVED', approved_by = ?, updated_at = ?
+                WHERE action_id = ? AND status IN ('AWAITING_APPROVAL', 'APPROVED')
+                """,
+                (clean_actor, now, action_id),
             )
-        updated = self.get_action(action_id)
-        assert updated is not None
-        return updated
+            row = self._conn.execute(
+                "SELECT * FROM mobile_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()
+            if row is None:
+                raise MobileNotFoundError(f"未找到跨 App 动作：{action_id!r}")
+            if cur.rowcount == 0:
+                raise MobileConflictError(f"动作状态 {row['status']} 不可批准")
+            return self._row_to_action(row)
 
-    def reject_action(self, action_id: str, *, rejected_by: str = "owner", reason: str = "") -> dict[str, Any]:
-        existing = self.get_action(action_id)
-        if existing is None:
-            raise MobileNotFoundError(f"未找到跨 App 动作：{action_id!r}")
+    def reject_action(
+        self,
+        action_id: str,
+        *,
+        rejected_by: str = "owner",
+        reason: str = "",
+    ) -> dict[str, Any]:
         now = utc_now()
+        clean_reason = self._scrub_clean(reason or "rejected_by_owner", 160)
+        clean_actor = self._scrub_clean(rejected_by or "owner", 60)
         with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE mobile_actions SET status = 'REJECTED', error = ?, approved_by = ?, updated_at = ? WHERE action_id = ?",
-                (
-                    self._scrub_clean(reason or "rejected_by_owner", 160),
-                    self._scrub_clean(rejected_by or "owner", 60),
-                    now,
-                    action_id,
-                ),
+            self._sweep_expired_claims_in_tx(now)
+            cur = self._conn.execute(
+                """
+                UPDATE mobile_actions
+                SET status = 'REJECTED', error = ?, approved_by = ?, updated_at = ?
+                WHERE action_id = ? AND status IN ('AWAITING_APPROVAL', 'APPROVED')
+                """,
+                (clean_reason, clean_actor, now, action_id),
             )
-        updated = self.get_action(action_id)
-        assert updated is not None
-        return updated
+            row = self._conn.execute(
+                "SELECT * FROM mobile_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()
+            if row is None:
+                raise MobileNotFoundError(f"未找到跨 App 动作：{action_id!r}")
+            if cur.rowcount == 0:
+                if str(row["status"]) == "REJECTED":
+                    return self._row_to_action(row)
+                raise MobileConflictError(f"动作状态 {row['status']} 不可拒绝")
+            return self._row_to_action(row)
 
     def claim_next_actions(
         self,
@@ -424,16 +473,7 @@ class MobileBridge:
         claimed_rows: list[dict[str, Any]] = []
         with self._lock, self._conn:
             # Never auto-requeue expired CLAIMED intents (execution may have happened on device).
-            self._conn.execute(
-                """
-                UPDATE mobile_actions
-                SET status = 'RECONCILE_REQUIRED',
-                    error = CASE WHEN error = '' THEN 'claim_lease_expired_outcome_unknown' ELSE error END,
-                    updated_at = ?
-                WHERE status = 'CLAIMED' AND lease_expires_at != '' AND lease_expires_at < ?
-                """,
-                (now_str, now_str),
-            )
+            self._sweep_expired_claims_in_tx(now_str)
             candidates = self._conn.execute(
                 """
                 SELECT action_id FROM mobile_actions
@@ -480,53 +520,100 @@ class MobileBridge:
         device_id: str = "",
         radar: ActivityRadar | None = None,
     ) -> dict[str, Any]:
-        existing = self.get_action(action_id)
-        if existing is None:
-            raise MobileNotFoundError(f"未找到跨 App 动作：{action_id!r}")
-
         clean_tok = str(claim_token or "").strip()
         clean_dev = str(device_id or "").strip()[:64]
-        cur_status = existing["status"]
-
-        # Idempotent duplicate result callback after network retry
-        if cur_status in {"EXECUTED", "FAILED"}:
-            if (clean_tok and clean_tok == existing["claim_token"]) or (
-                not clean_tok and not existing["claim_token"]
-            ):
-                return existing
-            raise MobileBridgeError(f"动作已处于终态 {cur_status}，拒绝不匹配的重复上报")
-
-        if cur_status in {"CLAIMED", "RECONCILE_REQUIRED"}:
-            if existing["claim_token"] and clean_tok != existing["claim_token"]:
-                raise MobileBridgeError("claim_token 不匹配，拒绝上报该动作执行结果")
-            if (
-                existing["claimed_by_device_id"]
-                and clean_dev
-                and clean_dev != existing["claimed_by_device_id"]
-            ):
-                raise MobileBridgeError("device_id 与领取设备不一致，拒绝上报")
-        elif cur_status == "APPROVED":
-            if clean_tok:
-                raise MobileBridgeError("动作尚未领取，不可携带 claim_token 上报")
-        else:
-            raise MobileBridgeError(f"状态 {cur_status} 不允许上报执行结果")
-
         next_status = "EXECUTED" if ok else "FAILED"
-        safe_res = self._scrub_clean(result_summary, 220)
-        safe_err = self._scrub_clean(error, 200)
+        safe_res = self._scrub_clean(result_summary, 500)
+        safe_err = self._scrub_clean(error, 300)
         now = utc_now()
+        transitioned = False
+
         with self._lock, self._conn:
-            self._conn.execute(
-                """
-                UPDATE mobile_actions
-                SET status = ?, result_summary = ?, error = ?, updated_at = ?
-                WHERE action_id = ?
-                """,
-                (next_status, safe_res, safe_err, now, action_id),
-            )
-        updated = self.get_action(action_id)
-        assert updated is not None
-        if radar is not None:
+            self._sweep_expired_claims_in_tx(now)
+            existing_row = self._conn.execute(
+                "SELECT * FROM mobile_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()
+            if existing_row is None:
+                raise MobileNotFoundError(f"未找到跨 App 动作：{action_id!r}")
+
+            existing = self._row_to_action(existing_row)
+            cur_status = existing["status"]
+
+            # Idempotent duplicate result callback after network retry (never double-ingests radar)
+            if cur_status in {"EXECUTED", "FAILED"}:
+                tok_matches = (clean_tok and clean_tok == existing["claim_token"]) or (
+                    not clean_tok and not existing["claim_token"]
+                )
+                dev_matches = (
+                    not existing["claimed_by_device_id"]
+                    or (clean_dev and clean_dev == existing["claimed_by_device_id"])
+                )
+                if tok_matches and dev_matches:
+                    return existing
+                raise MobileConflictError(f"动作已处于终态 {cur_status}，拒绝不匹配的重复上报")
+
+            if cur_status in {"CLAIMED", "RECONCILE_REQUIRED"}:
+                if existing["claim_token"] and clean_tok != existing["claim_token"]:
+                    raise MobileConflictError("claim_token 不匹配，拒绝上报该动作执行结果")
+                if existing["claimed_by_device_id"] and clean_dev != existing["claimed_by_device_id"]:
+                    raise MobileConflictError("device_id 缺失或与领取设备不一致，拒绝上报")
+                cur = self._conn.execute(
+                    """
+                    UPDATE mobile_actions
+                    SET status = ?, result_summary = ?, error = ?, updated_at = ?
+                    WHERE action_id = ?
+                      AND status IN ('CLAIMED', 'RECONCILE_REQUIRED')
+                      AND claim_token = ?
+                      AND (claimed_by_device_id = '' OR claimed_by_device_id = ?)
+                    """,
+                    (
+                        next_status,
+                        safe_res,
+                        safe_err,
+                        now,
+                        action_id,
+                        existing["claim_token"],
+                        existing["claimed_by_device_id"] or clean_dev,
+                    ),
+                )
+            elif cur_status == "APPROVED":
+                if clean_tok:
+                    raise MobileConflictError("动作尚未领取，不可携带 claim_token 上报")
+                if (
+                    existing["device_id"] not in {"", "android-default"}
+                    and clean_dev
+                    and clean_dev != existing["device_id"]
+                ):
+                    raise MobileConflictError("device_id 与目标设备不一致，拒绝上报")
+                cur = self._conn.execute(
+                    """
+                    UPDATE mobile_actions
+                    SET status = ?, result_summary = ?, error = ?, updated_at = ?
+                    WHERE action_id = ? AND status = 'APPROVED' AND claim_token = ''
+                    """,
+                    (next_status, safe_res, safe_err, now, action_id),
+                )
+            elif cur_status == "AWAITING_APPROVAL":
+                raise MobileBridgeError(f"状态 {cur_status} 不允许上报执行结果")
+            else:
+                raise MobileConflictError(f"状态 {cur_status} 不允许上报执行结果")
+
+            row = self._conn.execute(
+                "SELECT * FROM mobile_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()
+            assert row is not None
+            updated = self._row_to_action(row)
+            if cur.rowcount == 1:
+                transitioned = True
+            else:
+                # Concurrent winner finalized the row first
+                if updated["status"] in {"EXECUTED", "FAILED"} and clean_tok and clean_tok == updated["claim_token"]:
+                    return updated
+                raise MobileConflictError(f"动作状态已变更为 {updated['status']}，拒绝并发覆盖")
+
+        if transitioned and radar is not None:
             radar.ingest_item(
                 title=f"[跨 App · {updated['target_app']}] {updated['action_kind']}",
                 summary=updated["reason"] or safe_res or updated["target_app"],
@@ -545,47 +632,92 @@ class MobileBridge:
         outcome: str,
         actor: str = "owner",
         note: str = "",
+        expected_claim_token: str = "",
     ) -> dict[str, Any]:
-        """Explicitly reconcile an uncertain RECONCILE_REQUIRED action without silent re-execution."""
-        existing = self.get_action(action_id)
-        if existing is None:
-            raise MobileNotFoundError(f"未找到跨 App 动作：{action_id!r}")
-        if existing["status"] != "RECONCILE_REQUIRED":
-            raise MobileBridgeError(f"仅 RECONCILE_REQUIRED 状态可人工核对，当前为 {existing['status']}")
+        """Atomically reconcile a RECONCILE_REQUIRED action without overwriting terminal states."""
         clean_outcome = str(outcome or "").strip().upper()
         if clean_outcome not in {"EXECUTED", "FAILED", "REAPPROVE"}:
             raise MobileBridgeError(f"无效核对结论：{outcome!r}")
         now = utc_now()
         safe_note = self._scrub_clean(note or f"reconciled:{clean_outcome.lower()}", 200)
+        clean_actor = self._scrub_clean(actor or "owner", 60)
+        clean_expected_tok = str(expected_claim_token or "").strip()
+
         with self._lock, self._conn:
+            self._sweep_expired_claims_in_tx(now)
             if clean_outcome == "REAPPROVE":
-                self._conn.execute(
-                    """
-                    UPDATE mobile_actions
-                    SET status = 'APPROVED',
-                        approved_by = ?,
-                        claimed_by_device_id = '',
-                        claim_token = '',
-                        claimed_at = '',
-                        lease_expires_at = '',
-                        error = ?,
-                        updated_at = ?
-                    WHERE action_id = ?
-                    """,
-                    (self._scrub_clean(actor or "owner", 60), safe_note, now, action_id),
-                )
+                if clean_expected_tok:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE mobile_actions
+                        SET status = 'APPROVED',
+                            approved_by = ?,
+                            claimed_by_device_id = '',
+                            claim_token = '',
+                            claimed_at = '',
+                            lease_expires_at = '',
+                            error = ?,
+                            updated_at = ?
+                        WHERE action_id = ? AND status = 'RECONCILE_REQUIRED' AND claim_token = ?
+                        """,
+                        (clean_actor, safe_note, now, action_id, clean_expected_tok),
+                    )
+                else:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE mobile_actions
+                        SET status = 'APPROVED',
+                            approved_by = ?,
+                            claimed_by_device_id = '',
+                            claim_token = '',
+                            claimed_at = '',
+                            lease_expires_at = '',
+                            error = ?,
+                            updated_at = ?
+                        WHERE action_id = ? AND status = 'RECONCILE_REQUIRED'
+                        """,
+                        (clean_actor, safe_note, now, action_id),
+                    )
             else:
-                self._conn.execute(
-                    """
-                    UPDATE mobile_actions
-                    SET status = ?,
-                        result_summary = CASE WHEN ? = 'EXECUTED' THEN ? ELSE result_summary END,
-                        error = CASE WHEN ? = 'FAILED' THEN ? ELSE '' END,
-                        updated_at = ?
-                    WHERE action_id = ?
-                    """,
-                    (clean_outcome, clean_outcome, safe_note, clean_outcome, safe_note, now, action_id),
-                )
-        updated = self.get_action(action_id)
-        assert updated is not None
-        return updated
+                if clean_expected_tok:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE mobile_actions
+                        SET status = ?,
+                            result_summary = CASE WHEN ? = 'EXECUTED' THEN ? ELSE result_summary END,
+                            error = CASE WHEN ? = 'FAILED' THEN ? ELSE '' END,
+                            updated_at = ?
+                        WHERE action_id = ? AND status = 'RECONCILE_REQUIRED' AND claim_token = ?
+                        """,
+                        (
+                            clean_outcome,
+                            clean_outcome,
+                            safe_note,
+                            clean_outcome,
+                            safe_note,
+                            now,
+                            action_id,
+                            clean_expected_tok,
+                        ),
+                    )
+                else:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE mobile_actions
+                        SET status = ?,
+                            result_summary = CASE WHEN ? = 'EXECUTED' THEN ? ELSE result_summary END,
+                            error = CASE WHEN ? = 'FAILED' THEN ? ELSE '' END,
+                            updated_at = ?
+                        WHERE action_id = ? AND status = 'RECONCILE_REQUIRED'
+                        """,
+                        (clean_outcome, clean_outcome, safe_note, clean_outcome, safe_note, now, action_id),
+                    )
+            row = self._conn.execute(
+                "SELECT * FROM mobile_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()
+            if row is None:
+                raise MobileNotFoundError(f"未找到跨 App 动作：{action_id!r}")
+            if cur.rowcount == 0:
+                raise MobileConflictError(f"仅 RECONCILE_REQUIRED 状态可人工核对，当前为 {row['status']}")
+            return self._row_to_action(row)

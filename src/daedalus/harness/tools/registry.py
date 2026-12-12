@@ -175,6 +175,32 @@ class ToolExecutor:
         self.outbox = outbox
         self.blob_store = blob_store
 
+    def _release_unstarted_approved_outbox(
+        self,
+        approved_outbox_id: str,
+        *,
+        call: ToolCall,
+        reason: str,
+    ) -> None:
+        """Release a pre-execution blocked approved outbox ONLY if call matches the approved digest."""
+        if not approved_outbox_id or self.outbox is None:
+            return
+        try:
+            rec = self.outbox.get(approved_outbox_id)
+            if (
+                rec is None
+                or rec.tool_name != call.tool_name
+                or rec.args_digest != call.args_digest()
+            ):
+                return
+            self.outbox.release_to_awaiting(
+                approved_outbox_id,
+                reason=f"pre_exec_blocked: {reason[:320]}",
+                actor="tool_executor",
+            )
+        except Exception:  # noqa: BLE001 - best-effort release on invalid/unknown outbox_id
+            pass
+
     def execute(
         self,
         call: ToolCall,
@@ -188,22 +214,26 @@ class ToolExecutor:
     ) -> ToolResult:
         entry = self.registry.get(call.tool_name)
         if entry is None:
+            err = f"unknown_tool: {call.tool_name!r}"
+            self._release_unstarted_approved_outbox(approved_outbox_id, call=call, reason=err)
             return ToolResult(
                 call_id=call.call_id,
                 tool_name=call.tool_name,
                 ok=False,
-                error=f"unknown_tool: {call.tool_name!r}",
+                error=err,
             )
 
         spec = entry.spec
         try:
             validate_arguments(spec.input_schema, call.arguments)
         except SchemaValidationError as error:
+            err = f"invalid_arguments: {error.message}"
+            self._release_unstarted_approved_outbox(approved_outbox_id, call=call, reason=err)
             return ToolResult(
                 call_id=call.call_id,
                 tool_name=spec.name,
                 ok=False,
-                error=f"invalid_arguments: {error.message}",
+                error=err,
             )
 
         decision = self.policy.evaluate(
@@ -213,11 +243,13 @@ class ToolExecutor:
             session_tainted=session_tainted,
         )
         if decision.verdict is PolicyVerdict.DENY:
+            err = f"policy_denied: {decision.reason}"
+            self._release_unstarted_approved_outbox(approved_outbox_id, call=call, reason=err)
             return ToolResult(
                 call_id=call.call_id,
                 tool_name=spec.name,
                 ok=False,
-                error=f"policy_denied: {decision.reason}",
+                error=err,
                 extra={"policy": decision.to_dict()},
             )
 

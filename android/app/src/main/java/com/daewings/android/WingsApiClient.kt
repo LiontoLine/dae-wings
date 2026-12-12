@@ -116,22 +116,30 @@ class WingsApiClient(private val store: PrefsStore) {
         error: String = "",
         claimToken: String = "",
         deviceId: String = "",
-    ): Boolean {
+    ): ActionReportResult {
         return try {
+            val clean = WingsProtocol.sanitizeActionResult(
+                ok = ok,
+                resultSummary = resultSummary,
+                error = error,
+            )
             val payload = JSONObject()
-                .put("ok", ok)
-                .put("result_summary", resultSummary)
-                .put("error", error)
+                .put("ok", clean.ok)
+                .put("result_summary", clean.resultSummary)
+                .put("error", clean.error)
                 .put("claim_token", claimToken)
                 .put("device_id", deviceId)
             val req = buildRequest("/api/dots/mobile/actions/$actionId/result")
                 .post(payload.toString().toRequestBody(jsonType))
                 .build()
             client.newCall(req).execute().use { resp ->
-                resp.isSuccessful || resp.code == 404 || resp.code == 409
+                ActionReportResult(
+                    outcome = WingsProtocol.classifyReportHttpStatus(resp.code),
+                    httpCode = resp.code,
+                )
             }
         } catch (_: Exception) {
-            false
+            ActionReportResult(outcome = ReportOutcome.RETRYABLE_FAILURE, httpCode = 0)
         }
     }
 }

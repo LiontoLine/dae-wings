@@ -345,31 +345,68 @@ def _artifact_json_size(artifact: ProgressArtifact) -> int:
     return len(json.dumps(artifact.to_dict(), ensure_ascii=False).encode("utf-8"))
 
 
+def _is_sha256_hex(value: str) -> bool:
+    return len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def extract_archive_blob_shas(progress: ProgressArtifact | None) -> tuple[str, ...]:
+    """Extract all full 64-hex `archive_blob:<sha256>` digests referenced by a progress artifact."""
+    if progress is None:
+        return ()
+    found: list[str] = []
+    for fact in progress.verified_facts:
+        text = str(fact or "").strip()
+        if text.startswith("archive_blob:"):
+            digest = text[len("archive_blob:") :].strip().lower()
+            if _is_sha256_hex(digest) and digest not in found:
+                found.append(digest)
+    return tuple(found)
+
+
+def _artifact_needs_compaction(artifact: ProgressArtifact, max_bytes: int) -> bool:
+    if _artifact_json_size(artifact) > max_bytes:
+        return True
+    for values in (
+        artifact.completed_items,
+        artifact.pending_items,
+        artifact.verified_facts,
+        artifact.open_blockers,
+    ):
+        if len(values) > MAX_ARTIFACT_ITEMS:
+            return True
+        for item in values:
+            if len(str(item)) > MAX_ARTIFACT_ITEM_CHARS:
+                return True
+    return False
+
+
 def compact_progress_artifact(
     artifact: ProgressArtifact,
     *,
     max_bytes: int = MAX_ARTIFACT_JSON_BYTES,
     blob_store: ContentAddressedBlobStore | None = None,
 ) -> tuple[ProgressArtifact, BlobRef | None, bool]:
-    """Deterministically compact an oversized ProgressArtifact below `max_bytes`.
+    """Deterministically compact an oversized or over-limit ProgressArtifact below all bounds.
 
-    Archives the full pre-compaction snapshot to `blob_store` (when supplied) so
-    evicted low-priority history remains retrievable on demand.
+    Archives the full pre-compaction snapshot to `blob_store` (when supplied) under a full
+    64-hex `archive_blob:<sha256>` handle so evicted history remains retrievable via `blob_read`.
+    Guarantees every list <= MAX_ARTIFACT_ITEMS, every item <= MAX_ARTIFACT_ITEM_CHARS,
+    and serialized UTF-8 JSON <= `max_bytes`.
     Returns `(compacted_artifact, archive_blob_ref, completed_items_trimmed)`.
     """
-    if _artifact_json_size(artifact) <= max_bytes:
+    if not _artifact_needs_compaction(artifact, max_bytes):
         return artifact, None, False
 
     archive_ref: BlobRef | None = None
     archive_marker = ""
     if blob_store is not None:
         archive_ref = blob_store.put_json(artifact.to_dict())
-        archive_marker = f"archive_blob:{archive_ref.sha256[:12]}"
+        archive_marker = f"archive_blob:{archive_ref.sha256}"
 
-    completed = list(artifact.completed_items)
-    pending = list(artifact.pending_items)
-    facts = list(artifact.verified_facts)
-    blockers = list(artifact.open_blockers)
+    completed = [str(x) for x in artifact.completed_items]
+    pending = [str(x) for x in artifact.pending_items]
+    facts = [str(x) for x in artifact.verified_facts]
+    blockers = [str(x) for x in artifact.open_blockers]
     if archive_marker and archive_marker not in facts:
         facts.append(archive_marker)
 
@@ -384,14 +421,46 @@ def compact_progress_artifact(
             constraints_digest=artifact.constraints_digest,
         )
 
-    def _clip_list(items: list[str], limit: int) -> None:
+    def _clip_list(items: list[str], limit: int) -> bool:
+        changed = False
         for idx, text in enumerate(items):
             if len(text) > limit and not text.startswith(("archive_blob:", "awaiting_approval:")):
                 items[idx] = text[: limit - 1] + "…"
+                changed = True
+        return changed
 
     completed_trimmed = False
+
+    # Stage 0: Enforce hard structural item-length and 64-item caps BEFORE byte compaction.
+    if _clip_list(completed, MAX_ARTIFACT_ITEM_CHARS):
+        completed_trimmed = True
+    _clip_list(pending, MAX_ARTIFACT_ITEM_CHARS)
+    _clip_list(facts, MAX_ARTIFACT_ITEM_CHARS)
+    _clip_list(blockers, MAX_ARTIFACT_ITEM_CHARS)
+
+    while len(facts) > MAX_ARTIFACT_ITEMS:
+        drop_idx = next(
+            (i for i, f in enumerate(facts) if f != archive_marker and not f.startswith("archive_blob:")),
+            0,
+        )
+        if archive_marker and facts[drop_idx] == archive_marker and len(facts) > 1:
+            drop_idx = 1 if drop_idx == 0 else 0
+        facts.pop(drop_idx)
+
+    while len(blockers) > MAX_ARTIFACT_ITEMS:
+        non_appr = [i for i, b in enumerate(blockers) if not b.startswith("awaiting_approval:")]
+        blockers.pop(non_appr[0] if non_appr else 0)
+
+    while len(pending) > MAX_ARTIFACT_ITEMS:
+        pending.pop(0)
+
+    while len(completed) > MAX_ARTIFACT_ITEMS:
+        completed.pop(0)
+        completed_trimmed = True
+
     # Stage 1: trim verbose verified_facts strings, then drop oldest verified_facts (keep archive marker)
-    _clip_list(facts, 180)
+    if _artifact_json_size(_build()) > max_bytes:
+        _clip_list(facts, 180)
     while _artifact_json_size(_build()) > max_bytes and len(facts) > (1 if archive_marker else 0):
         drop_idx = 0
         if archive_marker and facts[0] == archive_marker and len(facts) > 1:
@@ -399,22 +468,24 @@ def compact_progress_artifact(
         facts.pop(drop_idx)
 
     # Stage 2: trim non-approval open_blockers and verbose pending_items
-    _clip_list(blockers, 160)
+    if _artifact_json_size(_build()) > max_bytes:
+        _clip_list(blockers, 160)
     while _artifact_json_size(_build()) > max_bytes:
         non_appr = [i for i, b in enumerate(blockers) if not b.startswith("awaiting_approval:")]
         if not non_appr:
             break
         blockers.pop(non_appr[0])
 
-    _clip_list(pending, 160)
+    if _artifact_json_size(_build()) > max_bytes:
+        _clip_list(pending, 160)
     while _artifact_json_size(_build()) > max_bytes and len(pending) > 4:
         pending.pop(0)
 
-    # Stage 3: if completed_items alone still blow 32KB, shorten/evict oldest completed items
+    # Stage 3: if completed_items alone still blow max_bytes, shorten/evict oldest completed items
     # (full pre-compaction completed list is safely archived in `archive_ref`).
     if _artifact_json_size(_build()) > max_bytes:
-        _clip_list(completed, 180)
-        completed_trimmed = True
+        if _clip_list(completed, 180):
+            completed_trimmed = True
     while _artifact_json_size(_build()) > max_bytes and len(completed) > 1:
         completed.pop(0)
         completed_trimmed = True
@@ -632,10 +703,29 @@ class MissionManager:
         return [SessionRecord.from_row(row) for row in rows]
 
     def load_progress(self, session: SessionRecord) -> ProgressArtifact | None:
-        if not session.progress_blob_sha256:
-            return None
-        payload = self.blob_store.get_json(session.progress_blob_sha256)
-        return ProgressArtifact.from_dict(payload)
+        """Fault-tolerant progress loader: falls back across prior checkpoints and ancestor sessions."""
+        return self._load_last_valid_progress(
+            self.store.connection,
+            session,
+            expected_mission_id=session.mission_id,
+        )
+
+    def authorized_archive_blobs(self, mission_id: str) -> dict[str, bool]:
+        """Collect all mission-scoped progress compaction archive blobs (sticky taint preserved)."""
+        authorized: dict[str, bool] = {}
+        for sess in self.list_sessions(mission_id):
+            tainted = bool(sess.tainted)
+            for ev in self.store.events_for(f"session:{sess.session_id}"):
+                if ev.event_type not in {"SessionTurnCompleted", "SessionHandoffRecorded"}:
+                    continue
+                arch = str(ev.payload.get("archive_blob_sha256") or "").strip().lower()
+                if _is_sha256_hex(arch):
+                    ev_tainted = tainted or bool(ev.payload.get("tainted", False))
+                    authorized[arch] = bool(authorized.get(arch, False) or ev_tainted)
+            progress = self.load_progress(sess)
+            for arch in extract_archive_blob_shas(progress):
+                authorized[arch] = bool(authorized.get(arch, False) or tainted)
+        return authorized
 
     def create_mission(
         self,
@@ -891,47 +981,124 @@ class MissionManager:
         prev_session: SessionRecord,
         *,
         expected_mission_id: str,
+        max_ancestor_depth: int = 32,
     ) -> ProgressArtifact | None:
-        """Load the latest valid progress artifact, falling back to prior checkpoints if oversized/corrupted."""
-        candidate_shas: list[str] = []
-        if prev_session.progress_blob_sha256:
-            candidate_shas.append(prev_session.progress_blob_sha256)
-        for ev in reversed(self.store.events_for(f"session:{prev_session.session_id}")):
-            if ev.event_type != "SessionTurnCompleted":
-                continue
-            sha = str(ev.payload.get("progress_blob_sha256") or "").strip()
-            if sha and sha not in candidate_shas:
-                candidate_shas.append(sha)
-            if len(candidate_shas) >= 25:
-                break
-
-        last_error: Exception | None = None
-        for sha in candidate_shas:
-            try:
-                raw = self.blob_store.get_json(sha)
-                if not isinstance(raw, dict):
+        """Load the latest valid progress artifact across checkpoints and parent_session_id ancestors."""
+        visited: set[str] = set()
+        current: SessionRecord | None = prev_session
+        depth = 0
+        while current is not None and current.session_id not in visited and depth < max_ancestor_depth:
+            visited.add(current.session_id)
+            depth += 1
+            candidate_shas: list[str] = []
+            if current.progress_blob_sha256:
+                candidate_shas.append(current.progress_blob_sha256)
+            for ev in reversed(self.store.events_for(f"session:{current.session_id}")):
+                if ev.event_type not in {"SessionTurnCompleted", "SessionHandoffRecorded"}:
                     continue
-                art = ProgressArtifact.from_dict(raw)
-                # Proactively compact legacy oversized checkpoints instead of entering a crash loop.
-                if _artifact_json_size(art) > MAX_ARTIFACT_JSON_BYTES:
-                    art, _arch, _trimmed = compact_progress_artifact(
+                sha = str(ev.payload.get("progress_blob_sha256") or "").strip()
+                if sha and sha not in candidate_shas:
+                    candidate_shas.append(sha)
+                if len(candidate_shas) >= 64:
+                    break
+
+            for sha in candidate_shas:
+                try:
+                    raw = self.blob_store.get_json(sha)
+                    if not isinstance(raw, dict):
+                        continue
+                    art = ProgressArtifact.from_dict(raw)
+                    # Proactively compact legacy oversized checkpoints instead of entering a crash loop.
+                    if _artifact_needs_compaction(art, MAX_ARTIFACT_JSON_BYTES):
+                        art, _arch, _trimmed = compact_progress_artifact(
+                            art,
+                            max_bytes=MAX_ARTIFACT_JSON_BYTES,
+                            blob_store=self.blob_store,
+                        )
+                    validate_progress_artifact(
                         art,
-                        max_bytes=MAX_ARTIFACT_JSON_BYTES,
-                        blob_store=self.blob_store,
+                        expected_mission_id=expected_mission_id,
+                        expected_session_id=current.session_id,
                     )
-                validate_progress_artifact(
-                    art,
-                    expected_mission_id=expected_mission_id,
-                    expected_session_id=prev_session.session_id,
-                )
-                return art
-            except Exception as err:  # noqa: BLE001 - try older valid checkpoint
-                last_error = err
-                continue
-        if last_error is not None and candidate_shas:
-            # All stored blobs for this session were corrupted; preserve recovery rather than hard-locking.
-            return None
+                    return art
+                except Exception:  # noqa: BLE001 - try older valid checkpoint or ancestor session
+                    continue
+
+            if not current.parent_session_id:
+                break
+            parent_row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?",
+                (current.parent_session_id,),
+            ).fetchone()
+            current = SessionRecord.from_row(parent_row) if parent_row is not None else None
         return None
+
+    def record_aborted_token_usage(
+        self,
+        session_id: str,
+        *,
+        tokens_delta: int,
+        turn_count: int = 0,
+        actor: str = "harness",
+        reason: str = "externally_stopped",
+        now_override: str = "",
+    ) -> SessionRecord:
+        """Account for real LLM tokens already spent before external cancel/pause without touching progress/status."""
+        delta = max(0, int(tokens_delta))
+        now = now_override or utc_now()
+        with self.store.transaction() as conn:
+            s_row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if s_row is None:
+                raise HandoffError(f"unknown session_id: {session_id!r}")
+            session = SessionRecord.from_row(s_row)
+            if delta == 0:
+                return session
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (session.mission_id,),
+            ).fetchone()
+            mission = MissionRecord.from_row(m_row)
+            budget_day = (now_override or session.started_at or now)[:10]
+            new_tokens_session = session.tokens_used + delta
+            base_today = mission.tokens_used_today if mission.budget_day == budget_day else 0
+            new_tokens_today = base_today + delta
+            conn.execute(
+                """
+                UPDATE sessions
+                SET turn_count = ?, tokens_used = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (max(session.turn_count, int(turn_count)), new_tokens_session, now, session_id),
+            )
+            conn.execute(
+                """
+                UPDATE missions
+                SET tokens_used_today = ?, budget_day = ?, updated_at = ?
+                WHERE mission_id = ?
+                """,
+                (new_tokens_today, budget_day, now, session.mission_id),
+            )
+            self._append_session_event(
+                session_id=session_id,
+                mission_id=session.mission_id,
+                event_type="AuditNote",
+                actor=actor,
+                payload={
+                    "kind": "session_usage_settled",
+                    "tokens_delta": delta,
+                    "tokens_total": new_tokens_session,
+                    "turn_count": max(session.turn_count, int(turn_count)),
+                    "reason": str(reason or "externally_stopped")[:200],
+                },
+            )
+            updated = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return SessionRecord.from_row(updated)
 
     def checkpoint_turn(
         self,
@@ -964,6 +1131,11 @@ class MissionManager:
             if mission.active_session_id and mission.active_session_id != session.session_id:
                 raise HandoffDriftError(
                     f"session {session_id!r} lost ownership of mission {mission.mission_id!r}"
+                )
+            if mission.status is not RunState.RUNNING or session.status is not RunState.RUNNING:
+                raise HandoffDriftError(
+                    f"session {session_id!r} cannot checkpoint while mission={mission.status.value}, "
+                    f"session={session.status.value}"
                 )
 
             blob_ref: BlobRef | None = None
@@ -1033,6 +1205,7 @@ class MissionManager:
                     "tokens_total": new_tokens_session,
                     "tainted": merged_taint,
                     "progress_blob_sha256": progress_sha,
+                    "archive_blob_sha256": archive_ref.sha256 if archive_ref is not None else "",
                     "summary": summary[:240],
                 },
             )
@@ -1080,9 +1253,10 @@ class MissionManager:
                 raise HandoffDriftError(
                     f"session {session_id!r} lost ownership of mission {mission.mission_id!r}"
                 )
-            if mission.status in {RunState.PAUSED, RunState.CANCELLED}:
+            if mission.status is not RunState.RUNNING or session.status is not RunState.RUNNING:
                 raise HandoffDriftError(
-                    f"mission {mission.mission_id!r} was externally {mission.status.value}; refusing handoff overwrite"
+                    f"session {session_id!r} cannot record handoff while mission={mission.status.value}, "
+                    f"session={session.status.value}"
                 )
 
             previous_progress: ProgressArtifact | None = None
@@ -1096,6 +1270,23 @@ class MissionManager:
                         conn,
                         SessionRecord.from_row(parent_row),
                         expected_mission_id=mission.mission_id,
+                    )
+
+            # Enforce monotonicity BEFORE deterministic compaction so oversized snapshots
+            # can NEVER mask silently dropped completed work or completed/pending overlap.
+            pre_completed = set(artifact.completed_items)
+            pre_overlap = pre_completed & set(artifact.pending_items)
+            if pre_overlap:
+                raise HandoffDriftError(
+                    f"completed items reappeared in pending_items: {sorted(pre_overlap)[:3]}"
+                )
+            if previous_progress is not None and not allow_completed_reset:
+                pre_missing = [
+                    item for item in previous_progress.completed_items if item not in pre_completed
+                ]
+                if pre_missing:
+                    raise HandoffDriftError(
+                        f"previously verified completed items dropped silently: {pre_missing[:3]}"
                     )
 
             bounded_artifact, archive_ref, compacted_completed = compact_progress_artifact(
@@ -1160,6 +1351,7 @@ class MissionManager:
                 actor=actor,
                 payload={
                     "progress_blob_sha256": ref.sha256,
+                    "archive_blob_sha256": archive_ref.sha256 if archive_ref is not None else "",
                     "artifact_digest": artifact.digest(),
                     "completed_count": len(artifact.completed_items),
                     "pending_count": len(artifact.pending_items),

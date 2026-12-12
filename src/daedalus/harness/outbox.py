@@ -536,3 +536,62 @@ class ToolOutbox:
                 "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
             ).fetchone()
             return OutboxRecord.from_row(updated)
+
+    def reconcile_orphaned_pending(
+        self,
+        *,
+        active_mission_ids: tuple[str, ...] | set[str] | list[str] = (),
+        actor: str = "startup_reconcile",
+    ) -> list[dict[str, Any]]:
+        """Authoritative crash/restart recovery for any `PENDING` outbox rows left by a dead process.
+
+        - `EXECUTING` (already crossed `mark_execution_started`): transitions to `FAILED` with
+          `outcome_unknown:` (`execution_phase == 'OUTCOME_UNKNOWN'`) — NEVER silently re-executes.
+        - `APPROVED_DISPATCHING` (approved, died before execution started): safely releases back to
+          `AWAITING_APPROVAL` so the user can approve again without losing pending call arguments.
+        - `PREPARING` (unapproved L2 intent died before starting): marks `FAILED` so the
+          idempotency key is not permanently locked in `PENDING`.
+        """
+        skip_missions = {str(m) for m in active_mission_ids if m}
+        rows = self.store.connection.execute(
+            "SELECT * FROM tool_outbox WHERE status = ? ORDER BY created_at ASC",
+            (OutboxStatus.PENDING.value,),
+        ).fetchall()
+        reconciled: list[dict[str, Any]] = []
+        for row in rows:
+            record = OutboxRecord.from_row(row)
+            if record.mission_id and record.mission_id in skip_missions:
+                continue
+            prev_phase = self.execution_phase(record)
+            if prev_phase == "EXECUTING":
+                updated = self.release_to_awaiting(
+                    record.outbox_id,
+                    reason="process_restarted_during_execution",
+                    actor=actor,
+                )
+            elif record.approval_id:
+                updated = self.release_to_awaiting(
+                    record.outbox_id,
+                    reason="process_restarted_before_execution",
+                    actor=actor,
+                )
+            else:
+                updated = self.record_outcome(
+                    record.outbox_id,
+                    ToolResult(
+                        call_id=record.outbox_id,
+                        tool_name=record.tool_name,
+                        ok=False,
+                        error="process_restarted_before_execution",
+                    ),
+                )
+            reconciled.append(
+                {
+                    "outbox_id": updated.outbox_id,
+                    "mission_id": updated.mission_id,
+                    "previous_phase": prev_phase,
+                    "new_status": updated.status.value,
+                    "new_phase": self.execution_phase(updated),
+                }
+            )
+        return reconciled

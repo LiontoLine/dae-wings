@@ -41,9 +41,27 @@ _ONE_OFF_MARKERS = (
 )
 _QUESTION_ENDINGS = ("?", "？", "吗", "呢", "么")
 _INTERROGATIVE_RE = re.compile(
-    r"(?:哪个|哪些|哪位|哪里|哪儿|什么|怎么|怎样|为何|为什么|多少|几[个项条位次家]|谁|"
-    r"是否|是不是|有没有|能不能|可不可以|对不对|对吗|行吗|"
-    r"\b(?:what|which|who|where|when|why|how)\b)",
+    r"(?:哪[个些位里儿块条家一门边项种]|哪方面|哪部分|什么|怎么|怎样|为何|为什么|多少|几[个项条位次家]|谁|"
+    r"是否|是不是|有没有|能不能|可不可以|对不对|对吗|行吗|还是|或者说|请问|帮我确认|请确认|确认一下|帮我查|"
+    r"\b(?:what|which|who|where|when|why|how|whether)\b|"
+    r"\b(?:can|could|would|will|do|does|did|am|is|are)\s+(?:you|i|we|my|our)\b|"
+    r"\b(?:please\s+)?confirm\b)",
+    re.IGNORECASE,
+)
+_HYPOTHETICAL_OR_NEGATED_RE = re.compile(
+    r"(?:假设|假如|如果|万一|比如|比方说|举例|例如|譬如|假如说|"
+    r"不再负责|已经不负责|不是负责|并非负责|"
+    r"\b(?:for example|e\.g\.|suppose|what if|imagine|pretend|let'?s say|if i were)\b)",
+    re.IGNORECASE,
+)
+_FRAMING_PREFIX_RE = re.compile(
+    r"^(?:请问|假设|假如|如果|万一|比如|比方说|举例|例如|帮我确认|请确认|确认一下|"
+    r"can you confirm|could you confirm|please confirm|suppose|what if|for example|e\.g\.|let'?s say)\b",
+    re.IGNORECASE,
+)
+_TAG_QUESTION_RE = re.compile(
+    r"^(?:对吗|是吗|对不对|是不是|行吗|好吗|可以吗|没错吧|对吧|是吧|"
+    r"right|correct|isn'?t it|aren'?t i|don'?t i|am i right)[?？\s]*$",
     re.IGNORECASE,
 )
 
@@ -56,7 +74,9 @@ def _is_question_clause(clause: str) -> bool:
         return True
     if "?" in stripped or "？" in stripped:
         return True
-    return bool(_INTERROGATIVE_RE.search(stripped))
+    if _INTERROGATIVE_RE.search(stripped):
+        return True
+    return bool(_HYPOTHETICAL_OR_NEGATED_RE.search(stripped))
 _PROCEDURAL_CUES = re.compile(
     r"(?:以后|今后|每次|以后每次|一律|请记住|记住|不要把|绝不要|绝不把|"
     r"习惯上|我喜欢|我偏好|我的习惯是|汇报时请|周报请|纪要请|"
@@ -78,7 +98,7 @@ _SEMANTIC_PROFILE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "profile.role",
         re.compile(
-            r"(?:我负责|我的角色是|我的岗位是|我主要负责|我主要做|my role is|i am responsible for)\s*[\u4e00-\u9fffA-Za-z0-9_\-、，, ]{2,45}",
+            r"(?:我(?:现在|目前|已经|刚)?(?:主要)?负责|我的角色是|我的岗位是|我(?:现在|目前)?主要做|my role is|i am (?:now |currently )?responsible for)\s*[\u4e00-\u9fffA-Za-z0-9_\-、，, ]{2,45}",
             re.IGNORECASE,
         ),
     ),
@@ -144,26 +164,47 @@ def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandida
         raw_clause = _clean_clause(part)
         if not raw_clause:
             continue
-        if _is_question_clause(raw_clause):
+        if len(raw_clause) < 4 or len(raw_clause) > 280:
             continue
-        clause = _TRAILING_NON_Q_PUNCT_RE.sub("", raw_clause).strip()
-        if len(clause) < 6 or len(clause) > 260:
+        if raw_clause.startswith("[已挂载只读素材:"):
             continue
-        if clause.startswith("[已挂载只读素材:"):
-            continue
-        lowered = clause.lower()
-        if any(marker in lowered for marker in _ONE_OFF_MARKERS):
+        lowered_raw = raw_clause.lower()
+        if any(marker in lowered_raw for marker in _ONE_OFF_MARKERS):
             continue
 
-        # Support mixed sentences like "我在研发效能组负责周报，以后周报一律结论先行，不要把计划写成已交付".
-        subclauses = [s.strip() for s in re.split(r"[，,]+", clause) if s.strip()]
-        proc_start_idx: int | None = None
-        for idx, sub in enumerate(subclauses):
-            if _is_question_clause(sub):
+        # Split comma subclauses BEFORE dropping on sentence-ending '?' so mixed sentences like
+        # "我现在负责支付平台，以后周报怎么写？" keep the clean declarative fact while rejecting the question.
+        raw_subclauses = [s.strip() for s in re.split(r"[，,]+", raw_clause) if s.strip()]
+        if not raw_subclauses:
+            continue
+        if len(raw_subclauses) == 1:
+            if _is_question_clause(raw_subclauses[0]):
+                continue
+        else:
+            # Framing prefixes ("假设，..." / "Can you confirm, ...") or tag questions ("..., 对吗？")
+            # qualify the entire sentence as non-assertive.
+            if _FRAMING_PREFIX_RE.search(raw_subclauses[0]):
+                continue
+            if any(_TAG_QUESTION_RE.match(sub) for sub in raw_subclauses[1:]):
+                continue
+
+        proc_parts: list[str] = []
+        in_proc_span = False
+        for sub_raw in raw_subclauses:
+            if _is_question_clause(sub_raw):
+                in_proc_span = False
+                continue
+            sub = _TRAILING_NON_Q_PUNCT_RE.sub("", sub_raw).strip()
+            if not sub or any(marker in sub.lower() for marker in _ONE_OFF_MARKERS):
+                in_proc_span = False
                 continue
             if _PROCEDURAL_CUES.search(sub):
-                if proc_start_idx is None:
-                    proc_start_idx = idx
+                in_proc_span = True
+                proc_parts.append(sub)
+                continue
+            if in_proc_span:
+                # Continuation of a declarative standing rule clause (e.g. "，不要把计划写成已交付")
+                proc_parts.append(sub)
                 continue
             # Durable personal/work background -> semantic (auto-saved & auto-evolved)
             if len(sub) < 4 or len(sub) > 160:
@@ -183,9 +224,9 @@ def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandida
                         )
                     break
 
-        if proc_start_idx is not None:
-            proc_text = "，".join(subclauses[proc_start_idx:]).strip()
-            if 6 <= len(proc_text) <= 220:
+        if proc_parts:
+            proc_text = "，".join(proc_parts).strip()
+            if 6 <= len(proc_text) <= 220 and not _is_question_clause(proc_text):
                 key = f"pref.auto.{sha256_hex(proc_text.encode('utf-8'))[:10]}"
                 sig = (MemoryLayer.PROCEDURAL.value, key)
                 if sig not in seen_keys:

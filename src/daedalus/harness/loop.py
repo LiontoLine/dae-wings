@@ -36,6 +36,7 @@ from daedalus.harness.context_engine import (
 from daedalus.harness.contracts import MemoryLayer, MissionConstraints, ProgressArtifact, ToolCall
 from daedalus.harness.handoff import (
     ColdStartBundle,
+    HandoffDriftError,
     MissionManager,
     merge_progress_artifact,
 )
@@ -518,35 +519,42 @@ class AgentLoop:
         recalled_block = ""
         if self.memory is not None and self.config.auto_recall_memory:
             scopes = ("global", f"mission:{bundle.mission.mission_id}")
-            core = self.memory.core_memories(scopes=scopes, limit=8)
-            if core:
-                core_ids = {m.memory_id for m in core}
-                core_lines = [
-                    f"- [{m.layer.value} T={m.live_temperature():.2f}] "
-                    f"{m.memory_key or m.memory_id}: {m.content[:240]}"
-                    for m in core
-                ]
-                sections.append("=== CORE MEMORY BASELINE (HOT) ===\n" + "\n".join(core_lines))
+            try:
+                core = self.memory.core_memories(scopes=scopes, limit=8)
+                if core:
+                    core_ids = {m.memory_id for m in core}
+                    core_lines = [
+                        f"- [{m.layer.value} T={m.live_temperature():.2f}] "
+                        f"{m.memory_key or m.memory_id}: {m.content[:240]}"
+                        for m in core
+                    ]
+                    sections.append("=== CORE MEMORY BASELINE (HOT) ===\n" + "\n".join(core_lines))
 
-            recall_query = (
-                f"{bundle.mission.objective}\n{user_message.strip()}".strip()
-                if user_message.strip()
-                else bundle.mission.objective
-            )
-            recalled = self.memory.recall(
-                recall_query,
-                scopes=scopes,
-                limit=6,
-                reinforce_hits=True,
-            )
-            extra_hits = [h for h in recalled if h.record.memory_id not in core_ids]
-            if extra_hits:
-                mem_lines = [
-                    f"- [{h.record.layer.value} T={h.temperature:.2f}] "
-                    f"{h.record.memory_key or h.record.memory_id}: {h.rendered_content[:240]}"
-                    for h in extra_hits
-                ]
-                recalled_block = "=== RELEVANT PERSONAL MEMORIES ===\n" + "\n".join(mem_lines)
+                recall_query = (
+                    f"{bundle.mission.objective}\n{user_message.strip()}".strip()
+                    if user_message.strip()
+                    else bundle.mission.objective
+                )
+                recalled = self.memory.recall(
+                    recall_query,
+                    scopes=scopes,
+                    limit=6,
+                    reinforce_hits=True,
+                )
+                extra_hits = [h for h in recalled if h.record.memory_id not in core_ids]
+                if extra_hits:
+                    mem_lines = [
+                        f"- [{h.record.layer.value} T={h.temperature:.2f}] "
+                        f"{h.record.memory_key or h.record.memory_id}: {h.rendered_content[:240]}"
+                        for h in extra_hits
+                    ]
+                    recalled_block = "=== RELEVANT PERSONAL MEMORIES ===\n" + "\n".join(mem_lines)
+            except Exception as mem_err:  # noqa: BLE001 - memory read/reinforce failure must never block chat
+                self._emit(
+                    "memory_recall_skipped",
+                    mission_id=bundle.mission.mission_id,
+                    reason=redact_text(str(mem_err))[:240],
+                )
 
         sections.append("=== COLD START HANDOFF ===\n" + bundle.render_system_brief())
         if recalled_block:
@@ -593,8 +601,18 @@ class AgentLoop:
         seen_steering_version = bundle.mission.constraints_version
         session_tainted = bundle.inherited_taint
         self._active_tainted = session_tainted
+        # Bind session ownership IMMEDIATELY after start_session so any setup failure still recovers cleanly.
+        self._emit(
+            "session_started",
+            mission_id=mission_id,
+            session_id=session.session_id,
+            tainted=session_tainted,
+            constraints_version=seen_steering_version,
+            resumed_context=bool(conversation_history),
+            history_messages=len(conversation_history),
+        )
         ledger = EvidenceLedger(initial_authorized_blobs=initial_authorized_blobs)
-        ledger.hydrate_from_progress(bundle.previous_progress)
+        ledger.hydrate_from_progress(bundle.previous_progress, tainted=session_tainted)
         self._active_ledger = ledger
         assembler = ContextAssembler(
             ContextBudgetPolicy(
@@ -665,9 +683,20 @@ class AgentLoop:
         # Execute explicitly human-approved outbox calls first so the resumed session sees results.
         if approved_calls:
             approved_obs: list[dict[str, Any]] = []
-            for outbox_id, call in approved_calls:
+            for idx_appr, (outbox_id, call) in enumerate(approved_calls):
                 stopped, ext_status, ext_reason = _check_external_stop()
                 if stopped:
+                    # Release any unexecuted approved outbox intents so none stay stranded in PENDING.
+                    if self.executor.outbox is not None:
+                        for rem_outbox_id, _rem_call in approved_calls[idx_appr:]:
+                            try:
+                                self.executor.outbox.release_to_awaiting(
+                                    rem_outbox_id,
+                                    reason=f"cancelled_before_dispatch:{ext_reason}",
+                                    actor="agent_loop",
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
                     externally_stopped = True
                     external_target_status = ext_status
                     external_stop_reason = ext_reason
@@ -695,8 +724,12 @@ class AgentLoop:
                     tool_name=call.tool_name,
                     ok=res.ok,
                 )
-            # Clear resolved approval blockers from previous handoff.
-            resolved_ids = {oid for oid, _ in approved_calls}
+            # Clear ONLY actually resolved approval blockers (keep blockers released back to AWAITING_APPROVAL).
+            resolved_ids: set[str] = set()
+            for oid, _ in approved_calls:
+                rec_after = self.executor.outbox.get(oid) if self.executor.outbox is not None else None
+                if rec_after is None or rec_after.status.value != "AWAITING_APPROVAL":
+                    resolved_ids.add(oid)
             remaining_blockers = tuple(
                 b
                 for b in current_progress.open_blockers
@@ -727,21 +760,58 @@ class AgentLoop:
         failure_counts: dict[tuple[str, str, str], int] = {}
         consecutive_error_turns = 0
         total_tokens = 0
+        persisted_tokens = 0
         turns_executed = 0
         final_answer = ""
         target_status = external_target_status if externally_stopped and external_target_status is not None else RunState.PAUSED
         stop_reason = external_stop_reason if externally_stopped else "max_turns_reached"
         started_mono = time.monotonic()
 
-        self._emit(
-            "session_started",
-            mission_id=mission_id,
-            session_id=session.session_id,
-            tainted=session_tainted,
-            constraints_version=seen_steering_version,
-            resumed_context=bool(conversation_history),
-            history_messages=len(conversation_history),
-        )
+        def _settle_completion_usage(comp: Completion) -> tuple[int, bool]:
+            nonlocal total_tokens
+            spent = comp.total_tokens if comp.total_tokens > 0 else max(1, len(comp.text) // 4)
+            total_tokens += spent
+            hit_budget = False
+            try:
+                budget.record(
+                    Completion(
+                        text=comp.text,
+                        model=comp.model,
+                        prompt_tokens=comp.prompt_tokens if comp.total_tokens > 0 else spent,
+                        completion_tokens=comp.completion_tokens if comp.total_tokens > 0 else 0,
+                    )
+                )
+            except ModelBudgetExceeded:
+                hit_budget = True
+            return spent, hit_budget
+
+        def _safe_checkpoint_turn(
+            *,
+            turn_count: int,
+            tokens_delta: int,
+            progress: ProgressArtifact,
+            summary: str,
+        ) -> bool:
+            nonlocal persisted_tokens, externally_stopped, target_status, stop_reason
+            try:
+                self.missions.checkpoint_turn(
+                    session.session_id,
+                    turn_count=turn_count,
+                    tokens_delta=tokens_delta,
+                    tainted=session_tainted,
+                    progress=progress,
+                    summary=summary,
+                )
+                persisted_tokens += max(0, int(tokens_delta))
+                return True
+            except HandoffDriftError:
+                stopped_now, ext_st_now, ext_rs_now = _check_external_stop()
+                if stopped_now:
+                    externally_stopped = True
+                    target_status = ext_st_now or RunState.CANCELLED
+                    stop_reason = ext_rs_now
+                    return False
+                raise
 
         try:
             for turn in range(1, effective_max_turns + 1):
@@ -857,6 +927,9 @@ class AgentLoop:
                         )
                         stopped_after, ext_status_after, ext_reason_after = _check_external_stop()
                         if stopped_after:
+                            # Always account for real model tokens already spent before stopping!
+                            _settle_completion_usage(candidate_completion)
+                            turns_executed = max(turns_executed, turn)
                             target_status = ext_status_after or RunState.CANCELLED
                             stop_reason = ext_reason_after
                             externally_stopped = True
@@ -932,30 +1005,8 @@ class AgentLoop:
                     stop_reason = "token_budget_exceeded"
                     break
                 assert completion is not None
-                turn_tokens = (
-                    completion.total_tokens
-                    if completion.total_tokens > 0
-                    else max(1, len(completion.text) // 4)
-                )
-                total_tokens += turn_tokens
+                turn_tokens, budget_hit_after_call = _settle_completion_usage(completion)
                 turns_executed = turn
-
-                budget_hit_after_call = False
-                try:
-                    budget.record(
-                        Completion(
-                            text=completion.text,
-                            model=completion.model,
-                            prompt_tokens=completion.prompt_tokens
-                            if completion.total_tokens > 0
-                            else turn_tokens,
-                            completion_tokens=completion.completion_tokens
-                            if completion.total_tokens > 0
-                            else 0,
-                        )
-                    )
-                except ModelBudgetExceeded:
-                    budget_hit_after_call = True
 
                 # 4. Parse model JSON turn strictly.
                 try:
@@ -974,14 +1025,13 @@ class AgentLoop:
                             tainted=session_tainted,
                         )
                     )
-                    self.missions.checkpoint_turn(
-                        session.session_id,
+                    if not _safe_checkpoint_turn(
                         turn_count=turn,
                         tokens_delta=turn_tokens,
-                        tainted=session_tainted,
                         progress=current_progress,
                         summary=f"protocol_error: {error.message}",
-                    )
+                    ):
+                        break
                     if consecutive_error_turns >= self.config.max_consecutive_error_turns:
                         target_status = RunState.FAILED
                         stop_reason = "model_protocol_error"
@@ -1029,11 +1079,9 @@ class AgentLoop:
                             tainted=session_tainted,
                         )
                     )
-                    self.missions.checkpoint_turn(
-                        session.session_id,
+                    _safe_checkpoint_turn(
                         turn_count=turn,
                         tokens_delta=turn_tokens,
-                        tainted=session_tainted,
                         progress=current_progress,
                         summary="final",
                     )
@@ -1054,11 +1102,9 @@ class AgentLoop:
                             tainted=session_tainted,
                         )
                     )
-                    self.missions.checkpoint_turn(
-                        session.session_id,
+                    _safe_checkpoint_turn(
                         turn_count=turn,
                         tokens_delta=turn_tokens,
-                        tainted=session_tainted,
                         progress=current_progress,
                         summary=f"handoff:{stop_reason}",
                     )
@@ -1079,11 +1125,9 @@ class AgentLoop:
                             tainted=session_tainted,
                         )
                     )
-                    self.missions.checkpoint_turn(
-                        session.session_id,
+                    _safe_checkpoint_turn(
                         turn_count=turn,
                         tokens_delta=turn_tokens,
-                        tainted=session_tainted,
                         progress=current_progress,
                         summary=f"wait_event:{stop_reason}",
                     )
@@ -1220,14 +1264,13 @@ class AgentLoop:
                 )
                 if externally_stopped:
                     break
-                self.missions.checkpoint_turn(
-                    session.session_id,
+                if not _safe_checkpoint_turn(
                     turn_count=turn,
                     tokens_delta=turn_tokens,
-                    tainted=session_tainted,
                     progress=current_progress,
                     summary=f"tools:{','.join(c.tool_name for c in calls_to_run)}",
-                )
+                ):
+                    break
 
                 if parked_for_approval:
                     target_status = RunState.AWAITING_APPROVAL
@@ -1285,16 +1328,38 @@ class AgentLoop:
                 target_status = ext_st_h or RunState.CANCELLED
                 stop_reason = ext_rs_h
         if not externally_stopped:
-            _sess, _mission, progress_sha = self.missions.record_handoff(
-                session.session_id,
-                current_progress,
-                target_status=target_status,
-                turn_count=turns_executed,
-                tokens_used_total=total_tokens,
-                tainted=session_tainted,
-                reason=stop_reason,
-                actor=actor,
-            )
+            try:
+                _sess, _mission, progress_sha = self.missions.record_handoff(
+                    session.session_id,
+                    current_progress,
+                    target_status=target_status,
+                    turn_count=turns_executed,
+                    tokens_used_total=total_tokens,
+                    tainted=session_tainted,
+                    reason=stop_reason,
+                    actor=actor,
+                )
+                persisted_tokens = max(persisted_tokens, total_tokens)
+            except HandoffDriftError:
+                stopped_race, ext_st_r, ext_rs_r = _check_external_stop()
+                if stopped_race:
+                    externally_stopped = True
+                    target_status = ext_st_r or RunState.CANCELLED
+                    stop_reason = ext_rs_r
+                else:
+                    raise
+
+        if externally_stopped:
+            unpersisted = max(0, total_tokens - persisted_tokens)
+            if unpersisted > 0:
+                self.missions.record_aborted_token_usage(
+                    session.session_id,
+                    tokens_delta=unpersisted,
+                    turn_count=turns_executed,
+                    actor=actor,
+                    reason=stop_reason,
+                )
+                persisted_tokens += unpersisted
 
         # Memory hygiene: clean ephemeral working scratchpad and record deduplicated episodic fact.
         # Memory persistence enhances chat and must NEVER fail an already-completed reply.

@@ -179,13 +179,37 @@ class EvidenceLedger:
             for drop in ranked[: len(self._entries) - self._max_entries]:
                 self._entries.pop(drop.entry_id, None)
 
-    def hydrate_from_progress(self, progress: ProgressArtifact | None) -> None:
-        """Seed ledger from persisted cross-session `ProgressArtifact.verified_facts`."""
+    def hydrate_from_progress(
+        self,
+        progress: ProgressArtifact | None,
+        *,
+        tainted: bool = False,
+    ) -> None:
+        """Seed ledger and mission blob authorization from persisted `ProgressArtifact.verified_facts`."""
         if progress is None:
             return
+        # Always scan ALL facts for full 64-hex progress archive handles so `blob_read` can retrieve them.
+        for fact in progress.verified_facts:
+            raw = str(fact or "").strip()
+            if raw.startswith("archive_blob:"):
+                digest = raw[len("archive_blob:") :].strip().lower()
+                if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+                    self.register_blob(digest, tainted=tainted)
+                    self.add_entry(
+                        EvidenceEntry(
+                            entry_id=f"archive:{digest[:16]}",
+                            kind="archive",
+                            label="progress_archive",
+                            summary=f"compacted progress archive [blob:{digest}]",
+                            blob_sha256=digest,
+                            tainted=tainted,
+                            priority=94,
+                            turn=0,
+                        )
+                    )
         for idx, fact in enumerate(progress.verified_facts[:16]):
             clean = _compact_one_line(fact, 240)
-            if not clean:
+            if not clean or clean.startswith("archive_blob:"):
                 continue
             kind = "citation" if "[来源:" in clean or clean.startswith("[证据]") else "tool_fact"
             if clean.startswith("[已写入]"):
@@ -199,6 +223,7 @@ class EvidenceLedger:
                     kind=kind,
                     label="",
                     summary=clean,
+                    tainted=tainted,
                     priority=priority,
                     turn=0,
                 )

@@ -563,6 +563,17 @@ class PersonalMemoryStore:
                         existing.memory_id,
                     ),
                 )
+                # Enforce single active version on reactivation (keyed or unkeyed evolution chain).
+                self._supersede_conflicting_active_in_tx(
+                    conn,
+                    scope=clean_scope,
+                    layer=layer,
+                    memory_key=merged_key,
+                    active_memory_id=existing.memory_id,
+                    previous_holder_id=existing.superseded_by,
+                    now=now,
+                    allow_privileged=has_human_confirm,
+                )
                 updated_row = conn.execute(
                     "SELECT * FROM memories WHERE memory_id = ?",
                     (existing.memory_id,),
@@ -574,38 +585,7 @@ class PersonalMemoryStore:
                     requires_confirmation=is_priv and not merged_verified,
                 )
 
-            count = conn.execute(
-                "SELECT COUNT(*) FROM memories WHERE scope = ?",
-                (clean_scope,),
-            ).fetchone()[0]
-            if int(count) >= self.max_records_per_scope:
-                # Reclaim superseded or ultra-cold unprotected rows inline before failing capacity.
-                evict_rows = conn.execute(
-                    """
-                    SELECT memory_id FROM memories
-                    WHERE scope = ? AND pinned = 0 AND layer != ?
-                      AND (superseded_by != '' OR temperature < ?)
-                    ORDER BY CASE WHEN superseded_by != '' THEN 0 ELSE 1 END ASC,
-                             temperature ASC, updated_at ASC
-                    LIMIT 8
-                    """,
-                    (clean_scope, MemoryLayer.PROCEDURAL.value, DEFAULT_FORGET_THRESHOLD),
-                ).fetchall()
-                evict_ids = [str(r["memory_id"]) for r in evict_rows]
-                if evict_ids:
-                    placeholders = ",".join("?" for _ in evict_ids)
-                    conn.execute(
-                        f"DELETE FROM memories WHERE memory_id IN ({placeholders})",
-                        evict_ids,
-                    )
-                    count = conn.execute(
-                        "SELECT COUNT(*) FROM memories WHERE scope = ?",
-                        (clean_scope,),
-                    ).fetchone()[0]
-            if int(count) >= self.max_records_per_scope:
-                raise MemoryCapacityError(
-                    f"memory scope {clean_scope!r} reached capacity ({self.max_records_per_scope})"
-                )
+            self._ensure_scope_capacity_in_tx(conn, clean_scope, now=now)
 
             initial_temp = compute_memory_temperature(
                 layer=layer,
@@ -669,6 +649,15 @@ class PersonalMemoryStore:
                     "source_ref": source_ref[:240],
                 },
             )
+            self._supersede_conflicting_active_in_tx(
+                conn,
+                scope=clean_scope,
+                layer=layer,
+                memory_key=clean_key,
+                active_memory_id=memory_id,
+                now=now,
+                allow_privileged=has_human_confirm,
+            )
             inserted = conn.execute(
                 "SELECT * FROM memories WHERE memory_id = ?",
                 (memory_id,),
@@ -678,6 +667,129 @@ class PersonalMemoryStore:
                 created=True,
                 deduplicated=False,
                 requires_confirmation=requires_confirmation,
+            )
+
+    def _supersede_conflicting_active_in_tx(
+        self,
+        conn: Any,
+        *,
+        scope: str,
+        layer: MemoryLayer,
+        memory_key: str,
+        active_memory_id: str,
+        now: str,
+        previous_holder_id: str = "",
+        allow_privileged: bool = False,
+    ) -> list[str]:
+        """Authoritative single-active-version guard within a transaction.
+
+        Ensures at most ONE active version exists for a non-empty `(scope, layer, memory_key)`
+        and prevents dual active records when reactivating a previously superseded memory.
+        """
+        candidates: dict[str, MemoryRecord] = {}
+        clean_key = str(memory_key or "").strip()
+        if clean_key:
+            rows = conn.execute(
+                """
+                SELECT * FROM memories
+                WHERE scope = ? AND layer = ? AND memory_key = ?
+                  AND memory_id != ? AND superseded_by = ''
+                """,
+                (scope, layer.value, clean_key, active_memory_id),
+            ).fetchall()
+            for r in rows:
+                rec = MemoryRecord.from_row(r)
+                candidates[rec.memory_id] = rec
+
+        if previous_holder_id and previous_holder_id != active_memory_id:
+            holder_row = conn.execute(
+                """
+                SELECT * FROM memories
+                WHERE memory_id = ? AND scope = ? AND layer = ? AND superseded_by = ''
+                """,
+                (previous_holder_id, scope, layer.value),
+            ).fetchone()
+            if holder_row is not None:
+                holder = MemoryRecord.from_row(holder_row)
+                candidates[holder.memory_id] = holder
+
+        superseded_ids: list[str] = []
+        for conflict in candidates.values():
+            if (conflict.pinned or conflict.is_privileged) and not allow_privileged:
+                continue
+            cooled = compute_memory_temperature(
+                layer=conflict.layer,
+                importance=conflict.importance,
+                stability_hours=conflict.stability_hours,
+                access_count=conflict.access_count,
+                last_accessed_at=conflict.last_accessed_at or conflict.updated_at,
+                verified=conflict.verified,
+                tainted=conflict.tainted,
+                pinned=False,
+                superseded_by=active_memory_id,
+                now_iso=now,
+            )
+            conn.execute(
+                """
+                UPDATE memories
+                SET superseded_by = ?, pinned = 0, temperature = ?, updated_at = ?
+                WHERE memory_id = ?
+                """,
+                (active_memory_id, cooled, now, conflict.memory_id),
+            )
+            superseded_ids.append(conflict.memory_id)
+        return superseded_ids
+
+    def _ensure_scope_capacity_in_tx(
+        self,
+        conn: Any,
+        clean_scope: str,
+        *,
+        now: str,
+    ) -> None:
+        """Authoritative scope capacity manager with LIVE temperature recomputation."""
+        count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE scope = ?",
+                (clean_scope,),
+            ).fetchone()[0]
+        )
+        if count < self.max_records_per_scope:
+            return
+
+        rows = conn.execute(
+            """
+            SELECT * FROM memories
+            WHERE scope = ? AND pinned = 0 AND layer != ?
+            """,
+            (clean_scope, MemoryLayer.PROCEDURAL.value),
+        ).fetchall()
+        reclaimable: list[tuple[int, float, str, str]] = []
+        for r in rows:
+            rec = MemoryRecord.from_row(r)
+            live_t = rec.live_temperature(now_iso=now)
+            if rec.superseded_by or live_t < DEFAULT_FORGET_THRESHOLD:
+                priority = 0 if rec.superseded_by else 1
+                reclaimable.append((priority, live_t, rec.updated_at, rec.memory_id))
+
+        reclaimable.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        needed = max(8, count - self.max_records_per_scope + 1)
+        evict_ids = [item[3] for item in reclaimable[:needed]]
+        if evict_ids:
+            placeholders = ",".join("?" for _ in evict_ids)
+            conn.execute(
+                f"DELETE FROM memories WHERE memory_id IN ({placeholders})",
+                evict_ids,
+            )
+            count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE scope = ?",
+                    (clean_scope,),
+                ).fetchone()[0]
+            )
+        if count >= self.max_records_per_scope:
+            raise MemoryCapacityError(
+                f"memory scope {clean_scope!r} reached capacity ({self.max_records_per_scope})"
             )
 
     def propose_preference(
@@ -737,6 +849,8 @@ class PersonalMemoryStore:
                     deduplicated=True,
                     requires_confirmation=not rec.verified,
                 )
+
+            self._ensure_scope_capacity_in_tx(conn, clean_scope, now=now)
 
             memory_id = new_id("mem")
             conn.execute(
@@ -1006,7 +1120,7 @@ class PersonalMemoryStore:
             now_iso=now,
         )
         with self.store.transaction() as conn:
-            # Guarantee acyclic DAG: reactivated target must never remain superseded by the old record.
+            # Guarantee acyclic DAG and single active version across the entire key family.
             conn.execute(
                 """
                 UPDATE memories
@@ -1022,6 +1136,15 @@ class PersonalMemoryStore:
                 WHERE memory_id = ?
                 """,
                 (new_record.memory_id, cooled_temp, now, old_memory_id),
+            )
+            self._supersede_conflicting_active_in_tx(
+                conn,
+                scope=existing.scope,
+                layer=existing.layer,
+                memory_key=existing.memory_key,
+                active_memory_id=new_record.memory_id,
+                now=now,
+                allow_privileged=bool(confirmed_by.strip()),
             )
             self._audit(
                 scope=existing.scope,
@@ -1083,7 +1206,7 @@ class PersonalMemoryStore:
             return True
 
     def forget(self, memory_id: str, *, actor: str = "user", execution_id: str = "") -> bool:
-        """Delete a memory record, restoring any predecessor superseded by it."""
+        """Delete a memory record, restoring ONLY the single most recent predecessor cleanly."""
         now = utc_now()
         with self.store.transaction() as conn:
             row = conn.execute(
@@ -1094,34 +1217,74 @@ class PersonalMemoryStore:
                 return False
             record = MemoryRecord.from_row(row)
             predecessor_rows = conn.execute(
-                "SELECT * FROM memories WHERE superseded_by = ?",
+                """
+                SELECT * FROM memories
+                WHERE superseded_by = ?
+                ORDER BY updated_at DESC, created_at DESC, memory_id DESC
+                """,
                 (memory_id,),
             ).fetchall()
             conn.execute("DELETE FROM memories WHERE memory_id = ?", (memory_id,))
-            restored_ids: list[str] = []
-            for pred_row in predecessor_rows:
-                pred = MemoryRecord.from_row(pred_row)
-                restored_temp = compute_memory_temperature(
-                    layer=pred.layer,
-                    importance=pred.importance,
-                    stability_hours=pred.stability_hours,
-                    access_count=pred.access_count,
-                    last_accessed_at=now,
-                    verified=pred.verified,
-                    tainted=pred.tainted,
-                    pinned=pred.pinned,
-                    superseded_by="",
-                    now_iso=now,
-                )
-                conn.execute(
+
+            # Determine if another active version already exists for this key/chain.
+            survivor_id = ""
+            if record.superseded_by:
+                sup_row = conn.execute(
+                    "SELECT memory_id FROM memories WHERE memory_id = ?",
+                    (record.superseded_by,),
+                ).fetchone()
+                if sup_row is not None:
+                    survivor_id = str(sup_row["memory_id"])
+            if not survivor_id and record.memory_key:
+                active_row = conn.execute(
                     """
-                    UPDATE memories
-                    SET superseded_by = '', temperature = ?, last_accessed_at = ?, updated_at = ?
-                    WHERE memory_id = ?
+                    SELECT memory_id FROM memories
+                    WHERE scope = ? AND layer = ? AND memory_key = ? AND superseded_by = ''
+                    ORDER BY updated_at DESC LIMIT 1
                     """,
-                    (restored_temp, now, now, pred.memory_id),
-                )
-                restored_ids.append(pred.memory_id)
+                    (record.scope, record.layer.value, record.memory_key),
+                ).fetchone()
+                if active_row is not None:
+                    survivor_id = str(active_row["memory_id"])
+
+            restored_ids: list[str] = []
+            if predecessor_rows:
+                if survivor_id:
+                    # Another active version already exists; re-point predecessors to it instead of dual-activating.
+                    for pred_row in predecessor_rows:
+                        conn.execute(
+                            "UPDATE memories SET superseded_by = ?, updated_at = ? WHERE memory_id = ?",
+                            (survivor_id, now, str(pred_row["memory_id"])),
+                        )
+                else:
+                    # Restore ONLY the single most recent predecessor; chain older predecessors onto it.
+                    primary = MemoryRecord.from_row(predecessor_rows[0])
+                    restored_temp = compute_memory_temperature(
+                        layer=primary.layer,
+                        importance=primary.importance,
+                        stability_hours=primary.stability_hours,
+                        access_count=primary.access_count,
+                        last_accessed_at=now,
+                        verified=primary.verified,
+                        tainted=primary.tainted,
+                        pinned=primary.pinned,
+                        superseded_by="",
+                        now_iso=now,
+                    )
+                    conn.execute(
+                        """
+                        UPDATE memories
+                        SET superseded_by = '', temperature = ?, last_accessed_at = ?, updated_at = ?
+                        WHERE memory_id = ?
+                        """,
+                        (restored_temp, now, now, primary.memory_id),
+                    )
+                    restored_ids.append(primary.memory_id)
+                    for older_row in predecessor_rows[1:]:
+                        conn.execute(
+                            "UPDATE memories SET superseded_by = ?, updated_at = ? WHERE memory_id = ?",
+                            (primary.memory_id, now, str(older_row["memory_id"])),
+                        )
             self._audit(
                 scope=record.scope,
                 event_type="MemoryDeleted",

@@ -9,7 +9,61 @@ data class PairingInfo(
     val deviceName: String,
 )
 
+enum class ReportOutcome {
+    CONFIRMED,
+    RETRYABLE_FAILURE,
+    CONFLICT_NEEDS_RECONCILE,
+}
+
+data class ActionReportResult(
+    val outcome: ReportOutcome,
+    val httpCode: Int = 0,
+)
+
+data class SanitizedActionPayload(
+    val ok: Boolean,
+    val resultSummary: String,
+    val error: String,
+)
+
+data class PendingActionRecord(
+    val serverUrl: String,
+    val actionId: String,
+    val deviceId: String,
+    val claimToken: String,
+    val ok: Boolean,
+    val resultSummary: String,
+    val error: String,
+    val state: String = WingsProtocol.STATE_PENDING_UPLOAD,
+    val attemptCount: Int = 0,
+    val lastHttpCode: Int = 0,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+)
+
+data class ClaimedActionItem(
+    val actionId: String,
+    val claimToken: String,
+    val actionKind: String,
+    val targetApp: String,
+    val payloadJson: String,
+)
+
+interface ActionResultQueueStorage {
+    fun listPendingUpload(serverUrl: String): List<PendingActionRecord>
+    fun knownActionIds(serverUrl: String): Set<String>
+    fun upsert(record: PendingActionRecord)
+    fun markConfirmed(serverUrl: String, actionId: String)
+    fun markRetryAttempt(serverUrl: String, actionId: String, httpCode: Int, updatedAtMs: Long)
+    fun markConflict(serverUrl: String, actionId: String, httpCode: Int, updatedAtMs: Long)
+}
+
 object WingsProtocol {
+    const val MAX_RESULT_SUMMARY_CHARS = 500
+    const val MAX_ERROR_CHARS = 300
+    const val STATE_PENDING_UPLOAD = "PENDING_UPLOAD"
+    const val STATE_CONFLICT = "CONFLICT_NEEDS_RECONCILE"
+
     val DEFAULT_WHITELIST_PACKAGES = setOf(
         "com.ss.android.lark",        // 飞书
         "com.tencent.wework",         // 企业微信
@@ -84,5 +138,106 @@ object WingsProtocol {
             .filter { it.isNotEmpty() }
             .toSet()
         return parsed.ifEmpty { DEFAULT_WHITELIST_PACKAGES }
+    }
+
+    /** Enforce client-server wire bounds so valid screen summaries never fail HTTP 422 validation. */
+    fun sanitizeActionResult(
+        ok: Boolean,
+        resultSummary: String,
+        error: String,
+    ): SanitizedActionPayload {
+        val cleanSummary = if (ok) resultSummary.trim().take(MAX_RESULT_SUMMARY_CHARS) else ""
+        val cleanError = if (!ok) error.trim().take(MAX_ERROR_CHARS) else ""
+        return SanitizedActionPayload(
+            ok = ok,
+            resultSummary = cleanSummary,
+            error = cleanError,
+        )
+    }
+
+    /** Distinguish confirmed 2xx, transient retryable failures, and permanent conflicts needing reconcile. */
+    fun classifyReportHttpStatus(httpCode: Int): ReportOutcome {
+        return when {
+            httpCode in 200..299 -> ReportOutcome.CONFIRMED
+            httpCode == 0 || httpCode == 408 || httpCode == 429 || httpCode == 401 || httpCode == 403 || httpCode >= 500 ->
+                ReportOutcome.RETRYABLE_FAILURE
+            httpCode in 400..499 -> ReportOutcome.CONFLICT_NEEDS_RECONCILE
+            else -> ReportOutcome.RETRYABLE_FAILURE
+        }
+    }
+}
+
+/**
+ * Pure-JVM authoritative action delivery coordinator shared by WingsAccessibilityService and unit tests.
+ * Guarantees: flush server-scoped queue first, persist locally before network report, never re-execute
+ * known action IDs, never silently discard conflicts, and isolate queues by serverUrl.
+ */
+class ActionDeliveryCoordinator(private val storage: ActionResultQueueStorage) {
+    fun flushPending(
+        serverUrl: String,
+        reportFn: (PendingActionRecord) -> ActionReportResult,
+        nowMs: () -> Long = { System.currentTimeMillis() },
+    ): Set<String> {
+        val pending = storage.listPendingUpload(serverUrl)
+        for (rec in pending) {
+            if (rec.actionId.isBlank()) continue
+            val res = reportFn(rec)
+            when (res.outcome) {
+                ReportOutcome.CONFIRMED -> storage.markConfirmed(serverUrl, rec.actionId)
+                ReportOutcome.CONFLICT_NEEDS_RECONCILE ->
+                    storage.markConflict(serverUrl, rec.actionId, res.httpCode, nowMs())
+                ReportOutcome.RETRYABLE_FAILURE ->
+                    storage.markRetryAttempt(serverUrl, rec.actionId, res.httpCode, nowMs())
+            }
+        }
+        return storage.knownActionIds(serverUrl)
+    }
+
+    fun processCycle(
+        serverUrl: String,
+        deviceId: String,
+        claimFn: (String) -> List<ClaimedActionItem>,
+        executeFn: (ClaimedActionItem) -> Pair<Boolean, String>,
+        reportFn: (PendingActionRecord) -> ActionReportResult,
+        nowMs: () -> Long = { System.currentTimeMillis() },
+    ) {
+        val knownIds = flushPending(serverUrl, reportFn, nowMs).toMutableSet()
+        val claimed = claimFn(deviceId)
+        for (item in claimed) {
+            if (item.actionId.isBlank() || item.actionId in knownIds) continue
+            val (ok, rawSummary) = executeFn(item)
+            val sanitized = WingsProtocol.sanitizeActionResult(
+                ok = ok,
+                resultSummary = if (ok) rawSummary else "",
+                error = if (ok) "" else rawSummary,
+            )
+            val ts = nowMs()
+            val record = PendingActionRecord(
+                serverUrl = serverUrl,
+                actionId = item.actionId,
+                deviceId = deviceId,
+                claimToken = item.claimToken,
+                ok = sanitized.ok,
+                resultSummary = sanitized.resultSummary,
+                error = sanitized.error,
+                state = WingsProtocol.STATE_PENDING_UPLOAD,
+                attemptCount = 0,
+                lastHttpCode = 0,
+                createdAtMs = ts,
+                updatedAtMs = ts,
+            )
+            // Persist locally BEFORE uploading so crashes/timeouts only retry delivery, never UI execution
+            storage.upsert(record)
+            knownIds.add(item.actionId)
+
+            val res = reportFn(record)
+            when (res.outcome) {
+                ReportOutcome.CONFIRMED -> storage.markConfirmed(serverUrl, record.actionId)
+                ReportOutcome.CONFLICT_NEEDS_RECONCILE ->
+                    storage.markConflict(serverUrl, record.actionId, res.httpCode, nowMs())
+                ReportOutcome.RETRYABLE_FAILURE ->
+                    storage.markRetryAttempt(serverUrl, record.actionId, res.httpCode, nowMs())
+            }
+        }
     }
 }

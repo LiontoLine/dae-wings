@@ -2216,37 +2216,83 @@
     if (!Array.isArray(actions) || !actions.length) {
       return '<div class="dots-empty">暂无跨 App 无障碍操作队列。</div>';
     }
+    var statusLabels = {
+      AWAITING_APPROVAL: "待批准",
+      APPROVED: "已批准·待领取",
+      CLAIMED: "手机执行中",
+      RECONCILE_REQUIRED: "结果未知·需核对",
+      EXECUTED: "已执行",
+      FAILED: "执行失败",
+      REJECTED: "已拒绝",
+    };
     return actions
       .map(function (a) {
         var tone =
           a.status === "EXECUTED"
             ? "ok"
-            : a.status === "AWAITING_APPROVAL"
+            : a.status === "AWAITING_APPROVAL" || a.status === "RECONCILE_REQUIRED"
               ? "warn"
               : a.status === "FAILED" || a.status === "REJECTED"
                 ? "bad"
                 : "neutral";
-        var btns =
-          a.status === "AWAITING_APPROVAL"
-            ? '<button type="button" class="wings-btn primary small" data-ma-approve="' +
-              esc(a.action_id) +
-              '">批准在手机执行</button>' +
-              '<button type="button" class="wings-btn ghost small" data-ma-reject="' +
-              esc(a.action_id) +
-              '">拒绝</button>'
-            : "";
+        var btns = "";
+        if (a.status === "AWAITING_APPROVAL") {
+          btns =
+            '<button type="button" class="wings-btn primary small" data-ma-approve="' +
+            esc(a.action_id) +
+            '">批准在手机执行</button>' +
+            '<button type="button" class="wings-btn ghost small" data-ma-reject="' +
+            esc(a.action_id) +
+            '">拒绝</button>';
+        } else if (a.status === "APPROVED") {
+          btns =
+            '<button type="button" class="wings-btn ghost small" data-ma-reject="' +
+            esc(a.action_id) +
+            '">撤回未领取动作</button>';
+        } else if (a.status === "RECONCILE_REQUIRED") {
+          var tokAttr = a.claim_token ? ' data-ma-claim-token="' + esc(a.claim_token) + '"' : "";
+          btns =
+            '<button type="button" class="wings-btn primary small" data-ma-reconcile="' +
+            esc(a.action_id) +
+            '" data-ma-outcome="EXECUTED"' +
+            tokAttr +
+            ">确认已执行</button>" +
+            '<button type="button" class="wings-btn ghost small" data-ma-reconcile="' +
+            esc(a.action_id) +
+            '" data-ma-outcome="FAILED"' +
+            tokAttr +
+            ">标记失败</button>" +
+            '<button type="button" class="wings-btn ghost small" data-ma-reconcile="' +
+            esc(a.action_id) +
+            '" data-ma-outcome="REAPPROVE"' +
+            tokAttr +
+            ">重新批准</button>";
+        }
+        var metaParts = [
+          esc(a.reason || (a.payload && (a.payload.text || a.payload.url)) || "跨 App 协助请求"),
+        ];
+        if (a.claimed_by_device_id) {
+          metaParts.push("设备：" + esc(a.claimed_by_device_id));
+        }
+        if (a.result_summary) {
+          metaParts.push("结果：" + esc(a.result_summary));
+        }
+        if (a.error) {
+          metaParts.push("说明：" + esc(a.error));
+        }
         return (
-          '<article class="dots-card"><div class="dots-card-head"><strong>' +
+          '<article class="dots-card" data-ma-status="' +
+          esc(a.status) +
+          '"><div class="dots-card-head"><strong>' +
           esc(a.target_app) +
           " · " +
           esc(a.action_kind) +
           '</strong><span class="dots-pill ' +
           tone +
           '">' +
-          esc(a.status) +
+          esc(statusLabels[a.status] || a.status) +
           '</span></div><div class="dots-kv">' +
-          esc(a.reason || (a.payload && (a.payload.text || a.payload.url)) || "跨 App 协助请求") +
-          (a.result_summary ? " · 结果：" + esc(a.result_summary) : "") +
+          metaParts.join(" · ") +
           "</div>" +
           (btns ? '<div class="dots-card-actions">' + btns + "</div>" : "") +
           "</article>"
@@ -6574,6 +6620,19 @@
           api("/api/dots/mobile/actions/" + encodeURIComponent(rejBtn.dataset.maReject) + "/reject", {
             method: "POST",
             body: JSON.stringify({ rejected_by: "owner", reason: "rejected_in_workbench" }),
+          }).then(refreshMobileBridge);
+          return;
+        }
+        var recBtn = ev.target.closest("[data-ma-reconcile]");
+        if (recBtn) {
+          api("/api/dots/mobile/actions/" + encodeURIComponent(recBtn.dataset.maReconcile) + "/reconcile", {
+            method: "POST",
+            body: JSON.stringify({
+              outcome: recBtn.dataset.maOutcome || "FAILED",
+              actor: "owner",
+              note: "reconciled_in_workbench",
+              expected_claim_token: recBtn.dataset.maClaimToken || "",
+            }),
           }).then(refreshMobileBridge);
         }
       });

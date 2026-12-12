@@ -523,6 +523,8 @@ class DotsRuntime:
         self._coding_worker_factory = coding_worker_factory
         self.blob_store = ContentAddressedBlobStore(self.workspace_root / "blobs")
         self.outbox = ToolOutbox(store, self.blob_store)
+        # Reconcile any orphaned PENDING outbox intents left behind by an abrupt crash / SIGKILL.
+        self.outbox.reconcile_orphaned_pending(actor="startup_reconcile")
         self.missions = MissionManager(store, self.blob_store, outbox=self.outbox)
         self.memory = PersonalMemoryStore(store)
         self.channels = channels or _build_default_channels()
@@ -867,6 +869,13 @@ class DotsRuntime:
         }
 
     # ------------------------------------------------------------ tool & loop construction
+    def _mission_authorized_blobs(self, mission_id: str) -> dict[str, bool]:
+        """Authoritative mission blob ACL merging event blobs and compacted progress archives."""
+        merged = self.events.mission_authorized_blobs(mission_id)
+        for sha, tainted in self.missions.authorized_archive_blobs(mission_id).items():
+            merged[sha] = bool(merged.get(sha, False) or tainted)
+        return merged
+
     def _build_loop_for_mission(
         self,
         mission: MissionRecord,
@@ -957,7 +966,14 @@ class DotsRuntime:
             elif etype == "approved_tool_executed":
                 done_outbox = str(cleaned.get("outbox_id") or "")
                 if done_outbox:
-                    self._delete_pending_call(done_outbox)
+                    outbox_rec = self.outbox.get(done_outbox)
+                    # Only discard saved call arguments once the outbox reached a terminal state.
+                    if outbox_rec is not None and outbox_rec.status in {
+                        OutboxStatus.EXECUTED,
+                        OutboxStatus.REJECTED,
+                        OutboxStatus.FAILED,
+                    }:
+                        self._delete_pending_call(done_outbox)
             elif etype == "approval_parked":
                 raw_args = cleaned.pop("call_arguments", None)
                 outbox_id = str(cleaned.get("outbox_id") or "")
@@ -1003,7 +1019,7 @@ class DotsRuntime:
             registry,
             self.blob_store,
             authorized_blobs_provider=lambda: {
-                **self.events.mission_authorized_blobs(mission.mission_id),
+                **self._mission_authorized_blobs(mission.mission_id),
                 **loop.authorized_blobs(),
             },
         )
@@ -1178,30 +1194,41 @@ class DotsRuntime:
             if save_preference:
                 rule_text = (preference_rule.strip() or memory_input_text.strip())[:600]
                 if rule_text:
-                    outcome = self.memory.remember(
-                        layer=MemoryLayer.SEMANTIC,
-                        scope="global",
-                        memory_key=f"pref.rule.{sha256_text(rule_text)[:10]}",
-                        content=rule_text,
-                        importance=0.8,
-                        pinned=False,
-                        confirmed_by=actor,
-                        tainted=False,
-                        source_ref=f"revision_rule:{mission_id}",
-                        actor=actor,
-                    )
-                    saved_preference = outcome.record.to_dict()
-                    self.events.publish(
-                        mission_id,
-                        "preference_saved",
-                        {
-                            "memory_id": outcome.record.memory_id,
-                            "memory_key": outcome.record.memory_key,
-                            "content": outcome.record.content,
-                            "actor": actor,
-                        },
-                        actor=actor,
-                    )
+                    try:
+                        outcome = self.memory.remember(
+                            layer=MemoryLayer.SEMANTIC,
+                            scope="global",
+                            memory_key=f"pref.rule.{sha256_text(rule_text)[:10]}",
+                            content=rule_text,
+                            importance=0.8,
+                            pinned=False,
+                            confirmed_by=actor,
+                            tainted=False,
+                            source_ref=f"revision_rule:{mission_id}",
+                            actor=actor,
+                        )
+                        saved_preference = outcome.record.to_dict()
+                        self.events.publish(
+                            mission_id,
+                            "preference_saved",
+                            {
+                                "memory_id": outcome.record.memory_id,
+                                "memory_key": outcome.record.memory_key,
+                                "content": outcome.record.content,
+                                "actor": actor,
+                            },
+                            actor=actor,
+                        )
+                    except Exception as pref_err:  # noqa: BLE001 - memory capacity/write error must never block chat
+                        self.events.publish(
+                            mission_id,
+                            "preference_save_skipped",
+                            {
+                                "reason": redact_text(str(pref_err))[:240],
+                                "actor": actor,
+                            },
+                            actor=actor,
+                        )
 
             if message.strip():
                 msg_payload: dict[str, Any] = {
@@ -1240,7 +1267,7 @@ class DotsRuntime:
                     user_message=message,
                     approved_calls=approved_calls or (),
                     conversation_history=prior_history,
-                    initial_authorized_blobs=self.events.mission_authorized_blobs(mission_id),
+                    initial_authorized_blobs=self._mission_authorized_blobs(mission_id),
                     actor=actor,
                 )
                 for trace in result.traces:
@@ -2029,7 +2056,7 @@ class DotsRuntime:
         raw = digest.strip().lower()
         if not (8 <= len(raw) <= 64) or any(c not in "0123456789abcdef" for c in raw):
             raise DotsRuntimeError("invalid blob digest")
-        authorized = self.events.mission_authorized_blobs(mission_id)
+        authorized = self._mission_authorized_blobs(mission_id)
         matches = [full for full in authorized if full.startswith(raw)]
         if not matches:
             raise DotsFileNotFound(f"blob {raw!r} is not authorized for mission {mission_id!r}")
@@ -2827,8 +2854,15 @@ class DotsRuntime:
         )
         pending_actions = self.mobile.list_actions(status="AWAITING_APPROVAL", limit=20)
         approved_actions = self.mobile.list_actions(status="APPROVED", limit=20)
+        reconcile_actions = self.mobile.list_actions(status="RECONCILE_REQUIRED", limit=20)
         running_n = int(summary.get("running") or 0)
-        attn_n = int(summary.get("attention") or 0) + int(summary.get("pending_sync") or 0) + pending_approvals + len(pending_actions)
+        attn_n = (
+            int(summary.get("attention") or 0)
+            + int(summary.get("pending_sync") or 0)
+            + pending_approvals
+            + len(pending_actions)
+            + len(reconcile_actions)
+        )
         if running_n > 0:
             headline = f"正在推进 {running_n} 项任务"
         elif attn_n > 0:
@@ -2842,6 +2876,7 @@ class DotsRuntime:
             "pending_approvals": pending_approvals,
             "pending_actions_count": len(pending_actions),
             "approved_actions_count": len(approved_actions),
+            "reconcile_actions_count": len(reconcile_actions),
             "headline": headline,
             "top_items": snap["items"][:8],
             "yesterday_day": snap["yesterday_day"],

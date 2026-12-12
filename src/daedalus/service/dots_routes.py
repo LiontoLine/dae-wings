@@ -32,7 +32,7 @@ from daedalus.harness.evidence import SourceEvidenceError
 from daedalus.harness.handoff import DailyBudgetExhausted, HandoffDriftError, HandoffError
 from daedalus.harness.memory import MemoryError as HarnessMemoryError
 from daedalus.harness.memory import MemoryPoisoningBlocked
-from daedalus.harness.mobile_bridge import MobileBridgeError, MobileNotFoundError
+from daedalus.harness.mobile_bridge import MobileBridgeError, MobileConflictError, MobileNotFoundError
 from daedalus.harness.outbox import OutboxError
 from daedalus.harness.radar import RadarError, RadarNotFoundError
 from daedalus.harness.runtime import (
@@ -287,8 +287,8 @@ class MobileActionRejectRequest(BaseModel):
 
 class MobileActionResultRequest(BaseModel):
     ok: bool = True
-    result_summary: str = Field(default="", max_length=300)
-    error: str = Field(default="", max_length=200)
+    result_summary: str = Field(default="", max_length=600)
+    error: str = Field(default="", max_length=400)
     claim_token: str = Field(default="", max_length=80)
     device_id: str = Field(default="", max_length=64)
 
@@ -303,6 +303,7 @@ class MobileActionReconcileRequest(BaseModel):
     outcome: Literal["EXECUTED", "FAILED", "REAPPROVE"]
     actor: str = Field(default="owner", min_length=1, max_length=60)
     note: str = Field(default="", max_length=200)
+    expected_claim_token: str = Field(default="", max_length=80)
 
 
 def _raise_http(error: Exception) -> None:
@@ -316,7 +317,10 @@ def _raise_http(error: Exception) -> None:
         (IdentityError, IdentityRequired, MemoryPoisoningBlocked, ConnectorScopeDenied),
     ):
         raise HTTPException(status_code=403, detail=str(error)) from error
-    if isinstance(error, (OutboxError, HandoffDriftError, DailyBudgetExhausted, IllegalTransition)):
+    if isinstance(
+        error,
+        (OutboxError, HandoffDriftError, DailyBudgetExhausted, IllegalTransition, MobileConflictError),
+    ):
         raise HTTPException(status_code=409, detail=str(error)) from error
     if isinstance(
         error,
@@ -1194,6 +1198,7 @@ def dots_router(state: Any) -> APIRouter:
                 outcome=body.outcome,
                 actor=body.actor,
                 note=body.note,
+                expected_claim_token=body.expected_claim_token,
             )
             return {"action": action}
         except Exception as error:
