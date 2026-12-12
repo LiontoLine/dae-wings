@@ -158,10 +158,29 @@ def _clean_clause(raw: str) -> str:
     return text
 
 
+_SCHEDULED_OR_SYSTEM_PREFIXES = (
+    "[TRIGGER:",
+    "[SCHEDULED_TASK:",
+)
+_SYSTEM_SNAPSHOT_MARKER = "=== SYSTEM HARVESTED EVIDENCE SNAPSHOT ==="
+
+
+def is_scheduled_or_system_prompt(raw: str, *, actor: str = "") -> bool:
+    """True when text originates from an automated trigger/evidence snapshot rather than user chat."""
+    if str(actor or "").strip().lower().startswith("trigger:"):
+        return True
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    if text.startswith(_SCHEDULED_OR_SYSTEM_PREFIXES):
+        return True
+    return _SYSTEM_SNAPSHOT_MARKER in text
+
+
 def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandidate]:
     """Deterministically classify durable background facts vs standing preference rules."""
     raw = _strip_attached_source_metadata(user_message)
-    if not raw or raw.startswith("[TRIGGER:") or len(raw) > 2000:
+    if not raw or is_scheduled_or_system_prompt(raw) or len(raw) > 2000:
         return []
     if scan_text(raw):
         return []
@@ -269,7 +288,11 @@ def run_auto_memory_maintenance(
     evolved: list[dict[str, Any]] = []
     proposed: list[dict[str, Any]] = []
 
-    if not session_tainted and user_message.strip():
+    if (
+        not session_tainted
+        and user_message.strip()
+        and not is_scheduled_or_system_prompt(user_message, actor=actor)
+    ):
         candidates = classify_and_extract_candidates(user_message)
         existing_global_semantic = memory.list_memories(
             scopes=("global",),

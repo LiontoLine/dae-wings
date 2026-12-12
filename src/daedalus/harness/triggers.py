@@ -40,7 +40,7 @@ from daedalus.harness.channels import (
     NotificationMessage,
     NotificationSeverity,
 )
-from daedalus.harness.contracts import TriggerKind
+from daedalus.harness.contracts import TriggerKind, classify_pause_block_reason
 from daedalus.harness.handoff import MissionManager
 from daedalus.infrastructure.knowledge import atomic_json
 from daedalus.infrastructure.store.event_store import EventStore
@@ -613,13 +613,39 @@ class TriggerDaemon:
                 str(r[1])
                 for r in conn.execute("PRAGMA table_info(trigger_runs)").fetchall()
             }
+            added_legacy_cols = False
             if "dispatch_status" not in existing_cols:
                 conn.execute(
                     "ALTER TABLE trigger_runs ADD COLUMN dispatch_status TEXT NOT NULL DEFAULT 'DISPATCHED'"
                 )
+                added_legacy_cols = True
             if "execution_status" not in existing_cols:
                 conn.execute(
                     "ALTER TABLE trigger_runs ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'RUNNING'"
+                )
+                added_legacy_cols = True
+            # Backfill legacy rows so upgraded historical receipts never display execution_status='RUNNING'
+            if added_legacy_cols or conn.execute(
+                "SELECT 1 FROM trigger_runs WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING' LIMIT 1"
+            ).fetchone() is not None:
+                conn.execute(
+                    """
+                    UPDATE trigger_runs
+                    SET dispatch_status = CASE
+                            WHEN status = 'FAILED' AND session_id = '' THEN 'DISPATCH_FAILED'
+                            ELSE 'DISPATCHED'
+                        END,
+                        execution_status = CASE status
+                            WHEN 'SUCCEEDED' THEN 'COMPLETED'
+                            WHEN 'NEEDS_CONFIRMATION' THEN 'COMPLETED'
+                            WHEN 'PARTIAL' THEN 'COMPLETED'
+                            WHEN 'FAILED' THEN 'FAILED'
+                            WHEN 'RECONCILE_REQUIRED' THEN 'INTERRUPTED'
+                            WHEN 'SKIPPED' THEN 'SKIPPED'
+                            ELSE execution_status
+                        END
+                    WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING'
+                    """
                 )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS trigger_runs_trg_started_idx "
@@ -627,13 +653,18 @@ class TriggerDaemon:
             )
 
     def _hydrate_failure_backoff_from_runs(self) -> None:
-        """Restore consecutive failure backoff streaks across restarts with a bounded scan."""
+        """Restore per-trigger failure backoff streaks across restarts without cross-trigger starvation."""
         rows = self.store.connection.execute(
             """
-            SELECT trigger_id, status, COALESCE(NULLIF(finished_at, ''), started_at) AS ts
-            FROM trigger_runs
-            ORDER BY started_at DESC
-            LIMIT 500
+            SELECT trigger_id, status, ts FROM (
+                SELECT trigger_id,
+                       status,
+                       COALESCE(NULLIF(finished_at, ''), started_at) AS ts,
+                       ROW_NUMBER() OVER (PARTITION BY trigger_id ORDER BY started_at DESC) AS _rn
+                FROM trigger_runs
+            )
+            WHERE _rn <= 20
+            ORDER BY trigger_id ASC, _rn ASC
             """
         ).fetchall()
         grouped: dict[str, list[tuple[str, str]]] = {}
@@ -806,7 +837,7 @@ class TriggerDaemon:
         return result
 
     def _pause_block_reason(self, mission_id: str) -> str:
-        """Distinguish explicit user/drift pauses from normal periodic handoff, budget, or error-recovery pauses."""
+        """Distinguish explicit user/drift pauses from resumable budget, handoff, or recovery pauses."""
         row = self.store.connection.execute(
             """
             SELECT event_type, actor, payload
@@ -820,41 +851,17 @@ class TriggerDaemon:
         ).fetchone()
         if row is None or str(row["event_type"]) != "MissionPaused":
             return ""
-        actor_l = str(row["actor"] or "").strip().lower()
         try:
             payload = json.loads(str(row["payload"] or "{}"))
             if not isinstance(payload, dict):
                 payload = {}
-            reason_l = str(payload.get("reason") or "").strip().lower()
         except json.JSONDecodeError:
             payload = {}
-            reason_l = ""
-        if actor_l == "periodic_verifier" or "drift" in reason_l:
-            return "mission_paused_drift"
-        # Error-recovery pauses from transient model/runtime errors MUST allow exponential
-        # failure backoff (not user-pause blocking) to govern the next retry.
-        if payload.get("recovered") is True or actor_l in {"runtime_error_recovery", "recovery"}:
-            return ""
-        resumable_reasons = {
-            "done",
-            "cycle_complete",
-            "handoff",
-            "session_handoff",
-            "periodic_handoff",
-            "budget_exhausted",
-            "daily_budget_exceeded",
-            "turn_limit",
-            "max_turns_reached",
-            "max_tokens_reached",
-            "max_wall_sec_reached",
-        }
-        if actor_l in {"harness", "agent_loop"} and (
-            not reason_l or reason_l in resumable_reasons or reason_l.startswith(("budget_", "turn_", "handoff"))
-        ):
-            return ""
-        if reason_l in resumable_reasons and actor_l not in {"user", "owner", "periodic_verifier"}:
-            return ""
-        return "mission_paused_by_user"
+        return classify_pause_block_reason(
+            str(row["actor"] or ""),
+            str(payload.get("reason") or ""),
+            payload,
+        )
 
     # ------------------------------------------------------------------ kill switch
     def kill_switch_status(self) -> dict[str, Any]:
@@ -1511,12 +1518,16 @@ class TriggerDaemon:
         error: str = "",
         now_dt: datetime | None = None,
         rollback_fire_count: bool = True,
+        skipped: bool = False,
     ) -> TriggerRunReceipt | None:
         """Finalize a dispatched trigger run receipt with separated dispatch/execution/delivery state."""
         eff_now = now_dt or datetime.now(UTC)
         now_iso = eff_now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         grade_clean = str(delivery_grade or "").strip().upper()[:40]
-        if not ok:
+        if skipped or str(execution_status or "").strip().upper() == "SKIPPED":
+            final_status = "SKIPPED"
+            eff_exec_status = "SKIPPED"
+        elif not ok:
             final_status = "FAILED"
             eff_exec_status = str(execution_status or "FAILED").strip().upper()[:40]
         else:
@@ -1567,8 +1578,8 @@ class TriggerDaemon:
                     run_id,
                 ),
             )
-            if not ok and rollback_fire_count and prev_status == "DISPATCHED":
-                # Do NOT count failed launches as completed daily executions.
+            if (not ok or final_status == "SKIPPED") and rollback_fire_count and prev_status == "DISPATCHED":
+                # Do NOT count failed or skipped launches as completed daily executions.
                 conn.execute(
                     """
                     UPDATE triggers
@@ -1583,15 +1594,16 @@ class TriggerDaemon:
                 (run_id,),
             ).fetchone()
 
-        with self._lock:
-            if ok:
-                self._consecutive_failures.pop(trigger_id, None)
-                self._last_failure_at.pop(trigger_id, None)
-                for k in [k for k in self._blocked_cooldown if k[0] == trigger_id]:
-                    self._blocked_cooldown.pop(k, None)
-            else:
-                self._consecutive_failures[trigger_id] = self._consecutive_failures.get(trigger_id, 0) + 1
-                self._last_failure_at[trigger_id] = eff_now
+        if final_status != "SKIPPED":
+            with self._lock:
+                if ok:
+                    self._consecutive_failures.pop(trigger_id, None)
+                    self._last_failure_at.pop(trigger_id, None)
+                    for k in [k for k in self._blocked_cooldown if k[0] == trigger_id]:
+                        self._blocked_cooldown.pop(k, None)
+                else:
+                    self._consecutive_failures[trigger_id] = self._consecutive_failures.get(trigger_id, 0) + 1
+                    self._last_failure_at[trigger_id] = eff_now
         return TriggerRunReceipt.from_row(updated_row) if updated_row is not None else None
 
     # ---------------------------------------------------------- evaluation entry points

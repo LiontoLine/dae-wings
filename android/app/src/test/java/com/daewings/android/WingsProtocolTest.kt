@@ -8,6 +8,57 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WingsProtocolTest {
+    private class InMemoryQueueStore : ActionResultQueueStorage {
+        val rows = linkedMapOf<Triple<String, String, String>, PendingActionRecord>()
+
+        override fun listPendingUpload(serverUrl: String): List<PendingActionRecord> =
+            rows.values.filter { it.serverUrl == serverUrl && it.state == WingsProtocol.STATE_PENDING_UPLOAD }
+
+        override fun knownAttemptKeys(serverUrl: String): Set<String> =
+            rows.values.filter { it.serverUrl == serverUrl }.map { it.attemptKey }.toSet()
+
+        override fun upsert(record: PendingActionRecord) {
+            rows[Triple(record.serverUrl, record.actionId, record.attemptKey)] = record
+        }
+
+        override fun markConfirmed(serverUrl: String, actionId: String, attemptKey: String) {
+            rows.remove(Triple(serverUrl, actionId, attemptKey))
+        }
+
+        override fun markRetryAttempt(
+            serverUrl: String,
+            actionId: String,
+            attemptKey: String,
+            httpCode: Int,
+            updatedAtMs: Long,
+        ) {
+            val k = Triple(serverUrl, actionId, attemptKey)
+            val cur = rows[k] ?: return
+            rows[k] = cur.copy(
+                attemptCount = cur.attemptCount + 1,
+                lastHttpCode = httpCode,
+                updatedAtMs = updatedAtMs,
+            )
+        }
+
+        override fun markConflict(
+            serverUrl: String,
+            actionId: String,
+            attemptKey: String,
+            httpCode: Int,
+            updatedAtMs: Long,
+        ) {
+            val k = Triple(serverUrl, actionId, attemptKey)
+            val cur = rows[k] ?: return
+            rows[k] = cur.copy(
+                state = WingsProtocol.STATE_CONFLICT,
+                attemptCount = cur.attemptCount + 1,
+                lastHttpCode = httpCode,
+                updatedAtMs = updatedAtMs,
+            )
+        }
+    }
+
     @Test
     fun parsePairUriValidatesSchemeAndParams() {
         val parsed = WingsProtocol.parsePairUri(
@@ -86,55 +137,8 @@ class WingsProtocolTest {
 
     @Test
     fun actionDeliveryCoordinatorRetriesWithoutReexecutionIsolatesServersAndUnblocksExplicitReapprove() {
-        val rows = linkedMapOf<Triple<String, String, String>, PendingActionRecord>()
-        val memStore = object : ActionResultQueueStorage {
-            override fun listPendingUpload(serverUrl: String): List<PendingActionRecord> =
-                rows.values.filter { it.serverUrl == serverUrl && it.state == WingsProtocol.STATE_PENDING_UPLOAD }
-
-            override fun knownAttemptKeys(serverUrl: String): Set<String> =
-                rows.values.filter { it.serverUrl == serverUrl }.map { it.attemptKey }.toSet()
-
-            override fun upsert(record: PendingActionRecord) {
-                rows[Triple(record.serverUrl, record.actionId, record.attemptKey)] = record
-            }
-
-            override fun markConfirmed(serverUrl: String, actionId: String, attemptKey: String) {
-                rows.remove(Triple(serverUrl, actionId, attemptKey))
-            }
-
-            override fun markRetryAttempt(
-                serverUrl: String,
-                actionId: String,
-                attemptKey: String,
-                httpCode: Int,
-                updatedAtMs: Long,
-            ) {
-                val k = Triple(serverUrl, actionId, attemptKey)
-                val cur = rows[k] ?: return
-                rows[k] = cur.copy(
-                    attemptCount = cur.attemptCount + 1,
-                    lastHttpCode = httpCode,
-                    updatedAtMs = updatedAtMs,
-                )
-            }
-
-            override fun markConflict(
-                serverUrl: String,
-                actionId: String,
-                attemptKey: String,
-                httpCode: Int,
-                updatedAtMs: Long,
-            ) {
-                val k = Triple(serverUrl, actionId, attemptKey)
-                val cur = rows[k] ?: return
-                rows[k] = cur.copy(
-                    state = WingsProtocol.STATE_CONFLICT,
-                    attemptCount = cur.attemptCount + 1,
-                    lastHttpCode = httpCode,
-                    updatedAtMs = updatedAtMs,
-                )
-            }
-        }
+        val memStore = InMemoryQueueStore()
+        val rows = memStore.rows
 
         val coordinator = ActionDeliveryCoordinator(memStore)
         var execCount = 0

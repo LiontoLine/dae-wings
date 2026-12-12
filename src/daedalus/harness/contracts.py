@@ -80,6 +80,89 @@ class TriggerKind(StrEnum):
     FILE_WATCH = "file_watch"
 
 
+class PauseReason(StrEnum):
+    """Canonical pause/stop reasons shared across AgentLoop, MissionManager, and TriggerDaemon."""
+
+    # Auto-resumable operational pauses (scheduled triggers MAY resume on next allowed slot)
+    TOKEN_BUDGET_EXCEEDED = "token_budget_exceeded"
+    DAILY_BUDGET_EXCEEDED = "daily_budget_exceeded"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    WALL_CLOCK_EXCEEDED = "wall_clock_exceeded"
+    MAX_TURNS_REACHED = "max_turns_reached"
+    PERIODIC_HANDOFF = "periodic_handoff"
+    SESSION_HANDOFF = "session_handoff"
+    ERROR_RECOVERY = "error_recovery"
+    PROCESS_INTERRUPTED = "process_interrupted"
+    PROCESS_RESTARTED_WHILE_RUNNING = "process_restarted_while_running"
+
+    # Explicit human or integrity holds (scheduled triggers MUST NOT auto-resume)
+    PAUSED_BY_USER = "paused_by_user"
+    PAUSED_BY_OWNER = "paused_by_owner"
+    DRIFT_DETECTED = "DRIFT_DETECTED"
+
+
+AUTO_RESUMABLE_PAUSE_REASONS: frozenset[str] = frozenset(
+    {
+        PauseReason.TOKEN_BUDGET_EXCEEDED.value,
+        PauseReason.DAILY_BUDGET_EXCEEDED.value,
+        PauseReason.BUDGET_EXHAUSTED.value,
+        PauseReason.WALL_CLOCK_EXCEEDED.value,
+        PauseReason.MAX_TURNS_REACHED.value,
+        PauseReason.PERIODIC_HANDOFF.value,
+        PauseReason.SESSION_HANDOFF.value,
+        PauseReason.ERROR_RECOVERY.value,
+        PauseReason.PROCESS_INTERRUPTED.value,
+        PauseReason.PROCESS_RESTARTED_WHILE_RUNNING.value,
+        # Legacy aliases kept for backward compatibility across upgraded DBs
+        "done",
+        "cycle_complete",
+        "handoff",
+        "turn_limit",
+        "max_tokens_reached",
+        "max_wall_sec_reached",
+    }
+)
+
+
+def classify_pause_block_reason(
+    actor: str,
+    reason: str,
+    payload: dict[str, Any] | None = None,
+) -> str:
+    """Return block code (`''` if auto-resumable, else `'mission_paused_drift'` / `'mission_paused_by_user'`)."""
+    actor_l = str(actor or "").strip().lower()
+    reason_l = str(reason or "").strip().lower()
+    data = payload if isinstance(payload, dict) else {}
+
+    if actor_l == "periodic_verifier" or "drift" in reason_l:
+        return "mission_paused_drift"
+
+    # Crash / transient-error recovery pauses allow scheduler backoff to govern retry.
+    if (
+        data.get("recovered") is True
+        or actor_l in {"runtime_error_recovery", "recovery"}
+        or actor_l.startswith("startup_reconcile:")
+        or reason_l.startswith("session_error:")
+    ):
+        return ""
+
+    if reason_l in AUTO_RESUMABLE_PAUSE_REASONS and actor_l not in {
+        "user",
+        "owner",
+        "periodic_verifier",
+    }:
+        return ""
+
+    if actor_l in {"harness", "agent_loop"} and (
+        not reason_l
+        or reason_l in AUTO_RESUMABLE_PAUSE_REASONS
+        or reason_l.startswith(("budget_", "token_budget_", "wall_clock_", "turn_", "handoff"))
+    ):
+        return ""
+
+    return "mission_paused_by_user"
+
+
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
     """Declarative metadata for one registered harness tool or MCP capability."""

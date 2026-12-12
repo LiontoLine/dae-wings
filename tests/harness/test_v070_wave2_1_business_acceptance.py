@@ -226,11 +226,11 @@ def test_scenario_1_weekly_report_real_git_meeting_notes_todos_and_auto_mission_
                 turn_state["wrote"] = True
                 all_prompt_text = "\n".join(m.content for m in messages)
                 snap_match = re.search(
-                    rf"{re.escape(expected_snapshot)}[^\n@]*@([0-9a-f]{{8}})",
+                    rf"(sources/proactive-context-{re.escape(friday_date)}(?:-[0-9a-f]{{8}})?\.md)[^\n@]*@([0-9a-f]{{8}})",
                     all_prompt_text,
                 )
                 snap_cite = (
-                    f"[来源: {expected_snapshot} @{snap_match.group(1)}]"
+                    f"[来源: {snap_match.group(1)} @{snap_match.group(2)}]"
                     if snap_match
                     else ""
                 )
@@ -331,16 +331,17 @@ def test_scenario_1_weekly_report_real_git_meeting_notes_todos_and_auto_mission_
             assert "Q2 支付集群容量评估方案" in initial_prompt
 
             snap_match = re.search(
-                rf"{re.escape(expected_snapshot)}[^\n@]*@([0-9a-f]{{8}})",
+                rf"(sources/proactive-context-{re.escape(friday_date)}(?:-[0-9a-f]{{8}})?\.md)[^\n@]*@([0-9a-f]{{8}})",
                 initial_prompt,
             )
             assert snap_match is not None, (
                 f"Expected verifiable `{expected_snapshot} @<hash>` in prompt, got:\n{initial_prompt}"
             )
-            snapshot_file = m_ws / expected_snapshot
+            actual_snap_rel = snap_match.group(1)
+            snapshot_file = m_ws / actual_snap_rel
             assert snapshot_file.is_file(), f"Harvested snapshot missing on disk: {snapshot_file}"
             actual_snap_hash = short_hash(sha256_text(snapshot_file.read_text(encoding="utf-8")))
-            assert snap_match.group(1) == actual_snap_hash
+            assert snap_match.group(2) == actual_snap_hash
 
             # 2. Receipt & disk deliverable assertions
             assert receipt.status == "SUCCEEDED"

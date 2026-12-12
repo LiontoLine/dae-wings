@@ -9,6 +9,7 @@ auto-pauses active/waiting missions, logs an immutable event, and alerts the ope
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -126,6 +127,7 @@ class DeliveryAssessment:
     uncited_claims: int = 0
     conflict_markers: int = 0
     checked_sources: tuple[str, ...] = ()
+    failed_sources: tuple[str, ...] = ()
     detected_anomalies: tuple[str, ...] = ()
     reasons: tuple[str, ...] = ()
     verified_at: str = field(default_factory=utc_now)
@@ -149,6 +151,7 @@ class DeliveryAssessment:
             "uncited_claims": self.uncited_claims,
             "conflict_markers": self.conflict_markers,
             "checked_sources": list(self.checked_sources),
+            "failed_sources": list(self.failed_sources),
             "detected_anomalies": list(self.detected_anomalies),
             "reasons": list(self.reasons),
             "verified_at": self.verified_at,
@@ -324,6 +327,32 @@ class PeriodicVerifier:
         self.channels = channels
         self._kill_switch_probe = kill_switch_probe
 
+    def _latest_session_delivery_event(self, mission_id: str, session_id: str) -> dict[str, Any] | None:
+        if not session_id:
+            return None
+        row = self.store.connection.execute(
+            """
+            SELECT payload
+            FROM events
+            WHERE aggregate_id = ?
+              AND event_type = 'DotsTimelineEvent'
+              AND payload LIKE '%"delivery_verified"%'
+            ORDER BY sequence DESC
+            LIMIT 1
+            """,
+            (f"dots_timeline:{mission_id}",),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            env = json.loads(str(row["payload"] or "{}"))
+            data = env.get("data") if isinstance(env, dict) and env.get("stream_event_type") == "delivery_verified" else None
+            if isinstance(data, dict) and str(data.get("session_id") or "") == session_id:
+                return data
+        except json.JSONDecodeError:
+            return None
+        return None
+
     def verify_mission(
         self,
         mission_id: str,
@@ -332,8 +361,9 @@ class PeriodicVerifier:
         invariants: Sequence[InvariantCheck] = (),
         auto_pause_on_drift: bool = True,
         actor: str = "periodic_verifier",
+        _skip_file_checks: bool = False,
     ) -> VerificationReport:
-        """Independently check claimed progress against workspace files, blobs, and outbox."""
+        """Independently check claimed progress, deliverable citations, blobs, and outbox."""
         mission = self.missions.get_mission(mission_id)
         if mission is None:
             return VerificationReport(
@@ -418,7 +448,7 @@ class PeriodicVerifier:
                 VerificationCheck("progress_artifact_integrity", True, "no artifact yet")
             )
 
-        # 2. Verify claimed workspace files exist and are non-empty on disk (supports Chinese/spaces).
+        # 2. Verify claimed workspace files & citations using the SAME single-read audit as automatic delivery.
         claimed_paths: list[str] = list(expected_files)
         if artifact is not None:
             for match in extract_claimed_file_paths((*artifact.completed_items, *artifact.verified_facts)):
@@ -426,28 +456,98 @@ class PeriodicVerifier:
                     claimed_paths.append(match)
 
         verified_file_count = 0
-        if claimed_paths:
-            if not mission.workspace_root:
-                reason = "claimed workspace files cannot be verified without workspace_root"
-                checks.append(VerificationCheck("workspace_files", False, reason))
-                drift_reasons.append(reason)
-            else:
-                ws_root = Path(mission.workspace_root)
-                for rel in claimed_paths:
-                    ok, detail = _safe_workspace_file(ws_root, rel)
-                    checks.append(VerificationCheck(f"file:{rel}", ok, detail))
-                    if ok:
+        total_valid_cites = 0
+        has_confirmation_gaps = False
+        if not _skip_file_checks:
+            prior_delivery = self._latest_session_delivery_event(mission_id, session_id)
+            if prior_delivery is not None:
+                for p_rel in prior_delivery.get("verified_files") or ():
+                    p_str = str(p_rel or "").strip()
+                    if p_str and p_str not in claimed_paths:
+                        claimed_paths.append(p_str)
+                stale_prior = [
+                    str(p).strip()
+                    for p in (prior_delivery.get("stale_unwritten_files") or ())
+                    if str(p).strip()
+                ]
+                if stale_prior:
+                    reason = (
+                        f"latest session did not write claimed deliverables on disk: "
+                        f"{', '.join(stale_prior[:4])}"
+                    )
+                    checks.append(VerificationCheck("turn_write_binding", False, reason))
+                    drift_reasons.append(reason)
+                prior_failed_src = [
+                    str(x).strip()
+                    for x in (prior_delivery.get("failed_sources") or ())
+                    if str(x).strip()
+                ]
+                if prior_failed_src:
+                    has_confirmation_gaps = True
+                    checks.append(
+                        VerificationCheck(
+                            "proactive_source_health",
+                            False,
+                            f"source query failures in latest session: {', '.join(prior_failed_src[:3])}",
+                        )
+                    )
+            if claimed_paths:
+                if not mission.workspace_root:
+                    reason = "claimed workspace files cannot be verified without workspace_root"
+                    checks.append(VerificationCheck("workspace_files", False, reason))
+                    drift_reasons.append(reason)
+                else:
+                    ws_root = Path(mission.workspace_root)
+                    for rel in claimed_paths:
+                        status_flag, detail, audit = _inspect_deliverable_once(ws_root, rel)
+                        ok = status_flag == "ok"
+                        checks.append(VerificationCheck(f"file:{rel}", ok, detail))
+                        if not ok:
+                            drift_reasons.append(f"false completion claim: {detail}")
+                            continue
                         verified_file_count += 1
-                    else:
-                        drift_reasons.append(f"false completion claim: {detail}")
-        else:
-            checks.append(
-                VerificationCheck(
-                    "deliverable_evidence",
-                    True,
-                    "no file deliverables claimed (text/state check only)",
+                        if audit is not None:
+                            total_valid_cites += int(audit.get("cited_claims") or 0)
+                            broken_n = len(audit.get("broken_citations") or ())
+                            stale_n = len(audit.get("stale_citations") or ())
+                            head_n = len(audit.get("missing_heading_citations") or ())
+                            uncited_n = int(audit.get("uncited_claims_count") or 0)
+                            conflict_n = (
+                                len(audit.get("conflicts") or ())
+                                + len(audit.get("unresolved_items") or ())
+                                + int(audit.get("extra_warning_markers") or 0)
+                            )
+                            if broken_n:
+                                bad_refs = [c.get("path", "") for c in (audit.get("broken_citations") or ())[:3]]
+                                reason = f"broken citations in {rel}: {', '.join(bad_refs)}"
+                                checks.append(VerificationCheck(f"evidence:{rel}", False, reason))
+                                drift_reasons.append(reason)
+                            elif stale_n or head_n or conflict_n or uncited_n:
+                                has_confirmation_gaps = True
+                                gap_parts: list[str] = []
+                                if stale_n:
+                                    gap_parts.append(f"{stale_n} stale")
+                                if head_n:
+                                    gap_parts.append(f"{head_n} missing_heading")
+                                if conflict_n:
+                                    gap_parts.append(f"{conflict_n} conflict/unresolved")
+                                if uncited_n:
+                                    gap_parts.append(f"{uncited_n} uncited")
+                                checks.append(
+                                    VerificationCheck(
+                                        f"evidence:{rel}",
+                                        False,
+                                        f"evidence needs confirmation ({', '.join(gap_parts)})",
+                                    )
+                                )
+            else:
+                checks.append(
+                    VerificationCheck(
+                        "deliverable_evidence",
+                        True,
+                        "no file deliverables claimed (text/state check only)",
+                    )
                 )
-            )
 
         # 3. Outbox reconciliation: no unresolved PENDING crash or REJECTED conflict on COMPLETED.
         outbox_rows = self.store.connection.execute(
@@ -488,11 +588,12 @@ class PeriodicVerifier:
             if not ok:
                 drift_reasons.append(f"invariant {inv_name} failed: {detail}")
 
-        status = (
-            VerificationStatus.DRIFT_DETECTED
-            if drift_reasons
-            else VerificationStatus.VERIFIED
-        )
+        if drift_reasons:
+            status = VerificationStatus.DRIFT_DETECTED
+        elif has_confirmation_gaps:
+            status = VerificationStatus.INCONCLUSIVE
+        else:
+            status = VerificationStatus.VERIFIED
 
         auto_paused = False
         if (
@@ -515,8 +616,12 @@ class PeriodicVerifier:
             RunState.FAILED,
         }:
             inferred_grade = DeliveryGrade.PARTIAL.value
-        elif verified_file_count > 0:
+        elif has_confirmation_gaps:
+            inferred_grade = DeliveryGrade.NEEDS_CONFIRMATION.value
+        elif verified_file_count > 0 and total_valid_cites > 0:
             inferred_grade = DeliveryGrade.VERIFIED.value
+        elif verified_file_count > 0:
+            inferred_grade = DeliveryGrade.GENERATED.value
         else:
             inferred_grade = DeliveryGrade.REPLIED.value
 
@@ -567,6 +672,7 @@ class PeriodicVerifier:
         template_id: str = "",
         checked_sources: Sequence[str] = (),
         missing_sources: Sequence[str] = (),
+        failed_sources: Sequence[str] = (),
         detected_anomalies: Sequence[str] = (),
         auto_pause_on_drift: bool = False,
         actor: str = "delivery_verifier",
@@ -621,6 +727,7 @@ class PeriodicVerifier:
             expected_files=tuple(all_claimed),
             auto_pause_on_drift=auto_pause_on_drift,
             actor=actor,
+            _skip_file_checks=True,
         )
 
         verified_files: list[str] = []
@@ -689,6 +796,7 @@ class PeriodicVerifier:
         reasons: list[str] = list(report.drift_reasons) + evidence_reasons
         clean_checked = tuple(str(x) for x in checked_sources if str(x).strip())
         clean_missing_src = tuple(str(x) for x in missing_sources if str(x).strip())
+        clean_failed_src = tuple(str(x) for x in failed_sources if str(x).strip())
         clean_anomalies = tuple(str(x) for x in detected_anomalies if str(x).strip())
 
         if session_status in {
@@ -722,7 +830,13 @@ class PeriodicVerifier:
             grade = DeliveryGrade.PARTIAL
             reasons.append("仍有未完成待办或阻塞项")
         elif template_id == "hourly_patrol":
-            if not clean_checked and tools_succeeded == 0:
+            if clean_failed_src:
+                grade = DeliveryGrade.PARTIAL
+                reasons.append(f"巡检数据源查询失败，无法确认正常：{'；'.join(clean_failed_src[:3])}")
+            elif clean_missing_src:
+                grade = DeliveryGrade.PARTIAL
+                reasons.append(f"巡检必要数据源不可用，无法确认正常：{'；'.join(clean_missing_src[:3])}")
+            elif not clean_checked and tools_succeeded == 0:
                 grade = DeliveryGrade.PARTIAL
                 reasons.append("巡检任务未完成任何数据源或工具检查，不能报告正常")
             elif clean_anomalies:
@@ -735,29 +849,48 @@ class PeriodicVerifier:
             if total_broken_cites > 0:
                 grade = DeliveryGrade.PARTIAL
             elif (
-                total_stale_cites > 0
+                clean_failed_src
+                or clean_missing_src
+                or total_stale_cites > 0
                 or total_missing_heading_cites > 0
                 or total_conflicts > 0
                 or total_uncited_claims > 0
-                or clean_missing_src
                 or "⚠️" in (answer or "")
             ):
                 grade = DeliveryGrade.NEEDS_CONFIRMATION
+                if clean_failed_src:
+                    reasons.append(f"数据采集存在查询失败：{'；'.join(clean_failed_src[:3])}")
                 if clean_missing_src:
-                    reasons.append(f"部分请求数据源缺失或为空：{'；'.join(clean_missing_src[:3])}")
+                    reasons.append(f"必要数据源不可用或缺失：{'；'.join(clean_missing_src[:3])}")
             elif total_valid_cites > 0:
                 grade = DeliveryGrade.VERIFIED
             else:
                 # Freshly written & valid on disk, but without machine-verified source citations -> GENERATED
                 grade = DeliveryGrade.GENERATED
         elif tools_succeeded > 0:
-            if "⚠️" in (answer or "") or "待确认" in (answer or "") or clean_anomalies:
+            if (
+                clean_failed_src
+                or clean_missing_src
+                or "⚠️" in (answer or "")
+                or "待确认" in (answer or "")
+                or clean_anomalies
+            ):
                 grade = DeliveryGrade.NEEDS_CONFIRMATION
+                if clean_failed_src:
+                    reasons.append(f"数据采集存在查询失败：{'；'.join(clean_failed_src[:3])}")
             else:
                 grade = DeliveryGrade.EXECUTED
         else:
-            if "⚠️" in (answer or "") or "待确认" in (answer or "") or clean_anomalies:
+            if (
+                clean_failed_src
+                or clean_missing_src
+                or "⚠️" in (answer or "")
+                or "待确认" in (answer or "")
+                or clean_anomalies
+            ):
                 grade = DeliveryGrade.NEEDS_CONFIRMATION
+                if clean_failed_src:
+                    reasons.append(f"数据采集存在查询失败：{'；'.join(clean_failed_src[:3])}")
             else:
                 grade = DeliveryGrade.REPLIED
 
@@ -769,7 +902,12 @@ class PeriodicVerifier:
             or (has_gen_intent and not verified_files and session_status is RunState.COMPLETED)
             or (template_id == "hourly_patrol" and not clean_checked and tools_succeeded == 0)
         )
-        eff_status = VerificationStatus.DRIFT_DETECTED if has_truth_drift else report.status
+        if has_truth_drift:
+            eff_status = VerificationStatus.DRIFT_DETECTED
+        elif clean_failed_src or (template_id == "hourly_patrol" and clean_missing_src):
+            eff_status = VerificationStatus.INCONCLUSIVE
+        else:
+            eff_status = report.status
         return DeliveryAssessment(
             mission_id=mission_id,
             session_id=session_id,
@@ -788,6 +926,7 @@ class PeriodicVerifier:
             uncited_claims=total_uncited_claims,
             conflict_markers=total_conflicts,
             checked_sources=clean_checked,
+            failed_sources=clean_failed_src,
             detected_anomalies=clean_anomalies,
             reasons=tuple(dict.fromkeys(reasons)),
         )

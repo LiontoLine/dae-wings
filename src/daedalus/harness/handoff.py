@@ -27,8 +27,10 @@ from daedalus.errors import DaedalusError
 from daedalus.harness.contracts import (
     MissionConstraints,
     OutboxStatus,
+    PauseReason,
     ProgressArtifact,
     WorkspaceKind,
+    classify_pause_block_reason,
 )
 from daedalus.harness.outbox import OutboxRecord, ToolOutbox
 from daedalus.infrastructure.blob_store import BlobRef, ContentAddressedBlobStore
@@ -50,6 +52,10 @@ class HandoffDriftError(HandoffError):
 
 class DailyBudgetExhausted(HandoffError):
     code = "daily_budget_exhausted"
+
+
+class MissionAutoResumeBlockedError(HandoffError):
+    code = "mission_auto_resume_blocked"
 
 
 _RUN_EVENT_BY_TARGET: dict[RunState, str] = {
@@ -646,8 +652,16 @@ class MissionManager:
         self._ensure_archive_index_table()
 
     def _ensure_archive_index_table(self) -> None:
-        """Create control-plane authoritative mission archive index and backfill legacy records."""
+        """Create control-plane authoritative mission archive index and run one-time legacy backfill."""
         with self.store.transaction() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS harness_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS mission_archive_index (
@@ -666,47 +680,62 @@ class MissionManager:
                 "CREATE INDEX IF NOT EXISTS mission_archive_idx_mission "
                 "ON mission_archive_index (mission_id, created_at)"
             )
-            # Idempotent legacy backfill: migrate archive_blob_sha256 pointers written by
-            # earlier versions (before mission_archive_index existed) into the trusted index.
-            legacy_rows = conn.execute(
-                """
-                SELECT e.event_id, e.execution_id, e.event_type, e.payload, e.timestamp,
-                       s.mission_id, s.tainted AS session_tainted
-                FROM events e
-                JOIN sessions s ON s.session_id = e.execution_id
-                WHERE e.event_type IN ('SessionTurnCompleted', 'SessionHandoffRecorded')
-                  AND e.payload LIKE '%archive_blob_sha256%'
-                """
-            ).fetchall()
-            for r in legacy_rows:
-                try:
-                    data = json.loads(str(r["payload"] or "{}"))
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                arch_sha = str(data.get("archive_blob_sha256") or "").strip().lower()
-                if not _is_sha256_hex(arch_sha):
-                    continue
-                mid = str(data.get("mission_id") or r["mission_id"] or "")
-                sid = str(r["execution_id"] or "")
-                if not mid or not sid:
-                    continue
-                ev_tainted = bool(data.get("tainted", False)) or bool(r["session_tainted"])
-                arch_type = (
-                    "handoff_compaction"
-                    if str(r["event_type"]) == "SessionHandoffRecorded"
-                    else "checkpoint_compaction"
-                )
-                self._record_archive_index_in_tx(
-                    conn,
-                    mission_id=mid,
-                    session_id=sid,
-                    blob_sha256=arch_sha,
-                    archive_type=arch_type,
-                    tainted=ev_tainted,
-                    created_at=str(r["timestamp"] or ""),
-                    source_event_id=f"legacy_backfill:{r['event_id']}",
+            meta_row = conn.execute(
+                "SELECT value FROM harness_meta WHERE key = 'archive_index_backfilled_v1'"
+            ).fetchone()
+            index_has_rows = conn.execute(
+                "SELECT 1 FROM mission_archive_index LIMIT 1"
+            ).fetchone() is not None
+            sessions_exist = conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is not None
+            # Run backfill once on upgraded DBs (or if archive index was cleared while sessions exist);
+            # skip scanning historical events on normal warm startups!
+            if meta_row is None or (not index_has_rows and sessions_exist):
+                legacy_rows = conn.execute(
+                    """
+                    SELECT e.event_id, e.execution_id, e.event_type, e.payload, e.timestamp,
+                           s.mission_id, s.tainted AS session_tainted
+                    FROM events e
+                    JOIN sessions s ON s.session_id = e.execution_id
+                    WHERE e.event_type IN ('SessionTurnCompleted', 'SessionHandoffRecorded')
+                      AND e.payload LIKE '%archive_blob_sha256%'
+                    """
+                ).fetchall()
+                for r in legacy_rows:
+                    try:
+                        data = json.loads(str(r["payload"] or "{}"))
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    arch_sha = str(data.get("archive_blob_sha256") or "").strip().lower()
+                    if not _is_sha256_hex(arch_sha):
+                        continue
+                    mid = str(data.get("mission_id") or r["mission_id"] or "")
+                    sid = str(r["execution_id"] or "")
+                    if not mid or not sid:
+                        continue
+                    ev_tainted = bool(data.get("tainted", False)) or bool(r["session_tainted"])
+                    arch_type = (
+                        "handoff_compaction"
+                        if str(r["event_type"]) == "SessionHandoffRecorded"
+                        else "checkpoint_compaction"
+                    )
+                    self._record_archive_index_in_tx(
+                        conn,
+                        mission_id=mid,
+                        session_id=sid,
+                        blob_sha256=arch_sha,
+                        archive_type=arch_type,
+                        tainted=ev_tainted,
+                        created_at=str(r["timestamp"] or ""),
+                        source_event_id=f"legacy_backfill:{r['event_id']}",
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO harness_meta (key, value) VALUES ('archive_index_backfilled_v1', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (utc_now(),),
                 )
 
     def _record_archive_index_in_tx(
@@ -937,10 +966,14 @@ class MissionManager:
         *,
         actor: str = "harness",
         now_override: str = "",
+        allow_resume_from_user_pause: bool = True,
     ) -> tuple[SessionRecord, ColdStartBundle]:
         """Start or resume a bounded session with verified cold-start handoff context."""
         now = now_override or utc_now()
         today = now[:10]
+        is_auto_trigger = (not allow_resume_from_user_pause) or str(actor or "").strip().lower().startswith(
+            "trigger:"
+        )
 
         with self.store.transaction() as conn:
             m_row = conn.execute(
@@ -955,6 +988,39 @@ class MissionManager:
                     f"cannot start session on terminal mission {mission_id!r} "
                     f"(status={mission.status.value})"
                 )
+            if is_auto_trigger:
+                # Re-check pause / approval / event-wait authority INSIDE the write transaction
+                # so a user clicking Pause between trigger dispatch and worker execution NEVER races!
+                if mission.status is RunState.AWAITING_APPROVAL:
+                    raise MissionAutoResumeBlockedError("mission_awaiting_approval")
+                if mission.status is RunState.WAITING_EVENT:
+                    raise MissionAutoResumeBlockedError("mission_waiting_event")
+                if mission.status is RunState.PAUSED:
+                    pause_row = conn.execute(
+                        """
+                        SELECT event_type, actor, payload
+                        FROM events
+                        WHERE aggregate_id = ?
+                          AND event_type IN ('MissionPaused', 'SessionStarted', 'SessionHandoffRecorded')
+                        ORDER BY sequence DESC
+                        LIMIT 1
+                        """,
+                        (f"mission:{mission_id}",),
+                    ).fetchone()
+                    if pause_row is not None and str(pause_row["event_type"]) == "MissionPaused":
+                        try:
+                            p_data = json.loads(str(pause_row["payload"] or "{}"))
+                            if not isinstance(p_data, dict):
+                                p_data = {}
+                        except json.JSONDecodeError:
+                            p_data = {}
+                        block_code = classify_pause_block_reason(
+                            str(pause_row["actor"] or ""),
+                            str(p_data.get("reason") or ""),
+                            p_data,
+                        )
+                        if block_code:
+                            raise MissionAutoResumeBlockedError(block_code)
             if mission.status is RunState.RUNNING and mission.active_session_id:
                 active_row = conn.execute(
                     "SELECT * FROM sessions WHERE session_id = ?",
@@ -1650,6 +1716,90 @@ class MissionManager:
                 ).fetchone()
             )
             return updated_session, updated_mission
+
+    def reconcile_orphaned_running_missions(
+        self,
+        *,
+        actor: str = "startup_reconcile",
+        reason: str = PauseReason.PROCESS_RESTARTED_WHILE_RUNNING.value,
+    ) -> list[dict[str, Any]]:
+        """Recover all crash-orphaned RUNNING missions & sessions back to resumable PAUSED state.
+
+        Must only be called by an instance holding exclusive workspace writer ownership.
+        """
+        reconciled: list[dict[str, Any]] = []
+        running_rows = self.store.connection.execute(
+            "SELECT mission_id, active_session_id FROM missions WHERE status = 'RUNNING'"
+        ).fetchall()
+        for r in running_rows:
+            mid = str(r["mission_id"])
+            active_sid = str(r["active_session_id"] or "")
+            if active_sid:
+                try:
+                    sess, _m = self.recover_crashed_session(
+                        mid,
+                        actor=actor,
+                        reason=reason,
+                        expected_session_id=active_sid,
+                    )
+                    reconciled.append(
+                        {
+                            "mission_id": mid,
+                            "session_id": sess.session_id,
+                            "status": RunState.PAUSED.value,
+                            "reason": reason,
+                        }
+                    )
+                    continue
+                except HandoffError:
+                    pass
+            now = utc_now()
+            with self.store.transaction() as conn:
+                conn.execute(
+                    "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ? AND status = 'RUNNING'",
+                    (RunState.PAUSED.value, now, mid),
+                )
+                self._append_mission_event(
+                    mission_id=mid,
+                    execution_id=active_sid or mid,
+                    event_type="MissionPaused",
+                    actor=actor,
+                    payload={"session_id": active_sid, "reason": reason, "recovered": True},
+                )
+            reconciled.append(
+                {
+                    "mission_id": mid,
+                    "session_id": active_sid,
+                    "status": RunState.PAUSED.value,
+                    "reason": reason,
+                }
+            )
+
+        now = utc_now()
+        with self.store.transaction() as conn:
+            stray_sessions = conn.execute(
+                """
+                SELECT s.session_id, s.mission_id
+                FROM sessions s
+                JOIN missions m ON m.mission_id = s.mission_id
+                WHERE s.status = 'RUNNING' AND m.status != 'RUNNING'
+                """
+            ).fetchall()
+            for sr in stray_sessions:
+                sid = str(sr["session_id"])
+                mid = str(sr["mission_id"])
+                conn.execute(
+                    "UPDATE sessions SET status = ?, finished_at = ?, updated_at = ? WHERE session_id = ?",
+                    (RunState.PAUSED.value, now, now, sid),
+                )
+                self._append_session_event(
+                    session_id=sid,
+                    mission_id=mid,
+                    event_type="SessionEnded",
+                    actor=actor,
+                    payload={"status": RunState.PAUSED.value, "reason": reason, "recovered": True},
+                )
+        return reconciled
 
     def _close_active_running_session_locked(
         self,

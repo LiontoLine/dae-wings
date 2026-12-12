@@ -61,7 +61,12 @@ from daedalus.harness.evidence import (
     short_hash,
     validate_source_content,
 )
-from daedalus.harness.handoff import MissionManager, MissionRecord, SessionRecord
+from daedalus.harness.handoff import (
+    MissionAutoResumeBlockedError,
+    MissionManager,
+    MissionRecord,
+    SessionRecord,
+)
 from daedalus.harness.loop import AgentLoop, LoopConfig, LoopResult, build_effort_loop_config
 from daedalus.harness.memory import PersonalMemoryStore, register_memory_tools
 from daedalus.harness.memory_auto import run_auto_memory_maintenance
@@ -103,6 +108,7 @@ from daedalus.harness.verifier import (
     DeliveryAssessment,
     DeliveryGrade,
     PeriodicVerifier,
+    VerificationStatus,
 )
 from daedalus.harness.workspace import LocalDirWorkspace
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
@@ -624,10 +630,7 @@ class DotsRuntime:
             instance_id=self.instance_id,
         )
         self.has_workspace_writer_lock = self._writer_lock.try_acquire()
-        # Only reconcile orphaned PENDING outbox intents when this instance holds exclusive
-        # workspace ownership so a second live process never stomps an in-flight execution.
-        if self.has_workspace_writer_lock:
-            self.outbox.reconcile_orphaned_pending(actor=f"startup_reconcile:{self.instance_id}")
+        self._reconciled_on_ownership = False
         self.missions = MissionManager(store, self.blob_store, outbox=self.outbox)
         self.memory = PersonalMemoryStore(store)
         self.channels = channels or _build_default_channels()
@@ -662,10 +665,6 @@ class DotsRuntime:
             weekly_token_limit=weekly_token_limit,
             timezone=detect_local_timezone_name(),
         )
-        if self.has_workspace_writer_lock:
-            self.triggers.reconcile_orphaned_dispatched(
-                actor=f"startup_reconcile:{self.instance_id}"
-            )
         self.verifier = PeriodicVerifier(
             store=store,
             missions=self.missions,
@@ -681,6 +680,8 @@ class DotsRuntime:
             self.workspace_root,
             scrubber=self.connectors.scrub_text,
         )
+        if self.has_workspace_writer_lock:
+            self._reconcile_workspace_on_ownership(start_triggers=False)
         env_triggers = os.environ.get("DAEDALUS_DOTS_TRIGGERS_ENABLED", "").strip().lower()
         if env_triggers in {"1", "true", "yes"} or (
             env_triggers not in {"0", "false", "no"}
@@ -688,6 +689,39 @@ class DotsRuntime:
             and any(t.enabled for t in self.triggers.list_triggers())
         ):
             self.triggers.start()
+
+    def _reconcile_workspace_on_ownership(self, *, start_triggers: bool = False) -> dict[str, Any]:
+        """Atomically reconcile orphaned outbox, trigger receipts, and RUNNING missions once ownership is held."""
+        with self._lock:
+            if not self.has_workspace_writer_lock or self._reconciled_on_ownership:
+                return {"reconciled": False}
+            self._reconciled_on_ownership = True
+        actor = f"startup_reconcile:{self.instance_id}"
+        outbox_rec = self.outbox.reconcile_orphaned_pending(actor=actor)
+        trigger_rec = self.triggers.reconcile_orphaned_dispatched(actor=actor)
+        mission_rec = self.missions.reconcile_orphaned_running_missions(actor=actor)
+        if start_triggers and any(t.enabled for t in self.triggers.list_triggers()):
+            self._ensure_triggers_daemon_started()
+        return {
+            "reconciled": True,
+            "outbox": outbox_rec,
+            "triggers": trigger_rec,
+            "missions": mission_rec,
+        }
+
+    def _ensure_workspace_writer_ownership(self) -> None:
+        """Acquire exclusive workspace writer lock (reconciling crash leftovers on takeover) or raise."""
+        with self._lock:
+            already_owned = self.has_workspace_writer_lock
+        if not already_owned:
+            acquired = self._writer_lock.try_acquire()
+            if not acquired:
+                raise DotsRuntimeError(
+                    "workspace is owned by another active Dae-Wings instance; refusing concurrent write"
+                )
+            with self._lock:
+                self.has_workspace_writer_lock = True
+            self._reconcile_workspace_on_ownership(start_triggers=True)
 
     def _ensure_triggers_daemon_started(self) -> None:
         """Auto-start scheduler when an enabled plan exists and this instance owns the workspace."""
@@ -809,6 +843,7 @@ class DotsRuntime:
             mission_id=trigger.mission_id,
             plan=plan,
             local_date=local_date,
+            run_id=run_id,
         )
         prompt, expected_output = render_trigger_task_prompt(
             trigger,
@@ -830,8 +865,13 @@ class DotsRuntime:
                 "expected_output": expected_output,
                 "checked_sources": list(pack.checked_sources),
                 "missing_sources": list(pack.missing_sources),
+                "failed_sources": list(pack.failed_sources),
+                "unavailable_sources": list(pack.unavailable_sources),
+                "required_missing_sources": list(pack.required_missing_sources),
+                "source_results": [r.to_dict() for r in pack.source_results],
                 "detected_anomalies_count": len(pack.detected_anomalies),
                 "snapshot_rel_path": pack.snapshot_rel_path,
+                "snapshot_short_hash": pack.snapshot_short_hash,
                 "payload": self.connectors.scrub_payload(payload),
             },
         )
@@ -840,13 +880,15 @@ class DotsRuntime:
             message=prompt,
             wait=False,
             actor=f"trigger:{trigger.trigger_id}",
+            record_memory=False,
             trigger_run_id=run_id,
             trigger_expected_output=expected_output,
             trigger_notify_mode=plan.notify_mode if plan else "attention_only",
             trigger_name=(plan.name if plan and plan.name else trigger.trigger_id),
             trigger_template_id=pack.template_id,
             trigger_checked_sources=pack.checked_sources,
-            trigger_missing_sources=pack.missing_sources if pack.fact_count == 0 else (),
+            trigger_missing_sources=pack.required_missing_sources,
+            trigger_failed_sources=pack.failed_sources,
             trigger_detected_anomalies=pack.detected_anomalies,
         )
         return {"async": True, "run_id": run_id}
@@ -1380,6 +1422,7 @@ class DotsRuntime:
         trigger_template_id: str = "",
         trigger_checked_sources: tuple[str, ...] = (),
         trigger_missing_sources: tuple[str, ...] = (),
+        trigger_failed_sources: tuple[str, ...] = (),
         trigger_detected_anomalies: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         with self._lock:
@@ -1608,31 +1651,42 @@ class DotsRuntime:
                         template_id=trigger_template_id,
                         checked_sources=trigger_checked_sources,
                         missing_sources=trigger_missing_sources,
+                        failed_sources=trigger_failed_sources,
                         detected_anomalies=trigger_detected_anomalies,
                         auto_pause_on_drift=False,
                     )
-                    latest_assessment_holder[0] = assessment
-                    with self._lock:
-                        self._latest_delivery[mission_id] = assessment.to_dict()
-                    self.events.publish(
-                        mission_id,
-                        "delivery_verified",
-                        assessment.to_dict(),
-                        actor="delivery_verifier",
+                except Exception as ver_err:  # noqa: BLE001 - never break reply, NEVER claim SUCCEEDED on verifier crash!
+                    assessment = DeliveryAssessment(
+                        mission_id=mission_id,
+                        session_id=result.session_id,
+                        grade=DeliveryGrade.NEEDS_CONFIRMATION,
+                        grade_label=DELIVERY_GRADE_LABELS[DeliveryGrade.NEEDS_CONFIRMATION.value],
+                        verification_status=VerificationStatus.INCONCLUSIVE,
+                        verified_files=tuple(written_artifacts),
+                        checked_sources=trigger_checked_sources,
+                        failed_sources=trigger_failed_sources,
+                        detected_anomalies=trigger_detected_anomalies,
+                        reasons=(
+                            f"交付核验发生异常，结果需人工确认（{type(ver_err).__name__}: "
+                            f"{redact_text(str(ver_err))[:160]}）",
+                        ),
                     )
-                except Exception:  # noqa: BLE001 - verification error must not break delivered reply
-                    assessment = None
+                latest_assessment_holder[0] = assessment
+                with self._lock:
+                    self._latest_delivery[mission_id] = assessment.to_dict()
+                self.events.publish(
+                    mission_id,
+                    "delivery_verified",
+                    assessment.to_dict(),
+                    actor="delivery_verifier",
+                )
 
                 # P2: Record async trigger execution receipt & low-noise notification
                 if trigger_run_id:
                     run_ok = result.status not in {RunState.FAILED, RunState.CANCELLED}
-                    grade_val = assessment.grade.value if assessment is not None else result.status.value
-                    grade_lbl = (
-                        assessment.grade_label
-                        if assessment is not None
-                        else DELIVERY_GRADE_LABELS.get(grade_val, grade_val)
-                    )
-                    out_files = assessment.verified_files if assessment is not None else tuple(written_artifacts)
+                    grade_val = assessment.grade.value
+                    grade_lbl = assessment.grade_label
+                    out_files = assessment.verified_files
                     self.triggers.record_run_outcome(
                         trigger_run_id,
                         ok=run_ok,
@@ -1645,10 +1699,7 @@ class DotsRuntime:
                     )
                     needs_attn = (
                         not run_ok
-                        or (
-                            assessment is not None
-                            and assessment.grade in {DeliveryGrade.PARTIAL, DeliveryGrade.NEEDS_CONFIRMATION}
-                        )
+                        or assessment.grade in {DeliveryGrade.PARTIAL, DeliveryGrade.NEEDS_CONFIRMATION}
                         or bool(result.pending_outbox_ids)
                     )
                     if trigger_notify_mode == "always" or (
@@ -1664,7 +1715,8 @@ class DotsRuntime:
                                 mission_id=mission_id,
                             )
                         )
-                if eff_config.auto_record_episodic and not save_preference:
+                is_scheduled_run = bool(trigger_run_id) or str(actor or "").strip().lower().startswith("trigger:")
+                if eff_config.auto_record_episodic and not save_preference and not is_scheduled_run:
                     try:
                         mem_summary = run_auto_memory_maintenance(
                             self.memory,
@@ -1750,14 +1802,26 @@ class DotsRuntime:
                         except Exception:  # noqa: BLE001 - best-effort recovery
                             pass
                 if trigger_run_id:
-                    self.triggers.record_run_outcome(
-                        trigger_run_id,
-                        ok=False,
-                        session_id=owned_session_id[0],
-                        execution_status="FAILED",
-                        delivery_grade=DeliveryGrade.PARTIAL.value,
-                        error=f"{type(error).__name__}: {redact_text(str(error))[:240]}",
-                    )
+                    if isinstance(error, MissionAutoResumeBlockedError):
+                        self.triggers.record_run_outcome(
+                            trigger_run_id,
+                            ok=False,
+                            session_id=owned_session_id[0],
+                            execution_status="SKIPPED",
+                            delivery_grade="",
+                            error=f"auto_resume_blocked:{redact_text(str(error))[:180]}",
+                            rollback_fire_count=True,
+                            skipped=True,
+                        )
+                    else:
+                        self.triggers.record_run_outcome(
+                            trigger_run_id,
+                            ok=False,
+                            session_id=owned_session_id[0],
+                            execution_status="FAILED",
+                            delivery_grade=DeliveryGrade.PARTIAL.value,
+                            error=f"{type(error).__name__}: {redact_text(str(error))[:240]}",
+                        )
                 self.events.publish(
                     mission_id,
                     "session_failed",
@@ -1989,12 +2053,7 @@ class DotsRuntime:
         auto_resume: bool = True,
         wait: bool = False,
     ) -> dict[str, Any]:
-        if not self.has_workspace_writer_lock:
-            self.has_workspace_writer_lock = self._writer_lock.try_acquire()
-        if not self.has_workspace_writer_lock:
-            raise DotsRuntimeError(
-                "workspace is owned by another active Dae-Wings instance; refusing concurrent approval claim"
-            )
+        self._ensure_workspace_writer_ownership()
         record = self.outbox.get(outbox_id)
         if record is None:
             raise DotsApprovalNotFound(f"unknown outbox approval {outbox_id!r}")
