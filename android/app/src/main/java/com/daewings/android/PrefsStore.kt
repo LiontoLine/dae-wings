@@ -1,6 +1,7 @@
 package com.daewings.android
 
 import android.content.Context
+import java.util.UUID
 
 class PrefsStore(context: Context) {
     private val prefs = context.getSharedPreferences("dae_wings_companion", Context.MODE_PRIVATE)
@@ -40,6 +41,21 @@ class PrefsStore(context: Context) {
     var bubblePosY: Int
         get() = prefs.getInt("bubble_pos_y", 520)
         set(value) = prefs.edit().putInt("bubble_pos_y", value).apply()
+
+    /** Stable per-installation device identifier for atomic mobile action claiming. */
+    val installationId: String
+        get() {
+            val existing = prefs.getString("installation_id", "") ?: ""
+            if (existing.isNotBlank()) return existing
+            val created = "and_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            prefs.edit().putString("installation_id", created).apply()
+            return created
+        }
+
+    /** Local durable journal of executed action results awaiting server 2xx confirmation. */
+    var pendingActionResultsJson: String
+        get() = prefs.getString("pending_action_results_json", "[]") ?: "[]"
+        set(value) = prefs.edit().putString("pending_action_results_json", value).commit().let { }
 
     fun activeBaseUrl(): String = if (standaloneMode) EmbeddedRuntimeState.localBaseUrl() else serverUrl
 

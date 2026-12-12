@@ -90,9 +90,15 @@ class WingsApiClient(private val store: PrefsStore) {
         }
     }
 
-    fun getApprovedActions(): JSONArray {
+    fun claimApprovedActions(deviceId: String, limit: Int = 4, leaseSec: Int = 90): JSONArray {
         return try {
-            val req = buildRequest("/api/dots/mobile/actions?status=APPROVED").get().build()
+            val payload = JSONObject()
+                .put("device_id", deviceId)
+                .put("limit", limit)
+                .put("lease_sec", leaseSec)
+            val req = buildRequest("/api/dots/mobile/actions/claim")
+                .post(payload.toString().toRequestBody(jsonType))
+                .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return JSONArray()
                 val obj = JSONObject(resp.body?.string() ?: "{}")
@@ -103,18 +109,29 @@ class WingsApiClient(private val store: PrefsStore) {
         }
     }
 
-    fun reportActionResult(actionId: String, ok: Boolean, resultSummary: String, error: String = "") {
-        try {
+    fun reportActionResult(
+        actionId: String,
+        ok: Boolean,
+        resultSummary: String,
+        error: String = "",
+        claimToken: String = "",
+        deviceId: String = "",
+    ): Boolean {
+        return try {
             val payload = JSONObject()
                 .put("ok", ok)
                 .put("result_summary", resultSummary)
                 .put("error", error)
+                .put("claim_token", claimToken)
+                .put("device_id", deviceId)
             val req = buildRequest("/api/dots/mobile/actions/$actionId/result")
                 .post(payload.toString().toRequestBody(jsonType))
                 .build()
-            client.newCall(req).execute().close()
+            client.newCall(req).execute().use { resp ->
+                resp.isSuccessful || resp.code == 404 || resp.code == 409
+            }
         } catch (_: Exception) {
-            // Best-effort result callback
+            false
         }
     }
 }

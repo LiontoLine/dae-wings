@@ -6,23 +6,34 @@ import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
  * Capability 4: Approval-Gated Cross-App Accessibility Assistant.
- * Polls `/api/dots/mobile/actions?status=APPROVED` (never runs unapproved mutations)
- * and automatically skips password fields when reading screen summaries or inputting text.
+ * Atomically claims `/api/dots/mobile/actions/claim` with per-device lease,
+ * persists local execution results before reporting so network failures retry
+ * delivery ONLY (never re-executing the UI mutation), and skips password fields.
  */
 class WingsAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
+    private val polling = AtomicBoolean(false)
     private lateinit var store: PrefsStore
     private lateinit var api: WingsApiClient
 
     private val pollRunnable = object : Runnable {
         override fun run() {
-            if (store.isConfigured() && store.deviceToken.isNotBlank()) {
-                thread { pollAndExecuteApprovedActions() }
+            val canConnect = store.isConfigured() && (store.standaloneMode || store.deviceToken.isNotBlank())
+            if (canConnect && polling.compareAndSet(false, true)) {
+                thread {
+                    try {
+                        pollAndExecuteApprovedActions()
+                    } finally {
+                        polling.set(false)
+                    }
+                }
             }
             handler.postDelayed(this, 6_000L)
         }
@@ -41,22 +52,90 @@ class WingsAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
+    private fun loadPendingResults(): MutableList<JSONObject> {
+        val out = mutableListOf<JSONObject>()
+        try {
+            val arr = JSONArray(store.pendingActionResultsJson)
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { out.add(it) }
+            }
+        } catch (_: Exception) {
+            // Reset corrupted journal cleanly
+        }
+        return out
+    }
+
+    private fun savePendingResults(items: List<JSONObject>) {
+        val arr = JSONArray()
+        items.takeLast(50).forEach { arr.put(it) }
+        store.pendingActionResultsJson = arr.toString()
+    }
+
+    private fun flushPendingActionResults(deviceId: String): Set<String> {
+        val pending = loadPendingResults()
+        if (pending.isEmpty()) return emptySet()
+        val remaining = mutableListOf<JSONObject>()
+        val deliveredOrKnown = mutableSetOf<String>()
+        for (item in pending) {
+            val actionId = item.optString("action_id")
+            if (actionId.isBlank()) continue
+            deliveredOrKnown.add(actionId)
+            val confirmed = api.reportActionResult(
+                actionId = actionId,
+                ok = item.optBoolean("ok", false),
+                resultSummary = item.optString("result_summary"),
+                error = item.optString("error"),
+                claimToken = item.optString("claim_token"),
+                deviceId = deviceId,
+            )
+            if (!confirmed) {
+                remaining.add(item)
+            }
+        }
+        savePendingResults(remaining)
+        return deliveredOrKnown
+    }
+
     private fun pollAndExecuteApprovedActions() {
-        val actions = api.getApprovedActions()
+        val deviceId = store.installationId
+        // 1. Always retry undelivered local results FIRST (never re-execute!)
+        val alreadyExecutedIds = flushPendingActionResults(deviceId)
+
+        // 2. Atomically claim new APPROVED actions bound to this device
+        val actions = api.claimApprovedActions(deviceId = deviceId)
         for (i in 0 until actions.length()) {
             val act = actions.getJSONObject(i)
             val actionId = act.optString("action_id")
+            val claimToken = act.optString("claim_token")
+            if (actionId.isBlank() || actionId in alreadyExecutedIds) continue
             val kind = act.optString("action_kind")
             val targetApp = act.optString("target_app")
             val payload = act.optJSONObject("payload") ?: JSONObject()
 
             val (ok, summary) = executeAction(kind, targetApp, payload)
-            api.reportActionResult(
+            val record = JSONObject()
+                .put("action_id", actionId)
+                .put("claim_token", claimToken)
+                .put("ok", ok)
+                .put("result_summary", if (ok) summary else "")
+                .put("error", if (ok) "" else summary)
+
+            // Persist locally BEFORE network report so a failed callback never causes re-execution
+            val journal = loadPendingResults()
+            journal.add(record)
+            savePendingResults(journal)
+
+            val confirmed = api.reportActionResult(
                 actionId = actionId,
                 ok = ok,
                 resultSummary = if (ok) summary else "",
                 error = if (ok) "" else summary,
+                claimToken = claimToken,
+                deviceId = deviceId,
             )
+            if (confirmed) {
+                savePendingResults(loadPendingResults().filterNot { it.optString("action_id") == actionId })
+            }
         }
     }
 

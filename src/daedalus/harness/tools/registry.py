@@ -309,6 +309,9 @@ class ToolExecutor:
                     )
                 active_outbox_id = outcome.record.outbox_id
 
+        if active_outbox_id and self.outbox is not None:
+            self.outbox.mark_execution_started(active_outbox_id, session_id=session_id)
+
         try:
             raw_result = entry.handler(dict(call.arguments))
         except BoundaryViolation as error:

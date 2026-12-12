@@ -647,10 +647,31 @@ class AgentLoop:
             user_message.strip() or f"Continue mission objective: {bundle.mission.objective}"
         ]
 
+        # Helper: check external PAUSED/CANCELLED or superseded session ownership at every critical boundary.
+        def _check_external_stop() -> tuple[bool, RunState | None, str]:
+            live_m = self.missions.get_mission(mission_id)
+            if live_m is None:
+                return True, RunState.CANCELLED, "mission_missing"
+            if live_m.status in {RunState.PAUSED, RunState.CANCELLED}:
+                return True, live_m.status, f"externally_{live_m.status.value.lower()}"
+            if live_m.active_session_id and live_m.active_session_id != session.session_id:
+                return True, live_m.status, "session_superseded"
+            return False, None, ""
+
+        externally_stopped = False
+        external_target_status: RunState | None = None
+        external_stop_reason = ""
+
         # Execute explicitly human-approved outbox calls first so the resumed session sees results.
         if approved_calls:
             approved_obs: list[dict[str, Any]] = []
             for outbox_id, call in approved_calls:
+                stopped, ext_status, ext_reason = _check_external_stop()
+                if stopped:
+                    externally_stopped = True
+                    external_target_status = ext_status
+                    external_stop_reason = ext_reason
+                    break
                 res = self.executor.execute(
                     call,
                     constraints=active_constraints,
@@ -708,9 +729,8 @@ class AgentLoop:
         total_tokens = 0
         turns_executed = 0
         final_answer = ""
-        target_status = RunState.PAUSED
-        stop_reason = "max_turns_reached"
-        externally_stopped = False
+        target_status = external_target_status if externally_stopped and external_target_status is not None else RunState.PAUSED
+        stop_reason = external_stop_reason if externally_stopped else "max_turns_reached"
         started_mono = time.monotonic()
 
         self._emit(
@@ -725,14 +745,17 @@ class AgentLoop:
 
         try:
             for turn in range(1, effective_max_turns + 1):
-                # 1. Check external pause/cancel or Live Steering updates before every turn.
+                if externally_stopped:
+                    break
+                # 1. Check external pause/cancel, session ownership, or Live Steering before every turn.
+                stopped, ext_status, ext_reason = _check_external_stop()
+                if stopped:
+                    target_status = ext_status or RunState.CANCELLED
+                    stop_reason = ext_reason
+                    externally_stopped = True
+                    break
                 latest_mission = self.missions.get_mission(mission_id)
                 if latest_mission is not None:
-                    if latest_mission.status in {RunState.PAUSED, RunState.CANCELLED}:
-                        target_status = latest_mission.status
-                        stop_reason = f"externally_{latest_mission.status.value.lower()}"
-                        externally_stopped = True
-                        break
                     if latest_mission.constraints_version > seen_steering_version:
                         new_directives = [
                             d
@@ -819,6 +842,12 @@ class AgentLoop:
                 completion: Completion | None = None
                 budget_exhausted_in_retry = False
                 for expand_attempt in range(3):
+                    stopped, ext_status, ext_reason = _check_external_stop()
+                    if stopped:
+                        target_status = ext_status or RunState.CANCELLED
+                        stop_reason = ext_reason
+                        externally_stopped = True
+                        break
                     try:
                         candidate_completion = self.model.complete(
                             call_messages,
@@ -826,6 +855,12 @@ class AgentLoop:
                             max_tokens=active_max_tokens,
                             response_format_json=True,
                         )
+                        stopped_after, ext_status_after, ext_reason_after = _check_external_stop()
+                        if stopped_after:
+                            target_status = ext_status_after or RunState.CANCELLED
+                            stop_reason = ext_reason_after
+                            externally_stopped = True
+                            break
                         if (
                             not candidate_completion.text.strip()
                             or candidate_completion.stopped_reason
@@ -890,6 +925,8 @@ class AgentLoop:
                                     ),
                                 ),
                             ]
+                if externally_stopped:
+                    break
                 if budget_exhausted_in_retry:
                     target_status = RunState.PAUSED
                     stop_reason = "token_budget_exceeded"
@@ -971,6 +1008,12 @@ class AgentLoop:
 
                 # 5. Handle terminal/handoff actions cleanly.
                 if parsed.action == "final":
+                    stopped_pre_final, ext_st_f, ext_rs_f = _check_external_stop()
+                    if stopped_pre_final:
+                        target_status = ext_st_f or RunState.CANCELLED
+                        stop_reason = ext_rs_f
+                        externally_stopped = True
+                        break
                     final_answer = parsed.answer
                     target_status = RunState.COMPLETED
                     stop_reason = "completed"
@@ -1055,6 +1098,12 @@ class AgentLoop:
                 stagnation_hit = False
 
                 for call in calls_to_run:
+                    stopped_pre_tool, ext_st_t, ext_rs_t = _check_external_stop()
+                    if stopped_pre_tool:
+                        target_status = ext_st_t or RunState.CANCELLED
+                        stop_reason = ext_rs_t
+                        externally_stopped = True
+                        break
                     turn_call_logs.append(
                         {
                             "call_id": call.call_id,
@@ -1169,6 +1218,8 @@ class AgentLoop:
                         tainted=session_tainted,
                     )
                 )
+                if externally_stopped:
+                    break
                 self.missions.checkpoint_turn(
                     session.session_id,
                     turn_count=turn,
@@ -1228,6 +1279,12 @@ class AgentLoop:
         # Persist final verified ProgressArtifact & transition mission state cleanly.
         progress_sha = ""
         if not externally_stopped:
+            stopped_pre_handoff, ext_st_h, ext_rs_h = _check_external_stop()
+            if stopped_pre_handoff:
+                externally_stopped = True
+                target_status = ext_st_h or RunState.CANCELLED
+                stop_reason = ext_rs_h
+        if not externally_stopped:
             _sess, _mission, progress_sha = self.missions.record_handoff(
                 session.session_id,
                 current_progress,
@@ -1240,9 +1297,13 @@ class AgentLoop:
             )
 
         # Memory hygiene: clean ephemeral working scratchpad and record deduplicated episodic fact.
+        # Memory persistence enhances chat and must NEVER fail an already-completed reply.
         if self.memory is not None:
             if self.config.auto_clear_working_memory:
-                self.memory.clear_working(f"session:{session.session_id}", actor=actor)
+                try:
+                    self.memory.clear_working(f"session:{session.session_id}", actor=actor)
+                except Exception:  # noqa: BLE001 - non-fatal scratchpad cleanup
+                    pass
             if self.config.auto_record_episodic and (
                 target_status is RunState.COMPLETED or current_progress.completed_items
             ):
@@ -1251,16 +1312,25 @@ class AgentLoop:
                     f"finished with {target_status.value} ({stop_reason}). "
                     f"Completed: {', '.join(current_progress.completed_items[:8]) or 'none'}."
                 )
-                self.memory.remember(
-                    layer=MemoryLayer.EPISODIC,
-                    scope=f"mission:{mission_id}",
-                    memory_key=f"session.{session.session_id}",
-                    content=summary_text,
-                    source_ref=f"session:{session.session_id}",
-                    tainted=session_tainted,
-                    actor=actor,
-                    execution_id=session.session_id,
-                )
+                try:
+                    self.memory.remember(
+                        layer=MemoryLayer.EPISODIC,
+                        scope=f"mission:{mission_id}",
+                        memory_key=f"session.{session.session_id}",
+                        content=summary_text,
+                        source_ref=f"session:{session.session_id}",
+                        tainted=session_tainted,
+                        actor=actor,
+                        execution_id=session.session_id,
+                    )
+                except Exception as mem_error:  # noqa: BLE001 - never fail chat on memory capacity/write error
+                    self._emit(
+                        "memory_write_skipped",
+                        mission_id=mission_id,
+                        session_id=session.session_id,
+                        layer=MemoryLayer.EPISODIC.value,
+                        reason=redact_text(str(mem_error))[:240],
+                    )
 
         redacted_answer = redact_text(final_answer)
         answer_truncated = len(redacted_answer) > 32_000

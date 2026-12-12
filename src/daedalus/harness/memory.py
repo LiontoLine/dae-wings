@@ -111,6 +111,10 @@ class MemoryPoisoningBlocked(MemoryError):
     code = "memory_poisoning_blocked"
 
 
+class MemoryCapacityError(MemoryError):
+    code = "memory_capacity_exceeded"
+
+
 def is_privileged_memory(
     layer: MemoryLayer,
     memory_key: str = "",
@@ -523,6 +527,7 @@ class PersonalMemoryStore:
                 merged_stab = max(existing.stability_hours, eff_stab)
                 merged_key = clean_key or existing.memory_key
                 merged_hits = existing.access_count + (0 if effective_tainted else 1)
+                # Reactivate if a previously superseded memory is explicitly re-asserted/reverted to.
                 merged_temp = compute_memory_temperature(
                     layer=layer,
                     importance=merged_imp,
@@ -532,14 +537,14 @@ class PersonalMemoryStore:
                     verified=merged_verified,
                     tainted=merged_tainted,
                     pinned=merged_pinned,
-                    superseded_by=existing.superseded_by,
+                    superseded_by="",
                     now_iso=now,
                 )
                 conn.execute(
                     """
                     UPDATE memories
                     SET memory_key = ?, confidence = ?, importance = ?, temperature = ?,
-                        stability_hours = ?, access_count = ?, pinned = ?,
+                        stability_hours = ?, access_count = ?, pinned = ?, superseded_by = '',
                         last_accessed_at = ?, verified = ?, tainted = ?, updated_at = ?
                     WHERE memory_id = ?
                     """,
@@ -574,7 +579,31 @@ class PersonalMemoryStore:
                 (clean_scope,),
             ).fetchone()[0]
             if int(count) >= self.max_records_per_scope:
-                raise MemoryError(
+                # Reclaim superseded or ultra-cold unprotected rows inline before failing capacity.
+                evict_rows = conn.execute(
+                    """
+                    SELECT memory_id FROM memories
+                    WHERE scope = ? AND pinned = 0 AND layer != ?
+                      AND (superseded_by != '' OR temperature < ?)
+                    ORDER BY CASE WHEN superseded_by != '' THEN 0 ELSE 1 END ASC,
+                             temperature ASC, updated_at ASC
+                    LIMIT 8
+                    """,
+                    (clean_scope, MemoryLayer.PROCEDURAL.value, DEFAULT_FORGET_THRESHOLD),
+                ).fetchall()
+                evict_ids = [str(r["memory_id"]) for r in evict_rows]
+                if evict_ids:
+                    placeholders = ",".join("?" for _ in evict_ids)
+                    conn.execute(
+                        f"DELETE FROM memories WHERE memory_id IN ({placeholders})",
+                        evict_ids,
+                    )
+                    count = conn.execute(
+                        "SELECT COUNT(*) FROM memories WHERE scope = ?",
+                        (clean_scope,),
+                    ).fetchone()[0]
+            if int(count) >= self.max_records_per_scope:
+                raise MemoryCapacityError(
                     f"memory scope {clean_scope!r} reached capacity ({self.max_records_per_scope})"
                 )
 
@@ -977,6 +1006,15 @@ class PersonalMemoryStore:
             now_iso=now,
         )
         with self.store.transaction() as conn:
+            # Guarantee acyclic DAG: reactivated target must never remain superseded by the old record.
+            conn.execute(
+                """
+                UPDATE memories
+                SET superseded_by = '', updated_at = ?
+                WHERE memory_id = ?
+                """,
+                (now, new_record.memory_id),
+            )
             conn.execute(
                 """
                 UPDATE memories
@@ -1003,7 +1041,13 @@ class PersonalMemoryStore:
                     (old_memory_id,),
                 ).fetchone()
             )
-            return old_updated, new_record
+            new_refreshed = MemoryRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM memories WHERE memory_id = ?",
+                    (new_record.memory_id,),
+                ).fetchone()
+            )
+            return old_updated, new_refreshed
 
     def reject_memory(
         self,

@@ -15,6 +15,7 @@ system. On replay, crash recovery, or lease retry:
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from typing import Any
@@ -306,6 +307,83 @@ class ToolOutbox:
             ).fetchone()
             return OutboxRecord.from_row(updated)
 
+    def mark_execution_started(
+        self,
+        outbox_id: str,
+        *,
+        session_id: str = "",
+        actor: str = "tool_executor",
+    ) -> OutboxRecord:
+        """Record right before tool side-effect dispatch so pre-run vs in-flight crashes stay distinct."""
+        now = utc_now()
+        with self.store.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            if row is None:
+                raise OutboxError(f"unknown outbox intent: {outbox_id}")
+            record = OutboxRecord.from_row(row)
+            self._append_outbox_event(
+                connection,
+                outbox_id=outbox_id,
+                session_id=session_id or record.session_id,
+                event_type="AuditNote",
+                actor=actor,
+                payload={
+                    "kind": "outbox_execution_started",
+                    "outbox_id": outbox_id,
+                    "approval_id": record.approval_id,
+                    "tool_name": record.tool_name,
+                    "started_at": now,
+                },
+            )
+            return record
+
+    def _has_execution_started_in_conn(
+        self,
+        connection: Any,
+        outbox_id: str,
+        *,
+        approval_id: str = "",
+    ) -> bool:
+        del connection
+        for ev in reversed(self.store.events_for(f"outbox:{outbox_id}")):
+            if ev.event_type != "AuditNote":
+                continue
+            payload = ev.payload
+            kind = str(payload.get("kind") or "")
+            if kind == "outbox_approval_released":
+                # Only care about starts AFTER the most recent release
+                return False
+            if kind == "outbox_execution_started":
+                started_appr = str(payload.get("approval_id") or "")
+                if not approval_id or not started_appr or started_appr == approval_id:
+                    return True
+        return False
+
+    def has_execution_started(self, outbox_id: str, *, approval_id: str = "") -> bool:
+        return self._has_execution_started_in_conn(
+            self.store.connection, outbox_id, approval_id=approval_id
+        )
+
+    def execution_phase(self, record: OutboxRecord) -> str:
+        """Return an unambiguous lifecycle phase without breaking SQLite schema v8 status checks."""
+        if record.status is OutboxStatus.AWAITING_APPROVAL:
+            return "AWAITING_APPROVAL"
+        if record.status is OutboxStatus.EXECUTED:
+            return "EXECUTED"
+        if record.status is OutboxStatus.REJECTED:
+            return "REJECTED"
+        if record.status is OutboxStatus.FAILED:
+            if str(record.error or "").startswith("outcome_unknown:"):
+                return "OUTCOME_UNKNOWN"
+            return "FAILED"
+        if self.has_execution_started(record.outbox_id, approval_id=record.approval_id):
+            return "EXECUTING"
+        if record.approval_id:
+            return "APPROVED_DISPATCHING"
+        return "PREPARING"
+
     def release_to_awaiting(
         self,
         outbox_id: str,
@@ -313,7 +391,7 @@ class ToolOutbox:
         reason: str,
         actor: str = "harness.runtime",
     ) -> OutboxRecord:
-        """Revert an unexecuted PENDING claim back to AWAITING_APPROVAL after pre-run failure."""
+        """Revert an UNEXECUTED PENDING claim to AWAITING_APPROVAL; mark OUTCOME_UNKNOWN if already started."""
         now = utc_now()
         with self.store.transaction() as connection:
             row = connection.execute(
@@ -324,26 +402,53 @@ class ToolOutbox:
             record = OutboxRecord.from_row(row)
             if record.status is not OutboxStatus.PENDING:
                 return record
-            connection.execute(
-                """
-                UPDATE tool_outbox
-                SET status = ?, approval_id = '', error = ?, updated_at = ?
-                WHERE outbox_id = ?
-                """,
-                (OutboxStatus.AWAITING_APPROVAL.value, reason[:400], now, outbox_id),
-            )
-            self._append_outbox_event(
-                connection,
-                outbox_id=outbox_id,
-                session_id=record.session_id,
-                event_type="AuditNote",
-                actor=actor,
-                payload={
-                    "kind": "outbox_approval_released",
-                    "outbox_id": outbox_id,
-                    "reason": reason[:400],
-                },
-            )
+            if self._has_execution_started_in_conn(
+                connection, outbox_id, approval_id=record.approval_id
+            ):
+                # Side effect already entered execution — NEVER silently re-open for duplicate execution!
+                unknown_err = f"outcome_unknown: {reason[:360]}"
+                connection.execute(
+                    """
+                    UPDATE tool_outbox
+                    SET status = ?, error = ?, updated_at = ?
+                    WHERE outbox_id = ?
+                    """,
+                    (OutboxStatus.FAILED.value, unknown_err, now, outbox_id),
+                )
+                self._append_outbox_event(
+                    connection,
+                    outbox_id=outbox_id,
+                    session_id=record.session_id,
+                    event_type="AuditNote",
+                    actor=actor,
+                    payload={
+                        "kind": "outbox_outcome_unknown",
+                        "outbox_id": outbox_id,
+                        "approval_id": record.approval_id,
+                        "reason": reason[:360],
+                    },
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE tool_outbox
+                    SET status = ?, approval_id = '', error = ?, updated_at = ?
+                    WHERE outbox_id = ?
+                    """,
+                    (OutboxStatus.AWAITING_APPROVAL.value, reason[:400], now, outbox_id),
+                )
+                self._append_outbox_event(
+                    connection,
+                    outbox_id=outbox_id,
+                    session_id=record.session_id,
+                    event_type="AuditNote",
+                    actor=actor,
+                    payload={
+                        "kind": "outbox_approval_released",
+                        "outbox_id": outbox_id,
+                        "reason": reason[:400],
+                    },
+                )
             updated = connection.execute(
                 "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
             ).fetchone()

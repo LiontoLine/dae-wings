@@ -1257,28 +1257,73 @@ class DotsRuntime:
                                     if rid not in bucket:
                                         bucket.append(rid)
                 if eff_config.auto_record_episodic and not save_preference:
-                    mem_summary = run_auto_memory_maintenance(
-                        self.memory,
-                        user_message=memory_input_text,
-                        mission_id=mission_id,
-                        session_tainted=result.tainted,
-                        actor=actor,
-                    )
-                    if (
-                        mem_summary["learned"]
-                        or mem_summary["evolved"]
-                        or mem_summary["proposed"]
-                        or mem_summary["auto_pruned_count"] > 0
-                    ):
+                    try:
+                        mem_summary = run_auto_memory_maintenance(
+                            self.memory,
+                            user_message=memory_input_text,
+                            mission_id=mission_id,
+                            session_tainted=result.tainted,
+                            actor=actor,
+                        )
+                        if (
+                            mem_summary["learned"]
+                            or mem_summary["evolved"]
+                            or mem_summary["proposed"]
+                            or mem_summary["auto_pruned_count"] > 0
+                        ):
+                            self.events.publish(
+                                mission_id,
+                                "memory_auto_updated",
+                                mem_summary,
+                                actor="auto_memory",
+                            )
+                    except Exception as mem_error:  # noqa: BLE001 - never fail chat on auto-memory maintenance error
                         self.events.publish(
                             mission_id,
-                            "memory_auto_updated",
-                            mem_summary,
+                            "memory_maintenance_skipped",
+                            {"reason": redact_text(str(mem_error))[:240]},
                             actor="auto_memory",
                         )
                 return result
 
             def _handle_failure(error: Exception) -> None:
+                # Release any approved outbox intents that NEVER entered tool execution so async
+                # pre-run failures (e.g. model quota/auth errors) never wedge approvals in PENDING.
+                for pending_oid, _pending_call in (approved_calls or ()):
+                    try:
+                        rec_after = self.outbox.release_to_awaiting(
+                            pending_oid,
+                            reason=f"async_resume_failed:{type(error).__name__}: {redact_text(str(error))[:200]}",
+                            actor="harness.runtime",
+                        )
+                        if rec_after.status is OutboxStatus.AWAITING_APPROVAL:
+                            self.events.publish(
+                                mission_id,
+                                "approval_released",
+                                {
+                                    "outbox_id": pending_oid,
+                                    "tool_name": rec_after.tool_name,
+                                    "reason": rec_after.error,
+                                    "execution_phase": self.outbox.execution_phase(rec_after),
+                                },
+                                actor="runtime",
+                            )
+                        elif rec_after.status is OutboxStatus.FAILED and str(rec_after.error).startswith(
+                            "outcome_unknown:"
+                        ):
+                            self.events.publish(
+                                mission_id,
+                                "approval_outcome_unknown",
+                                {
+                                    "outbox_id": pending_oid,
+                                    "tool_name": rec_after.tool_name,
+                                    "reason": rec_after.error,
+                                    "execution_phase": self.outbox.execution_phase(rec_after),
+                                },
+                                actor="runtime",
+                            )
+                    except Exception:  # noqa: BLE001 - best-effort release
+                        pass
                 sid = owned_session_id[0]
                 if sid:
                     current = self.missions.get_mission(mission_id)
@@ -1482,6 +1527,7 @@ class DotsRuntime:
             "sign_subject": approval_sign_subject(rec.outbox_id, rec.args_digest),
             "tainted_context": rec.tainted_context,
             "status": rec.status.value,
+            "execution_phase": self.outbox.execution_phase(rec),
             "approval_id": rec.approval_id,
             "arguments_preview": preview,
             "auth_snapshot": auth_snapshot,

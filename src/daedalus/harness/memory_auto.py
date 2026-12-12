@@ -26,7 +26,8 @@ from daedalus.harness.memory import (
 )
 from daedalus.security.outbound import scan_text
 
-_SENTENCE_SPLIT_RE = re.compile(r"[。！？\n;；]+")
+_SENTENCE_CAPTURE_RE = re.compile(r"[^。！？?!\n;；]+[。！？?!\n;；]*")
+_TRAILING_NON_Q_PUNCT_RE = re.compile(r"[。！!\n;；\s]+$")
 _ONE_OFF_MARKERS = (
     "只改这次",
     "仅本次",
@@ -38,7 +39,24 @@ _ONE_OFF_MARKERS = (
     "just this once",
     "only this time",
 )
-_QUESTION_ENDINGS = ("?", "？", "吗", "呢")
+_QUESTION_ENDINGS = ("?", "？", "吗", "呢", "么")
+_INTERROGATIVE_RE = re.compile(
+    r"(?:哪个|哪些|哪位|哪里|哪儿|什么|怎么|怎样|为何|为什么|多少|几[个项条位次家]|谁|"
+    r"是否|是不是|有没有|能不能|可不可以|对不对|对吗|行吗|"
+    r"\b(?:what|which|who|where|when|why|how)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_question_clause(clause: str) -> bool:
+    stripped = str(clause or "").strip()
+    if not stripped:
+        return False
+    if stripped.endswith(_QUESTION_ENDINGS):
+        return True
+    if "?" in stripped or "？" in stripped:
+        return True
+    return bool(_INTERROGATIVE_RE.search(stripped))
 _PROCEDURAL_CUES = re.compile(
     r"(?:以后|今后|每次|以后每次|一律|请记住|记住|不要把|绝不要|绝不把|"
     r"习惯上|我喜欢|我偏好|我的习惯是|汇报时请|周报请|纪要请|"
@@ -122,8 +140,13 @@ def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandida
     candidates: list[AutoMemoryCandidate] = []
     seen_keys: set[tuple[str, str]] = set()
 
-    for part in _SENTENCE_SPLIT_RE.split(raw):
-        clause = _clean_clause(part)
+    for part in _SENTENCE_CAPTURE_RE.findall(raw):
+        raw_clause = _clean_clause(part)
+        if not raw_clause:
+            continue
+        if _is_question_clause(raw_clause):
+            continue
+        clause = _TRAILING_NON_Q_PUNCT_RE.sub("", raw_clause).strip()
         if len(clause) < 6 or len(clause) > 260:
             continue
         if clause.startswith("[已挂载只读素材:"):
@@ -131,13 +154,13 @@ def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandida
         lowered = clause.lower()
         if any(marker in lowered for marker in _ONE_OFF_MARKERS):
             continue
-        if clause.endswith(_QUESTION_ENDINGS):
-            continue
 
         # Support mixed sentences like "我在研发效能组负责周报，以后周报一律结论先行，不要把计划写成已交付".
         subclauses = [s.strip() for s in re.split(r"[，,]+", clause) if s.strip()]
         proc_start_idx: int | None = None
         for idx, sub in enumerate(subclauses):
+            if _is_question_clause(sub):
+                continue
             if _PROCEDURAL_CUES.search(sub):
                 if proc_start_idx is None:
                     proc_start_idx = idx

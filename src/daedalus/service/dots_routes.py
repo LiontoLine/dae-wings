@@ -289,6 +289,20 @@ class MobileActionResultRequest(BaseModel):
     ok: bool = True
     result_summary: str = Field(default="", max_length=300)
     error: str = Field(default="", max_length=200)
+    claim_token: str = Field(default="", max_length=80)
+    device_id: str = Field(default="", max_length=64)
+
+
+class MobileActionClaimRequest(BaseModel):
+    device_id: str = Field(min_length=1, max_length=64)
+    limit: int = Field(default=5, ge=1, le=20)
+    lease_sec: int = Field(default=90, ge=10, le=600)
+
+
+class MobileActionReconcileRequest(BaseModel):
+    outcome: Literal["EXECUTED", "FAILED", "REAPPROVE"]
+    actor: str = Field(default="owner", min_length=1, max_length=60)
+    note: str = Field(default="", max_length=200)
 
 
 def _raise_http(error: Exception) -> None:
@@ -1139,6 +1153,18 @@ def dots_router(state: Any) -> APIRouter:
         except Exception as error:
             _raise_http(error)
 
+    @router.post("/mobile/actions/claim")
+    def claim_mobile_actions(body: MobileActionClaimRequest) -> dict[str, Any]:
+        try:
+            actions = _dots().mobile.claim_next_actions(
+                device_id=body.device_id,
+                limit=body.limit,
+                lease_sec=body.lease_sec,
+            )
+            return {"actions": actions}
+        except Exception as error:
+            _raise_http(error)
+
     @router.post("/mobile/actions/{action_id}/result")
     def report_mobile_action_result(
         action_id: str, body: MobileActionResultRequest
@@ -1150,7 +1176,24 @@ def dots_router(state: Any) -> APIRouter:
                 ok=body.ok,
                 result_summary=body.result_summary,
                 error=body.error,
+                claim_token=body.claim_token,
+                device_id=body.device_id,
                 radar=rt.radar,
+            )
+            return {"action": action}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/mobile/actions/{action_id}/reconcile")
+    def reconcile_mobile_action(
+        action_id: str, body: MobileActionReconcileRequest
+    ) -> dict[str, Any]:
+        try:
+            action = _dots().mobile.resolve_reconcile_action(
+                action_id,
+                outcome=body.outcome,
+                actor=body.actor,
+                note=body.note,
             )
             return {"action": action}
         except Exception as error:
