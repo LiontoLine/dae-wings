@@ -74,6 +74,7 @@ from daedalus.harness.memory_nebula import (
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
 from daedalus.harness.mobile_bridge import MobileBridge, MobileBridgeError, MobileNotFoundError
+from daedalus.harness.proactive_sources import harvest_proactive_evidence
 from daedalus.harness.radar import (
     ActivityRadar,
     RadarError,
@@ -644,7 +645,7 @@ class DotsRuntime:
         self._missions_ws_root = self.workspace_root / "dots_missions"
         self._tool_plugins: list[ToolPluginRegistrar] = []
         self._linked_runs: dict[str, list[str]] = {}
-        self._latest_delivery: dict[str, dict[str, Any]] = {}
+        self._latest_delivery: dict[str, dict[str, Any] | None] = {}
         self._active_futures: dict[str, Future[LoopResult | None]] = {}
         self._reserved_missions: set[str] = set()
         self._lock = threading.RLock()
@@ -661,6 +662,10 @@ class DotsRuntime:
             weekly_token_limit=weekly_token_limit,
             timezone=detect_local_timezone_name(),
         )
+        if self.has_workspace_writer_lock:
+            self.triggers.reconcile_orphaned_dispatched(
+                actor=f"startup_reconcile:{self.instance_id}"
+            )
         self.verifier = PeriodicVerifier(
             store=store,
             missions=self.missions,
@@ -711,8 +716,9 @@ class DotsRuntime:
         completion_criteria: str = "",
         notify_mode: str = "",
         token_budget: int = 0,
+        reuse_mission: bool = False,
     ) -> dict[str, Any]:
-        """Register a scheduled task plan, isolating dedicated missions instead of hijacking chat."""
+        """Register a scheduled task plan, isolating a dedicated mission per plan by default."""
         tpl = TASK_PLAN_TEMPLATES.get(str(template_id or "").strip())
         target_mid = str(mission_id or "").strip()
         if not target_mid or target_mid.lower() == "auto":
@@ -722,14 +728,18 @@ class DotsRuntime:
                 or (tpl["task_goal"] if tpl else "")
                 or f"按计划自动执行定时任务（{schedule_or_pattern or 'scheduled'}）"
             ).strip()
-            existing = next(
-                (
-                    m
-                    for m in self.list_missions(limit=100)
-                    if str(m.get("title") or "") == plan_title
-                    and str(m.get("status") or "") != RunState.CANCELLED.value
-                ),
-                None,
+            existing = (
+                next(
+                    (
+                        m
+                        for m in self.list_missions(limit=100)
+                        if str(m.get("title") or "") == plan_title
+                        and str(m.get("status") or "") != RunState.CANCELLED.value
+                    ),
+                    None,
+                )
+                if reuse_mission
+                else None
             )
             if existing is not None:
                 target_mid = str(existing["mission_id"])
@@ -790,16 +800,23 @@ class DotsRuntime:
         trigger: TriggerRecord,
         dedup_key: str,
         payload: dict[str, Any],
-    ) -> None:
+    ) -> dict[str, Any]:
         plan = self.triggers.get_plan(trigger.trigger_id)
         run_id = str(payload.get("_run_id") or "")
         local_date = str(payload.get("_local_date") or utc_now()[:10])
+        pack = harvest_proactive_evidence(
+            self,
+            mission_id=trigger.mission_id,
+            plan=plan,
+            local_date=local_date,
+        )
         prompt, expected_output = render_trigger_task_prompt(
             trigger,
             plan,
             dedup_key=dedup_key,
             payload=payload,
             local_date=local_date,
+            evidence_context=pack.rendered_context,
         )
         self.events.publish(
             trigger.mission_id,
@@ -811,6 +828,10 @@ class DotsRuntime:
                 "dedup_key": dedup_key[:64],
                 "template_id": plan.template_id if plan else "custom",
                 "expected_output": expected_output,
+                "checked_sources": list(pack.checked_sources),
+                "missing_sources": list(pack.missing_sources),
+                "detected_anomalies_count": len(pack.detected_anomalies),
+                "snapshot_rel_path": pack.snapshot_rel_path,
                 "payload": self.connectors.scrub_payload(payload),
             },
         )
@@ -823,7 +844,12 @@ class DotsRuntime:
             trigger_expected_output=expected_output,
             trigger_notify_mode=plan.notify_mode if plan else "attention_only",
             trigger_name=(plan.name if plan and plan.name else trigger.trigger_id),
+            trigger_template_id=pack.template_id,
+            trigger_checked_sources=pack.checked_sources,
+            trigger_missing_sources=pack.missing_sources if pack.fact_count == 0 else (),
+            trigger_detected_anomalies=pack.detected_anomalies,
         )
+        return {"async": True, "run_id": run_id}
 
     def register_tool_plugin(self, registrar: ToolPluginRegistrar) -> None:
         with self._lock:
@@ -1061,6 +1087,41 @@ class DotsRuntime:
         )
         return mission
 
+    def _latest_delivery_for_mission(self, mission_id: str) -> dict[str, Any] | None:
+        """Return latest DeliveryAssessment, hydrating from persisted timeline events after restart."""
+        with self._lock:
+            if mission_id in self._latest_delivery:
+                cached = self._latest_delivery[mission_id]
+                return dict(cached) if isinstance(cached, dict) else None
+
+        row = self.store.connection.execute(
+            """
+            SELECT payload
+            FROM events
+            WHERE aggregate_id = ?
+              AND event_type = 'DotsTimelineEvent'
+              AND payload LIKE '%"delivery_verified"%'
+            ORDER BY sequence DESC
+            LIMIT 1
+            """,
+            (f"dots_timeline:{mission_id}",),
+        ).fetchone()
+        recovered: dict[str, Any] | None = None
+        if row is not None:
+            try:
+                env = json.loads(str(row["payload"] or "{}"))
+                if (
+                    isinstance(env, dict)
+                    and env.get("stream_event_type") == "delivery_verified"
+                    and isinstance(env.get("data"), dict)
+                ):
+                    recovered = dict(env["data"])
+            except json.JSONDecodeError:
+                recovered = None
+        with self._lock:
+            self._latest_delivery[mission_id] = dict(recovered) if recovered is not None else None
+        return recovered
+
     def describe_mission(self, mission_id: str) -> dict[str, Any]:
         # Sample running_in_background BEFORE reading SQLite projections & timeline so that
         # once a worker thread finishes (`running_in_background=False`), mission status,
@@ -1080,7 +1141,7 @@ class DotsRuntime:
         stream_events = [e.to_dict() for e in self.events.events_after(mission_id, 0)]
         with self._lock:
             coding_runs = list(self._linked_runs.get(mission_id, ()))
-            latest_delivery = self._latest_delivery.get(mission_id)
+        latest_delivery = self._latest_delivery_for_mission(mission_id)
         return {
             "mission": mission.to_dict(),
             "sessions": [s.to_dict() for s in sessions],
@@ -1316,6 +1377,10 @@ class DotsRuntime:
         trigger_expected_output: str = "",
         trigger_notify_mode: str = "",
         trigger_name: str = "",
+        trigger_template_id: str = "",
+        trigger_checked_sources: tuple[str, ...] = (),
+        trigger_missing_sources: tuple[str, ...] = (),
+        trigger_detected_anomalies: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         with self._lock:
             fut = self._active_futures.get(mission_id)
@@ -1501,14 +1566,8 @@ class DotsRuntime:
                     initial_authorized_blobs=self._mission_authorized_blobs(mission_id),
                     actor=actor,
                 )
-                tools_executed = 0
-                tools_succeeded = 0
-                written_artifacts: list[str] = []
                 for trace in result.traces:
                     for tres in trace.tool_results:
-                        tools_executed += 1
-                        if tres.get("ok"):
-                            tools_succeeded += 1
                         if tres.get("tool_name") == "coding_repo" and tres.get("ok"):
                             try:
                                 parsed = json.loads(str(tres.get("output") or "{}"))
@@ -1520,13 +1579,11 @@ class DotsRuntime:
                                     bucket = self._linked_runs.setdefault(mission_id, [])
                                     if rid not in bucket:
                                         bucket.append(rid)
-                # Collect real fs_write paths from session_finished event or workspace index
-                for ev in reversed(self.events.events_after(mission_id, 0)):
-                    if ev.event_type == "session_finished" and ev.payload.get("session_id") == result.session_id:
-                        raw_written = ev.payload.get("artifacts_written") or []
-                        if isinstance(raw_written, list):
-                            written_artifacts = [str(p) for p in raw_written if str(p).strip()]
-                        break
+                # Use LoopResult's authoritative turn-scoped counts & artifacts directly
+                # (including human-approved outbox executions) without scanning full history.
+                tools_executed = result.tools_executed
+                tools_succeeded = result.tools_succeeded
+                written_artifacts = list(result.artifacts_written)
 
                 # P3: Deterministic post-session delivery grading (zero extra LLM call)
                 expected_files_tuple = (trigger_expected_output,) if trigger_expected_output else ()
@@ -1548,6 +1605,10 @@ class DotsRuntime:
                         tools_succeeded=tools_succeeded,
                         pending_items=result.progress.pending_items,
                         open_blockers=result.progress.open_blockers,
+                        template_id=trigger_template_id,
+                        checked_sources=trigger_checked_sources,
+                        missing_sources=trigger_missing_sources,
+                        detected_anomalies=trigger_detected_anomalies,
                         auto_pause_on_drift=False,
                     )
                     latest_assessment_holder[0] = assessment
@@ -1576,6 +1637,7 @@ class DotsRuntime:
                         trigger_run_id,
                         ok=run_ok,
                         session_id=result.session_id,
+                        execution_status="COMPLETED" if run_ok else "FAILED",
                         delivery_grade=grade_val,
                         output_paths=out_files,
                         summary=(redact_text(result.answer or "")[:240] or f"状态：{grade_lbl}"),
@@ -1692,7 +1754,8 @@ class DotsRuntime:
                         trigger_run_id,
                         ok=False,
                         session_id=owned_session_id[0],
-                        delivery_grade="FAILED",
+                        execution_status="FAILED",
+                        delivery_grade=DeliveryGrade.PARTIAL.value,
                         error=f"{type(error).__name__}: {redact_text(str(error))[:240]}",
                     )
                 self.events.publish(
@@ -1926,6 +1989,12 @@ class DotsRuntime:
         auto_resume: bool = True,
         wait: bool = False,
     ) -> dict[str, Any]:
+        if not self.has_workspace_writer_lock:
+            self.has_workspace_writer_lock = self._writer_lock.try_acquire()
+        if not self.has_workspace_writer_lock:
+            raise DotsRuntimeError(
+                "workspace is owned by another active Dae-Wings instance; refusing concurrent approval claim"
+            )
         record = self.outbox.get(outbox_id)
         if record is None:
             raise DotsApprovalNotFound(f"unknown outbox approval {outbox_id!r}")
@@ -2725,8 +2794,7 @@ class DotsRuntime:
             if day_iso and local_day != day_iso:
                 continue
             status_raw = str(m.get("status") or "PENDING")
-            with self._lock:
-                delivery_info = self._latest_delivery.get(mid)
+            delivery_info = self._latest_delivery_for_mission(mid)
             running = bool(m.get("running_in_background")) or status_raw == "RUNNING"
             if status_raw == "AWAITING_APPROVAL":
                 radar_status = "attention"

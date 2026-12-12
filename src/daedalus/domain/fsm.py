@@ -259,6 +259,7 @@ RUN_TRANSITIONS: dict[tuple[RunState, str], RunState] = {
     (RunState.AWAITING_APPROVAL, "RunPartiallyFailed"): RunState.PARTIAL_FAILURE,
     (RunState.AWAITING_APPROVAL, "RunFailed"): RunState.FAILED,
     # explicit pause and event-wait states for long-running personal agent missions
+    (RunState.PENDING, "RunPaused"): RunState.PAUSED,
     (RunState.RUNNING, "RunPaused"): RunState.PAUSED,
     (RunState.WAITING_EVENT, "RunPaused"): RunState.PAUSED,
     (RunState.PAUSED, "RunResumed"): RunState.RUNNING,

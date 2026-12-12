@@ -169,13 +169,15 @@ class TriggerRunReceipt:
     dedup_key: str
     mission_id: str
     session_id: str
-    status: str  # DISPATCHED | SUCCEEDED | FAILED | SKIPPED
+    status: str  # DISPATCHED | SUCCEEDED | NEEDS_CONFIRMATION | PARTIAL | FAILED | RECONCILE_REQUIRED | SKIPPED
     delivery_grade: str
     output_paths: tuple[str, ...]
     summary: str
     error: str
     started_at: str
     finished_at: str
+    dispatch_status: str = "DISPATCHED"  # DISPATCHED | DISPATCH_FAILED
+    execution_status: str = "RUNNING"  # RUNNING | COMPLETED | FAILED | INTERRUPTED | SKIPPED
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -185,6 +187,8 @@ class TriggerRunReceipt:
             "mission_id": self.mission_id,
             "session_id": self.session_id,
             "status": self.status,
+            "dispatch_status": self.dispatch_status,
+            "execution_status": self.execution_status,
             "delivery_grade": self.delivery_grade,
             "output_paths": list(self.output_paths),
             "summary": self.summary,
@@ -201,19 +205,36 @@ class TriggerRunReceipt:
             paths = tuple(str(x) for x in raw_paths if str(x).strip()) if isinstance(raw_paths, list) else ()
         except json.JSONDecodeError:
             paths = ()
+        status = str(data.get("status") or "DISPATCHED")
+        session_id = str(data.get("session_id") or "")
+        dispatch_status = str(data.get("dispatch_status") or "").strip() or (
+            "DISPATCH_FAILED" if status == "FAILED" and not session_id else "DISPATCHED"
+        )
+        exec_fallback = {
+            "DISPATCHED": "RUNNING",
+            "SUCCEEDED": "COMPLETED",
+            "NEEDS_CONFIRMATION": "COMPLETED",
+            "PARTIAL": "COMPLETED",
+            "FAILED": "FAILED",
+            "RECONCILE_REQUIRED": "INTERRUPTED",
+            "SKIPPED": "SKIPPED",
+        }.get(status, "RUNNING")
+        execution_status = str(data.get("execution_status") or "").strip() or exec_fallback
         return TriggerRunReceipt(
             run_id=str(data["run_id"]),
             trigger_id=str(data["trigger_id"]),
             dedup_key=str(data.get("dedup_key") or ""),
             mission_id=str(data["mission_id"]),
-            session_id=str(data.get("session_id") or ""),
-            status=str(data.get("status") or "DISPATCHED"),
+            session_id=session_id,
+            status=status,
             delivery_grade=str(data.get("delivery_grade") or ""),
             output_paths=paths,
             summary=str(data.get("summary") or ""),
             error=str(data.get("error") or ""),
             started_at=str(data.get("started_at") or ""),
             finished_at=str(data.get("finished_at") or ""),
+            dispatch_status=dispatch_status,
+            execution_status=execution_status,
         )
 
 
@@ -240,7 +261,7 @@ TASK_PLAN_TEMPLATES: dict[str, dict[str, Any]] = {
         "min_interval_sec": 300,
         "max_fires_per_day": 4,
         "task_goal": "汇总本周 Git/工作区产出、核心成果、阻塞项与下周计划，生成可直接审阅的周报草稿",
-        "data_sources": ("git:week", "radar:week", "workspace:drafts/", "missions:recent"),
+        "data_sources": ("git:week", "radar:week", "workspace:sources/", "workspace:drafts/", "missions:recent"),
         "output_path": "drafts/weekly/weekly-report-{date}.md",
         "completion_criteria": "使用 fs_write 写入非空周报草稿并标注出处；缺失来源的条目必须显式标明 ⚠️ 来源待确认",
         "notify_mode": "always",
@@ -277,11 +298,15 @@ def render_trigger_task_prompt(
     dedup_key: str,
     payload: dict[str, Any],
     local_date: str,
+    evidence_context: str = "",
 ) -> tuple[str, str]:
-    """Render an actionable business prompt (not a bare cron timestamp) + resolved target output path."""
+    """Render an actionable business prompt with real harvested evidence + resolved output path."""
     if plan is None or not (plan.task_goal or plan.output_path or plan.completion_criteria):
         summary = json.dumps(payload, ensure_ascii=False)[:500]
-        return f"[TRIGGER:{trigger.kind.value}] {summary}", ""
+        base = f"[TRIGGER:{trigger.kind.value}] {summary}"
+        if evidence_context.strip():
+            base = f"{base}\n\n{evidence_context.strip()}"
+        return base, ""
 
     resolved_out = resolve_plan_output_path(plan.output_path, local_date=local_date)
     lines = [
@@ -293,10 +318,16 @@ def render_trigger_task_prompt(
     if plan.data_sources:
         lines.append(f"- 数据来源：{', '.join(plan.data_sources)}")
     if resolved_out:
-        lines.append(f"- 产出路径：必须通过 `fs_write` 写入 `{resolved_out}`")
+        lines.append(f"- 产出路径：必须通过 `fs_write` 在本轮重新写入 `{resolved_out}`（不可复用旧文件充当本轮产出）")
     if plan.completion_criteria:
         lines.append(f"- 验收条件：{plan.completion_criteria}")
-    lines.append("- 真实性要求：不得虚构已完成项或不存在的文件；缺失来源的信息请明确标注 `⚠️ 来源待确认`。")
+    lines.append(
+        "- 真实性要求：只能引用真实存在且哈希匹配的文件（`[来源: 相对路径 @8位哈希]`）；"
+        "不得虚构已完成项或不存在的引用；缺失来源的信息请明确标注 `⚠️ 来源待确认`。"
+    )
+    if evidence_context.strip():
+        lines.append("")
+        lines.append(evidence_context.strip())
     return "\n".join(lines), resolved_out
 
 
@@ -567,6 +598,8 @@ class TriggerDaemon:
                     mission_id TEXT NOT NULL,
                     session_id TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'DISPATCHED',
+                    dispatch_status TEXT NOT NULL DEFAULT 'DISPATCHED',
+                    execution_status TEXT NOT NULL DEFAULT 'RUNNING',
                     delivery_grade TEXT NOT NULL DEFAULT '',
                     output_paths_json TEXT NOT NULL DEFAULT '[]',
                     summary TEXT NOT NULL DEFAULT '',
@@ -576,18 +609,31 @@ class TriggerDaemon:
                 )
                 """
             )
+            existing_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(trigger_runs)").fetchall()
+            }
+            if "dispatch_status" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE trigger_runs ADD COLUMN dispatch_status TEXT NOT NULL DEFAULT 'DISPATCHED'"
+                )
+            if "execution_status" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE trigger_runs ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'RUNNING'"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS trigger_runs_trg_started_idx "
                 "ON trigger_runs (trigger_id, started_at DESC)"
             )
 
     def _hydrate_failure_backoff_from_runs(self) -> None:
-        """Restore consecutive failure backoff streaks across process restarts."""
+        """Restore consecutive failure backoff streaks across restarts with a bounded scan."""
         rows = self.store.connection.execute(
             """
             SELECT trigger_id, status, COALESCE(NULLIF(finished_at, ''), started_at) AS ts
             FROM trigger_runs
-            ORDER BY trigger_id ASC, started_at DESC
+            ORDER BY started_at DESC
+            LIMIT 500
             """
         ).fetchall()
         grouped: dict[str, list[tuple[str, str]]] = {}
@@ -602,11 +648,66 @@ class TriggerDaemon:
                         streak += 1
                         if latest_fail_dt is None:
                             latest_fail_dt = _parse_iso(ts)
-                    elif st == "SUCCEEDED":
+                    elif st in {"SUCCEEDED", "NEEDS_CONFIRMATION", "PARTIAL"}:
                         break
                 if streak > 0 and latest_fail_dt is not None:
                     self._consecutive_failures[tid] = streak
                     self._last_failure_at[tid] = latest_fail_dt
+
+    def reconcile_orphaned_dispatched(
+        self,
+        *,
+        actor: str = "startup_reconcile",
+    ) -> list[dict[str, Any]]:
+        """Mark crash-orphaned `DISPATCHED` trigger runs as `RECONCILE_REQUIRED`/`INTERRUPTED`.
+
+        Must only be invoked by an instance holding the workspace writer lock.
+        """
+        now_iso = utc_now()
+        reconciled: list[dict[str, Any]] = []
+        with self.store.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM trigger_runs WHERE status = 'DISPATCHED' ORDER BY started_at ASC"
+            ).fetchall()
+            for r in rows:
+                run_id = str(r["run_id"])
+                trigger_id = str(r["trigger_id"])
+                mission_id = str(r["mission_id"])
+                conn.execute(
+                    """
+                    UPDATE trigger_runs
+                    SET status = 'RECONCILE_REQUIRED',
+                        execution_status = 'INTERRUPTED',
+                        delivery_grade = CASE WHEN delivery_grade = '' THEN 'PARTIAL' ELSE delivery_grade END,
+                        error = CASE WHEN error = '' THEN 'process_restarted_while_dispatched' ELSE error END,
+                        finished_at = ?
+                    WHERE run_id = ? AND status = 'DISPATCHED'
+                    """,
+                    (now_iso, run_id),
+                )
+                self.store.append_in_transaction(
+                    aggregate_id=f"trigger:{trigger_id}",
+                    execution_id=mission_id,
+                    event_type="AuditNote",
+                    actor=actor,
+                    payload={
+                        "kind": "trigger_run_orphaned_reconciled",
+                        "run_id": run_id,
+                        "trigger_id": trigger_id,
+                        "mission_id": mission_id,
+                        "reason": "process_restarted_while_dispatched",
+                    },
+                )
+                reconciled.append(
+                    {
+                        "run_id": run_id,
+                        "trigger_id": trigger_id,
+                        "mission_id": mission_id,
+                        "status": "RECONCILE_REQUIRED",
+                        "execution_status": "INTERRUPTED",
+                    }
+                )
+        return reconciled
 
     def _resolve_trigger_tz(self, plan: TriggerPlan | None) -> tzinfo:
         if plan is not None and plan.timezone.strip():
@@ -647,6 +748,113 @@ class TriggerDaemon:
             "last_run": recent[0].to_dict() if recent else None,
             "consecutive_failures": failures,
         }
+
+    def describe_all_triggers(
+        self,
+        *,
+        mission_id: str = "",
+        recent_limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Batch-describe triggers in 3 bounded queries (eliminating 1+2N N+1 lookups)."""
+        triggers = self.list_triggers(mission_id=mission_id)
+        if not triggers:
+            return []
+        tids = [t.trigger_id for t in triggers]
+        placeholders = ",".join("?" for _ in tids)
+        cap = max(1, min(30, int(recent_limit)))
+
+        plan_rows = self.store.connection.execute(
+            f"SELECT * FROM trigger_plans WHERE trigger_id IN ({placeholders})",
+            tuple(tids),
+        ).fetchall()
+        plans_by_tid = {str(r["trigger_id"]): TriggerPlan.from_row(r) for r in plan_rows}
+
+        run_rows = self.store.connection.execute(
+            f"""
+            SELECT * FROM (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY trigger_id ORDER BY started_at DESC) AS _rn
+                FROM trigger_runs
+                WHERE trigger_id IN ({placeholders})
+            )
+            WHERE _rn <= ?
+            ORDER BY trigger_id ASC, started_at DESC
+            """,
+            (*tids, cap),
+        ).fetchall()
+        runs_by_tid: dict[str, list[TriggerRunReceipt]] = {}
+        for r in run_rows:
+            rec = TriggerRunReceipt.from_row(r)
+            runs_by_tid.setdefault(rec.trigger_id, []).append(rec)
+
+        with self._lock:
+            failures_snapshot = dict(self._consecutive_failures)
+
+        result: list[dict[str, Any]] = []
+        for trigger in triggers:
+            plan = plans_by_tid.get(trigger.trigger_id)
+            recent = runs_by_tid.get(trigger.trigger_id, [])
+            result.append(
+                {
+                    **trigger.to_dict(),
+                    "timezone": (plan.timezone if plan and plan.timezone else self.timezone_name),
+                    "plan": plan.to_dict() if plan is not None else None,
+                    "recent_runs": [r.to_dict() for r in recent],
+                    "last_run": recent[0].to_dict() if recent else None,
+                    "consecutive_failures": failures_snapshot.get(trigger.trigger_id, 0),
+                }
+            )
+        return result
+
+    def _pause_block_reason(self, mission_id: str) -> str:
+        """Distinguish explicit user/drift pauses from normal periodic handoff, budget, or error-recovery pauses."""
+        row = self.store.connection.execute(
+            """
+            SELECT event_type, actor, payload
+            FROM events
+            WHERE aggregate_id = ?
+              AND event_type IN ('MissionPaused', 'SessionStarted', 'SessionHandoffRecorded')
+            ORDER BY sequence DESC
+            LIMIT 1
+            """,
+            (f"mission:{mission_id}",),
+        ).fetchone()
+        if row is None or str(row["event_type"]) != "MissionPaused":
+            return ""
+        actor_l = str(row["actor"] or "").strip().lower()
+        try:
+            payload = json.loads(str(row["payload"] or "{}"))
+            if not isinstance(payload, dict):
+                payload = {}
+            reason_l = str(payload.get("reason") or "").strip().lower()
+        except json.JSONDecodeError:
+            payload = {}
+            reason_l = ""
+        if actor_l == "periodic_verifier" or "drift" in reason_l:
+            return "mission_paused_drift"
+        # Error-recovery pauses from transient model/runtime errors MUST allow exponential
+        # failure backoff (not user-pause blocking) to govern the next retry.
+        if payload.get("recovered") is True or actor_l in {"runtime_error_recovery", "recovery"}:
+            return ""
+        resumable_reasons = {
+            "done",
+            "cycle_complete",
+            "handoff",
+            "session_handoff",
+            "periodic_handoff",
+            "budget_exhausted",
+            "daily_budget_exceeded",
+            "turn_limit",
+            "max_turns_reached",
+            "max_tokens_reached",
+            "max_wall_sec_reached",
+        }
+        if actor_l in {"harness", "agent_loop"} and (
+            not reason_l or reason_l in resumable_reasons or reason_l.startswith(("budget_", "turn_", "handoff"))
+        ):
+            return ""
+        if reason_l in resumable_reasons and actor_l not in {"user", "owner", "periodic_verifier"}:
+            return ""
+        return "mission_paused_by_user"
 
     # ------------------------------------------------------------------ kill switch
     def kill_switch_status(self) -> dict[str, Any]:
@@ -1047,6 +1255,40 @@ class TriggerDaemon:
                     now_dt=now_dt,
                     suppress_repeat_event=suppress_repeat_event,
                 )
+            if mission.status is RunState.RUNNING:
+                return self._record_blocked(
+                    trigger,
+                    reason="mission_already_running",
+                    dedup_key=dedup_key,
+                    now_dt=now_dt,
+                    suppress_repeat_event=suppress_repeat_event,
+                )
+            if mission.status is RunState.AWAITING_APPROVAL:
+                return self._record_blocked(
+                    trigger,
+                    reason="mission_awaiting_approval",
+                    dedup_key=dedup_key,
+                    now_dt=now_dt,
+                    suppress_repeat_event=suppress_repeat_event,
+                )
+            if mission.status is RunState.WAITING_EVENT:
+                return self._record_blocked(
+                    trigger,
+                    reason="mission_waiting_event",
+                    dedup_key=dedup_key,
+                    now_dt=now_dt,
+                    suppress_repeat_event=suppress_repeat_event,
+                )
+            if mission.status is RunState.PAUSED:
+                pause_block = self._pause_block_reason(mission.mission_id)
+                if pause_block:
+                    return self._record_blocked(
+                        trigger,
+                        reason=pause_block,
+                        dedup_key=dedup_key,
+                        now_dt=now_dt,
+                        suppress_repeat_event=suppress_repeat_event,
+                    )
 
             # Dedup check (repeated webhook or unchanged file snapshot).
             if dedup_key and dedup_key == trigger.last_dedup_key:
@@ -1174,9 +1416,10 @@ class TriggerDaemon:
                     """
                     INSERT INTO trigger_runs (
                         run_id, trigger_id, dedup_key, mission_id, session_id,
-                        status, delivery_grade, output_paths_json, summary, error,
+                        status, dispatch_status, execution_status,
+                        delivery_grade, output_paths_json, summary, error,
                         started_at, finished_at
-                    ) VALUES (?, ?, ?, ?, '', 'DISPATCHED', '', '[]', '', '', ?, '')
+                    ) VALUES (?, ?, ?, ?, '', 'DISPATCHED', 'DISPATCHED', 'RUNNING', '', '[]', '', '', ?, '')
                     """,
                     (run_id, live.trigger_id, dedup_key[:128], live.mission_id, now_iso),
                 )
@@ -1208,11 +1451,13 @@ class TriggerDaemon:
             "_timezone": plan.timezone if plan and plan.timezone else self.timezone_name,
         }
         try:
-            self._on_fire(updated_trigger, dedup_key, dispatch_payload)
+            callback_result = self._on_fire(updated_trigger, dedup_key, dispatch_payload)
         except Exception as error:  # noqa: BLE001 - roll back fire count & activate persistent backoff
             self.record_run_outcome(
                 run_id,
                 ok=False,
+                dispatch_status="DISPATCH_FAILED",
+                execution_status="FAILED",
                 error=f"callback_error: {error}",
                 now_dt=now_dt,
                 rollback_fire_count=True,
@@ -1227,11 +1472,21 @@ class TriggerDaemon:
                 run_id=run_id,
             )
 
-        with self._lock:
-            self._consecutive_failures.pop(trigger.trigger_id, None)
-            self._last_failure_at.pop(trigger.trigger_id, None)
-            for k in [k for k in self._blocked_cooldown if k[0] == trigger.trigger_id]:
-                self._blocked_cooldown.pop(k, None)
+        is_async = isinstance(callback_result, dict) and bool(callback_result.get("async"))
+        if not is_async:
+            # Synchronous callbacks that did not call record_run_outcome() settle immediately;
+            # async callbacks MUST keep `_consecutive_failures` intact until record_run_outcome() runs!
+            row_after = self.store.connection.execute(
+                "SELECT status FROM trigger_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row_after is not None and str(row_after["status"]) == "DISPATCHED":
+                self.record_run_outcome(
+                    run_id,
+                    ok=True,
+                    execution_status="COMPLETED",
+                    now_dt=now_dt,
+                )
         return FireDecision(
             trigger_id=trigger.trigger_id,
             mission_id=trigger.mission_id,
@@ -1248,6 +1503,8 @@ class TriggerDaemon:
         *,
         ok: bool,
         session_id: str = "",
+        dispatch_status: str = "",
+        execution_status: str = "",
         delivery_grade: str = "",
         output_paths: Sequence[str] = (),
         summary: str = "",
@@ -1255,10 +1512,22 @@ class TriggerDaemon:
         now_dt: datetime | None = None,
         rollback_fire_count: bool = True,
     ) -> TriggerRunReceipt | None:
-        """Finalize a dispatched trigger run receipt and feed async failures into persistent backoff."""
+        """Finalize a dispatched trigger run receipt with separated dispatch/execution/delivery state."""
         eff_now = now_dt or datetime.now(UTC)
         now_iso = eff_now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        final_status = "SUCCEEDED" if ok else "FAILED"
+        grade_clean = str(delivery_grade or "").strip().upper()[:40]
+        if not ok:
+            final_status = "FAILED"
+            eff_exec_status = str(execution_status or "FAILED").strip().upper()[:40]
+        else:
+            eff_exec_status = str(execution_status or "COMPLETED").strip().upper()[:40]
+            if grade_clean == "PARTIAL":
+                final_status = "PARTIAL"
+            elif grade_clean == "NEEDS_CONFIRMATION":
+                final_status = "NEEDS_CONFIRMATION"
+            else:
+                final_status = "SUCCEEDED"
+        eff_dispatch = str(dispatch_status or "").strip().upper()[:40]
         clean_paths = [str(p).strip() for p in output_paths if str(p).strip()][:16]
         with self.store.transaction() as conn:
             row = conn.execute(
@@ -1273,6 +1542,8 @@ class TriggerDaemon:
                 """
                 UPDATE trigger_runs
                 SET status = ?,
+                    dispatch_status = CASE WHEN ? != '' THEN ? ELSE dispatch_status END,
+                    execution_status = ?,
                     session_id = CASE WHEN ? != '' THEN ? ELSE session_id END,
                     delivery_grade = ?,
                     output_paths_json = ?,
@@ -1283,9 +1554,12 @@ class TriggerDaemon:
                 """,
                 (
                     final_status,
+                    eff_dispatch,
+                    eff_dispatch,
+                    eff_exec_status,
                     session_id,
                     session_id,
-                    str(delivery_grade or "")[:40],
+                    grade_clean,
                     json.dumps(clean_paths, ensure_ascii=False),
                     str(summary or "")[:400],
                     str(error or "")[:400],
@@ -1313,6 +1587,8 @@ class TriggerDaemon:
             if ok:
                 self._consecutive_failures.pop(trigger_id, None)
                 self._last_failure_at.pop(trigger_id, None)
+                for k in [k for k in self._blocked_cooldown if k[0] == trigger_id]:
+                    self._blocked_cooldown.pop(k, None)
             else:
                 self._consecutive_failures[trigger_id] = self._consecutive_failures.get(trigger_id, 0) + 1
                 self._last_failure_at[trigger_id] = eff_now

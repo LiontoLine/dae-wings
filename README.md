@@ -185,7 +185,7 @@ daedalus serve --config daedalus.toml --host 127.0.0.1 --port 13475
 1. 点击左下角 **「⚙️ 模型」**（或输入框右下角模型胶囊），选择常用服务商（DeepSeek / OpenAI / Claude / Gemini / Ollama 等），填入 API Key 测试连通（macOS 可勾选保存至系统钥匙串，Linux 可在当前会话使用或经标准环境变量注入）；
 2. 点击欢迎页中心的 **3D 立体小鸮** 解锁动作与个性化记忆/事项推荐（如「写周报」「接着做原事项」「操作小技巧」），或直接在底部输入框交代需求即可开始协作；本机调试多尺寸安卓布局可访问 `http://127.0.0.1:13475/wings/mobile-preview`。
 
-> 💡 提示：`daedalus.toml` 与 `.daedalus/` 均已默认加入 `.gitignore`，所有本地对话、记忆与凭据均保存在本机，不会意外提交到 Git。后台定时触发守护默认关闭，需主动巡检时在启动前设置 `DAEDALUS_DOTS_TRIGGERS_ENABLED=1`；零 SDK MCP 客户端可通过运行时 `register_tool_plugin` 挂载。
+> 💡 提示：`daedalus.toml` 与 `.daedalus/` 均已默认加入 `.gitignore`，所有本地对话、记忆与凭据均保存在本机，不会意外提交到 Git。当工作区存在已启用的主动任务计划且当前进程持有工作区写锁时，后台调度守护会自动按本机时区运行（也可通过设置 `DAEDALUS_DOTS_TRIGGERS_ENABLED=0` 或界面内的全局急停 Kill Switch 随时暂停）；零 SDK MCP 客户端可通过运行时 `register_tool_plugin` 挂载。
 
 ---
 

@@ -24,6 +24,7 @@ from daedalus.harness.channels import (
     NotificationSeverity,
 )
 from daedalus.harness.contracts import OutboxStatus
+from daedalus.harness.evidence import audit_draft_evidence
 from daedalus.harness.handoff import (
     HandoffDriftError,
     MissionManager,
@@ -39,6 +40,9 @@ _FILE_CLAIM_UNQUOTED_RE = re.compile(r"file:([^\s,，。；;：:)\]）】\"'`]+)
 _WRITTEN_TAG_RE = re.compile(r"\[已写入\]\s*([^\s,，。；;：:)\]）】\"'`]+(?:\s+[^\s,，。；;：:)\]）】\"'`]+)*\.[A-Za-z0-9]{1,8})")
 _BACKTICK_PATH_RE = re.compile(
     r"`((?:drafts|sources|reports|notes|docs|output)/[^`\n]+?\.[A-Za-z0-9]{1,8})`"
+)
+_PLAIN_PATH_RE = re.compile(
+    r"(?:^|[\s，,。；;：:(（\[【见在到为于])((?:drafts|sources|reports|notes|docs|output)/[^\s`'\"）)\]】。，,；;：:]+?\.[A-Za-z0-9]{1,8})"
 )
 _GENERATION_INTENT_RE = re.compile(
     r"(?:(?:生成|撰写|起草|输出|写入|保存|整理出一份|帮我写)(?:一份|一个|本周|今日|昨日|新的)?[^。！？\n]{0,16}"
@@ -92,6 +96,8 @@ def extract_claimed_file_paths(texts: Sequence[str]) -> list[str]:
             _add(m)
         for m in _BACKTICK_PATH_RE.findall(src):
             _add(m)
+        for m in _PLAIN_PATH_RE.findall(scrubbed):
+            _add(m)
     return found
 
 
@@ -111,8 +117,16 @@ class DeliveryAssessment:
     verified_files: tuple[str, ...] = ()
     missing_files: tuple[str, ...] = ()
     weak_files: tuple[str, ...] = ()
+    stale_unwritten_files: tuple[str, ...] = ()
     citation_count: int = 0
+    valid_citations: int = 0
+    broken_citations: int = 0
+    stale_citations: int = 0
+    missing_heading_citations: int = 0
+    uncited_claims: int = 0
     conflict_markers: int = 0
+    checked_sources: tuple[str, ...] = ()
+    detected_anomalies: tuple[str, ...] = ()
     reasons: tuple[str, ...] = ()
     verified_at: str = field(default_factory=utc_now)
 
@@ -126,8 +140,16 @@ class DeliveryAssessment:
             "verified_files": list(self.verified_files),
             "missing_files": list(self.missing_files),
             "weak_files": list(self.weak_files),
+            "stale_unwritten_files": list(self.stale_unwritten_files),
             "citation_count": self.citation_count,
+            "valid_citations": self.valid_citations,
+            "broken_citations": self.broken_citations,
+            "stale_citations": self.stale_citations,
+            "missing_heading_citations": self.missing_heading_citations,
+            "uncited_claims": self.uncited_claims,
             "conflict_markers": self.conflict_markers,
+            "checked_sources": list(self.checked_sources),
+            "detected_anomalies": list(self.detected_anomalies),
             "reasons": list(self.reasons),
             "verified_at": self.verified_at,
         }
@@ -204,6 +226,15 @@ class DailyDigest:
         }
 
 
+_MAX_AUDIT_READ_BYTES = 200_000
+
+
+def _read_bounded_text(resolved: Path) -> str:
+    with open(resolved, "rb") as fh:
+        raw = fh.read(_MAX_AUDIT_READ_BYTES)
+    return raw.decode("utf-8", errors="replace")
+
+
 def _safe_workspace_file(root: Path, rel: str) -> tuple[bool, str]:
     clean = rel.strip().replace("\\", "/")
     if not clean or clean.startswith("/") or ".." in clean.split("/"):
@@ -221,32 +252,58 @@ def _safe_workspace_file(root: Path, rel: str) -> tuple[bool, str]:
         return False, f"claimed file is empty (0 bytes): {clean}"
     if resolved.suffix.lower() in {".md", ".txt", ".json", ".yaml", ".yml", ".csv"}:
         try:
-            text = resolved.read_text(encoding="utf-8", errors="replace").strip()
-            if not text:
+            if not _read_bounded_text(resolved).strip():
                 return False, f"claimed file contains only whitespace: {clean}"
         except OSError:
             pass
     return True, f"exists ({size} bytes)"
 
 
-def _inspect_text_deliverable(root: Path, rel: str) -> tuple[int, int]:
-    """Return `(citation_count, conflict_marker_count)` for a verified text/markdown deliverable."""
+def _inspect_deliverable_once(root: Path, rel: str) -> tuple[str, str, dict[str, Any] | None]:
+    """Single bounded read combining existence, non-empty check, and `evidence.audit_draft_evidence`.
+
+    Returns `(status, detail, evidence_audit)` where `status` is `'ok' | 'weak' | 'missing'`.
+    """
     clean = rel.strip().replace("\\", "/")
+    if not clean or clean.startswith("/") or ".." in clean.split("/"):
+        return "missing", f"unsafe claimed file path: {rel!r}", None
     candidate = root / clean
-    try:
-        if candidate.is_symlink() or not candidate.is_file():
-            return 0, 0
-        resolved = candidate.resolve()
-        if not resolved.is_relative_to(root.resolve()):
-            return 0, 0
-        if resolved.suffix.lower() not in {".md", ".txt"}:
-            return 0, 0
-        text = resolved.read_text(encoding="utf-8", errors="replace")[:200_000]
-        citations = text.count("[来源:")
-        conflicts = text.count("⚠️") + text.count("待确认")
-        return citations, conflicts
-    except OSError:
-        return 0, 0
+    if candidate.is_symlink():
+        return "missing", f"claimed file is a symlink: {rel!r}", None
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        return "missing", f"claimed file escapes workspace: {rel!r}", None
+    if not resolved.is_file():
+        return "missing", f"claimed file does not exist on disk: {clean}", None
+    size = resolved.stat().st_size
+    if size == 0:
+        return "weak", f"claimed file is empty (0 bytes): {clean}", None
+
+    suffix = resolved.suffix.lower()
+    if suffix in {".md", ".txt", ".json", ".yaml", ".yml", ".csv"}:
+        try:
+            text = _read_bounded_text(resolved)
+        except OSError as err:
+            return "missing", f"unable to read file {clean}: {err}", None
+        if not text.strip():
+            return "weak", f"claimed file contains only whitespace: {clean}", None
+        if suffix in {".md", ".txt"}:
+            audit = dict(audit_draft_evidence(root, clean, text))
+            # Catch general unresolved/warning/conflict markers inside the draft even on cited lines.
+            already_flagged_lines = {
+                int(it.get("line") or 0)
+                for it in (*(audit.get("conflicts") or ()), *(audit.get("unresolved_items") or ()))
+                if isinstance(it, dict)
+            }
+            extra_warnings = 0
+            for idx, ln in enumerate(text.splitlines(), start=1):
+                if idx in already_flagged_lines:
+                    continue
+                if any(tok in ln for tok in ("⚠️", "待确认", "TBD", "TODO:")):
+                    extra_warnings += 1
+            audit["extra_warning_markers"] = extra_warnings
+            return "ok", f"exists ({size} bytes)", audit
+    return "ok", f"exists ({size} bytes)", None
 
 
 class PeriodicVerifier:
@@ -507,23 +564,57 @@ class PeriodicVerifier:
         tools_succeeded: int = 0,
         pending_items: Sequence[str] = (),
         open_blockers: Sequence[str] = (),
+        template_id: str = "",
+        checked_sources: Sequence[str] = (),
+        missing_sources: Sequence[str] = (),
+        detected_anomalies: Sequence[str] = (),
         auto_pause_on_drift: bool = False,
         actor: str = "delivery_verifier",
     ) -> DeliveryAssessment:
-        """Deterministic post-session grading distinguishing REPLIED / EXECUTED / GENERATED / VERIFIED / NEEDS_CONFIRMATION / PARTIAL."""
+        """Deterministic post-session grading binding turn writes, real `evidence.audit_draft_evidence`, and patrol checks."""
         mission = self.missions.get_mission(mission_id)
         ws_root = workspace_root
         if ws_root is None and mission is not None and mission.workspace_root:
             ws_root = Path(mission.workspace_root).expanduser().resolve()
 
-        all_claimed: list[str] = []
-        for raw in (*expected_files, *artifacts_written):
+        written_norm: list[str] = []
+        for raw in artifacts_written:
             clean = str(raw or "").strip().replace("\\", "/")
-            if clean and clean not in all_claimed:
-                all_claimed.append(clean)
-        for extracted in extract_claimed_file_paths((answer,)):
-            if extracted not in all_claimed:
-                all_claimed.append(extracted)
+            if clean and clean not in written_norm:
+                written_norm.append(clean)
+        written_set = set(written_norm)
+
+        expected_norm: list[str] = []
+        for raw in expected_files:
+            clean = str(raw or "").strip().replace("\\", "/")
+            if clean and clean not in expected_norm:
+                expected_norm.append(clean)
+
+        if template_id == "hourly_patrol" and not expected_norm:
+            has_gen_intent = False
+        elif template_id:
+            has_gen_intent = bool(
+                expected_norm
+                or (mission is not None and _GENERATION_INTENT_RE.search(mission.objective or ""))
+            )
+        else:
+            has_gen_intent = bool(
+                expected_norm
+                or _GENERATION_INTENT_RE.search(user_request or "")
+                or (mission is not None and _GENERATION_INTENT_RE.search(mission.objective or ""))
+            )
+        require_fresh_write = has_gen_intent
+
+        claimed_in_answer = extract_claimed_file_paths((answer,))
+        requested_in_prompt = (
+            [p for p in extract_claimed_file_paths((user_request,)) if not p.startswith("sources/")]
+            if (has_gen_intent and not template_id)
+            else []
+        )
+        all_claimed: list[str] = []
+        for p in (*expected_norm, *written_norm, *claimed_in_answer, *requested_in_prompt):
+            if p not in all_claimed:
+                all_claimed.append(p)
 
         report = self.verify_mission(
             mission_id,
@@ -535,29 +626,70 @@ class PeriodicVerifier:
         verified_files: list[str] = []
         missing_files: list[str] = []
         weak_files: list[str] = []
+        stale_unwritten_files: list[str] = []
+
         total_citations = 0
+        total_valid_cites = 0
+        total_broken_cites = 0
+        total_stale_cites = 0
+        total_missing_heading_cites = 0
+        total_uncited_claims = 0
         total_conflicts = 0
+        evidence_reasons: list[str] = []
+
         if all_claimed and ws_root is not None:
             for rel in all_claimed:
-                ok, detail = _safe_workspace_file(ws_root, rel)
-                if ok:
-                    verified_files.append(rel)
-                    c_n, w_n = _inspect_text_deliverable(ws_root, rel)
-                    total_citations += c_n
-                    total_conflicts += w_n
-                elif "empty" in detail or "whitespace" in detail:
-                    weak_files.append(rel)
-                else:
+                # Never treat pre-existing stale disk files as fresh delivery when generation was requested!
+                # Note: read-only reference mentions under `sources/` are NOT deliverables unless expected.
+                is_source_ref_only = rel.startswith("sources/") and rel not in expected_norm and rel not in written_set
+                if is_source_ref_only:
+                    continue
+                status_flag, detail, audit = _inspect_deliverable_once(ws_root, rel)
+                if status_flag == "missing":
                     missing_files.append(rel)
+                    continue
+                if status_flag == "weak":
+                    weak_files.append(rel)
+                    continue
+                if require_fresh_write and rel not in written_set:
+                    stale_unwritten_files.append(rel)
+                    continue
+                verified_files.append(rel)
+                if audit is not None:
+                    total_citations += int(audit.get("citations_count") or 0)
+                    total_valid_cites += int(audit.get("cited_claims") or 0)
+                    broken_n = len(audit.get("broken_citations") or ())
+                    stale_n = len(audit.get("stale_citations") or ())
+                    head_n = len(audit.get("missing_heading_citations") or ())
+                    uncited_n = int(audit.get("uncited_claims_count") or 0)
+                    conflict_n = (
+                        len(audit.get("conflicts") or ())
+                        + len(audit.get("unresolved_items") or ())
+                        + int(audit.get("extra_warning_markers") or 0)
+                    )
+                    total_broken_cites += broken_n
+                    total_stale_cites += stale_n
+                    total_missing_heading_cites += head_n
+                    total_uncited_claims += uncited_n
+                    total_conflicts += conflict_n
+                    if broken_n:
+                        bad_refs = [c.get("path", "") for c in (audit.get("broken_citations") or ())[:3]]
+                        evidence_reasons.append(f"`{rel}` 存在无法解析的来源引用：{', '.join(bad_refs)}")
+                    if stale_n:
+                        evidence_reasons.append(f"`{rel}` 存在 {stale_n} 处过期版本引用（源文件已变更）")
+                    if head_n:
+                        evidence_reasons.append(f"`{rel}` 存在 {head_n} 处章节标题未命中引用")
+                    if uncited_n:
+                        evidence_reasons.append(f"`{rel}` 有 {uncited_n} 条事实陈述缺少有效来源")
+                    if conflict_n:
+                        evidence_reasons.append(f"`{rel}` 包含 {conflict_n} 处冲突或待确认事项")
         elif all_claimed:
             missing_files.extend(all_claimed)
 
-        reasons: list[str] = list(report.drift_reasons)
-        has_gen_intent = bool(
-            expected_files
-            or _GENERATION_INTENT_RE.search(user_request or "")
-            or (mission is not None and _GENERATION_INTENT_RE.search(mission.objective or ""))
-        )
+        reasons: list[str] = list(report.drift_reasons) + evidence_reasons
+        clean_checked = tuple(str(x) for x in checked_sources if str(x).strip())
+        clean_missing_src = tuple(str(x) for x in missing_sources if str(x).strip())
+        clean_anomalies = tuple(str(x) for x in detected_anomalies if str(x).strip())
 
         if session_status in {
             RunState.PAUSED,
@@ -568,48 +700,76 @@ class PeriodicVerifier:
         }:
             grade = DeliveryGrade.PARTIAL
             reasons.append(f"任务当前处于 {session_status.value} 状态，尚未完整交付")
-        elif missing_files or weak_files or report.status is VerificationStatus.DRIFT_DETECTED:
+        elif (
+            missing_files
+            or weak_files
+            or stale_unwritten_files
+            or report.status is VerificationStatus.DRIFT_DETECTED
+        ):
             grade = DeliveryGrade.PARTIAL
             if missing_files:
                 reasons.append(f"声明或预期产物不存在于磁盘：{', '.join(missing_files[:4])}")
             if weak_files:
                 reasons.append(f"产物文件为空白：{', '.join(weak_files[:4])}")
+            if stale_unwritten_files:
+                reasons.append(
+                    f"目标文件存在旧版本但本轮未执行写入，拒绝冒充新交付：{', '.join(stale_unwritten_files[:4])}"
+                )
         elif has_gen_intent and not verified_files:
             grade = DeliveryGrade.PARTIAL
-            reasons.append("请求要求生成产物文件，但本轮未在工作区生成任何有效文件")
+            reasons.append("请求要求生成产物文件，但本轮未执行真实写入")
         elif pending_items or open_blockers:
             grade = DeliveryGrade.PARTIAL
             reasons.append("仍有未完成待办或阻塞项")
-        elif verified_files:
-            if total_conflicts > 0 or "⚠️" in (answer or ""):
+        elif template_id == "hourly_patrol":
+            if not clean_checked and tools_succeeded == 0:
+                grade = DeliveryGrade.PARTIAL
+                reasons.append("巡检任务未完成任何数据源或工具检查，不能报告正常")
+            elif clean_anomalies:
                 grade = DeliveryGrade.NEEDS_CONFIRMATION
-                reasons.append(
-                    f"产物已落盘（{len(verified_files)} 份），但包含 {max(1, total_conflicts)} 处冲突/待确认项"
-                )
-            elif expected_files or total_citations > 0:
+                reasons.append(f"巡检检出 {len(clean_anomalies)} 项待关注异常：{'；'.join(clean_anomalies[:3])}")
+            else:
+                grade = DeliveryGrade.VERIFIED
+                reasons.append(f"已完成 {len(clean_checked)} 项巡检核查，未发现异常")
+        elif verified_files:
+            if total_broken_cites > 0:
+                grade = DeliveryGrade.PARTIAL
+            elif (
+                total_stale_cites > 0
+                or total_missing_heading_cites > 0
+                or total_conflicts > 0
+                or total_uncited_claims > 0
+                or clean_missing_src
+                or "⚠️" in (answer or "")
+            ):
+                grade = DeliveryGrade.NEEDS_CONFIRMATION
+                if clean_missing_src:
+                    reasons.append(f"部分请求数据源缺失或为空：{'；'.join(clean_missing_src[:3])}")
+            elif total_valid_cites > 0:
                 grade = DeliveryGrade.VERIFIED
             else:
+                # Freshly written & valid on disk, but without machine-verified source citations -> GENERATED
                 grade = DeliveryGrade.GENERATED
         elif tools_succeeded > 0:
-            if "⚠️" in (answer or "") or "待确认" in (answer or ""):
+            if "⚠️" in (answer or "") or "待确认" in (answer or "") or clean_anomalies:
                 grade = DeliveryGrade.NEEDS_CONFIRMATION
             else:
                 grade = DeliveryGrade.EXECUTED
         else:
-            if "⚠️" in (answer or "") or "待确认" in (answer or ""):
+            if "⚠️" in (answer or "") or "待确认" in (answer or "") or clean_anomalies:
                 grade = DeliveryGrade.NEEDS_CONFIRMATION
             else:
                 grade = DeliveryGrade.REPLIED
 
-        eff_status = (
-            VerificationStatus.DRIFT_DETECTED
-            if (
-                missing_files
-                or weak_files
-                or (has_gen_intent and not verified_files and session_status is RunState.COMPLETED)
-            )
-            else report.status
+        has_truth_drift = bool(
+            missing_files
+            or weak_files
+            or stale_unwritten_files
+            or total_broken_cites > 0
+            or (has_gen_intent and not verified_files and session_status is RunState.COMPLETED)
+            or (template_id == "hourly_patrol" and not clean_checked and tools_succeeded == 0)
         )
+        eff_status = VerificationStatus.DRIFT_DETECTED if has_truth_drift else report.status
         return DeliveryAssessment(
             mission_id=mission_id,
             session_id=session_id,
@@ -619,8 +779,16 @@ class PeriodicVerifier:
             verified_files=tuple(verified_files),
             missing_files=tuple(missing_files),
             weak_files=tuple(weak_files),
+            stale_unwritten_files=tuple(stale_unwritten_files),
             citation_count=total_citations,
+            valid_citations=total_valid_cites,
+            broken_citations=total_broken_cites,
+            stale_citations=total_stale_cites,
+            missing_heading_citations=total_missing_heading_cites,
+            uncited_claims=total_uncited_claims,
             conflict_markers=total_conflicts,
+            checked_sources=clean_checked,
+            detected_anomalies=clean_anomalies,
             reasons=tuple(dict.fromkeys(reasons)),
         )
 

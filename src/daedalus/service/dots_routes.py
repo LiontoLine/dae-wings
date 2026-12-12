@@ -815,10 +815,7 @@ def dots_router(state: Any) -> APIRouter:
     @router.get("/triggers")
     def list_triggers(mission_id: str = Query(default="")) -> dict[str, Any]:
         dots = _dots()
-        items = [
-            dots.triggers.describe_trigger(t)
-            for t in dots.triggers.list_triggers(mission_id=mission_id)
-        ]
+        items = dots.triggers.describe_all_triggers(mission_id=mission_id)
         templates = [
             {
                 **{k: (v.value if hasattr(v, "value") else list(v) if isinstance(v, tuple) else v) for k, v in tpl.items()},

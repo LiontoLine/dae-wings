@@ -1086,19 +1086,45 @@
         var tzText = t.timezone || plan.timezone || "local";
         var receiptHtml = "";
         if (lastRun) {
-          var runTone = lastRun.status === "SUCCEEDED" ? "ok" : lastRun.status === "FAILED" ? "bad" : "neutral";
-          var runLabel =
-            lastRun.status === "SUCCEEDED"
-              ? "最近成功" + (lastRun.delivery_grade ? " · " + lastRun.delivery_grade : "")
-              : lastRun.status === "FAILED"
-                ? "最近失败" + (lastRun.error ? "（" + lastRun.error + "）" : "")
-                : "派发中";
+          var gradeCode = String(lastRun.delivery_grade || "").toUpperCase();
+          var execStatus = String(lastRun.execution_status || "").toUpperCase();
+          var gradeZhMap = {
+            VERIFIED: "已验证",
+            GENERATED: "已生成",
+            EXECUTED: "已执行",
+            REPLIED: "已回复",
+            NEEDS_CONFIRMATION: "待确认",
+            PARTIAL: "部分完成",
+          };
+          var gradeZh = gradeZhMap[gradeCode] || "";
+          var runTone = "neutral";
+          var runLabel = "执行中";
+          if (lastRun.status === "FAILED" || execStatus === "FAILED") {
+            runTone = "bad";
+            runLabel = "执行失败" + (lastRun.error ? "（" + lastRun.error + "）" : "");
+          } else if (lastRun.status === "RECONCILE_REQUIRED" || execStatus === "INTERRUPTED") {
+            runTone = "warn";
+            runLabel = "中断待核对" + (gradeCode ? " · " + gradeCode : "");
+          } else if (lastRun.status === "DISPATCHED") {
+            runTone = "neutral";
+            runLabel = "执行中";
+          } else if (gradeCode === "PARTIAL" || lastRun.status === "PARTIAL") {
+            runTone = "warn";
+            runLabel = "部分完成 · PARTIAL";
+          } else if (gradeCode === "NEEDS_CONFIRMATION" || lastRun.status === "NEEDS_CONFIRMATION") {
+            runTone = "warn";
+            runLabel = "待确认 · NEEDS_CONFIRMATION";
+          } else if (lastRun.status === "SUCCEEDED") {
+            runTone = "ok";
+            runLabel = gradeZh ? gradeZh + " · " + gradeCode : "已完成";
+          }
           receiptHtml =
             '<div class="dots-kv"><span class="dots-pill ' +
             runTone +
             '">' +
             esc(runLabel) +
             "</span>" +
+            (execStatus ? "<span>执行：" + esc(execStatus) + "</span>" : "") +
             (Array.isArray(lastRun.output_paths) && lastRun.output_paths.length
               ? "<span>产物：" + esc(lastRun.output_paths.join("、")) + "</span>"
               : "") +

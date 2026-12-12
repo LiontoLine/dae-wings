@@ -646,7 +646,7 @@ class MissionManager:
         self._ensure_archive_index_table()
 
     def _ensure_archive_index_table(self) -> None:
-        """Create control-plane authoritative mission archive index without altering core schema v8."""
+        """Create control-plane authoritative mission archive index and backfill legacy records."""
         with self.store.transaction() as conn:
             conn.execute(
                 """
@@ -666,6 +666,48 @@ class MissionManager:
                 "CREATE INDEX IF NOT EXISTS mission_archive_idx_mission "
                 "ON mission_archive_index (mission_id, created_at)"
             )
+            # Idempotent legacy backfill: migrate archive_blob_sha256 pointers written by
+            # earlier versions (before mission_archive_index existed) into the trusted index.
+            legacy_rows = conn.execute(
+                """
+                SELECT e.event_id, e.execution_id, e.event_type, e.payload, e.timestamp,
+                       s.mission_id, s.tainted AS session_tainted
+                FROM events e
+                JOIN sessions s ON s.session_id = e.execution_id
+                WHERE e.event_type IN ('SessionTurnCompleted', 'SessionHandoffRecorded')
+                  AND e.payload LIKE '%archive_blob_sha256%'
+                """
+            ).fetchall()
+            for r in legacy_rows:
+                try:
+                    data = json.loads(str(r["payload"] or "{}"))
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                arch_sha = str(data.get("archive_blob_sha256") or "").strip().lower()
+                if not _is_sha256_hex(arch_sha):
+                    continue
+                mid = str(data.get("mission_id") or r["mission_id"] or "")
+                sid = str(r["execution_id"] or "")
+                if not mid or not sid:
+                    continue
+                ev_tainted = bool(data.get("tainted", False)) or bool(r["session_tainted"])
+                arch_type = (
+                    "handoff_compaction"
+                    if str(r["event_type"]) == "SessionHandoffRecorded"
+                    else "checkpoint_compaction"
+                )
+                self._record_archive_index_in_tx(
+                    conn,
+                    mission_id=mid,
+                    session_id=sid,
+                    blob_sha256=arch_sha,
+                    archive_type=arch_type,
+                    tainted=ev_tainted,
+                    created_at=str(r["timestamp"] or ""),
+                    source_event_id=f"legacy_backfill:{r['event_id']}",
+                )
 
     def _record_archive_index_in_tx(
         self,

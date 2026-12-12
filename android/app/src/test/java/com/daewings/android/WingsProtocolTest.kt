@@ -217,5 +217,33 @@ class WingsProtocolTest {
             reportFn = { ActionReportResult(ReportOutcome.RETRYABLE_FAILURE, 0) },
         )
         assertEquals(65, memStore.listPendingUpload("http://100.88.1.5:13475").size)
+
+        // Re-pairing continuity: offline result claimed by dev_old preserves dev_old on flush
+        // even after phone re-pairs to dev_new on the same server!
+        assertEquals("dev_old", WingsProtocol.resolveReportDeviceId("dev_old", "dev_new"))
+        assertEquals("dev_new", WingsProtocol.resolveReportDeviceId("", "dev_new"))
+        val repairStore = InMemoryQueueStore()
+        val repairCoord = ActionDeliveryCoordinator(repairStore)
+        val reportedDeviceIds = mutableListOf<String>()
+        repairCoord.processCycle(
+            serverUrl = "http://100.88.1.9:13475",
+            deviceId = "dev_old",
+            claimFn = { listOf(ClaimedActionItem("mact_repair", "tok_old", "read_screen_summary", "Notes", "{}", "mact_repair:att1")) },
+            executeFn = { true to "offline ok" },
+            reportFn = { ActionReportResult(ReportOutcome.RETRYABLE_FAILURE, 0) },
+        )
+        // Phone re-pairs on same server -> active deviceId becomes dev_new
+        repairCoord.processCycle(
+            serverUrl = "http://100.88.1.9:13475",
+            deviceId = "dev_new",
+            claimFn = { emptyList() },
+            executeFn = { true to "should_not_run" },
+            reportFn = { rec ->
+                reportedDeviceIds.add(WingsProtocol.resolveReportDeviceId(rec.deviceId, "dev_new"))
+                ActionReportResult(ReportOutcome.CONFIRMED, 200)
+            },
+        )
+        assertEquals(listOf("dev_old"), reportedDeviceIds)
+        assertEquals(0, repairStore.listPendingUpload("http://100.88.1.9:13475").size)
     }
 }

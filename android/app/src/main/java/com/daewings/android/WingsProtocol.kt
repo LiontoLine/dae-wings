@@ -187,6 +187,13 @@ object WingsProtocol {
         return "${actionId.trim()}:att1"
     }
 
+    /** Preserve the original claiming device_id on queued result retries even after re-pairing. */
+    fun resolveReportDeviceId(recordDeviceId: String, targetDeviceId: String): String {
+        val original = recordDeviceId.trim()
+        if (original.isNotEmpty()) return original
+        return targetDeviceId.trim()
+    }
+
     /** Verify current foreground app matches the user-approved targetApp before UI inspection/mutation. */
     fun matchesTargetApp(
         foregroundPackage: String,

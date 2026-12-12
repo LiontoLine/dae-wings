@@ -18,6 +18,7 @@ from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
 from daedalus.harness.channels import ChannelDispatcher, MemoryChannel
 from daedalus.harness.contracts import MissionConstraints, TriggerKind
+from daedalus.harness.evidence import sha256_text, short_hash
 from daedalus.harness.handoff import MissionManager
 from daedalus.harness.runtime import DotsRuntime
 from daedalus.harness.triggers import TriggerDaemon
@@ -240,7 +241,8 @@ def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low
                     break
                 time.sleep(0.05)
             assert latest is not None and latest.status == "SUCCEEDED"
-            assert latest.delivery_grade == DeliveryGrade.REPLIED.value
+            assert latest.delivery_grade == DeliveryGrade.VERIFIED.value
+            assert latest.execution_status == "COMPLETED"
             # Low-noise attention_only MUST NOT emit desktop popup when patrol is clean!
             assert mem_ch.messages == []
         finally:
@@ -306,8 +308,13 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
             assert res_fake["delivery"]["verification_status"] == VerificationStatus.DRIFT_DETECTED.value
             assert "drafts/2026 年度周报.md" in res_fake["delivery"]["missing_files"]
 
-            # Case B: Real fs_write of Chinese+space draft WITH [来源: ...] citation -> VERIFIED!
+            # Case B: Real fs_write of Chinese+space draft WITH VERIFIABLE [来源: ...] citation -> VERIFIED!
             m_real = rt.create_mission(title="RealWeekly", objective="帮我生成一份本周周报草稿")
+            real_ws = rt._mission_workspace_dir(m_real.mission_id)
+            (real_ws / "sources").mkdir(parents=True, exist_ok=True)
+            perf_text = "# 性能压测记录\n\n支付延迟从 120ms 降低至 84ms，降幅 30%。\n"
+            (real_ws / "sources" / "perf.md").write_text(perf_text, encoding="utf-8")
+            perf_hash = short_hash(sha256_text(perf_text))
             scripted.extend(
                 [
                     json.dumps(
@@ -319,7 +326,7 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
                                     "tool_name": "fs_write",
                                     "arguments": {
                                         "path": "drafts/2026 年度周报.md",
-                                        "content": "# 2026 年度周报\n- 支付延迟降低 30% [来源: sources/perf.md @a1b2c3d4]\n",
+                                        "content": f"# 2026 年度周报\n- 支付延迟降低 30% [来源: sources/perf.md @{perf_hash}]\n",
                                     },
                                 }
                             ],
@@ -338,6 +345,38 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
             assert res_real["delivery"]["grade"] == DeliveryGrade.VERIFIED.value
             assert res_real["delivery"]["grade_label"] == "已验证"
             assert "drafts/2026 年度周报.md" in res_real["delivery"]["verified_files"]
+
+            # Case B2: Fabricated/non-existent citation MUST be rejected (PARTIAL + DRIFT_DETECTED)!
+            m_fake_cite = rt.create_mission(title="FakeCitation", objective="帮我生成一份本周周报草稿")
+            scripted.extend(
+                [
+                    json.dumps(
+                        {
+                            "action": "tool_calls",
+                            "thought": "write with bogus citation",
+                            "tool_calls": [
+                                {
+                                    "tool_name": "fs_write",
+                                    "arguments": {
+                                        "path": "drafts/伪造引用周报.md",
+                                        "content": "# 周报\n- 支付延迟降低 30% [来源: sources/nonexistent.md @a1b2c3d4]\n",
+                                    },
+                                }
+                            ],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "action": "final",
+                            "thought": "done",
+                            "answer": "已写入 `drafts/伪造引用周报.md`。",
+                        }
+                    ),
+                ]
+            )
+            res_fake_cite = rt.run_chat(m_fake_cite.mission_id, message="帮我生成一份本周周报草稿", wait=True)
+            assert res_fake_cite["delivery"]["grade"] == DeliveryGrade.PARTIAL.value
+            assert res_fake_cite["delivery"]["verification_status"] == VerificationStatus.DRIFT_DETECTED.value
 
             # Case C: Draft with ⚠️ conflict marker -> NEEDS_CONFIRMATION!
             m_conf = rt.create_mission(title="ConflictDraft", objective="整理会议纪要")

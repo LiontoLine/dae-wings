@@ -135,12 +135,16 @@ class WingsApiClient(private val store: PrefsStore) {
                 resultSummary = resultSummary,
                 error = error,
             )
+            val reportDeviceId = WingsProtocol.resolveReportDeviceId(
+                recordDeviceId = deviceId,
+                targetDeviceId = target?.deviceId ?: "",
+            )
             val payload = JSONObject()
                 .put("ok", clean.ok)
                 .put("result_summary", clean.resultSummary)
                 .put("error", clean.error)
                 .put("claim_token", claimToken)
-                .put("device_id", target?.deviceId ?: deviceId)
+                .put("device_id", reportDeviceId)
                 .put("attempt_id", attemptId)
             val req = buildRequest("/api/dots/mobile/actions/$actionId/result", target)
                 .post(payload.toString().toRequestBody(jsonType))

@@ -237,6 +237,9 @@ class LoopResult:
     tainted: bool
     pending_outbox_ids: tuple[str, ...]
     traces: tuple[TurnTrace, ...]
+    artifacts_written: tuple[str, ...] = ()
+    tools_executed: int = 0
+    tools_succeeded: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -252,6 +255,9 @@ class LoopResult:
             "tainted": self.tainted,
             "pending_outbox_ids": list(self.pending_outbox_ids),
             "traces": [t.to_dict() for t in self.traces],
+            "artifacts_written": list(self.artifacts_written),
+            "tools_executed": self.tools_executed,
+            "tools_succeeded": self.tools_succeeded,
         }
 
 
@@ -295,7 +301,7 @@ def parse_model_turn(raw_text: str, *, turn: int) -> ParsedTurn:
         )
 
     thought = str(data.get("thought") or "")[:1000]
-    progress_patch = _extract_progress_patch(data.get("progress"))
+    progress_patch = _extract_progress_patch(data.get("progress") or data.get("progress_patch"))
 
     if action == "tool_calls":
         raw_calls = data.get("tool_calls")
@@ -682,6 +688,9 @@ class AgentLoop:
         externally_stopped = False
         external_target_status: RunState | None = None
         external_stop_reason = ""
+        artifacts_written: list[str] = []
+        tools_executed_count = 0
+        tools_succeeded_count = 0
 
         # Execute explicitly human-approved outbox calls first so the resumed session sees results.
         if approved_calls:
@@ -713,6 +722,13 @@ class AgentLoop:
                     session_tainted=session_tainted,
                     approved_outbox_id=outbox_id,
                 )
+                tools_executed_count += 1
+                if res.ok:
+                    tools_succeeded_count += 1
+                    if call.tool_name == "fs_write":
+                        written_path = str(call.arguments.get("path") or "").strip()
+                        if written_path and written_path not in artifacts_written:
+                            artifacts_written.append(written_path)
                 session_tainted = session_tainted or res.tainted
                 self._active_tainted = session_tainted
                 ledger.record_tool_observation(call, res, turn=0)
@@ -759,7 +775,6 @@ class AgentLoop:
 
         traces: list[TurnTrace] = []
         pending_outbox_ids: list[str] = []
-        artifacts_written: list[str] = []
         failure_counts: dict[tuple[str, str, str], int] = {}
         consecutive_error_turns = 0
         total_tokens = 0
@@ -1177,6 +1192,7 @@ class AgentLoop:
                         turn=turn,
                         session_tainted=session_tainted,
                     )
+                    tools_executed_count += 1
                     session_tainted = session_tainted or res.tainted
                     self._active_tainted = session_tainted
                     ledger.record_tool_observation(call, res, turn=turn)
@@ -1229,6 +1245,7 @@ class AgentLoop:
 
                     if res.ok:
                         any_succeeded = True
+                        tools_succeeded_count += 1
                         if call.tool_name == "fs_write":
                             written_path = str(call.arguments.get("path") or "").strip()
                             if written_path and written_path not in artifacts_written:
@@ -1441,6 +1458,9 @@ class AgentLoop:
             tainted=session_tainted,
             pending_outbox_ids=tuple(pending_outbox_ids),
             traces=tuple(traces),
+            artifacts_written=tuple(artifacts_written),
+            tools_executed=tools_executed_count,
+            tools_succeeded=tools_succeeded_count,
         )
 
 
