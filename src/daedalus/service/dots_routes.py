@@ -291,6 +291,7 @@ class MobileActionResultRequest(BaseModel):
     error: str = Field(default="", max_length=400)
     claim_token: str = Field(default="", max_length=80)
     device_id: str = Field(default="", max_length=64)
+    attempt_id: str = Field(default="", max_length=96)
 
 
 class MobileActionClaimRequest(BaseModel):
@@ -1070,6 +1071,7 @@ def dots_router(state: Any) -> APIRouter:
             f"daewings://pair?server={quote(base_url, safe='')}"
             f"&token={quote(issued['token'], safe='')}"
             f"&name={quote(issued['device']['name'], safe='')}"
+            f"&device_id={quote(issued['device']['device_id'], safe='')}"
         )
         return {**issued, "server_url": base_url, "pair_uri": pair_uri}
 
@@ -1182,6 +1184,7 @@ def dots_router(state: Any) -> APIRouter:
                 error=body.error,
                 claim_token=body.claim_token,
                 device_id=body.device_id,
+                attempt_id=body.attempt_id,
                 radar=rt.radar,
             )
             return {"action": action}

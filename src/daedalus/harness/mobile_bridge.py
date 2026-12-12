@@ -152,6 +152,14 @@ class MobileBridge:
                 )
                 self._conn.execute("DROP TABLE mobile_actions")
                 self._conn.execute("ALTER TABLE mobile_actions_v2 RENAME TO mobile_actions")
+            post_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(mobile_actions)").fetchall()
+            }
+            if "attempt_no" not in post_cols:
+                self._conn.execute(
+                    "ALTER TABLE mobile_actions ADD COLUMN attempt_no INTEGER NOT NULL DEFAULT 1"
+                )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS mobile_actions_status_idx ON mobile_actions (status, updated_at)"
             )
@@ -190,8 +198,12 @@ class MobileBridge:
                 payload = {}
         except json.JSONDecodeError:
             payload = {}
+        attempt_no = max(1, int(row["attempt_no"] or 1)) if "attempt_no" in row.keys() else 1
+        action_id = str(row["action_id"])
         return {
-            "action_id": str(row["action_id"]),
+            "action_id": action_id,
+            "attempt_no": attempt_no,
+            "attempt_id": f"{action_id}:att{attempt_no}",
             "device_id": str(row["device_id"]),
             "target_app": str(row["target_app"]),
             "action_kind": str(row["action_kind"]),
@@ -518,10 +530,12 @@ class MobileBridge:
         error: str = "",
         claim_token: str = "",
         device_id: str = "",
+        attempt_id: str = "",
         radar: ActivityRadar | None = None,
     ) -> dict[str, Any]:
         clean_tok = str(claim_token or "").strip()
         clean_dev = str(device_id or "").strip()[:64]
+        clean_att = str(attempt_id or "").strip()[:96]
         next_status = "EXECUTED" if ok else "FAILED"
         safe_res = self._scrub_clean(result_summary, 500)
         safe_err = self._scrub_clean(error, 300)
@@ -539,6 +553,10 @@ class MobileBridge:
 
             existing = self._row_to_action(existing_row)
             cur_status = existing["status"]
+            if clean_att and clean_att != existing["attempt_id"]:
+                raise MobileConflictError(
+                    f"attempt_id 不匹配（上报={clean_att!r}，当前={existing['attempt_id']!r}），拒绝跨批次覆盖"
+                )
 
             # Idempotent duplicate result callback after network retry (never double-ingests radar)
             if cur_status in {"EXECUTED", "FAILED"}:
@@ -651,6 +669,7 @@ class MobileBridge:
                         """
                         UPDATE mobile_actions
                         SET status = 'APPROVED',
+                            attempt_no = attempt_no + 1,
                             approved_by = ?,
                             claimed_by_device_id = '',
                             claim_token = '',
@@ -667,6 +686,7 @@ class MobileBridge:
                         """
                         UPDATE mobile_actions
                         SET status = 'APPROVED',
+                            attempt_no = attempt_no + 1,
                             approved_by = ?,
                             claimed_by_device_id = '',
                             claim_token = '',

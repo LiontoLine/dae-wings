@@ -8,8 +8,9 @@ import org.json.JSONArray
 
 /**
  * Durable SQLite queue for executed Android cross-app action results.
- * Keyed by (server_url, action_id) so switching workspaces/servers never leaks
- * results across backends and there is no silent 50-item truncation.
+ * Keyed by (server_url, action_id, attempt_key) so switching workspaces/servers never leaks
+ * results across backends, explicit owner REAPPROVE (new attempt_id) is never deadlocked by
+ * a prior attempt's conflict record, and there is no silent 50-item truncation.
  */
 class PendingActionResultStore(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION),
@@ -21,6 +22,8 @@ class PendingActionResultStore(context: Context) :
             CREATE TABLE IF NOT EXISTS $TABLE_NAME (
                 server_url TEXT NOT NULL,
                 action_id TEXT NOT NULL,
+                attempt_key TEXT NOT NULL,
+                attempt_id TEXT NOT NULL DEFAULT '',
                 device_id TEXT NOT NULL,
                 claim_token TEXT NOT NULL,
                 ok INTEGER NOT NULL,
@@ -31,7 +34,7 @@ class PendingActionResultStore(context: Context) :
                 last_http_code INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (server_url, action_id)
+                PRIMARY KEY (server_url, action_id, attempt_key)
             )
             """.trimIndent()
         )
@@ -41,7 +44,36 @@ class PendingActionResultStore(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        onCreate(db)
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE $TABLE_NAME RENAME TO ${TABLE_NAME}_v1")
+            onCreate(db)
+            db.execSQL(
+                """
+                INSERT OR IGNORE INTO $TABLE_NAME (
+                    server_url, action_id, attempt_key, attempt_id, device_id, claim_token,
+                    ok, result_summary, error, state, attempt_count, last_http_code,
+                    created_at_ms, updated_at_ms
+                )
+                SELECT
+                    server_url,
+                    action_id,
+                    CASE WHEN claim_token != '' THEN action_id || ':' || claim_token ELSE action_id || ':att1' END,
+                    '',
+                    device_id,
+                    claim_token,
+                    ok,
+                    result_summary,
+                    error,
+                    state,
+                    attempt_count,
+                    last_http_code,
+                    created_at_ms,
+                    updated_at_ms
+                FROM ${TABLE_NAME}_v1
+                """.trimIndent()
+            )
+            db.execSQL("DROP TABLE IF EXISTS ${TABLE_NAME}_v1")
+        }
     }
 
     /** One-time lossless migration from legacy SharedPreferences JSON array. */
@@ -50,7 +82,7 @@ class PendingActionResultStore(context: Context) :
         val raw = prefs.pendingActionResultsJson.trim()
         if (raw.isEmpty() || raw == "[]") return
         val serverUrl = prefs.activeBaseUrl()
-        val deviceId = prefs.installationId
+        val deviceId = prefs.effectiveDeviceId()
         val now = System.currentTimeMillis()
         try {
             val arr = JSONArray(raw)
@@ -61,6 +93,9 @@ class PendingActionResultStore(context: Context) :
                     val obj = arr.optJSONObject(i) ?: continue
                     val aid = obj.optString("action_id").trim()
                     if (aid.isEmpty()) continue
+                    val tok = obj.optString("claim_token").trim()
+                    val attId = obj.optString("attempt_id").trim()
+                    val attKey = WingsProtocol.attemptKey(aid, attId, tok)
                     val ok = obj.optBoolean("ok", false)
                     val clean = WingsProtocol.sanitizeActionResult(
                         ok = ok,
@@ -70,8 +105,10 @@ class PendingActionResultStore(context: Context) :
                     val cv = ContentValues().apply {
                         put("server_url", serverUrl)
                         put("action_id", aid)
+                        put("attempt_key", attKey)
+                        put("attempt_id", attId)
                         put("device_id", deviceId)
-                        put("claim_token", obj.optString("claim_token"))
+                        put("claim_token", tok)
                         put("ok", if (clean.ok) 1 else 0)
                         put("result_summary", clean.resultSummary)
                         put("error", clean.error)
@@ -115,6 +152,8 @@ class PendingActionResultStore(context: Context) :
                         ok = c.getInt(c.getColumnIndexOrThrow("ok")) == 1,
                         resultSummary = c.getString(c.getColumnIndexOrThrow("result_summary")),
                         error = c.getString(c.getColumnIndexOrThrow("error")),
+                        attemptId = c.getString(c.getColumnIndexOrThrow("attempt_id")),
+                        attemptKey = c.getString(c.getColumnIndexOrThrow("attempt_key")),
                         state = c.getString(c.getColumnIndexOrThrow("state")),
                         attemptCount = c.getInt(c.getColumnIndexOrThrow("attempt_count")),
                         lastHttpCode = c.getInt(c.getColumnIndexOrThrow("last_http_code")),
@@ -128,11 +167,11 @@ class PendingActionResultStore(context: Context) :
     }
 
     @Synchronized
-    override fun knownActionIds(serverUrl: String): Set<String> {
-        val ids = mutableSetOf<String>()
+    override fun knownAttemptKeys(serverUrl: String): Set<String> {
+        val keys = mutableSetOf<String>()
         readableDatabase.query(
             TABLE_NAME,
-            arrayOf("action_id"),
+            arrayOf("attempt_key"),
             "server_url = ?",
             arrayOf(serverUrl),
             null,
@@ -140,10 +179,10 @@ class PendingActionResultStore(context: Context) :
             null,
         ).use { c ->
             while (c.moveToNext()) {
-                ids.add(c.getString(0))
+                keys.add(c.getString(0))
             }
         }
-        return ids
+        return keys
     }
 
     @Synchronized
@@ -151,6 +190,8 @@ class PendingActionResultStore(context: Context) :
         val cv = ContentValues().apply {
             put("server_url", record.serverUrl)
             put("action_id", record.actionId)
+            put("attempt_key", record.attemptKey)
+            put("attempt_id", record.attemptId)
             put("device_id", record.deviceId)
             put("claim_token", record.claimToken)
             put("ok", if (record.ok) 1 else 0)
@@ -168,34 +209,46 @@ class PendingActionResultStore(context: Context) :
             cv,
             SQLiteDatabase.CONFLICT_REPLACE,
         )
-        check(rowId >= 0L) { "Failed to persist pending action result ${record.actionId}" }
+        check(rowId >= 0L) { "Failed to persist pending action result ${record.actionId} (${record.attemptKey})" }
     }
 
     @Synchronized
-    override fun markConfirmed(serverUrl: String, actionId: String) {
+    override fun markConfirmed(serverUrl: String, actionId: String, attemptKey: String) {
         writableDatabase.delete(
             TABLE_NAME,
-            "server_url = ? AND action_id = ?",
-            arrayOf(serverUrl, actionId),
+            "server_url = ? AND action_id = ? AND attempt_key = ?",
+            arrayOf(serverUrl, actionId, attemptKey),
         )
     }
 
     @Synchronized
-    override fun markRetryAttempt(serverUrl: String, actionId: String, httpCode: Int, updatedAtMs: Long) {
+    override fun markRetryAttempt(
+        serverUrl: String,
+        actionId: String,
+        attemptKey: String,
+        httpCode: Int,
+        updatedAtMs: Long,
+    ) {
         writableDatabase.execSQL(
             """
             UPDATE $TABLE_NAME
             SET attempt_count = attempt_count + 1,
                 last_http_code = ?,
                 updated_at_ms = ?
-            WHERE server_url = ? AND action_id = ?
+            WHERE server_url = ? AND action_id = ? AND attempt_key = ?
             """.trimIndent(),
-            arrayOf(httpCode, updatedAtMs, serverUrl, actionId),
+            arrayOf<Any>(httpCode, updatedAtMs, serverUrl, actionId, attemptKey),
         )
     }
 
     @Synchronized
-    override fun markConflict(serverUrl: String, actionId: String, httpCode: Int, updatedAtMs: Long) {
+    override fun markConflict(
+        serverUrl: String,
+        actionId: String,
+        attemptKey: String,
+        httpCode: Int,
+        updatedAtMs: Long,
+    ) {
         writableDatabase.execSQL(
             """
             UPDATE $TABLE_NAME
@@ -203,15 +256,15 @@ class PendingActionResultStore(context: Context) :
                 attempt_count = attempt_count + 1,
                 last_http_code = ?,
                 updated_at_ms = ?
-            WHERE server_url = ? AND action_id = ?
+            WHERE server_url = ? AND action_id = ? AND attempt_key = ?
             """.trimIndent(),
-            arrayOf(WingsProtocol.STATE_CONFLICT, httpCode, updatedAtMs, serverUrl, actionId),
+            arrayOf<Any>(WingsProtocol.STATE_CONFLICT, httpCode, updatedAtMs, serverUrl, actionId, attemptKey),
         )
     }
 
     companion object {
         private const val DB_NAME = "wings_pending_actions.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val TABLE_NAME = "pending_action_results"
     }
 }

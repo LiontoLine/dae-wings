@@ -55,8 +55,17 @@ _HYPOTHETICAL_OR_NEGATED_RE = re.compile(
     re.IGNORECASE,
 )
 _FRAMING_PREFIX_RE = re.compile(
-    r"^(?:请问|假设|假如|如果|万一|比如|比方说|举例|例如|帮我确认|请确认|确认一下|"
-    r"can you confirm|could you confirm|please confirm|suppose|what if|for example|e\.g\.|let'?s say)\b",
+    r"^(?:请问|如果|要是|倘若|假设|假如|万一|比如|比方说|举例|例如|帮我确认|请确认|确认一下|"
+    r"if|when|should|assuming|supposing|suppose|what if|can you confirm|could you confirm|"
+    r"please confirm|for example|e\.g\.|let'?s say)(?:[\s，,:：]|$)",
+    re.IGNORECASE,
+)
+_CHOICE_CONTINUATION_RE = re.compile(
+    r"^(?:还是|或者说?|或|\bor\b)",
+    re.IGNORECASE,
+)
+_QUOTED_OR_REPORTED_RE = re.compile(
+    r"(?:^[\"“「『].*[\"”」』]$|^(?:他说|她说|别人说|同事说|原文说|文档里写|he said|she said|they said))",
     re.IGNORECASE,
 )
 _TAG_QUESTION_RE = re.compile(
@@ -174,6 +183,8 @@ def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandida
 
         # Split comma subclauses BEFORE dropping on sentence-ending '?' so mixed sentences like
         # "我现在负责支付平台，以后周报怎么写？" keep the clean declarative fact while rejecting the question.
+        if _QUOTED_OR_REPORTED_RE.search(raw_clause):
+            continue
         raw_subclauses = [s.strip() for s in re.split(r"[，,]+", raw_clause) if s.strip()]
         if not raw_subclauses:
             continue
@@ -181,9 +192,11 @@ def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandida
             if _is_question_clause(raw_subclauses[0]):
                 continue
         else:
-            # Framing prefixes ("假设，..." / "Can you confirm, ...") or tag questions ("..., 对吗？")
-            # qualify the entire sentence as non-assertive.
+            # Framing prefixes ("如果/假设/If ..."), choice continuations ("..., 还是...？"),
+            # or tag questions ("..., 对吗？") qualify the ENTIRE sentence as ambiguous/non-assertive.
             if _FRAMING_PREFIX_RE.search(raw_subclauses[0]):
+                continue
+            if any(_CHOICE_CONTINUATION_RE.search(sub) for sub in raw_subclauses[1:]):
                 continue
             if any(_TAG_QUESTION_RE.match(sub) for sub in raw_subclauses[1:]):
                 continue

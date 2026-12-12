@@ -222,6 +222,9 @@ class MainActivity : AppCompatActivity() {
         store.serverUrl = parsed.serverUrl
         store.deviceToken = parsed.token
         store.deviceName = parsed.deviceName
+        if (parsed.deviceId.isNotBlank()) {
+            store.pairedDeviceId = parsed.deviceId
+        }
         Toast.makeText(this, "已切换为远程联动：${parsed.serverUrl}", Toast.LENGTH_SHORT).show()
         if (::webView.isInitialized) openWorkbenchPath("/wings")
     }

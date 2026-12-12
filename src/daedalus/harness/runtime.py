@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -459,6 +460,87 @@ class MissionEventBus:
         return authorized
 
 
+class _WorkspaceWriterLock:
+    """Cross-platform non-blocking advisory OS lock establishing single-writer ownership per workspace.
+
+    Guarantees startup crash reconciliation ONLY runs when no live sibling runtime holds the
+    workspace; OS releases the lock automatically on abrupt crash / SIGKILL.
+    """
+
+    def __init__(self, lock_path: Path, *, instance_id: str) -> None:
+        self.lock_path = lock_path
+        self.instance_id = instance_id
+        self._fp: Any | None = None
+        self.acquired = False
+
+    def try_acquire(self) -> bool:
+        if self.acquired:
+            return True
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fp = open(self.lock_path, "a+", encoding="utf-8")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                fp.seek(0)
+                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fp.close()
+            return False
+        self._fp = fp
+        self.acquired = True
+        try:
+            fp.seek(0)
+            fp.truncate()
+            fp.write(
+                json.dumps(
+                    {
+                        "instance_id": self.instance_id,
+                        "pid": os.getpid(),
+                        "started_at": utc_now(),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            fp.flush()
+        except OSError:
+            pass
+        return True
+
+    def release(self) -> None:
+        fp = self._fp
+        self._fp = None
+        was_acquired = self.acquired
+        self.acquired = False
+        if fp is None:
+            return
+        try:
+            if was_acquired:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                fp.close()
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        self.release()
+
+
 def approval_sign_subject(outbox_id: str, args_digest: str) -> str:
     """Canonical subject signed by `OwnerRegistry` for an outbox approval."""
     return f"outbox:{outbox_id}:{args_digest}"
@@ -519,12 +601,20 @@ class DotsRuntime:
         self.store = store
         self.workspace_root = Path(workspace_root).resolve()
         self.identity = identity
+        self.instance_id = new_id("rt")
         self._model_factory = model_factory
         self._coding_worker_factory = coding_worker_factory
         self.blob_store = ContentAddressedBlobStore(self.workspace_root / "blobs")
         self.outbox = ToolOutbox(store, self.blob_store)
-        # Reconcile any orphaned PENDING outbox intents left behind by an abrupt crash / SIGKILL.
-        self.outbox.reconcile_orphaned_pending(actor="startup_reconcile")
+        self._writer_lock = _WorkspaceWriterLock(
+            self.workspace_root / ".runtime_writer.lock",
+            instance_id=self.instance_id,
+        )
+        self.has_workspace_writer_lock = self._writer_lock.try_acquire()
+        # Only reconcile orphaned PENDING outbox intents when this instance holds exclusive
+        # workspace ownership so a second live process never stomps an in-flight execution.
+        if self.has_workspace_writer_lock:
+            self.outbox.reconcile_orphaned_pending(actor=f"startup_reconcile:{self.instance_id}")
         self.missions = MissionManager(store, self.blob_store, outbox=self.outbox)
         self.memory = PersonalMemoryStore(store)
         self.channels = channels or _build_default_channels()
@@ -620,6 +710,7 @@ class DotsRuntime:
         self._pool.shutdown(wait=True)
         self.radar.close()
         self.mobile.close()
+        self._writer_lock.release()
 
     # ----------------------------------------------------- pending approval call persistence
     def _pending_call_path(self, outbox_id: str) -> Path:
@@ -1634,6 +1725,7 @@ class DotsRuntime:
             approval_id=approval_id,
             expected_args_digest=record.args_digest,
             actor=outcome.owner_id,
+            instance_id=self.instance_id,
         )
 
         if claimed.mission_id:

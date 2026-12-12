@@ -58,14 +58,20 @@ class WingsAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     private fun pollAndExecuteApprovedActions() {
+        // Freeze (serverUrl, token, deviceId) for the ENTIRE poll cycle so mid-cycle switches
+        // can never claim on Server A and report results to Server B.
         val serverUrl = store.activeBaseUrl()
         if (serverUrl.isBlank()) return
-        val deviceId = store.installationId
-        coordinator.processCycle(
+        val frozenTarget = RequestTarget(
             serverUrl = serverUrl,
-            deviceId = deviceId,
+            token = store.activeToken(),
+            deviceId = store.effectiveDeviceId(),
+        )
+        coordinator.processCycle(
+            serverUrl = frozenTarget.serverUrl,
+            deviceId = frozenTarget.deviceId,
             claimFn = { devId ->
-                val arr = api.claimApprovedActions(deviceId = devId)
+                val arr = api.claimApprovedActions(deviceId = devId, target = frozenTarget)
                 buildList {
                     for (i in 0 until arr.length()) {
                         val act = arr.optJSONObject(i) ?: continue
@@ -77,6 +83,7 @@ class WingsAccessibilityService : AccessibilityService() {
                                 actionKind = act.optString("action_kind"),
                                 targetApp = act.optString("target_app"),
                                 payloadJson = payloadObj.toString(),
+                                attemptId = act.optString("attempt_id"),
                             )
                         )
                     }
@@ -98,9 +105,30 @@ class WingsAccessibilityService : AccessibilityService() {
                     error = rec.error,
                     claimToken = rec.claimToken,
                     deviceId = rec.deviceId,
+                    attemptId = rec.attemptId,
+                    target = frozenTarget,
                 )
             },
         )
+    }
+
+    private fun verifyForegroundTargetApp(root: AccessibilityNodeInfo, targetApp: String): String? {
+        val fgPkg = root.packageName?.toString()?.trim() ?: ""
+        val fgLabel = try {
+            if (fgPkg.isNotEmpty()) {
+                val appInfo = packageManager.getApplicationInfo(fgPkg, 0)
+                packageManager.getApplicationLabel(appInfo)?.toString()?.trim() ?: ""
+            } else {
+                ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+        if (WingsProtocol.matchesTargetApp(fgPkg, fgLabel, targetApp)) {
+            return null
+        }
+        val actual = fgLabel.ifEmpty { fgPkg.ifEmpty { "未知应用" } }
+        return "前台应用「$actual」与核准目标「$targetApp」不一致，已安全中止操作"
     }
 
     private fun executeAction(kind: String, targetApp: String, payload: JSONObject): Pair<Boolean, String> {
@@ -122,6 +150,7 @@ class WingsAccessibilityService : AccessibilityService() {
             }
             "read_screen_summary" -> {
                 val root = rootInActiveWindow ?: return false to "当前无活跃窗口"
+                verifyForegroundTargetApp(root, targetApp)?.let { return false to it }
                 val snippets = mutableListOf<String>()
                 collectVisibleText(root, snippets)
                 val joined = snippets.take(15).joinToString(" | ").take(500)
@@ -130,6 +159,7 @@ class WingsAccessibilityService : AccessibilityService() {
             "tap_text" -> {
                 val targetText = payload.optString("text").trim()
                 val root = rootInActiveWindow ?: return false to "当前无活跃窗口"
+                verifyForegroundTargetApp(root, targetApp)?.let { return false to it }
                 if (targetText.isEmpty()) return false to "缺少目标文字"
                 val nodes = root.findAccessibilityNodeInfosByText(targetText)
                 val clicked = nodes?.firstOrNull()?.let { clickNodeOrParent(it) } == true
@@ -138,6 +168,7 @@ class WingsAccessibilityService : AccessibilityService() {
             "input_text" -> {
                 val text = payload.optString("text")
                 val root = rootInActiveWindow ?: return false to "当前无活跃窗口"
+                verifyForegroundTargetApp(root, targetApp)?.let { return false to it }
                 val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 if (focused != null && !focused.isPassword && focused.isEditable) {
                     val args = Bundle().apply {

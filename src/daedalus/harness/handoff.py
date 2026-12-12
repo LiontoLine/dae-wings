@@ -281,6 +281,23 @@ def _clean_items(items: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+def _normalize_items_lossless(items: tuple[str, ...]) -> tuple[str, ...]:
+    """Normalize whitespace and deduplicate WITHOUT truncating at 64 items / 500 chars.
+
+    Allows `checkpoint_turn` / `record_handoff` to archive the FULL un-truncated snapshot
+    (including item #65+) BEFORE deterministic compaction shrinks the active working summary.
+    """
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw in items:
+        text = " ".join(str(raw).strip().split())
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        normalized.append(text)
+    return tuple(normalized)
+
+
 def validate_progress_artifact(
     artifact: ProgressArtifact,
     *,
@@ -511,20 +528,20 @@ def merge_progress_artifact(
     verified_facts: tuple[str, ...] = (),
     open_blockers: tuple[str, ...] = (),
 ) -> ProgressArtifact:
-    """Build a bounded, monotonically merged `ProgressArtifact` preserving prior completed work."""
+    """Build a monotonically merged `ProgressArtifact` preserving ALL prior & new facts before archival."""
     prior_completed = previous.completed_items if previous is not None else ()
     prior_facts = previous.verified_facts if previous is not None else ()
-    merged_completed = _clean_items((*prior_completed, *completed_items))
+    merged_completed = _normalize_items_lossless((*prior_completed, *completed_items))
     completed_set = set(merged_completed)
-    filtered_pending = _clean_items(
+    filtered_pending = _normalize_items_lossless(
         tuple(
             item
             for item in pending_items
             if " ".join(str(item).strip().split()) not in completed_set
         )
     )
-    merged_facts = _clean_items((*prior_facts, *verified_facts))
-    cleaned_blockers = _clean_items(open_blockers)
+    merged_facts = _normalize_items_lossless((*prior_facts, *verified_facts))
+    cleaned_blockers = _normalize_items_lossless(open_blockers)
     return ProgressArtifact(
         mission_id=mission_id,
         session_id=session_id,
@@ -626,6 +643,64 @@ class MissionManager:
         self.store = store
         self.blob_store = blob_store
         self.outbox = outbox
+        self._ensure_archive_index_table()
+
+    def _ensure_archive_index_table(self) -> None:
+        """Create control-plane authoritative mission archive index without altering core schema v8."""
+        with self.store.transaction() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mission_archive_index (
+                    mission_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    blob_sha256 TEXT NOT NULL,
+                    archive_type TEXT NOT NULL DEFAULT 'progress_compaction',
+                    tainted INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    source_event_id TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (mission_id, blob_sha256)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS mission_archive_idx_mission "
+                "ON mission_archive_index (mission_id, created_at)"
+            )
+
+    def _record_archive_index_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        mission_id: str,
+        session_id: str,
+        blob_sha256: str,
+        archive_type: str = "progress_compaction",
+        tainted: bool = False,
+        created_at: str = "",
+        source_event_id: str = "",
+    ) -> None:
+        digest = str(blob_sha256 or "").strip().lower()
+        if not _is_sha256_hex(digest):
+            return
+        conn.execute(
+            """
+            INSERT INTO mission_archive_index (
+                mission_id, session_id, blob_sha256, archive_type,
+                tainted, created_at, source_event_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(mission_id, blob_sha256) DO UPDATE SET
+                tainted = MAX(mission_archive_index.tainted, excluded.tainted)
+            """,
+            (
+                mission_id,
+                session_id,
+                digest,
+                archive_type,
+                1 if tainted else 0,
+                created_at or utc_now(),
+                source_event_id[:120],
+            ),
+        )
 
     def _record_blob_row(self, conn: sqlite3.Connection, ref: BlobRef, now: str) -> None:
         conn.execute(
@@ -711,21 +786,40 @@ class MissionManager:
         )
 
     def authorized_archive_blobs(self, mission_id: str) -> dict[str, bool]:
-        """Collect all mission-scoped progress compaction archive blobs (sticky taint preserved)."""
+        """O(1) indexed control-plane lookup of authoritative archive blobs owned by `mission_id`.
+
+        Strictly trusts control-plane `mission_archive_index` records (never model-authored
+        `verified_facts` text markers), preserving sticky taint.
+        """
+        rows = self.store.connection.execute(
+            """
+            SELECT blob_sha256, tainted FROM mission_archive_index
+            WHERE mission_id = ?
+            """,
+            (mission_id,),
+        ).fetchall()
         authorized: dict[str, bool] = {}
-        for sess in self.list_sessions(mission_id):
-            tainted = bool(sess.tainted)
-            for ev in self.store.events_for(f"session:{sess.session_id}"):
-                if ev.event_type not in {"SessionTurnCompleted", "SessionHandoffRecorded"}:
-                    continue
-                arch = str(ev.payload.get("archive_blob_sha256") or "").strip().lower()
-                if _is_sha256_hex(arch):
-                    ev_tainted = tainted or bool(ev.payload.get("tainted", False))
-                    authorized[arch] = bool(authorized.get(arch, False) or ev_tainted)
-            progress = self.load_progress(sess)
-            for arch in extract_archive_blob_shas(progress):
-                authorized[arch] = bool(authorized.get(arch, False) or tainted)
+        for row in rows:
+            digest = str(row["blob_sha256"] or "").strip().lower()
+            if _is_sha256_hex(digest):
+                authorized[digest] = bool(authorized.get(digest, False) or bool(row["tainted"]))
         return authorized
+
+    def session_archive_blobs(self, mission_id: str, session_id: str) -> tuple[str, ...]:
+        """Return control-plane archive blob digests written for a specific `(mission_id, session_id)`."""
+        rows = self.store.connection.execute(
+            """
+            SELECT blob_sha256 FROM mission_archive_index
+            WHERE mission_id = ? AND session_id = ?
+            ORDER BY created_at DESC
+            """,
+            (mission_id, session_id),
+        ).fetchall()
+        return tuple(
+            str(r["blob_sha256"]).strip().lower()
+            for r in rows
+            if _is_sha256_hex(str(r["blob_sha256"] or "").strip().lower())
+        )
 
     def create_mission(
         self,
@@ -1160,6 +1254,16 @@ class MissionManager:
 
             if archive_ref is not None:
                 self._record_blob_row(conn, archive_ref, now)
+                self._record_archive_index_in_tx(
+                    conn,
+                    mission_id=mission.mission_id,
+                    session_id=session.session_id,
+                    blob_sha256=archive_ref.sha256,
+                    archive_type="progress_checkpoint_compaction",
+                    tainted=bool(session.tainted or tainted),
+                    created_at=now,
+                    source_event_id=f"turn:{int(turn_count)}",
+                )
             if blob_ref is not None:
                 self._record_blob_row(conn, blob_ref, now)
 
@@ -1306,6 +1410,16 @@ class MissionManager:
             next_state = resolve_run_transition(mission.status, _RUN_EVENT_BY_TARGET[target_status])
             if archive_ref is not None:
                 self._record_blob_row(conn, archive_ref, now)
+                self._record_archive_index_in_tx(
+                    conn,
+                    mission_id=mission.mission_id,
+                    session_id=session.session_id,
+                    blob_sha256=archive_ref.sha256,
+                    archive_type="progress_handoff_compaction",
+                    tainted=bool(session.tainted or tainted),
+                    created_at=now,
+                    source_event_id=f"handoff:{next_state.value}",
+                )
             ref = self.blob_store.put_json(bounded_artifact.to_dict())
             self._record_blob_row(conn, ref, now)
             artifact = bounded_artifact

@@ -794,6 +794,9 @@
                 <strong>🤖 跨 App 无障碍待办队列（须人工确认后手机才执行）</strong>
               </div>
               <form id="wings-mobile-action-form" class="wings-mobile-action-form">
+                <select id="wings-ma-device" aria-label="目标设备">
+                  <option value="android-default">任意已连接手机</option>
+                </select>
                 <input id="wings-ma-app" type="text" required placeholder="目标 App（如：飞书、微信、日历）" />
                 <select id="wings-ma-kind" aria-label="动作类型">
                   <option value="open_app">打开目标 App</option>

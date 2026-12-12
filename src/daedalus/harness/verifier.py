@@ -188,12 +188,36 @@ class PeriodicVerifier:
                 )
                 if artifact is None:
                     raise HandoffDriftError("progress blob resolved to empty payload")
+                compaction_verified = False
+                if prev_artifact is not None:
+                    missing_completed = [
+                        item
+                        for item in prev_artifact.completed_items
+                        if item not in set(artifact.completed_items)
+                    ]
+                    if missing_completed:
+                        # Distinguish legitimate control-plane compaction from silent progress drop:
+                        # items moved out of the 32KB working summary must exist in a trusted archive.
+                        archived_completed: set[str] = set()
+                        for arch_sha in self.missions.session_archive_blobs(
+                            mission_id, latest_session.session_id
+                        ):
+                            try:
+                                arch_payload = self.missions.blob_store.get_json(arch_sha)
+                                if isinstance(arch_payload, dict):
+                                    for item in arch_payload.get("completed_items") or ():
+                                        archived_completed.add(str(item))
+                            except (FileNotFoundError, ValueError, OSError):
+                                continue
+                        if all(item in archived_completed for item in missing_completed):
+                            compaction_verified = True
                 validate_progress_artifact(
                     artifact,
                     expected_mission_id=mission_id,
                     expected_session_id=latest_session.session_id,
                     expected_constraints_digest=mission.constraints.digest(),
                     previous=prev_artifact,
+                    allow_completed_reset=compaction_verified,
                 )
                 checks.append(
                     VerificationCheck(

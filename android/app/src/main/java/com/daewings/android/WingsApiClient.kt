@@ -24,9 +24,14 @@ class WingsApiClient(private val store: PrefsStore) {
         return url
     }
 
-    private fun buildRequest(path: String): Request.Builder {
-        val builder = Request.Builder().url(baseUrl() + path)
-        val token = store.activeToken()
+    private fun buildRequest(path: String, target: RequestTarget? = null): Request.Builder {
+        val url = target?.serverUrl?.also {
+            require(WingsProtocol.isAllowedServerUrl(it)) {
+                "仅支持本机内核、HTTPS 或局域网 / Tailscale 内网 HTTP 地址"
+            }
+        } ?: baseUrl()
+        val token = target?.token ?: store.activeToken()
+        val builder = Request.Builder().url(url + path)
         if (token.isNotBlank()) {
             builder.header("Authorization", "Bearer $token")
         }
@@ -90,13 +95,18 @@ class WingsApiClient(private val store: PrefsStore) {
         }
     }
 
-    fun claimApprovedActions(deviceId: String, limit: Int = 4, leaseSec: Int = 90): JSONArray {
+    fun claimApprovedActions(
+        deviceId: String,
+        limit: Int = 4,
+        leaseSec: Int = 90,
+        target: RequestTarget? = null,
+    ): JSONArray {
         return try {
             val payload = JSONObject()
-                .put("device_id", deviceId)
+                .put("device_id", target?.deviceId ?: deviceId)
                 .put("limit", limit)
                 .put("lease_sec", leaseSec)
-            val req = buildRequest("/api/dots/mobile/actions/claim")
+            val req = buildRequest("/api/dots/mobile/actions/claim", target)
                 .post(payload.toString().toRequestBody(jsonType))
                 .build()
             client.newCall(req).execute().use { resp ->
@@ -116,6 +126,8 @@ class WingsApiClient(private val store: PrefsStore) {
         error: String = "",
         claimToken: String = "",
         deviceId: String = "",
+        attemptId: String = "",
+        target: RequestTarget? = null,
     ): ActionReportResult {
         return try {
             val clean = WingsProtocol.sanitizeActionResult(
@@ -128,8 +140,9 @@ class WingsApiClient(private val store: PrefsStore) {
                 .put("result_summary", clean.resultSummary)
                 .put("error", clean.error)
                 .put("claim_token", claimToken)
-                .put("device_id", deviceId)
-            val req = buildRequest("/api/dots/mobile/actions/$actionId/result")
+                .put("device_id", target?.deviceId ?: deviceId)
+                .put("attempt_id", attemptId)
+            val req = buildRequest("/api/dots/mobile/actions/$actionId/result", target)
                 .post(payload.toString().toRequestBody(jsonType))
                 .build()
             client.newCall(req).execute().use { resp ->

@@ -465,6 +465,31 @@
       );
     }
 
+    if (
+      type === "preference_save_skipped" ||
+      type === "memory_write_skipped" ||
+      type === "memory_recall_skipped" ||
+      type === "memory_maintenance_skipped"
+    ) {
+      var memSkipTitles = {
+        preference_save_skipped: "⚠️ 长期偏好未能保存（已降级，不影响本次回答）",
+        memory_write_skipped: "⚠️ 本轮情景记忆未能写入（已降级，回复已保留）",
+        memory_recall_skipped: "⚠️ 本轮未加载长期记忆（已降级直答）",
+        memory_maintenance_skipped: "⚠️ 自动记忆整理暂时跳过（不影响当前对话）",
+      };
+      return (
+        '<article class="dots-event approval" data-degraded="' +
+        esc(type) +
+        '" data-seq="' +
+        esc(evt.seq || "") +
+        '"><div class="dots-event-head"><strong>' +
+        esc(memSkipTitles[type] || "⚠️ 记忆模块已降级") +
+        '</strong><span class="dots-pill warn">降级提示</span></div><div class="dots-event-body">' +
+        esc(payload.reason || "记忆空间已满或暂时不可用，请前往「关于你」清理或稍后重试。") +
+        "</div></article>"
+      );
+    }
+
     if (type === "mission_steered" || type === "steering_applied") {
       var steerText = payload.instruction || (Array.isArray(payload.directives) ? payload.directives.join("；") : "");
       return (
@@ -673,10 +698,27 @@
     if (!Array.isArray(approvals) || approvals.length === 0) {
       return '<div class="dots-empty">暂无待签批动作，安心协作中。</div>';
     }
+    var phaseLabels = {
+      AWAITING_APPROVAL: "待签批",
+      APPROVED_DISPATCHING: "已批准 · 派发中",
+      EXECUTING: "工具执行中",
+      OUTCOME_UNKNOWN: "结果未知 · 需人工核实",
+      EXECUTED: "已执行",
+      FAILED: "执行失败",
+      REJECTED: "已拒绝",
+      PREPARING: "准备中",
+    };
     return approvals
       .map(function (item) {
         var risk = riskBadge(item.risk_level);
+        var phase = String(item.execution_phase || item.status || "");
         var isPending = item.status === "AWAITING_APPROVAL";
+        var isUnknown = phase === "OUTCOME_UNKNOWN";
+        var phaseTone = isUnknown
+          ? "warn"
+          : phase === "EXECUTING" || phase === "APPROVED_DISPATCHING"
+            ? "neutral"
+            : statusTone(item.status);
         var taintBanner = item.tainted_context
           ? '<span class="dots-pill warn">🛡️ 外部隔离上下文 (TAINTED)</span>'
           : '<span class="dots-pill ok">干净上下文</span>';
@@ -684,6 +726,11 @@
           isPending && (signatureEnforced || item.signature_required)
             ? '<input type="text" class="dots-sig-input" placeholder="输入 HMAC 签名（sign_subject 见上）" />'
             : "";
+        var unknownBanner = isUnknown
+          ? '<div class="dots-banner warn">⚠️ 该外部动作在执行中遭遇中断或来自旧版在途记录，结果未知。系统已阻止自动重发，请先人工核实目标系统状态。' +
+            (item.error ? "（" + esc(item.error) + "）" : "") +
+            "</div>"
+          : "";
         var actions = isPending
           ? '<div class="dots-card-actions">' +
             sigInput +
@@ -695,13 +742,19 @@
             '<button type="button" class="wings-btn ghost small" data-reject-id="' +
             esc(item.outbox_id) +
             '">拒绝</button></div>'
-          : '<div class="dots-kv"><span>状态：' + esc(item.status) + "</span></div>";
+          : '<div class="dots-kv"><span>阶段：' +
+            esc(phaseLabels[phase] || phase) +
+            " (" +
+            esc(item.status) +
+            ")</span></div>";
 
         return (
           '<article class="dots-card' +
           (item.tainted_context ? " tainted-card" : "") +
           '" data-outbox-id="' +
           esc(item.outbox_id) +
+          '" data-execution-phase="' +
+          esc(phase) +
           '">' +
           '<div class="dots-card-head"><strong>' +
           esc(item.tool_name) +
@@ -713,10 +766,11 @@
           '<div class="dots-badges">' +
           taintBanner +
           '<span class="dots-pill ' +
-          statusTone(item.status) +
+          phaseTone +
           '">' +
-          esc(item.status) +
+          esc(phaseLabels[phase] || phase) +
           "</span></div>" +
+          unknownBanner +
           '<div class="dots-kv mono">' +
           "<span>outbox: " +
           esc(item.outbox_id) +
@@ -2272,7 +2326,12 @@
           esc(a.reason || (a.payload && (a.payload.text || a.payload.url)) || "跨 App 协助请求"),
         ];
         if (a.claimed_by_device_id) {
-          metaParts.push("设备：" + esc(a.claimed_by_device_id));
+          metaParts.push("执行设备：" + esc(a.claimed_by_device_id));
+        } else if (a.device_id && a.device_id !== "android-default") {
+          metaParts.push("目标设备：" + esc(a.device_id));
+        }
+        if (Number(a.attempt_no || 1) > 1) {
+          metaParts.push("第 " + esc(a.attempt_no) + " 次尝试");
         }
         if (a.result_summary) {
           metaParts.push("结果：" + esc(a.result_summary));
@@ -4163,6 +4222,10 @@
         "mission_reopened",
         "sources_ingested",
         "preference_saved",
+        "preference_save_skipped",
+        "memory_write_skipped",
+        "memory_recall_skipped",
+        "memory_maintenance_skipped",
         "user_message",
         "session_started",
         "turn_started",
@@ -4215,6 +4278,10 @@
                 elComposerStatus.textContent = "本轮执行出错，请查看上方原因后重试";
               } else if (evName === "approval_parked") {
                 elComposerStatus.textContent = "等你确认 · 查看右侧抽屉动作";
+              }
+            } else if (evName === "preference_save_skipped") {
+              if (elComposerStatus) {
+                elComposerStatus.textContent = "⚠️ 长期偏好未能保存（记忆空间已满或异常，对话不受影响）";
               }
             }
             applyStreamEvent({ seq: seq, type: evName, payload: data });
@@ -6535,6 +6602,23 @@
           var acts = results[1] && results[1].actions;
           if (elMobileDevicesList) elMobileDevicesList.innerHTML = renderMobileDevices(devs);
           if (elMobileActionsList) elMobileActionsList.innerHTML = renderMobileActions(acts);
+          var devSelect = document.getElementById("wings-ma-device");
+          if (devSelect) {
+            var prevVal = devSelect.value || "android-default";
+            var opts = '<option value="android-default">任意已连接手机</option>';
+            (Array.isArray(devs) ? devs : []).forEach(function (d) {
+              opts +=
+                '<option value="' +
+                esc(d.device_id) +
+                '">' +
+                esc((d.name || d.device_id) + " (" + d.device_id + ")") +
+                "</option>";
+            });
+            devSelect.innerHTML = opts;
+            if (Array.from(devSelect.options).some(function (o) { return o.value === prevVal; })) {
+              devSelect.value = prevVal;
+            }
+          }
         })
         .catch(function (_err) {
           /* ignore */
@@ -6585,6 +6669,8 @@
     if (mobileActionForm) {
       mobileActionForm.addEventListener("submit", function (ev) {
         ev.preventDefault();
+        var devEl = document.getElementById("wings-ma-device");
+        var targetDevice = devEl && devEl.value ? devEl.value.trim() : "android-default";
         var targetApp = document.getElementById("wings-ma-app").value.trim();
         var actionKind = document.getElementById("wings-ma-kind").value;
         var textVal = document.getElementById("wings-ma-text").value.trim();
@@ -6593,6 +6679,7 @@
         api("/api/dots/mobile/actions", {
           method: "POST",
           body: JSON.stringify({
+            device_id: targetDevice || "android-default",
             target_app: targetApp,
             action_kind: actionKind,
             payload: textVal ? { text: textVal } : {},

@@ -262,6 +262,7 @@ class ToolOutbox:
         approval_id: str,
         expected_args_digest: str = "",
         actor: str = "owner",
+        instance_id: str = "",
     ) -> OutboxRecord:
         """Transition an AWAITING_APPROVAL intent to PENDING for single-shot execution."""
         if not approval_id.strip():
@@ -300,6 +301,8 @@ class ToolOutbox:
                     "outbox_id": outbox_id,
                     "approval_id": approval_id,
                     "args_digest": record.args_digest,
+                    "tracks_execution_start": True,
+                    "instance_id": str(instance_id or "")[:64],
                 },
             )
             updated = connection.execute(
@@ -366,6 +369,66 @@ class ToolOutbox:
             self.store.connection, outbox_id, approval_id=approval_id
         )
 
+    def _has_execution_start_tracking(self, outbox_id: str, *, approval_id: str = "") -> bool:
+        """Return True iff the matching ToolActionApproved event recorded v0.7+ start tracking.
+
+        Legacy v0.6.2 databases lacked `mark_execution_started` instrumentation; absence of a
+        start event on a legacy PENDING approval MUST NOT be assumed to mean unexecuted.
+        """
+        for ev in reversed(self.store.events_for(f"outbox:{outbox_id}")):
+            if ev.event_type != "ToolActionApproved":
+                continue
+            ev_appr = str(ev.payload.get("approval_id") or "")
+            if approval_id and ev_appr and ev_appr != approval_id:
+                continue
+            return bool(ev.payload.get("tracks_execution_start", False))
+        return False
+
+    def mark_outcome_unknown(
+        self,
+        outbox_id: str,
+        *,
+        reason: str,
+        actor: str = "startup_reconcile",
+    ) -> OutboxRecord:
+        """Transition a PENDING intent whose execution state cannot be proved to FAILED (OUTCOME_UNKNOWN)."""
+        now = utc_now()
+        unknown_err = f"outcome_unknown: {reason[:360]}"
+        with self.store.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            if row is None:
+                raise OutboxError(f"unknown outbox intent: {outbox_id}")
+            record = OutboxRecord.from_row(row)
+            if record.status is not OutboxStatus.PENDING:
+                return record
+            connection.execute(
+                """
+                UPDATE tool_outbox
+                SET status = ?, error = ?, updated_at = ?
+                WHERE outbox_id = ?
+                """,
+                (OutboxStatus.FAILED.value, unknown_err, now, outbox_id),
+            )
+            self._append_outbox_event(
+                connection,
+                outbox_id=outbox_id,
+                session_id=record.session_id,
+                event_type="AuditNote",
+                actor=actor,
+                payload={
+                    "kind": "outbox_outcome_unknown",
+                    "outbox_id": outbox_id,
+                    "approval_id": record.approval_id,
+                    "reason": reason[:360],
+                },
+            )
+            updated = connection.execute(
+                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
+            ).fetchone()
+            return OutboxRecord.from_row(updated)
+
     def execution_phase(self, record: OutboxRecord) -> str:
         """Return an unambiguous lifecycle phase without breaking SQLite schema v8 status checks."""
         if record.status is OutboxStatus.AWAITING_APPROVAL:
@@ -381,7 +444,9 @@ class ToolOutbox:
         if self.has_execution_started(record.outbox_id, approval_id=record.approval_id):
             return "EXECUTING"
         if record.approval_id:
-            return "APPROVED_DISPATCHING"
+            if self._has_execution_start_tracking(record.outbox_id, approval_id=record.approval_id):
+                return "APPROVED_DISPATCHING"
+            return "OUTCOME_UNKNOWN"
         return "PREPARING"
 
     def release_to_awaiting(
@@ -569,21 +634,25 @@ class ToolOutbox:
                     reason="process_restarted_during_execution",
                     actor=actor,
                 )
-            elif record.approval_id:
+            elif prev_phase == "APPROVED_DISPATCHING":
+                # Proven v0.7+ tracked approval that died strictly before execution started.
                 updated = self.release_to_awaiting(
                     record.outbox_id,
                     reason="process_restarted_before_execution",
                     actor=actor,
                 )
-            else:
-                updated = self.record_outcome(
+            elif record.approval_id:
+                # Legacy v0.6.2 (or untracked) PENDING approval: absence of start event != unexecuted.
+                updated = self.mark_outcome_unknown(
                     record.outbox_id,
-                    ToolResult(
-                        call_id=record.outbox_id,
-                        tool_name=record.tool_name,
-                        ok=False,
-                        error="process_restarted_before_execution",
-                    ),
+                    reason="legacy_pending_action_reconcile_required",
+                    actor=actor,
+                )
+            else:
+                updated = self.mark_outcome_unknown(
+                    record.outbox_id,
+                    reason="process_restarted_untracked_pending",
+                    actor=actor,
                 )
             reconciled.append(
                 {

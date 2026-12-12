@@ -188,20 +188,21 @@ class EvidenceLedger:
         """Seed ledger and mission blob authorization from persisted `ProgressArtifact.verified_facts`."""
         if progress is None:
             return
-        # Always scan ALL facts for full 64-hex progress archive handles so `blob_read` can retrieve them.
+        # Surface full 64-hex progress archive markers strictly as navigation hints.
+        # Actual `blob_read` authorization is granted ONLY by control-plane `mission_archive_index`
+        # (never by text inside model-editable `verified_facts`).
         for fact in progress.verified_facts:
             raw = str(fact or "").strip()
             if raw.startswith("archive_blob:"):
                 digest = raw[len("archive_blob:") :].strip().lower()
                 if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
-                    self.register_blob(digest, tainted=tainted)
                     self.add_entry(
                         EvidenceEntry(
                             entry_id=f"archive:{digest[:16]}",
                             kind="archive",
                             label="progress_archive",
                             summary=f"compacted progress archive [blob:{digest}]",
-                            blob_sha256=digest,
+                            blob_sha256="",
                             tainted=tainted,
                             priority=94,
                             turn=0,

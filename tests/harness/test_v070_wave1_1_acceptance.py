@@ -646,10 +646,10 @@ def test_p0b_android_kotlin_queue_and_protocol_wire_contract(tmp_path: Path) -> 
     api_kt = (ANDROID_SRC_DIR / "WingsApiClient.kt").read_text(encoding="utf-8")
     test_kt = (ANDROID_TEST_DIR / "WingsProtocolTest.kt").read_text(encoding="utf-8")
 
-    # 1. SQLite queue keyed by (server_url, action_id)
+    # 1. SQLite queue keyed by (server_url, action_id, attempt_key)
     assert "SQLiteOpenHelper" in store_kt
-    assert re.search(r"PRIMARY\s+KEY\s*\(\s*server_url\s*,\s*action_id\s*\)", store_kt), (
-        "PendingActionResultStore must enforce composite PRIMARY KEY (server_url, action_id)"
+    assert re.search(r"PRIMARY\s+KEY\s*\(\s*server_url\s*,\s*action_id(?:\s*,\s*attempt_key)?\s*\)", store_kt), (
+        "PendingActionResultStore must enforce composite PRIMARY KEY (server_url, action_id, attempt_key)"
     )
     assert "PendingActionResultStore" in a11y_kt
     assert "ActionDeliveryCoordinator" in a11y_kt

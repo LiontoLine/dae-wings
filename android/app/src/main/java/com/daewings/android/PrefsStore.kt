@@ -23,6 +23,11 @@ class PrefsStore(context: Context) {
         get() = prefs.getString("device_name", "我的安卓手机") ?: "我的安卓手机"
         set(value) = prefs.edit().putString("device_name", value.trim()).apply()
 
+    /** Server-issued paired device ID (e.g. `dev_...`) unified across pairing & action claiming. */
+    var pairedDeviceId: String
+        get() = prefs.getString("paired_device_id", "") ?: ""
+        set(value) = prefs.edit().putString("paired_device_id", value.trim()).apply()
+
     var notifWhitelistCsv: String
         get() = prefs.getString(
             "notif_whitelist",
@@ -60,6 +65,10 @@ class PrefsStore(context: Context) {
     fun activeBaseUrl(): String = if (standaloneMode) EmbeddedRuntimeState.localBaseUrl() else serverUrl
 
     fun activeToken(): String = if (standaloneMode) "" else deviceToken
+
+    /** Unified execution device identity: server paired `dev_...` in remote mode, stable `installationId` locally. */
+    fun effectiveDeviceId(): String =
+        if (!standaloneMode && pairedDeviceId.isNotBlank()) pairedDeviceId else installationId
 
     fun isConfigured(): Boolean = standaloneMode || (serverUrl.isNotBlank() && WingsProtocol.isAllowedServerUrl(serverUrl))
 }

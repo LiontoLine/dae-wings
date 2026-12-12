@@ -11,12 +11,13 @@ class WingsProtocolTest {
     @Test
     fun parsePairUriValidatesSchemeAndParams() {
         val parsed = WingsProtocol.parsePairUri(
-            "daewings://pair?server=http%3A%2F%2F100.88.1.5%3A13475&token=dwdev_abc123&name=Pixel9"
+            "daewings://pair?server=http%3A%2F%2F100.88.1.5%3A13475&token=dwdev_abc123&name=Pixel9&device_id=dev_pixel9"
         )
         assertNotNull(parsed)
         assertEquals("http://100.88.1.5:13475", parsed?.serverUrl)
         assertEquals("dwdev_abc123", parsed?.token)
         assertEquals("Pixel9", parsed?.deviceName)
+        assertEquals("dev_pixel9", parsed?.deviceId)
 
         assertNull(WingsProtocol.parsePairUri("https://evil.example/pair?token=x"))
     }
@@ -84,35 +85,49 @@ class WingsProtocolTest {
     }
 
     @Test
-    fun actionDeliveryCoordinatorRetriesWithoutReexecutionIsolatesServersAndPreservesConflicts() {
-        val rows = linkedMapOf<Pair<String, String>, PendingActionRecord>()
+    fun actionDeliveryCoordinatorRetriesWithoutReexecutionIsolatesServersAndUnblocksExplicitReapprove() {
+        val rows = linkedMapOf<Triple<String, String, String>, PendingActionRecord>()
         val memStore = object : ActionResultQueueStorage {
             override fun listPendingUpload(serverUrl: String): List<PendingActionRecord> =
                 rows.values.filter { it.serverUrl == serverUrl && it.state == WingsProtocol.STATE_PENDING_UPLOAD }
 
-            override fun knownActionIds(serverUrl: String): Set<String> =
-                rows.values.filter { it.serverUrl == serverUrl }.map { it.actionId }.toSet()
+            override fun knownAttemptKeys(serverUrl: String): Set<String> =
+                rows.values.filter { it.serverUrl == serverUrl }.map { it.attemptKey }.toSet()
 
             override fun upsert(record: PendingActionRecord) {
-                rows[record.serverUrl to record.actionId] = record
+                rows[Triple(record.serverUrl, record.actionId, record.attemptKey)] = record
             }
 
-            override fun markConfirmed(serverUrl: String, actionId: String) {
-                rows.remove(serverUrl to actionId)
+            override fun markConfirmed(serverUrl: String, actionId: String, attemptKey: String) {
+                rows.remove(Triple(serverUrl, actionId, attemptKey))
             }
 
-            override fun markRetryAttempt(serverUrl: String, actionId: String, httpCode: Int, updatedAtMs: Long) {
-                val cur = rows[serverUrl to actionId] ?: return
-                rows[serverUrl to actionId] = cur.copy(
+            override fun markRetryAttempt(
+                serverUrl: String,
+                actionId: String,
+                attemptKey: String,
+                httpCode: Int,
+                updatedAtMs: Long,
+            ) {
+                val k = Triple(serverUrl, actionId, attemptKey)
+                val cur = rows[k] ?: return
+                rows[k] = cur.copy(
                     attemptCount = cur.attemptCount + 1,
                     lastHttpCode = httpCode,
                     updatedAtMs = updatedAtMs,
                 )
             }
 
-            override fun markConflict(serverUrl: String, actionId: String, httpCode: Int, updatedAtMs: Long) {
-                val cur = rows[serverUrl to actionId] ?: return
-                rows[serverUrl to actionId] = cur.copy(
+            override fun markConflict(
+                serverUrl: String,
+                actionId: String,
+                attemptKey: String,
+                httpCode: Int,
+                updatedAtMs: Long,
+            ) {
+                val k = Triple(serverUrl, actionId, attemptKey)
+                val cur = rows[k] ?: return
+                rows[k] = cur.copy(
                     state = WingsProtocol.STATE_CONFLICT,
                     attemptCount = cur.attemptCount + 1,
                     lastHttpCode = httpCode,
@@ -123,13 +138,13 @@ class WingsProtocolTest {
 
         val coordinator = ActionDeliveryCoordinator(memStore)
         var execCount = 0
-        val actionA = ClaimedActionItem("mact_1", "mclaim_1", "tap_text", "WeChat", "{\"text\":\"Send\"}")
+        val att1 = ClaimedActionItem("mact_1", "mclaim_1", "tap_text", "WeChat", "{\"text\":\"Send\"}", "mact_1:att1")
 
-        // Cycle 1: network times out after execution -> persisted locally, NOT lost
+        // Cycle 1: network times out after execution -> persisted locally under attempt 1, NOT lost
         coordinator.processCycle(
             serverUrl = "http://127.0.0.1:13475",
-            deviceId = "and_dev1",
-            claimFn = { listOf(actionA) },
+            deviceId = "dev_phone1",
+            claimFn = { listOf(att1) },
             executeFn = {
                 execCount += 1
                 true to "ok"
@@ -143,7 +158,7 @@ class WingsProtocolTest {
         val reportedServers = mutableListOf<String>()
         coordinator.processCycle(
             serverUrl = "http://100.88.1.5:13475",
-            deviceId = "and_dev1",
+            deviceId = "dev_phone1",
             claimFn = { emptyList() },
             executeFn = { error("should not execute") },
             reportFn = { rec ->
@@ -154,12 +169,11 @@ class WingsProtocolTest {
         assertTrue(reportedServers.isEmpty())
         assertEquals(1, memStore.listPendingUpload("http://127.0.0.1:13475").size)
 
-        // Cycle 2 on Server A: retries delivery -> 409 conflict is preserved as CONFLICT (not silently deleted),
-        // AND even if server returns actionA again it is NEVER re-executed!
+        // Cycle 2 on Server A: att1 conflicts with 409 (preserved as CONFLICT) and NEVER re-executes att1!
         coordinator.processCycle(
             serverUrl = "http://127.0.0.1:13475",
-            deviceId = "and_dev1",
-            claimFn = { listOf(actionA) },
+            deviceId = "dev_phone1",
+            claimFn = { listOf(att1) },
             executeFn = {
                 execCount += 1
                 true to "should never happen"
@@ -168,16 +182,36 @@ class WingsProtocolTest {
         )
         assertEquals(1, execCount)
         assertTrue(memStore.listPendingUpload("http://127.0.0.1:13475").isEmpty())
-        assertEquals(WingsProtocol.STATE_CONFLICT, rows["http://127.0.0.1:13475" to "mact_1"]?.state)
-        assertTrue("mact_1" in memStore.knownActionIds("http://127.0.0.1:13475"))
+        assertEquals(WingsProtocol.STATE_CONFLICT, rows[Triple("http://127.0.0.1:13475", "mact_1", "mact_1:att1")]?.state)
+
+        // Cycle 3: Owner explicitly REAPPROVEs mact_1 -> server issues brand-new attempt_id "mact_1:att2"!
+        // Client executes att2 ONCE without deadlocking on att1's old conflict record.
+        val att2 = ClaimedActionItem("mact_1", "mclaim_2", "tap_text", "WeChat", "{\"text\":\"Send\"}", "mact_1:att2")
+        coordinator.processCycle(
+            serverUrl = "http://127.0.0.1:13475",
+            deviceId = "dev_phone1",
+            claimFn = { listOf(att2) },
+            executeFn = {
+                execCount += 1
+                true to "executed_att2"
+            },
+            reportFn = { ActionReportResult(ReportOutcome.CONFIRMED, 200) },
+        )
+        assertEquals(2, execCount)
+        assertTrue("mact_1:att1" in memStore.knownAttemptKeys("http://127.0.0.1:13475"))
+
+        // Target app foreground verification guard
+        assertTrue(WingsProtocol.matchesTargetApp("com.tencent.mm", "微信", "微信"))
+        assertTrue(WingsProtocol.matchesTargetApp("com.tencent.mm", "微信", "com.tencent.mm"))
+        assertFalse(WingsProtocol.matchesTargetApp("com.android.settings", "设置", "微信"))
 
         // Queue supports > 60 pending results without silent 50-item truncation
         val batch = (1..65).map { idx ->
-            ClaimedActionItem("mact_bulk_$idx", "tok_$idx", "read_screen_summary", "Notes", "{}")
+            ClaimedActionItem("mact_bulk_$idx", "tok_$idx", "read_screen_summary", "Notes", "{}", "mact_bulk_$idx:att1")
         }
         coordinator.processCycle(
             serverUrl = "http://100.88.1.5:13475",
-            deviceId = "and_dev1",
+            deviceId = "dev_phone1",
             claimFn = { batch },
             executeFn = { true to "ok" },
             reportFn = { ActionReportResult(ReportOutcome.RETRYABLE_FAILURE, 0) },

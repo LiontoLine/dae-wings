@@ -611,7 +611,10 @@ class AgentLoop:
             resumed_context=bool(conversation_history),
             history_messages=len(conversation_history),
         )
-        ledger = EvidenceLedger(initial_authorized_blobs=initial_authorized_blobs)
+        merged_auth_blobs = dict(initial_authorized_blobs or {})
+        for sha, arch_tainted in self.missions.authorized_archive_blobs(mission_id).items():
+            merged_auth_blobs[sha] = bool(merged_auth_blobs.get(sha, False) or arch_tainted)
+        ledger = EvidenceLedger(initial_authorized_blobs=merged_auth_blobs)
         ledger.hydrate_from_progress(bundle.previous_progress, tainted=session_tainted)
         self._active_ledger = ledger
         assembler = ContextAssembler(

@@ -7,6 +7,14 @@ data class PairingInfo(
     val serverUrl: String,
     val token: String,
     val deviceName: String,
+    val deviceId: String = "",
+)
+
+/** Frozen per-cycle transport & identity context so mid-cycle server switches cannot cross-deliver results. */
+data class RequestTarget(
+    val serverUrl: String,
+    val token: String,
+    val deviceId: String,
 )
 
 enum class ReportOutcome {
@@ -34,6 +42,8 @@ data class PendingActionRecord(
     val ok: Boolean,
     val resultSummary: String,
     val error: String,
+    val attemptId: String = "",
+    val attemptKey: String = WingsProtocol.attemptKey(actionId, attemptId, claimToken),
     val state: String = WingsProtocol.STATE_PENDING_UPLOAD,
     val attemptCount: Int = 0,
     val lastHttpCode: Int = 0,
@@ -47,15 +57,16 @@ data class ClaimedActionItem(
     val actionKind: String,
     val targetApp: String,
     val payloadJson: String,
+    val attemptId: String = "",
 )
 
 interface ActionResultQueueStorage {
     fun listPendingUpload(serverUrl: String): List<PendingActionRecord>
-    fun knownActionIds(serverUrl: String): Set<String>
+    fun knownAttemptKeys(serverUrl: String): Set<String>
     fun upsert(record: PendingActionRecord)
-    fun markConfirmed(serverUrl: String, actionId: String)
-    fun markRetryAttempt(serverUrl: String, actionId: String, httpCode: Int, updatedAtMs: Long)
-    fun markConflict(serverUrl: String, actionId: String, httpCode: Int, updatedAtMs: Long)
+    fun markConfirmed(serverUrl: String, actionId: String, attemptKey: String)
+    fun markRetryAttempt(serverUrl: String, actionId: String, attemptKey: String, httpCode: Int, updatedAtMs: Long)
+    fun markConflict(serverUrl: String, actionId: String, attemptKey: String, httpCode: Int, updatedAtMs: Long)
 }
 
 object WingsProtocol {
@@ -89,8 +100,9 @@ object WingsProtocol {
             val server = (params["server"] ?: "").trim().trimEnd('/')
             val token = (params["token"] ?: "").trim()
             val name = (params["name"] ?: "我的安卓手机").trim()
+            val devId = (params["device_id"] ?: "").trim()
             if (server.isEmpty() || token.isEmpty()) return null
-            PairingInfo(serverUrl = server, token = token, deviceName = name)
+            PairingInfo(serverUrl = server, token = token, deviceName = name, deviceId = devId)
         } catch (_: Exception) {
             null
         }
@@ -165,12 +177,36 @@ object WingsProtocol {
             else -> ReportOutcome.RETRYABLE_FAILURE
         }
     }
+
+    /** Canonical per-attempt identity key separating business action_id from owner-reapproved attempts. */
+    fun attemptKey(actionId: String, attemptId: String, claimToken: String): String {
+        val cleanAtt = attemptId.trim()
+        if (cleanAtt.isNotEmpty()) return cleanAtt
+        val cleanTok = claimToken.trim()
+        if (cleanTok.isNotEmpty()) return "${actionId.trim()}:$cleanTok"
+        return "${actionId.trim()}:att1"
+    }
+
+    /** Verify current foreground app matches the user-approved targetApp before UI inspection/mutation. */
+    fun matchesTargetApp(
+        foregroundPackage: String,
+        foregroundLabel: String,
+        requestedTargetApp: String,
+    ): Boolean {
+        val req = requestedTargetApp.trim()
+        if (req.isEmpty()) return false
+        val fgPkg = foregroundPackage.trim()
+        val fgLbl = foregroundLabel.trim()
+        if (fgPkg.isEmpty() && fgLbl.isEmpty()) return false
+        return fgPkg.equals(req, ignoreCase = true) || fgLbl.equals(req, ignoreCase = true)
+    }
 }
 
 /**
  * Pure-JVM authoritative action delivery coordinator shared by WingsAccessibilityService and unit tests.
  * Guarantees: flush server-scoped queue first, persist locally before network report, never re-execute
- * known action IDs, never silently discard conflicts, and isolate queues by serverUrl.
+ * an already-executed attemptKey (while allowing explicit owner REAPPROVE new attempt_id), preserve
+ * conflicts for audit, and isolate queues by serverUrl.
  */
 class ActionDeliveryCoordinator(private val storage: ActionResultQueueStorage) {
     fun flushPending(
@@ -183,14 +219,14 @@ class ActionDeliveryCoordinator(private val storage: ActionResultQueueStorage) {
             if (rec.actionId.isBlank()) continue
             val res = reportFn(rec)
             when (res.outcome) {
-                ReportOutcome.CONFIRMED -> storage.markConfirmed(serverUrl, rec.actionId)
+                ReportOutcome.CONFIRMED -> storage.markConfirmed(serverUrl, rec.actionId, rec.attemptKey)
                 ReportOutcome.CONFLICT_NEEDS_RECONCILE ->
-                    storage.markConflict(serverUrl, rec.actionId, res.httpCode, nowMs())
+                    storage.markConflict(serverUrl, rec.actionId, rec.attemptKey, res.httpCode, nowMs())
                 ReportOutcome.RETRYABLE_FAILURE ->
-                    storage.markRetryAttempt(serverUrl, rec.actionId, res.httpCode, nowMs())
+                    storage.markRetryAttempt(serverUrl, rec.actionId, rec.attemptKey, res.httpCode, nowMs())
             }
         }
-        return storage.knownActionIds(serverUrl)
+        return storage.knownAttemptKeys(serverUrl)
     }
 
     fun processCycle(
@@ -201,10 +237,12 @@ class ActionDeliveryCoordinator(private val storage: ActionResultQueueStorage) {
         reportFn: (PendingActionRecord) -> ActionReportResult,
         nowMs: () -> Long = { System.currentTimeMillis() },
     ) {
-        val knownIds = flushPending(serverUrl, reportFn, nowMs).toMutableSet()
+        val knownKeys = flushPending(serverUrl, reportFn, nowMs).toMutableSet()
         val claimed = claimFn(deviceId)
         for (item in claimed) {
-            if (item.actionId.isBlank() || item.actionId in knownIds) continue
+            if (item.actionId.isBlank()) continue
+            val attKey = WingsProtocol.attemptKey(item.actionId, item.attemptId, item.claimToken)
+            if (attKey in knownKeys) continue
             val (ok, rawSummary) = executeFn(item)
             val sanitized = WingsProtocol.sanitizeActionResult(
                 ok = ok,
@@ -220,6 +258,8 @@ class ActionDeliveryCoordinator(private val storage: ActionResultQueueStorage) {
                 ok = sanitized.ok,
                 resultSummary = sanitized.resultSummary,
                 error = sanitized.error,
+                attemptId = item.attemptId,
+                attemptKey = attKey,
                 state = WingsProtocol.STATE_PENDING_UPLOAD,
                 attemptCount = 0,
                 lastHttpCode = 0,
@@ -228,15 +268,15 @@ class ActionDeliveryCoordinator(private val storage: ActionResultQueueStorage) {
             )
             // Persist locally BEFORE uploading so crashes/timeouts only retry delivery, never UI execution
             storage.upsert(record)
-            knownIds.add(item.actionId)
+            knownKeys.add(attKey)
 
             val res = reportFn(record)
             when (res.outcome) {
-                ReportOutcome.CONFIRMED -> storage.markConfirmed(serverUrl, record.actionId)
+                ReportOutcome.CONFIRMED -> storage.markConfirmed(serverUrl, record.actionId, record.attemptKey)
                 ReportOutcome.CONFLICT_NEEDS_RECONCILE ->
-                    storage.markConflict(serverUrl, record.actionId, res.httpCode, nowMs())
+                    storage.markConflict(serverUrl, record.actionId, record.attemptKey, res.httpCode, nowMs())
                 ReportOutcome.RETRYABLE_FAILURE ->
-                    storage.markRetryAttempt(serverUrl, record.actionId, res.httpCode, nowMs())
+                    storage.markRetryAttempt(serverUrl, record.actionId, record.attemptKey, res.httpCode, nowMs())
             }
         }
     }

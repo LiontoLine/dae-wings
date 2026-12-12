@@ -504,172 +504,254 @@ class PersonalMemoryStore:
         now = now_iso or utc_now()
 
         with self.store.transaction() as conn:
-            existing_row = conn.execute(
-                """
-                SELECT * FROM memories
-                WHERE scope = ? AND layer = ? AND content_sha256 = ?
-                """,
-                (clean_scope, layer.value, digest),
-            ).fetchone()
-            if existing_row is not None:
-                existing = MemoryRecord.from_row(existing_row)
-                merged_verified = existing.verified or verified
-                if merged_verified and has_human_confirm:
-                    merged_tainted = False
-                elif not existing.tainted and effective_tainted and not has_human_confirm:
-                    # Never let an unconfirmed tainted write poison an existing clean memory.
-                    merged_tainted = False
-                else:
-                    merged_tainted = existing.tainted or effective_tainted
-                merged_pinned = existing.pinned or effective_pinned
-                merged_conf = max(existing.confidence, clamped_conf)
-                merged_imp = max(existing.importance, eff_imp)
-                merged_stab = max(existing.stability_hours, eff_stab)
-                merged_key = clean_key or existing.memory_key
-                merged_hits = existing.access_count + (0 if effective_tainted else 1)
-                # Reactivate if a previously superseded memory is explicitly re-asserted/reverted to.
-                merged_temp = compute_memory_temperature(
-                    layer=layer,
-                    importance=merged_imp,
-                    stability_hours=merged_stab,
-                    access_count=merged_hits,
-                    last_accessed_at=now,
-                    verified=merged_verified,
-                    tainted=merged_tainted,
-                    pinned=merged_pinned,
-                    superseded_by="",
-                    now_iso=now,
-                )
-                conn.execute(
-                    """
-                    UPDATE memories
-                    SET memory_key = ?, confidence = ?, importance = ?, temperature = ?,
-                        stability_hours = ?, access_count = ?, pinned = ?, superseded_by = '',
-                        last_accessed_at = ?, verified = ?, tainted = ?, updated_at = ?
-                    WHERE memory_id = ?
-                    """,
-                    (
-                        merged_key,
-                        merged_conf,
-                        merged_imp,
-                        merged_temp,
-                        merged_stab,
-                        merged_hits,
-                        1 if merged_pinned else 0,
-                        now,
-                        1 if merged_verified else 0,
-                        1 if merged_tainted else 0,
-                        now,
-                        existing.memory_id,
-                    ),
-                )
-                # Enforce single active version on reactivation (keyed or unkeyed evolution chain).
-                self._supersede_conflicting_active_in_tx(
-                    conn,
-                    scope=clean_scope,
-                    layer=layer,
-                    memory_key=merged_key,
-                    active_memory_id=existing.memory_id,
-                    previous_holder_id=existing.superseded_by,
-                    now=now,
-                    allow_privileged=has_human_confirm,
-                )
-                updated_row = conn.execute(
-                    "SELECT * FROM memories WHERE memory_id = ?",
-                    (existing.memory_id,),
-                ).fetchone()
-                return MemoryWriteOutcome(
-                    record=MemoryRecord.from_row(updated_row),
-                    created=False,
-                    deduplicated=True,
-                    requires_confirmation=is_priv and not merged_verified,
-                )
-
-            self._ensure_scope_capacity_in_tx(conn, clean_scope, now=now)
-
-            initial_temp = compute_memory_temperature(
+            return self._remember_in_tx(
+                conn,
                 layer=layer,
-                importance=eff_imp,
-                stability_hours=eff_stab,
-                access_count=0,
-                last_accessed_at=now,
+                clean_scope=clean_scope,
+                clean_key=clean_key,
+                normalized=normalized,
+                digest=digest,
+                source_ref=source_ref,
+                clamped_conf=clamped_conf,
+                eff_imp=eff_imp,
+                eff_stab=eff_stab,
                 verified=verified,
-                tainted=effective_tainted,
-                pinned=effective_pinned,
+                effective_tainted=effective_tainted,
+                effective_pinned=effective_pinned,
+                requires_confirmation=requires_confirmation,
+                is_priv=is_priv,
+                has_human_confirm=has_human_confirm,
+                confirmed_by=confirmed_by,
+                actor=actor,
+                execution_id=execution_id,
+                now=now,
+            )
+
+    def _remember_in_tx(
+        self,
+        conn: Any,
+        *,
+        layer: MemoryLayer,
+        clean_scope: str,
+        clean_key: str,
+        normalized: str,
+        digest: str,
+        source_ref: str,
+        clamped_conf: float,
+        eff_imp: float,
+        eff_stab: float,
+        verified: bool,
+        effective_tainted: bool,
+        effective_pinned: bool,
+        requires_confirmation: bool,
+        is_priv: bool,
+        has_human_confirm: bool,
+        confirmed_by: str,
+        actor: str,
+        execution_id: str,
+        now: str,
+        protected_memory_ids: tuple[str, ...] = (),
+    ) -> MemoryWriteOutcome:
+        existing_row = conn.execute(
+            """
+            SELECT * FROM memories
+            WHERE scope = ? AND layer = ? AND content_sha256 = ?
+            """,
+            (clean_scope, layer.value, digest),
+        ).fetchone()
+        if existing_row is not None:
+            existing = MemoryRecord.from_row(existing_row)
+            merged_verified = existing.verified or verified
+            if merged_verified and has_human_confirm:
+                merged_tainted = False
+            elif not existing.tainted and effective_tainted and not has_human_confirm:
+                # Never let an unconfirmed tainted write poison an existing clean memory.
+                merged_tainted = False
+            else:
+                merged_tainted = existing.tainted or effective_tainted
+            merged_pinned = existing.pinned or effective_pinned
+            merged_conf = max(existing.confidence, clamped_conf)
+            merged_imp = max(existing.importance, eff_imp)
+            merged_stab = max(existing.stability_hours, eff_stab)
+            merged_key = clean_key or existing.memory_key
+            merged_hits = existing.access_count + (0 if effective_tainted else 1)
+            # Enforce unified trust priority BEFORE reactivating over a conflicting active fact.
+            self._assert_can_supersede_active_in_tx(
+                conn,
+                scope=clean_scope,
+                layer=layer,
+                memory_key=merged_key,
+                active_memory_id=existing.memory_id,
+                previous_holder_id=existing.superseded_by,
+                incoming_verified=merged_verified,
+                incoming_tainted=merged_tainted,
+                allow_privileged=has_human_confirm,
+            )
+            # Reactivate if a previously superseded memory is explicitly re-asserted/reverted to.
+            merged_temp = compute_memory_temperature(
+                layer=layer,
+                importance=merged_imp,
+                stability_hours=merged_stab,
+                access_count=merged_hits,
+                last_accessed_at=now,
+                verified=merged_verified,
+                tainted=merged_tainted,
+                pinned=merged_pinned,
+                superseded_by="",
                 now_iso=now,
             )
-            memory_id = new_id("mem")
             conn.execute(
                 """
-                INSERT INTO memories (
-                    memory_id, scope, layer, memory_key, content, content_sha256,
-                    source_ref, confidence, importance, temperature, stability_hours,
-                    access_count, pinned, superseded_by, last_accessed_at,
-                    verified, tainted, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?, ?, ?, ?, ?)
+                UPDATE memories
+                SET memory_key = ?, confidence = ?, importance = ?, temperature = ?,
+                    stability_hours = ?, access_count = ?, pinned = ?, superseded_by = '',
+                    last_accessed_at = ?, verified = ?, tainted = ?, updated_at = ?
+                WHERE memory_id = ?
                 """,
                 (
-                    memory_id,
-                    clean_scope,
-                    layer.value,
-                    clean_key,
-                    normalized,
-                    digest,
-                    source_ref[:240],
-                    clamped_conf,
-                    eff_imp,
-                    initial_temp,
-                    eff_stab,
-                    1 if effective_pinned else 0,
+                    merged_key,
+                    merged_conf,
+                    merged_imp,
+                    merged_temp,
+                    merged_stab,
+                    merged_hits,
+                    1 if merged_pinned else 0,
                     now,
-                    1 if verified else 0,
-                    1 if effective_tainted else 0,
+                    1 if merged_verified else 0,
+                    1 if merged_tainted else 0,
                     now,
-                    now,
+                    existing.memory_id,
                 ),
             )
-            event_type = (
-                "MemoryConfirmationRequested" if requires_confirmation else "MemoryRecorded"
-            )
-            self._audit(
-                scope=clean_scope,
-                event_type=event_type,
-                actor=confirmed_by.strip() or actor,
-                execution_id=execution_id,
-                payload={
-                    "memory_id": memory_id,
-                    "layer": layer.value,
-                    "memory_key": clean_key,
-                    "content_sha256": digest,
-                    "importance": eff_imp,
-                    "temperature": initial_temp,
-                    "pinned": effective_pinned,
-                    "verified": verified,
-                    "tainted": effective_tainted,
-                    "source_ref": source_ref[:240],
-                },
-            )
+            # Enforce single active version on reactivation (keyed or unkeyed evolution chain).
             self._supersede_conflicting_active_in_tx(
                 conn,
                 scope=clean_scope,
                 layer=layer,
-                memory_key=clean_key,
-                active_memory_id=memory_id,
+                memory_key=merged_key,
+                active_memory_id=existing.memory_id,
+                previous_holder_id=existing.superseded_by,
                 now=now,
                 allow_privileged=has_human_confirm,
+                incoming_verified=merged_verified,
+                incoming_tainted=merged_tainted,
             )
-            inserted = conn.execute(
+            updated_row = conn.execute(
                 "SELECT * FROM memories WHERE memory_id = ?",
-                (memory_id,),
+                (existing.memory_id,),
             ).fetchone()
             return MemoryWriteOutcome(
-                record=MemoryRecord.from_row(inserted),
-                created=True,
-                deduplicated=False,
-                requires_confirmation=requires_confirmation,
+                record=MemoryRecord.from_row(updated_row),
+                created=False,
+                deduplicated=True,
+                requires_confirmation=is_priv and not merged_verified,
             )
 
-    def _supersede_conflicting_active_in_tx(
+        # Enforce unified trust priority BEFORE inserting a new active record on the same key.
+        self._assert_can_supersede_active_in_tx(
+            conn,
+            scope=clean_scope,
+            layer=layer,
+            memory_key=clean_key,
+            active_memory_id="",
+            previous_holder_id="",
+            incoming_verified=verified,
+            incoming_tainted=effective_tainted,
+            allow_privileged=has_human_confirm,
+        )
+
+        self._ensure_scope_capacity_in_tx(
+            conn,
+            clean_scope,
+            now=now,
+            protected_memory_ids=protected_memory_ids,
+        )
+
+        initial_temp = compute_memory_temperature(
+            layer=layer,
+            importance=eff_imp,
+            stability_hours=eff_stab,
+            access_count=0,
+            last_accessed_at=now,
+            verified=verified,
+            tainted=effective_tainted,
+            pinned=effective_pinned,
+            now_iso=now,
+        )
+        memory_id = new_id("mem")
+        conn.execute(
+            """
+            INSERT INTO memories (
+                memory_id, scope, layer, memory_key, content, content_sha256,
+                source_ref, confidence, importance, temperature, stability_hours,
+                access_count, pinned, superseded_by, last_accessed_at,
+                verified, tainted, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?, ?, ?, ?, ?)
+            """,
+            (
+                memory_id,
+                clean_scope,
+                layer.value,
+                clean_key,
+                normalized,
+                digest,
+                source_ref[:240],
+                clamped_conf,
+                eff_imp,
+                initial_temp,
+                eff_stab,
+                1 if effective_pinned else 0,
+                now,
+                1 if verified else 0,
+                1 if effective_tainted else 0,
+                now,
+                now,
+            ),
+        )
+        event_type = (
+            "MemoryConfirmationRequested" if requires_confirmation else "MemoryRecorded"
+        )
+        self._audit(
+            scope=clean_scope,
+            event_type=event_type,
+            actor=confirmed_by.strip() or actor,
+            execution_id=execution_id,
+            payload={
+                "memory_id": memory_id,
+                "layer": layer.value,
+                "memory_key": clean_key,
+                "content_sha256": digest,
+                "importance": eff_imp,
+                "temperature": initial_temp,
+                "pinned": effective_pinned,
+                "verified": verified,
+                "tainted": effective_tainted,
+                "source_ref": source_ref[:240],
+            },
+        )
+        self._supersede_conflicting_active_in_tx(
+            conn,
+            scope=clean_scope,
+            layer=layer,
+            memory_key=clean_key,
+            active_memory_id=memory_id,
+            now=now,
+            allow_privileged=has_human_confirm,
+            incoming_verified=verified,
+            incoming_tainted=effective_tainted,
+        )
+        inserted = conn.execute(
+            "SELECT * FROM memories WHERE memory_id = ?",
+            (memory_id,),
+        ).fetchone()
+        return MemoryWriteOutcome(
+            record=MemoryRecord.from_row(inserted),
+            created=True,
+            deduplicated=False,
+            requires_confirmation=requires_confirmation,
+        )
+
+    def _collect_active_conflicts_in_tx(
         self,
         conn: Any,
         *,
@@ -677,15 +759,8 @@ class PersonalMemoryStore:
         layer: MemoryLayer,
         memory_key: str,
         active_memory_id: str,
-        now: str,
         previous_holder_id: str = "",
-        allow_privileged: bool = False,
-    ) -> list[str]:
-        """Authoritative single-active-version guard within a transaction.
-
-        Ensures at most ONE active version exists for a non-empty `(scope, layer, memory_key)`
-        and prevents dual active records when reactivating a previously superseded memory.
-        """
+    ) -> dict[str, MemoryRecord]:
         candidates: dict[str, MemoryRecord] = {}
         clean_key = str(memory_key or "").strip()
         if clean_key:
@@ -712,10 +787,72 @@ class PersonalMemoryStore:
             if holder_row is not None:
                 holder = MemoryRecord.from_row(holder_row)
                 candidates[holder.memory_id] = holder
+        return candidates
 
+    def _assert_can_supersede_active_in_tx(
+        self,
+        conn: Any,
+        *,
+        scope: str,
+        layer: MemoryLayer,
+        memory_key: str,
+        active_memory_id: str,
+        previous_holder_id: str,
+        incoming_verified: bool,
+        incoming_tainted: bool,
+        allow_privileged: bool,
+    ) -> None:
+        """Unified trust priority: tainted/unverified inputs cannot overwrite verified/pinned facts."""
+        if not incoming_tainted and (incoming_verified or allow_privileged):
+            return
+        conflicts = self._collect_active_conflicts_in_tx(
+            conn,
+            scope=scope,
+            layer=layer,
+            memory_key=memory_key,
+            active_memory_id=active_memory_id,
+            previous_holder_id=previous_holder_id,
+        )
+        for conflict in conflicts.values():
+            if incoming_tainted and (conflict.verified or conflict.is_privileged or conflict.pinned):
+                raise MemoryPoisoningBlocked(
+                    "tainted source cannot supersede verified, privileged, or pinned memory"
+                )
+
+    def _supersede_conflicting_active_in_tx(
+        self,
+        conn: Any,
+        *,
+        scope: str,
+        layer: MemoryLayer,
+        memory_key: str,
+        active_memory_id: str,
+        now: str,
+        previous_holder_id: str = "",
+        allow_privileged: bool = False,
+        incoming_verified: bool = False,
+        incoming_tainted: bool = False,
+    ) -> list[str]:
+        """Authoritative single-active-version guard within a transaction.
+
+        Ensures at most ONE active version exists for a non-empty `(scope, layer, memory_key)`
+        while honoring unified trust priority (tainted/unverified never silently replaces verified/pinned).
+        """
+        candidates = self._collect_active_conflicts_in_tx(
+            conn,
+            scope=scope,
+            layer=layer,
+            memory_key=memory_key,
+            active_memory_id=active_memory_id,
+            previous_holder_id=previous_holder_id,
+        )
         superseded_ids: list[str] = []
         for conflict in candidates.values():
+            if incoming_tainted and not allow_privileged:
+                continue
             if (conflict.pinned or conflict.is_privileged) and not allow_privileged:
+                continue
+            if conflict.verified and not incoming_verified and not allow_privileged:
                 continue
             cooled = compute_memory_temperature(
                 layer=conflict.layer,
@@ -746,6 +883,7 @@ class PersonalMemoryStore:
         clean_scope: str,
         *,
         now: str,
+        protected_memory_ids: tuple[str, ...] = (),
     ) -> None:
         """Authoritative scope capacity manager with LIVE temperature recomputation."""
         count = int(
@@ -757,6 +895,7 @@ class PersonalMemoryStore:
         if count < self.max_records_per_scope:
             return
 
+        protected = {str(mid) for mid in protected_memory_ids if mid}
         rows = conn.execute(
             """
             SELECT * FROM memories
@@ -767,6 +906,8 @@ class PersonalMemoryStore:
         reclaimable: list[tuple[int, float, str, str]] = []
         for r in rows:
             rec = MemoryRecord.from_row(r)
+            if rec.memory_id in protected:
+                continue
             live_t = rec.live_temperature(now_iso=now)
             if rec.superseded_by or live_t < DEFAULT_FORGET_THRESHOLD:
                 priority = 0 if rec.superseded_by else 1
@@ -947,14 +1088,14 @@ class PersonalMemoryStore:
                 verified=True,
                 tainted=False,
                 pinned=next_pinned,
-                superseded_by=record.superseded_by,
+                superseded_by="",
                 now_iso=now,
             )
             conn.execute(
                 """
                 UPDATE memories
                 SET layer = ?, verified = 1, tainted = 0, confidence = 1.0,
-                    importance = ?, stability_hours = ?, pinned = ?,
+                    importance = ?, stability_hours = ?, pinned = ?, superseded_by = '',
                     temperature = ?, last_accessed_at = ?, updated_at = ?
                 WHERE memory_id = ?
                 """,
@@ -969,6 +1110,19 @@ class PersonalMemoryStore:
                     memory_id,
                 ),
             )
+            # Human confirmation activates this rule as the sole active version for `(scope, layer, memory_key)`.
+            superseded_conflicts = self._supersede_conflicting_active_in_tx(
+                conn,
+                scope=record.scope,
+                layer=target_layer,
+                memory_key=record.memory_key,
+                active_memory_id=memory_id,
+                previous_holder_id=record.superseded_by,
+                now=now,
+                allow_privileged=True,
+                incoming_verified=True,
+                incoming_tainted=False,
+            )
             self._audit(
                 scope=record.scope,
                 event_type="MemoryConfirmed",
@@ -981,6 +1135,7 @@ class PersonalMemoryStore:
                     "pinned": next_pinned,
                     "temperature": heated_temp,
                     "content_sha256": record.content_sha256,
+                    "superseded_ids": superseded_conflicts,
                 },
             )
             updated = conn.execute(
@@ -1070,57 +1225,92 @@ class PersonalMemoryStore:
         source_ref: str = "",
         now_iso: str = "",
     ) -> tuple[MemoryRecord, MemoryRecord]:
-        """Update a learned memory in-place evolutionarily: new fact heats up, old fact cools.
+        """Atomically evolve a memory inside ONE transaction (capacity check + insert/dedup + supersede).
 
-        Preserves auditability without losing history, while applying a 0.25x cooling penalty
-        to the superseded entry so obsolete knowledge naturally drops into the forgetting queue.
+        Protects `old_memory_id` from inline capacity eviction during its own evolution so
+        the database and caller never observe split-brain half-commits.
         """
-        existing = self.get(old_memory_id)
-        if existing is None:
-            raise MemoryError(f"unknown memory_id: {old_memory_id!r}")
-        if tainted and (existing.verified or existing.is_privileged or existing.pinned):
-            raise MemoryPoisoningBlocked(
-                "tainted source cannot supersede verified, privileged, or pinned memory"
+        normalized = _normalize_content(new_content)
+        if not normalized:
+            raise MemoryError("memory content must be non-empty")
+        if len(normalized) > self.max_content_chars:
+            raise MemoryError(
+                f"memory content exceeds maximum length ({self.max_content_chars} chars)"
             )
-        if (existing.is_privileged or existing.pinned) and not confirmed_by.strip():
-            raise MemoryPoisoningBlocked(
-                "evolving privileged or pinned memory requires explicit human confirmation"
-            )
-
+        assert_outbound_clean(normalized, where="personal memory evolution")
+        digest = sha256_hex(normalized.encode("utf-8"))
         now = now_iso or utc_now()
-        outcome = self.remember(
-            layer=existing.layer,
-            content=new_content,
-            scope=existing.scope,
-            memory_key=existing.memory_key,
-            source_ref=source_ref or f"evolved_from:{old_memory_id}",
-            confidence=max(existing.confidence, 0.9),
-            importance=existing.importance,
-            stability_hours=existing.stability_hours,
-            pinned=existing.pinned and bool(confirmed_by.strip()),
-            tainted=tainted,
-            confirmed_by=confirmed_by,
-            actor=actor,
-            now_iso=now,
-        )
-        new_record = outcome.record
-        if new_record.memory_id == old_memory_id:
-            return existing, new_record
+        has_human_confirm = bool(confirmed_by.strip())
 
-        cooled_temp = compute_memory_temperature(
-            layer=existing.layer,
-            importance=existing.importance,
-            stability_hours=existing.stability_hours,
-            access_count=existing.access_count,
-            last_accessed_at=existing.last_accessed_at or existing.updated_at,
-            verified=existing.verified,
-            tainted=existing.tainted,
-            pinned=False,
-            superseded_by=new_record.memory_id,
-            now_iso=now,
-        )
         with self.store.transaction() as conn:
-            # Guarantee acyclic DAG and single active version across the entire key family.
+            old_row = conn.execute(
+                "SELECT * FROM memories WHERE memory_id = ?",
+                (old_memory_id,),
+            ).fetchone()
+            if old_row is None:
+                raise MemoryError(f"unknown memory_id: {old_memory_id!r}")
+            existing = MemoryRecord.from_row(old_row)
+            if tainted and (existing.verified or existing.is_privileged or existing.pinned):
+                raise MemoryPoisoningBlocked(
+                    "tainted source cannot supersede verified, privileged, or pinned memory"
+                )
+            if (existing.is_privileged or existing.pinned) and not has_human_confirm:
+                raise MemoryPoisoningBlocked(
+                    "evolving privileged or pinned memory requires explicit human confirmation"
+                )
+
+            is_priv = is_privileged_memory(existing.layer, existing.memory_key) or existing.is_privileged
+            eff_pinned = bool(existing.pinned and has_human_confirm and not tainted)
+            if tainted and (is_priv or eff_pinned) and not has_human_confirm:
+                raise MemoryPoisoningBlocked(
+                    "tainted input cannot write privileged, procedural, or pinned memory "
+                    "without explicit human confirmation"
+                )
+            eff_verified = bool(has_human_confirm and not tainted) or (
+                existing.verified and not tainted
+            )
+            eff_tainted = bool(tainted and not has_human_confirm)
+            req_confirm = is_priv and not eff_verified
+
+            outcome = self._remember_in_tx(
+                conn,
+                layer=existing.layer,
+                clean_scope=existing.scope,
+                clean_key=existing.memory_key,
+                normalized=normalized,
+                digest=digest,
+                source_ref=source_ref or f"evolved_from:{old_memory_id}",
+                clamped_conf=max(existing.confidence, 0.9),
+                eff_imp=existing.importance,
+                eff_stab=existing.stability_hours,
+                verified=eff_verified,
+                effective_tainted=eff_tainted,
+                effective_pinned=eff_pinned,
+                requires_confirmation=req_confirm,
+                is_priv=is_priv,
+                has_human_confirm=has_human_confirm,
+                confirmed_by=confirmed_by,
+                actor=actor,
+                execution_id="",
+                now=now,
+                protected_memory_ids=(old_memory_id,),
+            )
+            new_record = outcome.record
+            if new_record.memory_id == old_memory_id:
+                return existing, new_record
+
+            cooled_temp = compute_memory_temperature(
+                layer=existing.layer,
+                importance=existing.importance,
+                stability_hours=existing.stability_hours,
+                access_count=existing.access_count,
+                last_accessed_at=existing.last_accessed_at or existing.updated_at,
+                verified=existing.verified,
+                tainted=existing.tainted,
+                pinned=False,
+                superseded_by=new_record.memory_id,
+                now_iso=now,
+            )
             conn.execute(
                 """
                 UPDATE memories
@@ -1144,7 +1334,9 @@ class PersonalMemoryStore:
                 memory_key=existing.memory_key,
                 active_memory_id=new_record.memory_id,
                 now=now,
-                allow_privileged=bool(confirmed_by.strip()),
+                allow_privileged=has_human_confirm,
+                incoming_verified=new_record.verified,
+                incoming_tainted=new_record.tainted,
             )
             self._audit(
                 scope=existing.scope,
