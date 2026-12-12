@@ -535,6 +535,37 @@
       );
     }
 
+    if (type === "delivery_verified") {
+      var grade = String(payload.grade || "REPLIED");
+      var gradeLabel = String(payload.grade_label || grade);
+      var tone =
+        grade === "VERIFIED" || grade === "GENERATED" || grade === "EXECUTED" || grade === "REPLIED"
+          ? "ok"
+          : grade === "NEEDS_CONFIRMATION"
+            ? "warn"
+            : "bad";
+      var files = Array.isArray(payload.verified_files) ? payload.verified_files : [];
+      var missing = Array.isArray(payload.missing_files) ? payload.missing_files : [];
+      var reasons = Array.isArray(payload.reasons) ? payload.reasons : [];
+      var detailParts = [];
+      if (files.length) detailParts.push("已落盘产物：" + files.join("、"));
+      if (missing.length) detailParts.push("⚠️ 缺失声明文件：" + missing.join("、"));
+      if (reasons.length) detailParts.push(reasons.join("；"));
+      return (
+        '<article class="dots-event steering" data-delivery-grade="' +
+        esc(grade) +
+        '" data-seq="' +
+        esc(evt.seq || "") +
+        '"><div class="dots-event-head"><strong>🎯 交付真实性核验</strong><span class="dots-pill ' +
+        tone +
+        '">' +
+        esc(gradeLabel) +
+        '</span></div><div class="dots-event-body">' +
+        esc(detailParts.join(" ｜ ") || "本轮交付状态已核验。") +
+        "</div></article>"
+      );
+    }
+
     if (type === "memory_auto_updated") {
       var learnedList = Array.isArray(payload.learned) ? payload.learned : [];
       var evolvedList = Array.isArray(payload.evolved) ? payload.evolved : [];
@@ -1041,18 +1072,46 @@
     }
     return triggers
       .map(function (t) {
+        var plan = t.plan || {};
+        var lastRun = t.last_run || null;
         var kindBadge = {
-          cron: "☀️ 定时助手",
+          cron: "☀️ 定时计划",
           interval: "🫧 周期巡检",
           file_watch: "📂 目录守望",
           webhook: "🔔 外部联动",
         }[t.kind] || "📌 跟进助手";
+        var titleText = plan.name
+          ? plan.name + " · " + humanizeSchedule(t.kind, t.schedule_or_pattern)
+          : humanizeSchedule(t.kind, t.schedule_or_pattern);
+        var tzText = t.timezone || plan.timezone || "local";
+        var receiptHtml = "";
+        if (lastRun) {
+          var runTone = lastRun.status === "SUCCEEDED" ? "ok" : lastRun.status === "FAILED" ? "bad" : "neutral";
+          var runLabel =
+            lastRun.status === "SUCCEEDED"
+              ? "最近成功" + (lastRun.delivery_grade ? " · " + lastRun.delivery_grade : "")
+              : lastRun.status === "FAILED"
+                ? "最近失败" + (lastRun.error ? "（" + lastRun.error + "）" : "")
+                : "派发中";
+          receiptHtml =
+            '<div class="dots-kv"><span class="dots-pill ' +
+            runTone +
+            '">' +
+            esc(runLabel) +
+            "</span>" +
+            (Array.isArray(lastRun.output_paths) && lastRun.output_paths.length
+              ? "<span>产物：" + esc(lastRun.output_paths.join("、")) + "</span>"
+              : "") +
+            "</div>";
+        }
         return (
           '<article class="dots-card" data-trigger-id="' +
           esc(t.trigger_id) +
+          '" data-template-id="' +
+          esc(plan.template_id || "custom") +
           '">' +
           '<div class="dots-card-head"><strong>' +
-          esc(humanizeSchedule(t.kind, t.schedule_or_pattern)) +
+          esc(titleText) +
           '</strong><span class="dots-pill ' +
           (t.enabled ? "ok" : "neutral") +
           '">' +
@@ -1060,9 +1119,20 @@
           "</span></div>" +
           '<div class="dots-kv"><span>' +
           esc(kindBadge) +
+          "</span><span>时区：" +
+          esc(tzText) +
           "</span><span>今日已执行 " +
           esc(t.fires_today || 0) +
+          " / " +
+          esc(t.max_fires_per_day || 24) +
           " 次</span></div>" +
+          (plan.task_goal || plan.output_path
+            ? '<div class="dots-kv">' +
+              (plan.task_goal ? "<span>目标：" + esc(plan.task_goal) + "</span>" : "") +
+              (plan.output_path ? "<span>输出：" + esc(plan.output_path) + "</span>" : "") +
+              "</div>"
+            : "") +
+          receiptHtml +
           '<div class="dots-card-actions">' +
           '<button type="button" class="wings-btn ghost small" data-trigger-toggle="' +
           esc(t.trigger_id) +
@@ -4240,6 +4310,7 @@
         "approval_rejected",
         "approved_tool_executed",
         "memory_auto_updated",
+        "delivery_verified",
         "session_finished",
         "session_failed",
         "mission_paused",
@@ -5882,7 +5953,7 @@
       triggerDownload("dae-wings-daily-report-" + day + ".md", md);
     });
 
-    // 1-Click Visual Routine Presets on Followups view
+    // 1-Click Visual Routine Presets on Followups view — uses dedicated isolated mission & local TZ task plans
     document.querySelectorAll("[data-oneclick-routine]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         var parts = String(btn.dataset.oneclickRoutine || "").split("|");
@@ -5890,41 +5961,34 @@
         var kind = parts[0];
         var spec = parts[1];
         var label = parts[2] || spec;
+        var templateId = parts[3] || "";
+        var browserTz = "";
+        try {
+          browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+        } catch (_e) {
+          browserTz = "";
+        }
         btn.disabled = true;
 
-        var ensureMission =
-          state.activeMissionId || (state.missions[0] && state.missions[0].mission_id)
-            ? Promise.resolve(
-                state.activeMissionId || state.missions[0].mission_id
-              )
-            : api("/api/dots/missions", {
-                method: "POST",
-                body: JSON.stringify({
-                  title: "日常自动跟进",
-                  objective: "按设定周期自动整理工作简报与待办跟进事项",
-                  actor: "owner",
-                }),
-              }).then(function (created) {
-                return created.mission && created.mission.mission_id;
-              });
-
-        ensureMission
-          .then(function (mid) {
-            if (!mid) throw new Error("无法创建跟进对话");
-            return api("/api/dots/triggers", {
-              method: "POST",
-              body: JSON.stringify({
-                mission_id: mid,
-                kind: kind,
-                schedule_or_pattern: spec,
-                max_fires_per_day: 12,
-                actor: "owner",
-              }),
-            });
-          })
-          .then(function () {
+        api("/api/dots/triggers", {
+          method: "POST",
+          body: JSON.stringify({
+            mission_id: "auto",
+            kind: kind,
+            schedule_or_pattern: spec,
+            template_id: templateId,
+            name: label,
+            timezone: browserTz,
+            max_fires_per_day: templateId === "hourly_patrol" ? 24 : 4,
+            actor: "owner",
+          }),
+        })
+          .then(function (res) {
             elTickBanner.hidden = false;
-            elTickBanner.textContent = "已为你开启「" + label + "」，可在下方卡片随时暂停。";
+            var tzShow = (res && res.trigger && res.trigger.timezone) || browserTz || "本地时区";
+            var daemonNote = res && res.daemon_running ? "后台调度已自动启动" : "规则已保存";
+            elTickBanner.textContent =
+              "已为你开启「" + label + "」（独立任务 · 时区 " + tzShow + " · " + daemonNote + "）。";
             refreshTriggers();
             refreshMissions();
           })

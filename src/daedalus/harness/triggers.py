@@ -22,13 +22,14 @@ Safety & resilience guardrails:
 from __future__ import annotations
 
 import json
+import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from daedalus.domain.canonical import digest_of, sha256_hex
 from daedalus.domain.fsm import RUN_TERMINAL, RunState
@@ -49,6 +50,254 @@ TriggerCallback = Callable[["TriggerRecord", str, dict[str, Any]], Any]
 
 class TriggerError(DaedalusError):
     code = "trigger_error"
+
+
+def detect_local_timezone_name() -> str:
+    """Detect the host's IANA timezone name (e.g. `Asia/Shanghai`) without external deps."""
+    env_tz = str(os.environ.get("DAEDALUS_TIMEZONE") or os.environ.get("TZ") or "").strip()
+    if env_tz:
+        cleaned = env_tz.lstrip(":")
+        if cleaned.upper() == "UTC":
+            return "UTC"
+        try:
+            ZoneInfo(cleaned)
+            return cleaned
+        except ZoneInfoNotFoundError:
+            pass
+    # macOS / Linux `/etc/localtime` symlink -> `.../zoneinfo/Asia/Shanghai`
+    try:
+        localtime_path = Path("/etc/localtime")
+        if localtime_path.is_symlink():
+            resolved = str(localtime_path.resolve())
+            marker = "zoneinfo/"
+            idx = resolved.find(marker)
+            if idx != -1:
+                candidate = resolved[idx + len(marker) :].strip("/")
+                if candidate:
+                    ZoneInfo(candidate)
+                    return candidate
+    except (OSError, ZoneInfoNotFoundError):
+        pass
+    # Linux `/etc/timezone`
+    try:
+        tz_file = Path("/etc/timezone")
+        if tz_file.is_file():
+            candidate = tz_file.read_text(encoding="utf-8").strip()
+            if candidate:
+                ZoneInfo(candidate)
+                return candidate
+    except (OSError, ZoneInfoNotFoundError):
+        pass
+    return "local"
+
+
+def resolve_tzinfo(tz_name: str, *, fallback: tzinfo | None = None) -> tzinfo:
+    """Resolve an IANA name, `'UTC'`, or `'local'` into a concrete `tzinfo`."""
+    raw = str(tz_name or "").strip()
+    if not raw:
+        return fallback or UTC
+    if raw.upper() == "UTC":
+        return UTC
+    if raw.lower() == "local":
+        return datetime.now().astimezone().tzinfo or UTC
+    try:
+        return ZoneInfo(raw)
+    except ZoneInfoNotFoundError:
+        return fallback or (datetime.now().astimezone().tzinfo or UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerPlan:
+    """Persistent business-level task plan attached to a scheduled trigger."""
+
+    trigger_id: str
+    template_id: str = "custom"
+    name: str = ""
+    timezone: str = ""
+    task_goal: str = ""
+    data_sources: tuple[str, ...] = ()
+    output_path: str = ""
+    completion_criteria: str = ""
+    notify_mode: str = "attention_only"  # always | attention_only | silent
+    token_budget: int = 0
+    updated_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trigger_id": self.trigger_id,
+            "template_id": self.template_id,
+            "name": self.name,
+            "timezone": self.timezone,
+            "task_goal": self.task_goal,
+            "data_sources": list(self.data_sources),
+            "output_path": self.output_path,
+            "completion_criteria": self.completion_criteria,
+            "notify_mode": self.notify_mode,
+            "token_budget": self.token_budget,
+            "updated_at": self.updated_at,
+        }
+
+    @staticmethod
+    def from_row(row: Any) -> TriggerPlan:
+        data = dict(row)
+        try:
+            raw_sources = json.loads(str(data.get("data_sources_json") or "[]"))
+            sources = tuple(str(x) for x in raw_sources if str(x).strip()) if isinstance(raw_sources, list) else ()
+        except json.JSONDecodeError:
+            sources = ()
+        return TriggerPlan(
+            trigger_id=str(data["trigger_id"]),
+            template_id=str(data.get("template_id") or "custom"),
+            name=str(data.get("name") or ""),
+            timezone=str(data.get("timezone") or ""),
+            task_goal=str(data.get("task_goal") or ""),
+            data_sources=sources,
+            output_path=str(data.get("output_path") or ""),
+            completion_criteria=str(data.get("completion_criteria") or ""),
+            notify_mode=str(data.get("notify_mode") or "attention_only"),
+            token_budget=int(data.get("token_budget") or 0),
+            updated_at=str(data.get("updated_at") or ""),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerRunReceipt:
+    """Durable execution receipt for a single scheduled/webhook trigger firing."""
+
+    run_id: str
+    trigger_id: str
+    dedup_key: str
+    mission_id: str
+    session_id: str
+    status: str  # DISPATCHED | SUCCEEDED | FAILED | SKIPPED
+    delivery_grade: str
+    output_paths: tuple[str, ...]
+    summary: str
+    error: str
+    started_at: str
+    finished_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "trigger_id": self.trigger_id,
+            "dedup_key": self.dedup_key,
+            "mission_id": self.mission_id,
+            "session_id": self.session_id,
+            "status": self.status,
+            "delivery_grade": self.delivery_grade,
+            "output_paths": list(self.output_paths),
+            "summary": self.summary,
+            "error": self.error,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+        }
+
+    @staticmethod
+    def from_row(row: Any) -> TriggerRunReceipt:
+        data = dict(row)
+        try:
+            raw_paths = json.loads(str(data.get("output_paths_json") or "[]"))
+            paths = tuple(str(x) for x in raw_paths if str(x).strip()) if isinstance(raw_paths, list) else ()
+        except json.JSONDecodeError:
+            paths = ()
+        return TriggerRunReceipt(
+            run_id=str(data["run_id"]),
+            trigger_id=str(data["trigger_id"]),
+            dedup_key=str(data.get("dedup_key") or ""),
+            mission_id=str(data["mission_id"]),
+            session_id=str(data.get("session_id") or ""),
+            status=str(data.get("status") or "DISPATCHED"),
+            delivery_grade=str(data.get("delivery_grade") or ""),
+            output_paths=paths,
+            summary=str(data.get("summary") or ""),
+            error=str(data.get("error") or ""),
+            started_at=str(data.get("started_at") or ""),
+            finished_at=str(data.get("finished_at") or ""),
+        )
+
+
+TASK_PLAN_TEMPLATES: dict[str, dict[str, Any]] = {
+    "morning_brief": {
+        "template_id": "morning_brief",
+        "name": "工作日晨报",
+        "kind": TriggerKind.CRON,
+        "schedule_or_pattern": "0 9 * * 1-5",
+        "min_interval_sec": 300,
+        "max_fires_per_day": 4,
+        "task_goal": "整理昨日活动雷达、工作区变更素材、未完成待办与待签批动作，生成结构化晨报草稿",
+        "data_sources": ("radar:yesterday", "workspace:sources/", "workspace:drafts/", "approvals:pending"),
+        "output_path": "drafts/daily/morning-brief-{date}.md",
+        "completion_criteria": "使用 fs_write 写入非空晨报草稿，每条关键结论标注 [来源: ...] 出处，并列出今日优先事项与阻塞项",
+        "notify_mode": "always",
+        "token_budget": 30_000,
+    },
+    "weekly_report": {
+        "template_id": "weekly_report",
+        "name": "每周工作总结",
+        "kind": TriggerKind.CRON,
+        "schedule_or_pattern": "0 17 * * 5",
+        "min_interval_sec": 300,
+        "max_fires_per_day": 4,
+        "task_goal": "汇总本周 Git/工作区产出、核心成果、阻塞项与下周计划，生成可直接审阅的周报草稿",
+        "data_sources": ("git:week", "radar:week", "workspace:drafts/", "missions:recent"),
+        "output_path": "drafts/weekly/weekly-report-{date}.md",
+        "completion_criteria": "使用 fs_write 写入非空周报草稿并标注出处；缺失来源的条目必须显式标明 ⚠️ 来源待确认",
+        "notify_mode": "always",
+        "token_budget": 50_000,
+    },
+    "hourly_patrol": {
+        "template_id": "hourly_patrol",
+        "name": "每小时轻量巡检",
+        "kind": TriggerKind.INTERVAL,
+        "schedule_or_pattern": "1h",
+        "min_interval_sec": 1800,
+        "max_fires_per_day": 24,
+        "task_goal": "检查受管任务阻塞项、超时未签批动作与近期变更文件；仅在存在真实待处理项或异常时发出提醒",
+        "data_sources": ("missions:active", "approvals:pending", "radar:today"),
+        "output_path": "",
+        "completion_criteria": "核查所有在途事项；若无异常则简明回报一切正常（静默低干扰），若有异常则列出具体事项与建议动作",
+        "notify_mode": "attention_only",
+        "token_budget": 12_000,
+    },
+}
+
+
+def resolve_plan_output_path(output_path_template: str, *, local_date: str) -> str:
+    raw = str(output_path_template or "").strip()
+    if not raw:
+        return ""
+    return raw.replace("{date}", local_date).replace("{day}", local_date)
+
+
+def render_trigger_task_prompt(
+    trigger: TriggerRecord,
+    plan: TriggerPlan | None,
+    *,
+    dedup_key: str,
+    payload: dict[str, Any],
+    local_date: str,
+) -> tuple[str, str]:
+    """Render an actionable business prompt (not a bare cron timestamp) + resolved target output path."""
+    if plan is None or not (plan.task_goal or plan.output_path or plan.completion_criteria):
+        summary = json.dumps(payload, ensure_ascii=False)[:500]
+        return f"[TRIGGER:{trigger.kind.value}] {summary}", ""
+
+    resolved_out = resolve_plan_output_path(plan.output_path, local_date=local_date)
+    lines = [
+        f"[SCHEDULED_TASK:{plan.template_id}] {plan.name or trigger.trigger_id}",
+        f"- 触发时间（本地日期）：{local_date}（时区：{plan.timezone or 'local'}，批次：{dedup_key}）",
+    ]
+    if plan.task_goal:
+        lines.append(f"- 任务目标：{plan.task_goal}")
+    if plan.data_sources:
+        lines.append(f"- 数据来源：{', '.join(plan.data_sources)}")
+    if resolved_out:
+        lines.append(f"- 产出路径：必须通过 `fs_write` 写入 `{resolved_out}`")
+    if plan.completion_criteria:
+        lines.append(f"- 验收条件：{plan.completion_criteria}")
+    lines.append("- 真实性要求：不得虚构已完成项或不存在的文件；缺失来源的信息请明确标注 `⚠️ 来源待确认`。")
+    return "\n".join(lines), resolved_out
 
 
 def _parse_iso(ts: str) -> datetime | None:
@@ -238,6 +487,7 @@ class FireDecision:
     reason: str
     dedup_key: str = ""
     fires_today: int = 0
+    run_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -247,6 +497,7 @@ class FireDecision:
             "reason": self.reason,
             "dedup_key": self.dedup_key,
             "fires_today": self.fires_today,
+            "run_id": self.run_id,
         }
 
 
@@ -275,7 +526,8 @@ class TriggerDaemon:
         self.poll_interval_sec = max(0.2, float(poll_interval_sec))
         self._blocked_cooldown_sec = max(0.0, float(blocked_cooldown_sec))
         tz_name = str(timezone or "UTC").strip() or "UTC"
-        self._tz: tzinfo = UTC if tz_name.upper() == "UTC" else ZoneInfo(tz_name)
+        self.timezone_name = tz_name
+        self._tz: tzinfo = resolve_tzinfo(tz_name, fallback=UTC)
         self._kill_switch_path = self.workspace_root / ".service" / "dots_kill_switch.json"
         self._lock = threading.RLock()
         self._fire_lock = threading.RLock()
@@ -284,6 +536,117 @@ class TriggerDaemon:
         self._blocked_cooldown: dict[tuple[str, str], datetime] = {}
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._ensure_plan_and_run_tables()
+        self._hydrate_failure_backoff_from_runs()
+
+    def _ensure_plan_and_run_tables(self) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS trigger_plans (
+                    trigger_id TEXT PRIMARY KEY,
+                    template_id TEXT NOT NULL DEFAULT 'custom',
+                    name TEXT NOT NULL DEFAULT '',
+                    timezone TEXT NOT NULL DEFAULT '',
+                    task_goal TEXT NOT NULL DEFAULT '',
+                    data_sources_json TEXT NOT NULL DEFAULT '[]',
+                    output_path TEXT NOT NULL DEFAULT '',
+                    completion_criteria TEXT NOT NULL DEFAULT '',
+                    notify_mode TEXT NOT NULL DEFAULT 'attention_only',
+                    token_budget INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS trigger_runs (
+                    run_id TEXT PRIMARY KEY,
+                    trigger_id TEXT NOT NULL,
+                    dedup_key TEXT NOT NULL,
+                    mission_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'DISPATCHED',
+                    delivery_grade TEXT NOT NULL DEFAULT '',
+                    output_paths_json TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS trigger_runs_trg_started_idx "
+                "ON trigger_runs (trigger_id, started_at DESC)"
+            )
+
+    def _hydrate_failure_backoff_from_runs(self) -> None:
+        """Restore consecutive failure backoff streaks across process restarts."""
+        rows = self.store.connection.execute(
+            """
+            SELECT trigger_id, status, COALESCE(NULLIF(finished_at, ''), started_at) AS ts
+            FROM trigger_runs
+            ORDER BY trigger_id ASC, started_at DESC
+            """
+        ).fetchall()
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        for r in rows:
+            grouped.setdefault(str(r["trigger_id"]), []).append((str(r["status"]), str(r["ts"])))
+        with self._lock:
+            for tid, hist in grouped.items():
+                streak = 0
+                latest_fail_dt: datetime | None = None
+                for st, ts in hist:
+                    if st == "FAILED":
+                        streak += 1
+                        if latest_fail_dt is None:
+                            latest_fail_dt = _parse_iso(ts)
+                    elif st == "SUCCEEDED":
+                        break
+                if streak > 0 and latest_fail_dt is not None:
+                    self._consecutive_failures[tid] = streak
+                    self._last_failure_at[tid] = latest_fail_dt
+
+    def _resolve_trigger_tz(self, plan: TriggerPlan | None) -> tzinfo:
+        if plan is not None and plan.timezone.strip():
+            return resolve_tzinfo(plan.timezone, fallback=self._tz)
+        return self._tz
+
+    def get_plan(self, trigger_id: str) -> TriggerPlan | None:
+        row = self.store.connection.execute(
+            "SELECT * FROM trigger_plans WHERE trigger_id = ?",
+            (trigger_id,),
+        ).fetchone()
+        return TriggerPlan.from_row(row) if row is not None else None
+
+    def list_runs(self, *, trigger_id: str = "", limit: int = 30) -> list[TriggerRunReceipt]:
+        cap = max(1, min(200, int(limit)))
+        if trigger_id:
+            rows = self.store.connection.execute(
+                "SELECT * FROM trigger_runs WHERE trigger_id = ? ORDER BY started_at DESC LIMIT ?",
+                (trigger_id, cap),
+            ).fetchall()
+        else:
+            rows = self.store.connection.execute(
+                "SELECT * FROM trigger_runs ORDER BY started_at DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+        return [TriggerRunReceipt.from_row(r) for r in rows]
+
+    def describe_trigger(self, trigger: TriggerRecord) -> dict[str, Any]:
+        plan = self.get_plan(trigger.trigger_id)
+        recent = self.list_runs(trigger_id=trigger.trigger_id, limit=5)
+        with self._lock:
+            failures = self._consecutive_failures.get(trigger.trigger_id, 0)
+        return {
+            **trigger.to_dict(),
+            "timezone": (plan.timezone if plan and plan.timezone else self.timezone_name),
+            "plan": plan.to_dict() if plan is not None else None,
+            "recent_runs": [r.to_dict() for r in recent],
+            "last_run": recent[0].to_dict() if recent else None,
+            "consecutive_failures": failures,
+        }
 
     # ------------------------------------------------------------------ kill switch
     def kill_switch_status(self) -> dict[str, Any]:
@@ -377,29 +740,81 @@ class TriggerDaemon:
         self,
         *,
         mission_id: str,
-        kind: TriggerKind,
-        schedule_or_pattern: str,
-        min_interval_sec: int = 60,
-        max_fires_per_day: int = 24,
+        kind: TriggerKind | None = None,
+        schedule_or_pattern: str = "",
+        min_interval_sec: int | None = None,
+        max_fires_per_day: int | None = None,
         enabled: bool = True,
         actor: str = "owner",
+        template_id: str = "",
+        name: str = "",
+        timezone: str = "",
+        task_goal: str = "",
+        data_sources: Sequence[str] = (),
+        output_path: str = "",
+        completion_criteria: str = "",
+        notify_mode: str = "",
+        token_budget: int = 0,
     ) -> TriggerRecord:
         mission = self.missions.get_mission(mission_id)
         if mission is None:
             raise TriggerError(f"unknown mission_id: {mission_id!r}")
-        spec = schedule_or_pattern.strip()
+
+        tpl = TASK_PLAN_TEMPLATES.get(str(template_id or "").strip())
+        eff_kind = kind or (tpl["kind"] if tpl is not None else TriggerKind.CRON)
+        spec = (schedule_or_pattern or (tpl["schedule_or_pattern"] if tpl is not None else "")).strip()
         if not spec:
             raise TriggerError("schedule_or_pattern must be non-empty")
-        if kind is TriggerKind.CRON:
+        if eff_kind is TriggerKind.CRON:
             validate_cron_expression(spec)
-        elif kind is TriggerKind.INTERVAL:
+        elif eff_kind is TriggerKind.INTERVAL:
             parse_interval_seconds(spec)
 
+        eff_min_interval = (
+            int(min_interval_sec)
+            if min_interval_sec is not None
+            else (int(tpl["min_interval_sec"]) if tpl is not None else 60)
+        )
+        eff_max_fires = (
+            int(max_fires_per_day)
+            if max_fires_per_day is not None
+            else (int(tpl["max_fires_per_day"]) if tpl is not None else 24)
+        )
+
+        eff_tz_name = str(timezone or "").strip()
+        if eff_tz_name:
+            # Validate explicit timezone name early (allow 'UTC' and 'local')
+            if eff_tz_name.upper() != "UTC" and eff_tz_name.lower() != "local":
+                try:
+                    ZoneInfo(eff_tz_name)
+                except ZoneInfoNotFoundError as exc:
+                    raise TriggerError(f"unknown timezone: {eff_tz_name!r}") from exc
+
+        eff_tpl_id = str(template_id or "").strip() or ("custom" if (name or task_goal or output_path) else "")
+        eff_name = str(name or (tpl["name"] if tpl is not None else "")).strip()[:100]
+        eff_goal = str(task_goal or (tpl["task_goal"] if tpl is not None else "")).strip()[:600]
+        eff_sources = tuple(
+            str(s).strip()[:160]
+            for s in (data_sources or (tpl["data_sources"] if tpl is not None else ()))
+            if str(s).strip()
+        )
+        eff_out = str(output_path if output_path else (tpl["output_path"] if tpl is not None else "")).strip()[:240]
+        eff_criteria = str(
+            completion_criteria or (tpl["completion_criteria"] if tpl is not None else "")
+        ).strip()[:400]
+        eff_notify = str(
+            notify_mode or (tpl["notify_mode"] if tpl is not None else "attention_only")
+        ).strip().lower()
+        if eff_notify not in {"always", "attention_only", "silent"}:
+            eff_notify = "attention_only"
+        eff_budget = max(0, int(token_budget or (tpl["token_budget"] if tpl is not None else 0)))
+
         now = utc_now()
-        today = now[:10]
+        trig_tz = resolve_tzinfo(eff_tz_name, fallback=self._tz)
+        today = datetime.now(UTC).astimezone(trig_tz).strftime("%Y-%m-%d")
         trigger_id = new_id("trg")
         initial_dedup = (
-            compute_file_watch_digest(spec) if kind is TriggerKind.FILE_WATCH else ""
+            compute_file_watch_digest(spec) if eff_kind is TriggerKind.FILE_WATCH else ""
         )
         with self.store.transaction() as conn:
             conn.execute(
@@ -413,17 +828,40 @@ class TriggerDaemon:
                 (
                     trigger_id,
                     mission_id,
-                    kind.value,
+                    eff_kind.value,
                     spec,
                     1 if enabled else 0,
-                    max(0, int(min_interval_sec)),
-                    max(1, int(max_fires_per_day)),
+                    max(0, eff_min_interval),
+                    max(1, eff_max_fires),
                     today,
                     initial_dedup,
                     now,
                     now,
                 ),
             )
+            if eff_tpl_id or eff_tz_name or eff_name or eff_goal or eff_out or eff_criteria:
+                conn.execute(
+                    """
+                    INSERT INTO trigger_plans (
+                        trigger_id, template_id, name, timezone, task_goal,
+                        data_sources_json, output_path, completion_criteria,
+                        notify_mode, token_budget, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        trigger_id,
+                        eff_tpl_id or "custom",
+                        eff_name,
+                        eff_tz_name,
+                        eff_goal,
+                        json.dumps(list(eff_sources), ensure_ascii=False),
+                        eff_out,
+                        eff_criteria,
+                        eff_notify,
+                        eff_budget,
+                        now,
+                    ),
+                )
             self.store.append_in_transaction(
                 aggregate_id=f"trigger:{trigger_id}",
                 execution_id=mission_id,
@@ -432,10 +870,12 @@ class TriggerDaemon:
                 payload={
                     "trigger_id": trigger_id,
                     "mission_id": mission_id,
-                    "kind": kind.value,
+                    "kind": eff_kind.value,
                     "schedule_or_pattern": spec,
-                    "min_interval_sec": max(0, int(min_interval_sec)),
-                    "max_fires_per_day": max(1, int(max_fires_per_day)),
+                    "min_interval_sec": max(0, eff_min_interval),
+                    "max_fires_per_day": max(1, eff_max_fires),
+                    "template_id": eff_tpl_id or "custom",
+                    "timezone": eff_tz_name or self.timezone_name,
                 },
             )
             row = conn.execute(
@@ -560,7 +1000,10 @@ class TriggerDaemon:
         suppress_repeat_event: bool = False,
     ) -> FireDecision:
         now_iso = now_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        today = now_iso[:10]
+        plan = self.get_plan(trigger.trigger_id)
+        trig_tz = self._resolve_trigger_tz(plan)
+        today = now_dt.astimezone(trig_tz).strftime("%Y-%m-%d")
+        utc_today = now_iso[:10]
 
         with self._fire_lock:
             fresh = self.get_trigger(trigger.trigger_id)
@@ -658,7 +1101,7 @@ class TriggerDaemon:
                 )
 
             # Daily & weekly mission token budget circuit breakers.
-            tokens_today = mission.tokens_used_today if mission.budget_day == today else 0
+            tokens_today = mission.tokens_used_today if mission.budget_day in {today, utc_today} else 0
             if mission.daily_token_limit > 0 and tokens_today >= mission.daily_token_limit:
                 return self._record_blocked(
                     trigger,
@@ -717,6 +1160,7 @@ class TriggerDaemon:
                         fires_today=live_fires,
                     )
                 new_fires = live_fires + 1
+                run_id = new_id("trun")
                 conn.execute(
                     """
                     UPDATE triggers
@@ -726,12 +1170,23 @@ class TriggerDaemon:
                     """,
                     (new_fires, today, now_iso, dedup_key, now_iso, live.trigger_id),
                 )
+                conn.execute(
+                    """
+                    INSERT INTO trigger_runs (
+                        run_id, trigger_id, dedup_key, mission_id, session_id,
+                        status, delivery_grade, output_paths_json, summary, error,
+                        started_at, finished_at
+                    ) VALUES (?, ?, ?, ?, '', 'DISPATCHED', '', '[]', '', '', ?, '')
+                    """,
+                    (run_id, live.trigger_id, dedup_key[:128], live.mission_id, now_iso),
+                )
                 self.store.append_in_transaction(
                     aggregate_id=f"trigger:{live.trigger_id}",
                     execution_id=live.mission_id,
                     event_type="TriggerFired",
                     actor="trigger_daemon",
                     payload={
+                        "run_id": run_id,
                         "trigger_id": live.trigger_id,
                         "mission_id": live.mission_id,
                         "kind": live.kind.value,
@@ -746,19 +1201,30 @@ class TriggerDaemon:
                     ).fetchone()
                 )
 
+        dispatch_payload = {
+            **event_payload,
+            "_run_id": run_id,
+            "_local_date": today,
+            "_timezone": plan.timezone if plan and plan.timezone else self.timezone_name,
+        }
         try:
-            self._on_fire(updated_trigger, dedup_key, event_payload)
-        except Exception as error:  # noqa: BLE001 - isolate callback failure into backoff state
-            with self._lock:
-                self._consecutive_failures[trigger.trigger_id] = failures + 1
-                self._last_failure_at[trigger.trigger_id] = now_dt
+            self._on_fire(updated_trigger, dedup_key, dispatch_payload)
+        except Exception as error:  # noqa: BLE001 - roll back fire count & activate persistent backoff
+            self.record_run_outcome(
+                run_id,
+                ok=False,
+                error=f"callback_error: {error}",
+                now_dt=now_dt,
+                rollback_fire_count=True,
+            )
             return FireDecision(
                 trigger_id=trigger.trigger_id,
                 mission_id=trigger.mission_id,
                 fired=False,
                 reason=f"callback_error: {error}",
                 dedup_key=dedup_key,
-                fires_today=new_fires,
+                fires_today=max(0, new_fires - 1),
+                run_id=run_id,
             )
 
         with self._lock:
@@ -773,7 +1239,84 @@ class TriggerDaemon:
             reason="fired",
             dedup_key=dedup_key,
             fires_today=new_fires,
+            run_id=run_id,
         )
+
+    def record_run_outcome(
+        self,
+        run_id: str,
+        *,
+        ok: bool,
+        session_id: str = "",
+        delivery_grade: str = "",
+        output_paths: Sequence[str] = (),
+        summary: str = "",
+        error: str = "",
+        now_dt: datetime | None = None,
+        rollback_fire_count: bool = True,
+    ) -> TriggerRunReceipt | None:
+        """Finalize a dispatched trigger run receipt and feed async failures into persistent backoff."""
+        eff_now = now_dt or datetime.now(UTC)
+        now_iso = eff_now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        final_status = "SUCCEEDED" if ok else "FAILED"
+        clean_paths = [str(p).strip() for p in output_paths if str(p).strip()][:16]
+        with self.store.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM trigger_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            prev_status = str(row["status"])
+            trigger_id = str(row["trigger_id"])
+            conn.execute(
+                """
+                UPDATE trigger_runs
+                SET status = ?,
+                    session_id = CASE WHEN ? != '' THEN ? ELSE session_id END,
+                    delivery_grade = ?,
+                    output_paths_json = ?,
+                    summary = ?,
+                    error = ?,
+                    finished_at = ?
+                WHERE run_id = ?
+                """,
+                (
+                    final_status,
+                    session_id,
+                    session_id,
+                    str(delivery_grade or "")[:40],
+                    json.dumps(clean_paths, ensure_ascii=False),
+                    str(summary or "")[:400],
+                    str(error or "")[:400],
+                    now_iso,
+                    run_id,
+                ),
+            )
+            if not ok and rollback_fire_count and prev_status == "DISPATCHED":
+                # Do NOT count failed launches as completed daily executions.
+                conn.execute(
+                    """
+                    UPDATE triggers
+                    SET fires_today = CASE WHEN fires_today > 0 THEN fires_today - 1 ELSE 0 END,
+                        updated_at = ?
+                    WHERE trigger_id = ?
+                    """,
+                    (now_iso, trigger_id),
+                )
+            updated_row = conn.execute(
+                "SELECT * FROM trigger_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+
+        with self._lock:
+            if ok:
+                self._consecutive_failures.pop(trigger_id, None)
+                self._last_failure_at.pop(trigger_id, None)
+            else:
+                self._consecutive_failures[trigger_id] = self._consecutive_failures.get(trigger_id, 0) + 1
+                self._last_failure_at[trigger_id] = eff_now
+        return TriggerRunReceipt.from_row(updated_row) if updated_row is not None else None
 
     # ---------------------------------------------------------- evaluation entry points
     def fire_webhook(
@@ -807,9 +1350,11 @@ class TriggerDaemon:
             if not trigger.enabled or trigger.kind is TriggerKind.WEBHOOK:
                 continue
             if trigger.kind is TriggerKind.CRON:
-                if not cron_matches(trigger.schedule_or_pattern, now_dt, tz=self._tz):
+                plan = self.get_plan(trigger.trigger_id)
+                trig_tz = self._resolve_trigger_tz(plan)
+                if not cron_matches(trigger.schedule_or_pattern, now_dt, tz=trig_tz):
                     continue
-                minute_bucket = now_dt.astimezone(self._tz).strftime("%Y-%m-%dT%H:%M")
+                minute_bucket = now_dt.astimezone(trig_tz).strftime("%Y-%m-%dT%H:%M")
                 decisions.append(
                     self._attempt_fire(
                         trigger,

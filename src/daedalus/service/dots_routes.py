@@ -42,7 +42,7 @@ from daedalus.harness.runtime import (
     DotsRuntime,
     DotsRuntimeError,
 )
-from daedalus.harness.triggers import TriggerError
+from daedalus.harness.triggers import TASK_PLAN_TEMPLATES, TriggerError
 from daedalus.security.connectors import ConnectorError, ConnectorScopeDenied
 from daedalus.security.outbound import SecretInPayload
 
@@ -160,13 +160,22 @@ class PruneMemoriesRequest(BaseModel):
 
 
 class CreateTriggerRequest(BaseModel):
-    mission_id: str = Field(min_length=1, max_length=120)
-    kind: TriggerKind
-    schedule_or_pattern: str = Field(min_length=1, max_length=512)
-    min_interval_sec: int = Field(default=60, ge=0, le=86400)
-    max_fires_per_day: int = Field(default=24, ge=1, le=1000)
+    mission_id: str = Field(default="", max_length=120)
+    kind: TriggerKind | None = None
+    schedule_or_pattern: str = Field(default="", max_length=512)
+    min_interval_sec: int | None = Field(default=None, ge=0, le=86400)
+    max_fires_per_day: int | None = Field(default=None, ge=1, le=1000)
     enabled: bool = True
     actor: str = Field(default="owner", min_length=1, max_length=80)
+    template_id: str = Field(default="", max_length=48)
+    name: str = Field(default="", max_length=100)
+    timezone: str = Field(default="", max_length=64)
+    task_goal: str = Field(default="", max_length=600)
+    data_sources: list[str] = Field(default_factory=list, max_length=16)
+    output_path: str = Field(default="", max_length=240)
+    completion_criteria: str = Field(default="", max_length=400)
+    notify_mode: str = Field(default="", max_length=24)
+    token_budget: int = Field(default=0, ge=0, le=10_000_000)
 
 
 class WebhookFireRequest(BaseModel):
@@ -806,16 +815,42 @@ def dots_router(state: Any) -> APIRouter:
     @router.get("/triggers")
     def list_triggers(mission_id: str = Query(default="")) -> dict[str, Any]:
         dots = _dots()
+        items = [
+            dots.triggers.describe_trigger(t)
+            for t in dots.triggers.list_triggers(mission_id=mission_id)
+        ]
+        templates = [
+            {
+                **{k: (v.value if hasattr(v, "value") else list(v) if isinstance(v, tuple) else v) for k, v in tpl.items()},
+                "timezone": dots.triggers.timezone_name,
+            }
+            for tpl in TASK_PLAN_TEMPLATES.values()
+        ]
         return {
-            "triggers": [t.to_dict() for t in dots.triggers.list_triggers(mission_id=mission_id)],
+            "triggers": items,
+            "templates": templates,
+            "recent_runs": [r.to_dict() for r in dots.triggers.list_runs(limit=20)],
+            "timezone": dots.triggers.timezone_name,
             "kill_switch": dots.triggers.kill_switch_status(),
             "daemon_running": dots.triggers.is_running,
+        }
+
+    @router.get("/triggers/runs")
+    def list_trigger_runs(
+        trigger_id: str = Query(default=""),
+        limit: int = Query(default=30, ge=1, le=200),
+    ) -> dict[str, Any]:
+        dots = _dots()
+        return {
+            "runs": [
+                r.to_dict() for r in dots.triggers.list_runs(trigger_id=trigger_id, limit=limit)
+            ]
         }
 
     @router.post("/triggers", status_code=201)
     def create_trigger(body: CreateTriggerRequest) -> dict[str, Any]:
         try:
-            trg = _dots().triggers.register_trigger(
+            described = _dots().create_trigger(
                 mission_id=body.mission_id,
                 kind=body.kind,
                 schedule_or_pattern=body.schedule_or_pattern,
@@ -823,8 +858,17 @@ def dots_router(state: Any) -> APIRouter:
                 max_fires_per_day=body.max_fires_per_day,
                 enabled=body.enabled,
                 actor=body.actor,
+                template_id=body.template_id,
+                name=body.name,
+                timezone=body.timezone,
+                task_goal=body.task_goal,
+                data_sources=body.data_sources,
+                output_path=body.output_path,
+                completion_criteria=body.completion_criteria,
+                notify_mode=body.notify_mode,
+                token_budget=body.token_budget,
             )
-            return {"trigger": trg.to_dict()}
+            return {"trigger": described, "daemon_running": _dots().triggers.is_running}
         except Exception as error:
             _raise_http(error)
             raise
@@ -837,8 +881,8 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/triggers/{trigger_id}/toggle")
     def toggle_trigger(trigger_id: str, body: ToggleTriggerRequest) -> dict[str, Any]:
         try:
-            trg = _dots().triggers.set_enabled(trigger_id, body.enabled)
-            return {"trigger": trg.to_dict()}
+            described = _dots().toggle_trigger(trigger_id, body.enabled)
+            return {"trigger": described, "daemon_running": _dots().triggers.is_running}
         except Exception as error:
             _raise_http(error)
             raise

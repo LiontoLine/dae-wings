@@ -44,6 +44,7 @@ from daedalus.harness.contracts import (
     MissionConstraints,
     OutboxStatus,
     ToolCall,
+    TriggerKind,
     WorkspaceKind,
 )
 from daedalus.harness.evidence import (
@@ -89,8 +90,19 @@ from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
 from daedalus.harness.tools.shell import register_shell_tool
 from daedalus.harness.tools.sources import register_source_tools
 from daedalus.harness.tools.web import register_web_fetch_tool
-from daedalus.harness.triggers import TriggerDaemon, TriggerRecord
-from daedalus.harness.verifier import PeriodicVerifier
+from daedalus.harness.triggers import (
+    TASK_PLAN_TEMPLATES,
+    TriggerDaemon,
+    TriggerRecord,
+    detect_local_timezone_name,
+    render_trigger_task_prompt,
+)
+from daedalus.harness.verifier import (
+    DELIVERY_GRADE_LABELS,
+    DeliveryAssessment,
+    DeliveryGrade,
+    PeriodicVerifier,
+)
 from daedalus.harness.workspace import LocalDirWorkspace
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.knowledge import atomic_json
@@ -632,6 +644,7 @@ class DotsRuntime:
         self._missions_ws_root = self.workspace_root / "dots_missions"
         self._tool_plugins: list[ToolPluginRegistrar] = []
         self._linked_runs: dict[str, list[str]] = {}
+        self._latest_delivery: dict[str, dict[str, Any]] = {}
         self._active_futures: dict[str, Future[LoopResult | None]] = {}
         self._reserved_missions: set[str] = set()
         self._lock = threading.RLock()
@@ -646,6 +659,7 @@ class DotsRuntime:
             on_fire=self._handle_trigger_fire,
             channels=self.channels,
             weekly_token_limit=weekly_token_limit,
+            timezone=detect_local_timezone_name(),
         )
         self.verifier = PeriodicVerifier(
             store=store,
@@ -662,12 +676,114 @@ class DotsRuntime:
             self.workspace_root,
             scrubber=self.connectors.scrub_text,
         )
-        if os.environ.get("DAEDALUS_DOTS_TRIGGERS_ENABLED", "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-        }:
+        env_triggers = os.environ.get("DAEDALUS_DOTS_TRIGGERS_ENABLED", "").strip().lower()
+        if env_triggers in {"1", "true", "yes"} or (
+            env_triggers not in {"0", "false", "no"}
+            and self.has_workspace_writer_lock
+            and any(t.enabled for t in self.triggers.list_triggers())
+        ):
             self.triggers.start()
+
+    def _ensure_triggers_daemon_started(self) -> None:
+        """Auto-start scheduler when an enabled plan exists and this instance owns the workspace."""
+        env_triggers = os.environ.get("DAEDALUS_DOTS_TRIGGERS_ENABLED", "").strip().lower()
+        if env_triggers in {"0", "false", "no"}:
+            return
+        if self.has_workspace_writer_lock or env_triggers in {"1", "true", "yes"}:
+            self.triggers.start()
+
+    def create_trigger(
+        self,
+        *,
+        mission_id: str = "",
+        kind: TriggerKind | None = None,
+        schedule_or_pattern: str = "",
+        min_interval_sec: int | None = None,
+        max_fires_per_day: int | None = None,
+        enabled: bool = True,
+        actor: str = "owner",
+        template_id: str = "",
+        name: str = "",
+        timezone: str = "",
+        task_goal: str = "",
+        data_sources: list[str] | tuple[str, ...] = (),
+        output_path: str = "",
+        completion_criteria: str = "",
+        notify_mode: str = "",
+        token_budget: int = 0,
+    ) -> dict[str, Any]:
+        """Register a scheduled task plan, isolating dedicated missions instead of hijacking chat."""
+        tpl = TASK_PLAN_TEMPLATES.get(str(template_id or "").strip())
+        target_mid = str(mission_id or "").strip()
+        if not target_mid or target_mid.lower() == "auto":
+            plan_title = f"[自动计划] {str(name or (tpl['name'] if tpl else '') or '定时任务').strip()}"
+            plan_obj = str(
+                task_goal
+                or (tpl["task_goal"] if tpl else "")
+                or f"按计划自动执行定时任务（{schedule_or_pattern or 'scheduled'}）"
+            ).strip()
+            existing = next(
+                (
+                    m
+                    for m in self.list_missions(limit=100)
+                    if str(m.get("title") or "") == plan_title
+                    and str(m.get("status") or "") != RunState.CANCELLED.value
+                ),
+                None,
+            )
+            if existing is not None:
+                target_mid = str(existing["mission_id"])
+            else:
+                daily_limit = int(token_budget or (tpl["token_budget"] if tpl else 0) or 100_000)
+                created_m = self.create_mission(
+                    title=plan_title,
+                    objective=plan_obj,
+                    constraints=MissionConstraints(
+                        allowed_tools=(
+                            "fs_read",
+                            "fs_list",
+                            "fs_write",
+                            "source_search",
+                            "source_read",
+                            "blob_read",
+                            "memory_search",
+                            "memory_save",
+                            "memory_propose_preference",
+                        ),
+                        max_daily_tokens=max(10_000, daily_limit),
+                    ),
+                    actor=actor,
+                )
+                target_mid = created_m.mission_id
+
+        eff_tz = str(timezone or "").strip() or self.triggers.timezone_name
+        trg = self.triggers.register_trigger(
+            mission_id=target_mid,
+            kind=kind,
+            schedule_or_pattern=schedule_or_pattern,
+            min_interval_sec=min_interval_sec,
+            max_fires_per_day=max_fires_per_day,
+            enabled=enabled,
+            actor=actor,
+            template_id=template_id,
+            name=name,
+            timezone=eff_tz,
+            task_goal=task_goal,
+            data_sources=tuple(data_sources or ()),
+            output_path=output_path,
+            completion_criteria=completion_criteria,
+            notify_mode=notify_mode,
+            token_budget=token_budget,
+        )
+        if trg.enabled:
+            self._ensure_triggers_daemon_started()
+        return self.triggers.describe_trigger(trg)
+
+    def toggle_trigger(self, trigger_id: str, enabled: bool) -> dict[str, Any]:
+        trg = self.triggers.set_enabled(trigger_id, enabled)
+        if trg.enabled:
+            self._ensure_triggers_daemon_started()
+        return self.triggers.describe_trigger(trg)
 
     def _handle_trigger_fire(
         self,
@@ -675,22 +791,38 @@ class DotsRuntime:
         dedup_key: str,
         payload: dict[str, Any],
     ) -> None:
+        plan = self.triggers.get_plan(trigger.trigger_id)
+        run_id = str(payload.get("_run_id") or "")
+        local_date = str(payload.get("_local_date") or utc_now()[:10])
+        prompt, expected_output = render_trigger_task_prompt(
+            trigger,
+            plan,
+            dedup_key=dedup_key,
+            payload=payload,
+            local_date=local_date,
+        )
         self.events.publish(
             trigger.mission_id,
             "trigger_fired",
             {
+                "run_id": run_id,
                 "trigger_id": trigger.trigger_id,
                 "kind": trigger.kind.value,
                 "dedup_key": dedup_key[:64],
+                "template_id": plan.template_id if plan else "custom",
+                "expected_output": expected_output,
                 "payload": self.connectors.scrub_payload(payload),
             },
         )
-        summary = json.dumps(payload, ensure_ascii=False)[:500]
         self.run_chat(
             trigger.mission_id,
-            message=f"[TRIGGER:{trigger.kind.value}] {summary}",
+            message=prompt,
             wait=False,
             actor=f"trigger:{trigger.trigger_id}",
+            trigger_run_id=run_id,
+            trigger_expected_output=expected_output,
+            trigger_notify_mode=plan.notify_mode if plan else "attention_only",
+            trigger_name=(plan.name if plan and plan.name else trigger.trigger_id),
         )
 
     def register_tool_plugin(self, registrar: ToolPluginRegistrar) -> None:
@@ -948,11 +1080,13 @@ class DotsRuntime:
         stream_events = [e.to_dict() for e in self.events.events_after(mission_id, 0)]
         with self._lock:
             coding_runs = list(self._linked_runs.get(mission_id, ()))
+            latest_delivery = self._latest_delivery.get(mission_id)
         return {
             "mission": mission.to_dict(),
             "sessions": [s.to_dict() for s in sessions],
             "tainted": self._is_mission_tainted(mission, sessions),
             "latest_progress": latest_progress,
+            "latest_delivery": latest_delivery,
             "approvals": approvals,
             "events": stream_events,
             "linked_coding_runs": coding_runs,
@@ -1178,6 +1312,10 @@ class DotsRuntime:
         record_memory: bool | None = None,
         save_preference: bool = False,
         preference_rule: str = "",
+        trigger_run_id: str = "",
+        trigger_expected_output: str = "",
+        trigger_notify_mode: str = "",
+        trigger_name: str = "",
     ) -> dict[str, Any]:
         with self._lock:
             fut = self._active_futures.get(mission_id)
@@ -1336,6 +1474,8 @@ class DotsRuntime:
 
             owned_session_id = [""]
 
+            latest_assessment_holder: list[DeliveryAssessment | None] = [None]
+
             def _execute() -> LoopResult:
                 latest = self.missions.get_mission(mission_id) or mission
                 tools_override = (
@@ -1361,8 +1501,14 @@ class DotsRuntime:
                     initial_authorized_blobs=self._mission_authorized_blobs(mission_id),
                     actor=actor,
                 )
+                tools_executed = 0
+                tools_succeeded = 0
+                written_artifacts: list[str] = []
                 for trace in result.traces:
                     for tres in trace.tool_results:
+                        tools_executed += 1
+                        if tres.get("ok"):
+                            tools_succeeded += 1
                         if tres.get("tool_name") == "coding_repo" and tres.get("ok"):
                             try:
                                 parsed = json.loads(str(tres.get("output") or "{}"))
@@ -1374,6 +1520,88 @@ class DotsRuntime:
                                     bucket = self._linked_runs.setdefault(mission_id, [])
                                     if rid not in bucket:
                                         bucket.append(rid)
+                # Collect real fs_write paths from session_finished event or workspace index
+                for ev in reversed(self.events.events_after(mission_id, 0)):
+                    if ev.event_type == "session_finished" and ev.payload.get("session_id") == result.session_id:
+                        raw_written = ev.payload.get("artifacts_written") or []
+                        if isinstance(raw_written, list):
+                            written_artifacts = [str(p) for p in raw_written if str(p).strip()]
+                        break
+
+                # P3: Deterministic post-session delivery grading (zero extra LLM call)
+                expected_files_tuple = (trigger_expected_output,) if trigger_expected_output else ()
+                try:
+                    ws_dir = self._mission_workspace_dir(mission_id)
+                except DotsMissionNotFound:
+                    ws_dir = None
+                try:
+                    assessment = self.verifier.evaluate_session_delivery(
+                        mission_id,
+                        session_id=result.session_id,
+                        session_status=result.status,
+                        answer=result.answer,
+                        user_request=memory_input_text,
+                        workspace_root=ws_dir,
+                        expected_files=expected_files_tuple,
+                        artifacts_written=tuple(written_artifacts),
+                        tools_executed=tools_executed,
+                        tools_succeeded=tools_succeeded,
+                        pending_items=result.progress.pending_items,
+                        open_blockers=result.progress.open_blockers,
+                        auto_pause_on_drift=False,
+                    )
+                    latest_assessment_holder[0] = assessment
+                    with self._lock:
+                        self._latest_delivery[mission_id] = assessment.to_dict()
+                    self.events.publish(
+                        mission_id,
+                        "delivery_verified",
+                        assessment.to_dict(),
+                        actor="delivery_verifier",
+                    )
+                except Exception:  # noqa: BLE001 - verification error must not break delivered reply
+                    assessment = None
+
+                # P2: Record async trigger execution receipt & low-noise notification
+                if trigger_run_id:
+                    run_ok = result.status not in {RunState.FAILED, RunState.CANCELLED}
+                    grade_val = assessment.grade.value if assessment is not None else result.status.value
+                    grade_lbl = (
+                        assessment.grade_label
+                        if assessment is not None
+                        else DELIVERY_GRADE_LABELS.get(grade_val, grade_val)
+                    )
+                    out_files = assessment.verified_files if assessment is not None else tuple(written_artifacts)
+                    self.triggers.record_run_outcome(
+                        trigger_run_id,
+                        ok=run_ok,
+                        session_id=result.session_id,
+                        delivery_grade=grade_val,
+                        output_paths=out_files,
+                        summary=(redact_text(result.answer or "")[:240] or f"状态：{grade_lbl}"),
+                        error=(result.stop_reason if not run_ok else ""),
+                    )
+                    needs_attn = (
+                        not run_ok
+                        or (
+                            assessment is not None
+                            and assessment.grade in {DeliveryGrade.PARTIAL, DeliveryGrade.NEEDS_CONFIRMATION}
+                        )
+                        or bool(result.pending_outbox_ids)
+                    )
+                    if trigger_notify_mode == "always" or (
+                        trigger_notify_mode == "attention_only" and needs_attn
+                    ):
+                        sev = NotificationSeverity.ALERT if needs_attn else NotificationSeverity.INFO
+                        file_note = f"｜产物：{'、'.join(out_files[:3])}" if out_files else ""
+                        self.channels.notify(
+                            NotificationMessage(
+                                severity=sev,
+                                title=f"Dae-Wings 主动计划回执 · {trigger_name or trigger_run_id}",
+                                summary=f"交付等级：{grade_lbl}{file_note}",
+                                mission_id=mission_id,
+                            )
+                        )
                 if eff_config.auto_record_episodic and not save_preference:
                     try:
                         mem_summary = run_auto_memory_maintenance(
@@ -1459,6 +1687,14 @@ class DotsRuntime:
                             )
                         except Exception:  # noqa: BLE001 - best-effort recovery
                             pass
+                if trigger_run_id:
+                    self.triggers.record_run_outcome(
+                        trigger_run_id,
+                        ok=False,
+                        session_id=owned_session_id[0],
+                        delivery_grade="FAILED",
+                        error=f"{type(error).__name__}: {redact_text(str(error))[:240]}",
+                    )
                 self.events.publish(
                     mission_id,
                     "session_failed",
@@ -1482,6 +1718,8 @@ class DotsRuntime:
                     "completed": True,
                     "result": result.to_dict(),
                 }
+                if latest_assessment_holder[0] is not None:
+                    out["delivery"] = latest_assessment_holder[0].to_dict()
                 if saved_preference is not None:
                     out["saved_preference"] = saved_preference
                 return out
@@ -2487,17 +2725,23 @@ class DotsRuntime:
             if day_iso and local_day != day_iso:
                 continue
             status_raw = str(m.get("status") or "PENDING")
-            running = bool(m.get("running_in_background")) or status_raw in {"RUNNING", "PENDING"}
+            with self._lock:
+                delivery_info = self._latest_delivery.get(mid)
+            running = bool(m.get("running_in_background")) or status_raw == "RUNNING"
             if status_raw == "AWAITING_APPROVAL":
                 radar_status = "attention"
             elif running and (
                 bool(m.get("running_in_background")) or int(m.get("session_count") or 0) > 0
             ):
                 radar_status = "running"
-            elif status_raw == "FAILED":
+            elif status_raw in {"FAILED", "PAUSED", "CANCELLED", "WAITING_EVENT"}:
+                # Never map paused/cancelled/waiting/failed missions into "completed"!
                 radar_status = "attention"
+            elif status_raw == "COMPLETED":
+                d_grade = str((delivery_info or {}).get("grade") or "")
+                radar_status = "attention" if d_grade in {"PARTIAL", "NEEDS_CONFIRMATION"} else "completed"
             else:
-                radar_status = "completed"
+                radar_status = "attention"
 
             # Skip brand-new empty missions that have never run a session
             if int(m.get("session_count") or 0) == 0 and not m.get("running_in_background"):
@@ -2530,17 +2774,26 @@ class DotsRuntime:
                         break
 
             if radar_status == "attention":
-                outcome = (
-                    f"待签批 {int(m.get('pending_approvals') or 0)} 项"
-                    if status_raw == "AWAITING_APPROVAL"
-                    else "任务失败待处理"
-                )
+                if status_raw == "AWAITING_APPROVAL":
+                    outcome = f"待签批 {int(m.get('pending_approvals') or 0)} 项"
+                elif status_raw == "PAUSED":
+                    outcome = "任务已暂停，可随时继续"
+                elif status_raw == "CANCELLED":
+                    outcome = "任务已取消"
+                elif status_raw == "WAITING_EVENT":
+                    outcome = "等待外部事件触发"
+                elif status_raw == "COMPLETED" and delivery_info:
+                    outcome = f"{delivery_info.get('grade_label') or '待确认'} · 需核对产物"
+                else:
+                    outcome = "任务失败待处理"
             elif radar_status == "running":
                 outcome = "正在后台执行中"
             elif deliverables:
-                outcome = f"已产出 {len(deliverables)} 份草稿（{'、'.join(deliverables[:3])}）"
+                g_lbl = (delivery_info or {}).get("grade_label") or "已生成"
+                outcome = f"{g_lbl} {len(deliverables)} 份草稿（{'、'.join(deliverables[:3])}）"
             else:
-                outcome = "已完成对话交付"
+                g_lbl = (delivery_info or {}).get("grade_label") or "已回复"
+                outcome = f"{g_lbl} · 对话交付"
 
             results.append(
                 {
