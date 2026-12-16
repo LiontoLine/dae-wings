@@ -55,6 +55,8 @@ class SourceCheckResult:
     required: bool = True
     detail: str = ""
     item_count: int = 0
+    collected_count: int = 0
+    retained_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +65,8 @@ class SourceCheckResult:
             "required": self.required,
             "detail": self.detail,
             "item_count": self.item_count,
+            "collected_count": self.collected_count,
+            "retained_count": self.retained_count,
         }
 
 
@@ -83,6 +87,8 @@ class ProactiveEvidencePack:
     fact_count: int = 0
     snapshot_rel_path: str = ""
     snapshot_short_hash: str = ""
+    snapshot_total_chars: int = 0
+    snapshot_injected_chars: int = 0
     rendered_context: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -100,6 +106,8 @@ class ProactiveEvidencePack:
             "fact_count": self.fact_count,
             "snapshot_rel_path": self.snapshot_rel_path,
             "snapshot_short_hash": self.snapshot_short_hash,
+            "snapshot_total_chars": self.snapshot_total_chars,
+            "snapshot_injected_chars": self.snapshot_injected_chars,
         }
 
 
@@ -311,6 +319,8 @@ def harvest_proactive_evidence(
                             for c in commits:
                                 git_lines.append(f"- [{lbl}] {c}")
 
+        git_retained = min(len(git_lines), 30)
+        eff_git_truncated = git_truncated or (len(git_lines) > 30)
         for spec in git_specs:
             req = _is_source_required(tpl_id, spec)
             if git_errors:
@@ -321,6 +331,8 @@ def harvest_proactive_evidence(
                         required=req,
                         detail="; ".join(git_errors[:2]),
                         item_count=len(git_lines),
+                        collected_count=len(git_lines),
+                        retained_count=git_retained,
                     )
                 )
             elif not repos_capped:
@@ -334,13 +346,20 @@ def harvest_proactive_evidence(
                     )
                 )
             elif git_lines:
+                detail_msg = (
+                    f"共采集 {len(git_lines)} 条提交，快照保留前 {git_retained} 条（已截断）"
+                    if eff_git_truncated
+                    else f"共读取 {len(git_lines)} 条提交"
+                )
                 results.append(
                     SourceCheckResult(
                         source=spec,
-                        status=SourceStatus.TRUNCATED if git_truncated else SourceStatus.AVAILABLE,
+                        status=SourceStatus.TRUNCATED if eff_git_truncated else SourceStatus.AVAILABLE,
                         required=req,
-                        detail=f"共读取 {len(git_lines)} 条提交",
+                        detail=detail_msg,
                         item_count=len(git_lines),
+                        collected_count=len(git_lines),
+                        retained_count=git_retained,
                     )
                 )
             else:
@@ -402,6 +421,7 @@ def harvest_proactive_evidence(
                 if st == "attention":
                     anomalies.append(f"雷达异常项：{title}（{outcome[:100]}）")
             radar_truncated = len(radar_lines) > 30
+            radar_retained = min(len(radar_lines), 30)
             for spec in radar_specs:
                 st_enum = (
                     SourceStatus.TRUNCATED
@@ -415,6 +435,8 @@ def harvest_proactive_evidence(
                         required=_is_source_required(tpl_id, spec),
                         detail=f"共 {len(radar_lines)} 条雷达记录" if radar_lines else "时间范围内无活动雷达记录",
                         item_count=len(radar_lines),
+                        collected_count=len(radar_lines),
+                        retained_count=radar_retained,
                     )
                 )
             if radar_lines:
@@ -456,6 +478,8 @@ def harvest_proactive_evidence(
                             continue
                         seen_src_keys.add(dedup_k)
                         src_lines.append(f"- [{lbl}] `{rel_s}` @{h}{excerpt}")
+                src_retained = min(len(src_lines), 25)
+                eff_src_truncated = src_truncated or (len(src_lines) > 25)
                 if src_errors:
                     results.append(
                         SourceCheckResult(
@@ -464,16 +488,20 @@ def harvest_proactive_evidence(
                             required=req,
                             detail="; ".join(src_errors[:2]),
                             item_count=len(src_lines),
+                            collected_count=len(src_lines),
+                            retained_count=src_retained,
                         )
                     )
                 elif src_lines:
                     results.append(
                         SourceCheckResult(
                             source=spec,
-                            status=SourceStatus.TRUNCATED if src_truncated else SourceStatus.AVAILABLE,
+                            status=SourceStatus.TRUNCATED if eff_src_truncated else SourceStatus.AVAILABLE,
                             required=req,
                             detail=f"共读取 {len(src_lines)} 份素材",
                             item_count=len(src_lines),
+                            collected_count=len(src_lines),
+                            retained_count=src_retained,
                         )
                     )
                     fact_count += len(src_lines)
@@ -525,13 +553,17 @@ def harvest_proactive_evidence(
                         )
                     )
                 elif draft_lines:
+                    draft_retained = min(len(draft_lines), 15)
+                    eff_draft_trunc = draft_truncated or (len(draft_lines) > 15)
                     results.append(
                         SourceCheckResult(
                             source=spec,
-                            status=SourceStatus.TRUNCATED if draft_truncated else SourceStatus.AVAILABLE,
+                            status=SourceStatus.TRUNCATED if eff_draft_trunc else SourceStatus.AVAILABLE,
                             required=req,
                             detail=f"共 {len(draft_lines)} 份本任务草稿",
                             item_count=len(draft_lines),
+                            collected_count=len(draft_lines),
+                            retained_count=draft_retained,
                         )
                     )
                     fact_count += len(draft_lines)
@@ -621,9 +653,11 @@ def harvest_proactive_evidence(
             )
             sections.append(("待审批与异常事项", [f"- ⚠️ 审批数据源查询失败：{'; '.join(appr_errors[:2])}"]))
         else:
+            appr_retained = min(len(appr_lines), 25)
+            eff_appr_truncated = appr_truncated or (len(appr_lines) > 25)
             st_appr = (
                 SourceStatus.TRUNCATED
-                if appr_truncated
+                if eff_appr_truncated
                 else (SourceStatus.AVAILABLE if appr_lines else SourceStatus.EMPTY)
             )
             results.append(
@@ -632,11 +666,13 @@ def harvest_proactive_evidence(
                     status=st_appr,
                     required=req,
                     detail=(
-                        f"已截断：前 {len(appr_lines)} 条待处理审批/异常"
-                        if appr_truncated
+                        f"已截断：采集 {len(appr_lines)} 条待处理审批/异常，保留前 {appr_retained} 条"
+                        if eff_appr_truncated
                         else (f"共 {len(appr_lines)} 条待处理审批/异常" if appr_lines else "无待签批动作或结果未知记录")
                     ),
                     item_count=len(appr_lines),
+                    collected_count=len(appr_lines),
+                    retained_count=appr_retained,
                 )
             )
             if appr_lines:
@@ -744,6 +780,24 @@ def harvest_proactive_evidence(
                         detail=f"missions_query_error: {type(exc).__name__}: {str(exc)[:100]}",
                     )
                 )
+        mission_cap_truncated = len(mission_lines) > 25
+        if mission_cap_truncated:
+            results = [
+                SourceCheckResult(
+                    source=r.source,
+                    status=(
+                        SourceStatus.TRUNCATED
+                        if (r.source.startswith("missions:") and r.status is SourceStatus.AVAILABLE)
+                        else r.status
+                    ),
+                    required=r.required,
+                    detail=r.detail,
+                    item_count=r.item_count,
+                    collected_count=r.collected_count or r.item_count,
+                    retained_count=min(r.item_count, 25) if r.source.startswith("missions:") else r.retained_count,
+                )
+                for r in results
+            ]
         if mission_lines:
             fact_count += len(mission_lines)
             sections.append(("任务进展与阻塞", mission_lines[:25]))
@@ -825,20 +879,28 @@ def harvest_proactive_evidence(
         except OSError:
             snapshot_rel = ""
 
+    snapshot_total_chars = len(snapshot_text)
+    injected_snapshot = snapshot_text[:3200]
+    snapshot_injected_chars = len(injected_snapshot)
     ctx_parts = [
         "=== SYSTEM HARVESTED EVIDENCE SNAPSHOT ===",
         f"成功核查数据源：{', '.join(checked) or '无'}",
         f"查询失败数据源：{', '.join(failed_details) or '无'}",
         f"不可用/缺失必要数据源：{', '.join(required_missing) or '无'}",
+        f"存在范围截断数据源：{', '.join(truncated_list) or '无'}",
         f"系统检出异常项（{len(anomalies)} 项）："
         + ("；".join(anomalies[:8]) if anomalies else "无异常"),
     ]
+    if snapshot_total_chars > snapshot_injected_chars:
+        ctx_parts.append(
+            f"快照篇幅说明：完整证据共 {snapshot_total_chars} 字符，本轮直接注入前 {snapshot_injected_chars} 字符（未完整展示部分需通过 `fs_read` 读取 `{snapshot_rel or 'sources/'}`）。"
+        )
     if snapshot_rel and snapshot_hash:
         ctx_parts.append(
             f"不可变证据快照：`{snapshot_rel}` @{snapshot_hash}（引用其中事实时请使用精确格式 "
             f"`[来源: {snapshot_rel}#小节名 @{snapshot_hash}]`；完整内容可按需 `fs_read`）"
         )
-    ctx_parts.append(snapshot_text[:3200])
+    ctx_parts.append(injected_snapshot)
 
     return ProactiveEvidencePack(
         template_id=tpl_id,
@@ -854,5 +916,7 @@ def harvest_proactive_evidence(
         fact_count=fact_count,
         snapshot_rel_path=snapshot_rel,
         snapshot_short_hash=snapshot_hash,
+        snapshot_total_chars=snapshot_total_chars,
+        snapshot_injected_chars=snapshot_injected_chars,
         rendered_context="\n".join(ctx_parts),
     )

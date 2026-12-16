@@ -547,6 +547,8 @@ class TriggerDaemon:
         poll_interval_sec: float = 5.0,
         blocked_cooldown_sec: float = 300.0,
         timezone: str = "UTC",
+        can_dispatch: Callable[[], bool] | None = None,
+        on_tick_hook: Callable[[datetime], list[FireDecision]] | None = None,
     ) -> None:
         self.store = store
         self.missions = missions
@@ -559,6 +561,8 @@ class TriggerDaemon:
         tz_name = str(timezone or "UTC").strip() or "UTC"
         self.timezone_name = tz_name
         self._tz: tzinfo = resolve_tzinfo(tz_name, fallback=UTC)
+        self._can_dispatch = can_dispatch
+        self._on_tick_hook = on_tick_hook
         self._kill_switch_path = self.workspace_root / ".service" / "dots_kill_switch.json"
         self._lock = threading.RLock()
         self._fire_lock = threading.RLock()
@@ -569,6 +573,12 @@ class TriggerDaemon:
         self._thread: threading.Thread | None = None
         self._ensure_plan_and_run_tables()
         self._hydrate_failure_backoff_from_runs()
+
+    def _check_dispatch_ownership(self) -> bool:
+        """Return True iff this runtime instance currently owns the workspace writer lock."""
+        if self._can_dispatch is None:
+            return True
+        return bool(self._can_dispatch())
 
     def _ensure_plan_and_run_tables(self) -> None:
         with self.store.transaction() as conn:
@@ -1191,6 +1201,15 @@ class TriggerDaemon:
         now_dt: datetime,
         suppress_repeat_event: bool = False,
     ) -> FireDecision:
+        if not self._check_dispatch_ownership():
+            return FireDecision(
+                trigger_id=trigger.trigger_id,
+                mission_id=trigger.mission_id,
+                fired=False,
+                reason="workspace_not_owned",
+                dedup_key=dedup_key,
+                fires_today=trigger.fires_today,
+            )
         now_iso = now_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         plan = self.get_plan(trigger.trigger_id)
         trig_tz = self._resolve_trigger_tz(plan)
@@ -1609,6 +1628,8 @@ class TriggerDaemon:
 
     def tick(self, *, now_iso: str = "") -> list[FireDecision]:
         """Deterministically evaluate all enabled Cron, Interval, and FileWatch triggers."""
+        if not self._check_dispatch_ownership():
+            return []
         now_dt = _parse_iso(now_iso or utc_now()) or datetime.now(UTC)
         decisions: list[FireDecision] = []
         for trigger in self.list_triggers():
@@ -1660,6 +1681,8 @@ class TriggerDaemon:
                         suppress_repeat_event=True,
                     )
                 )
+        if not self.kill_switch_active and self._on_tick_hook is not None:
+            decisions.extend(self._on_tick_hook(now_dt))
         return decisions
 
     # ---------------------------------------------------------- background loop lifecycle

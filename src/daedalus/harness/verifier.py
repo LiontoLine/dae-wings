@@ -132,6 +132,8 @@ class DeliveryAssessment:
     truncated_sources: tuple[str, ...] = ()
     detected_anomalies: tuple[str, ...] = ()
     reasons: tuple[str, ...] = ()
+    template_id: str = ""
+    tools_succeeded: int = 0
     verified_at: str = field(default_factory=utc_now)
 
     def to_dict(self) -> dict[str, Any]:
@@ -158,8 +160,188 @@ class DeliveryAssessment:
             "truncated_sources": list(self.truncated_sources),
             "detected_anomalies": list(self.detected_anomalies),
             "reasons": list(self.reasons),
+            "template_id": self.template_id,
+            "tools_succeeded": self.tools_succeeded,
             "verified_at": self.verified_at,
         }
+
+
+def classify_delivery_grade(
+    *,
+    session_status: RunState,
+    drift_reasons: Sequence[str] = (),
+    missing_files: Sequence[str] = (),
+    weak_files: Sequence[str] = (),
+    stale_unwritten_files: Sequence[str] = (),
+    has_gen_intent: bool = False,
+    verified_files: Sequence[str] = (),
+    pending_items: Sequence[str] = (),
+    open_blockers: Sequence[str] = (),
+    template_id: str = "",
+    checked_sources: Sequence[str] = (),
+    failed_sources: Sequence[str] = (),
+    required_missing_sources: Sequence[str] = (),
+    truncated_sources: Sequence[str] = (),
+    detected_anomalies: Sequence[str] = (),
+    tools_succeeded: int = 0,
+    total_valid_cites: int = 0,
+    total_broken_cites: int = 0,
+    total_stale_cites: int = 0,
+    total_missing_heading_cites: int = 0,
+    total_uncited_claims: int = 0,
+    total_conflicts: int = 0,
+    answer: str = "",
+    extra_confirmation_gaps: bool = False,
+    base_status: VerificationStatus = VerificationStatus.VERIFIED,
+) -> tuple[DeliveryGrade, VerificationStatus, tuple[str, ...]]:
+    """Single pure delivery-grade & verification-status classifier shared by auto and manual verification."""
+    reasons: list[str] = []
+    clean_checked = tuple(str(x).strip() for x in checked_sources if str(x).strip())
+    clean_missing_src = tuple(str(x).strip() for x in required_missing_sources if str(x).strip())
+    clean_failed_src = tuple(str(x).strip() for x in failed_sources if str(x).strip())
+    clean_truncated_src = tuple(str(x).strip() for x in truncated_sources if str(x).strip())
+    clean_anomalies = tuple(str(x).strip() for x in detected_anomalies if str(x).strip())
+
+    has_truth_drift = bool(
+        drift_reasons
+        or missing_files
+        or weak_files
+        or stale_unwritten_files
+        or total_broken_cites > 0
+        or base_status is VerificationStatus.DRIFT_DETECTED
+        or (has_gen_intent and not verified_files and session_status is RunState.COMPLETED)
+        or (template_id == "hourly_patrol" and not clean_checked and tools_succeeded == 0)
+    )
+
+    if session_status in {
+        RunState.PAUSED,
+        RunState.AWAITING_APPROVAL,
+        RunState.WAITING_EVENT,
+        RunState.CANCELLED,
+        RunState.FAILED,
+    }:
+        grade = DeliveryGrade.PARTIAL
+        reasons.append(f"任务当前处于 {session_status.value} 状态，尚未完整交付")
+    elif has_truth_drift:
+        grade = DeliveryGrade.PARTIAL
+        if missing_files:
+            reasons.append(f"声明或预期产物不存在于磁盘：{', '.join(missing_files[:4])}")
+        if weak_files:
+            reasons.append(f"产物文件为空白：{', '.join(weak_files[:4])}")
+        if stale_unwritten_files:
+            reasons.append(
+                f"目标文件存在旧版本但本轮未执行写入，拒绝冒充新交付：{', '.join(stale_unwritten_files[:4])}"
+            )
+        if has_gen_intent and not verified_files and session_status is RunState.COMPLETED:
+            reasons.append("请求要求生成产物文件，但本轮未执行真实写入")
+        if template_id == "hourly_patrol" and not clean_checked and tools_succeeded == 0:
+            reasons.append("巡检任务未完成任何数据源或工具检查，不能报告正常")
+    elif pending_items or open_blockers:
+        grade = DeliveryGrade.PARTIAL
+        reasons.append("仍有未完成待办或阻塞项")
+    elif template_id == "hourly_patrol":
+        if clean_failed_src:
+            grade = DeliveryGrade.PARTIAL
+            reasons.append(f"巡检数据源查询失败，无法确认正常：{'；'.join(clean_failed_src[:3])}")
+        elif clean_missing_src:
+            grade = DeliveryGrade.PARTIAL
+            reasons.append(f"巡检必要数据源不可用，无法确认正常：{'；'.join(clean_missing_src[:3])}")
+        elif clean_anomalies:
+            grade = DeliveryGrade.NEEDS_CONFIRMATION
+            reasons.append(f"巡检检出 {len(clean_anomalies)} 项待关注异常：{'；'.join(clean_anomalies[:3])}")
+        elif clean_truncated_src or extra_confirmation_gaps:
+            grade = DeliveryGrade.NEEDS_CONFIRMATION
+            if clean_truncated_src:
+                reasons.append(
+                    f"巡检仅扫描部分范围（数据已截断），未能确认全量正常：{'；'.join(clean_truncated_src[:3])}"
+                )
+        else:
+            grade = DeliveryGrade.VERIFIED
+            reasons.append(f"已完成 {len(clean_checked)} 项巡检核查，未发现异常")
+    elif verified_files:
+        if (
+            clean_failed_src
+            or clean_missing_src
+            or clean_truncated_src
+            or total_stale_cites > 0
+            or total_missing_heading_cites > 0
+            or total_conflicts > 0
+            or total_uncited_claims > 0
+            or extra_confirmation_gaps
+            or "⚠️" in (answer or "")
+        ):
+            grade = DeliveryGrade.NEEDS_CONFIRMATION
+            if clean_failed_src:
+                reasons.append(f"数据采集存在查询失败：{'；'.join(clean_failed_src[:3])}")
+            if clean_missing_src:
+                reasons.append(f"必要数据源不可用或缺失：{'；'.join(clean_missing_src[:3])}")
+            if clean_truncated_src:
+                reasons.append(f"数据采集存在范围截断，无法确认全量完整：{'；'.join(clean_truncated_src[:3])}")
+        elif total_valid_cites > 0:
+            grade = DeliveryGrade.VERIFIED
+        else:
+            grade = DeliveryGrade.GENERATED
+    elif tools_succeeded > 0:
+        if (
+            clean_failed_src
+            or clean_missing_src
+            or clean_truncated_src
+            or clean_anomalies
+            or extra_confirmation_gaps
+            or "⚠️" in (answer or "")
+            or "待确认" in (answer or "")
+        ):
+            grade = DeliveryGrade.NEEDS_CONFIRMATION
+            if clean_failed_src:
+                reasons.append(f"数据采集存在查询失败：{'；'.join(clean_failed_src[:3])}")
+            if clean_missing_src:
+                reasons.append(f"必要数据源不可用或缺失：{'；'.join(clean_missing_src[:3])}")
+            if clean_truncated_src:
+                reasons.append(f"数据采集存在范围截断：{'；'.join(clean_truncated_src[:3])}")
+            if clean_anomalies:
+                reasons.append(f"检出 {len(clean_anomalies)} 项待关注异常：{'；'.join(clean_anomalies[:3])}")
+        else:
+            grade = DeliveryGrade.EXECUTED
+    else:
+        if (
+            clean_failed_src
+            or clean_missing_src
+            or clean_truncated_src
+            or clean_anomalies
+            or extra_confirmation_gaps
+            or "⚠️" in (answer or "")
+            or "待确认" in (answer or "")
+        ):
+            grade = DeliveryGrade.NEEDS_CONFIRMATION
+            if clean_failed_src:
+                reasons.append(f"数据采集存在查询失败：{'；'.join(clean_failed_src[:3])}")
+            if clean_missing_src:
+                reasons.append(f"必要数据源不可用或缺失：{'；'.join(clean_missing_src[:3])}")
+            if clean_truncated_src:
+                reasons.append(f"数据采集存在范围截断：{'；'.join(clean_truncated_src[:3])}")
+            if clean_anomalies:
+                reasons.append(f"检出 {len(clean_anomalies)} 项待关注异常：{'；'.join(clean_anomalies[:3])}")
+        else:
+            grade = DeliveryGrade.REPLIED
+
+    has_inconclusive = bool(
+        clean_failed_src
+        or clean_missing_src
+        or clean_truncated_src
+        or extra_confirmation_gaps
+        or base_status is VerificationStatus.INCONCLUSIVE
+    )
+    if has_truth_drift:
+        eff_status = VerificationStatus.DRIFT_DETECTED
+    elif has_inconclusive or (
+        grade is DeliveryGrade.NEEDS_CONFIRMATION
+        and bool(clean_anomalies and template_id == "hourly_patrol")
+    ):
+        eff_status = VerificationStatus.INCONCLUSIVE
+    else:
+        eff_status = base_status
+
+    return grade, eff_status, tuple(dict.fromkeys(reasons))
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,28 +641,47 @@ class PeriodicVerifier:
                 if match not in claimed_paths:
                     claimed_paths.append(match)
 
-        verified_file_count = 0
+        verified_file_paths: list[str] = []
         total_valid_cites = 0
+        total_stale_cites = 0
+        total_missing_heading_cites = 0
+        total_uncited_claims = 0
+        total_conflicts = 0
+        prior_checked_src: list[str] = []
+        prior_failed_src: list[str] = []
+        prior_missing_src: list[str] = []
+        prior_trunc_src: list[str] = []
+        prior_anomalies: list[str] = []
+        prior_template_id = ""
+        prior_tools_succeeded = 0
+        prior_stale_unwritten: list[str] = []
         has_confirmation_gaps = False
         if not _skip_file_checks:
             prior_delivery = self._latest_session_delivery_event(mission_id, session_id)
             if prior_delivery is not None:
+                prior_template_id = str(prior_delivery.get("template_id") or "").strip()
+                prior_tools_succeeded = int(prior_delivery.get("tools_succeeded") or 0)
                 for p_rel in prior_delivery.get("verified_files") or ():
                     p_str = str(p_rel or "").strip()
                     if p_str and p_str not in claimed_paths:
                         claimed_paths.append(p_str)
-                stale_prior = [
+                prior_stale_unwritten = [
                     str(p).strip()
                     for p in (prior_delivery.get("stale_unwritten_files") or ())
                     if str(p).strip()
                 ]
-                if stale_prior:
+                if prior_stale_unwritten:
                     reason = (
                         f"latest session did not write claimed deliverables on disk: "
-                        f"{', '.join(stale_prior[:4])}"
+                        f"{', '.join(prior_stale_unwritten[:4])}"
                     )
                     checks.append(VerificationCheck("turn_write_binding", False, reason))
                     drift_reasons.append(reason)
+                prior_checked_src = [
+                    str(x).strip()
+                    for x in (prior_delivery.get("checked_sources") or ())
+                    if str(x).strip()
+                ]
                 prior_failed_src = [
                     str(x).strip()
                     for x in (prior_delivery.get("failed_sources") or ())
@@ -494,6 +695,11 @@ class PeriodicVerifier:
                 prior_trunc_src = [
                     str(x).strip()
                     for x in (prior_delivery.get("truncated_sources") or ())
+                    if str(x).strip()
+                ]
+                prior_anomalies = [
+                    str(x).strip()
+                    for x in (prior_delivery.get("detected_anomalies") or ())
                     if str(x).strip()
                 ]
                 if prior_failed_src or prior_missing_src or prior_trunc_src:
@@ -526,7 +732,7 @@ class PeriodicVerifier:
                         if not ok:
                             drift_reasons.append(f"false completion claim: {detail}")
                             continue
-                        verified_file_count += 1
+                        verified_file_paths.append(rel)
                         if audit is not None:
                             total_valid_cites += int(audit.get("cited_claims") or 0)
                             broken_n = len(audit.get("broken_citations") or ())
@@ -538,6 +744,10 @@ class PeriodicVerifier:
                                 + len(audit.get("unresolved_items") or ())
                                 + int(audit.get("extra_warning_markers") or 0)
                             )
+                            total_stale_cites += stale_n
+                            total_missing_heading_cites += head_n
+                            total_uncited_claims += uncited_n
+                            total_conflicts += conflict_n
                             if broken_n:
                                 bad_refs = [c.get("path", "") for c in (audit.get("broken_citations") or ())[:3]]
                                 reason = f"broken citations in {rel}: {', '.join(bad_refs)}"
@@ -609,12 +819,39 @@ class PeriodicVerifier:
             if not ok:
                 drift_reasons.append(f"invariant {inv_name} failed: {detail}")
 
-        if drift_reasons:
-            status = VerificationStatus.DRIFT_DETECTED
-        elif has_confirmation_gaps:
-            status = VerificationStatus.INCONCLUSIVE
+        base_status = (
+            VerificationStatus.DRIFT_DETECTED
+            if drift_reasons
+            else (
+                VerificationStatus.INCONCLUSIVE
+                if has_confirmation_gaps
+                else VerificationStatus.VERIFIED
+            )
+        )
+        if _skip_file_checks:
+            grade_enum = DeliveryGrade.REPLIED
+            status = base_status
         else:
-            status = VerificationStatus.VERIFIED
+            grade_enum, status, _ = classify_delivery_grade(
+                session_status=mission.status,
+                drift_reasons=drift_reasons,
+                stale_unwritten_files=prior_stale_unwritten,
+                verified_files=verified_file_paths,
+                template_id=prior_template_id,
+                checked_sources=prior_checked_src,
+                failed_sources=prior_failed_src,
+                required_missing_sources=prior_missing_src,
+                truncated_sources=prior_trunc_src,
+                detected_anomalies=prior_anomalies,
+                tools_succeeded=prior_tools_succeeded,
+                total_valid_cites=total_valid_cites,
+                total_stale_cites=total_stale_cites,
+                total_missing_heading_cites=total_missing_heading_cites,
+                total_uncited_claims=total_uncited_claims,
+                total_conflicts=total_conflicts,
+                extra_confirmation_gaps=has_confirmation_gaps,
+                base_status=base_status,
+            )
 
         auto_paused = False
         if (
@@ -629,22 +866,7 @@ class PeriodicVerifier:
             )
             auto_paused = True
 
-        if drift_reasons or mission.status in {
-            RunState.PAUSED,
-            RunState.AWAITING_APPROVAL,
-            RunState.WAITING_EVENT,
-            RunState.CANCELLED,
-            RunState.FAILED,
-        }:
-            inferred_grade = DeliveryGrade.PARTIAL.value
-        elif has_confirmation_gaps:
-            inferred_grade = DeliveryGrade.NEEDS_CONFIRMATION.value
-        elif verified_file_count > 0 and total_valid_cites > 0:
-            inferred_grade = DeliveryGrade.VERIFIED.value
-        elif verified_file_count > 0:
-            inferred_grade = DeliveryGrade.GENERATED.value
-        else:
-            inferred_grade = DeliveryGrade.REPLIED.value
+        inferred_grade = grade_enum.value
 
         report = VerificationReport(
             mission_id=mission_id,
@@ -815,129 +1037,40 @@ class PeriodicVerifier:
         elif all_claimed:
             missing_files.extend(all_claimed)
 
-        reasons: list[str] = list(report.drift_reasons) + evidence_reasons
-        clean_checked = tuple(str(x) for x in checked_sources if str(x).strip())
-        clean_missing_src = tuple(str(x) for x in missing_sources if str(x).strip())
-        clean_failed_src = tuple(str(x) for x in failed_sources if str(x).strip())
-        clean_truncated_src = tuple(str(x) for x in truncated_sources if str(x).strip())
-        clean_anomalies = tuple(str(x) for x in detected_anomalies if str(x).strip())
+        clean_checked = tuple(str(x).strip() for x in checked_sources if str(x).strip())
+        clean_missing_src = tuple(str(x).strip() for x in missing_sources if str(x).strip())
+        clean_failed_src = tuple(str(x).strip() for x in failed_sources if str(x).strip())
+        clean_truncated_src = tuple(str(x).strip() for x in truncated_sources if str(x).strip())
+        clean_anomalies = tuple(str(x).strip() for x in detected_anomalies if str(x).strip())
 
-        if session_status in {
-            RunState.PAUSED,
-            RunState.AWAITING_APPROVAL,
-            RunState.WAITING_EVENT,
-            RunState.CANCELLED,
-            RunState.FAILED,
-        }:
-            grade = DeliveryGrade.PARTIAL
-            reasons.append(f"任务当前处于 {session_status.value} 状态，尚未完整交付")
-        elif (
-            missing_files
-            or weak_files
-            or stale_unwritten_files
-            or report.status is VerificationStatus.DRIFT_DETECTED
-        ):
-            grade = DeliveryGrade.PARTIAL
-            if missing_files:
-                reasons.append(f"声明或预期产物不存在于磁盘：{', '.join(missing_files[:4])}")
-            if weak_files:
-                reasons.append(f"产物文件为空白：{', '.join(weak_files[:4])}")
-            if stale_unwritten_files:
-                reasons.append(
-                    f"目标文件存在旧版本但本轮未执行写入，拒绝冒充新交付：{', '.join(stale_unwritten_files[:4])}"
-                )
-        elif has_gen_intent and not verified_files:
-            grade = DeliveryGrade.PARTIAL
-            reasons.append("请求要求生成产物文件，但本轮未执行真实写入")
-        elif pending_items or open_blockers:
-            grade = DeliveryGrade.PARTIAL
-            reasons.append("仍有未完成待办或阻塞项")
-        elif template_id == "hourly_patrol":
-            if clean_failed_src:
-                grade = DeliveryGrade.PARTIAL
-                reasons.append(f"巡检数据源查询失败，无法确认正常：{'；'.join(clean_failed_src[:3])}")
-            elif clean_missing_src:
-                grade = DeliveryGrade.PARTIAL
-                reasons.append(f"巡检必要数据源不可用，无法确认正常：{'；'.join(clean_missing_src[:3])}")
-            elif not clean_checked and tools_succeeded == 0:
-                grade = DeliveryGrade.PARTIAL
-                reasons.append("巡检任务未完成任何数据源或工具检查，不能报告正常")
-            elif clean_anomalies:
-                grade = DeliveryGrade.NEEDS_CONFIRMATION
-                reasons.append(f"巡检检出 {len(clean_anomalies)} 项待关注异常：{'；'.join(clean_anomalies[:3])}")
-            elif clean_truncated_src:
-                grade = DeliveryGrade.NEEDS_CONFIRMATION
-                reasons.append(
-                    f"巡检仅扫描部分范围（数据已截断），未能确认全量正常：{'；'.join(clean_truncated_src[:3])}"
-                )
-            else:
-                grade = DeliveryGrade.VERIFIED
-                reasons.append(f"已完成 {len(clean_checked)} 项巡检核查，未发现异常")
-        elif verified_files:
-            if total_broken_cites > 0:
-                grade = DeliveryGrade.PARTIAL
-            elif (
-                clean_failed_src
-                or clean_missing_src
-                or total_stale_cites > 0
-                or total_missing_heading_cites > 0
-                or total_conflicts > 0
-                or total_uncited_claims > 0
-                or "⚠️" in (answer or "")
-            ):
-                grade = DeliveryGrade.NEEDS_CONFIRMATION
-                if clean_failed_src:
-                    reasons.append(f"数据采集存在查询失败：{'；'.join(clean_failed_src[:3])}")
-                if clean_missing_src:
-                    reasons.append(f"必要数据源不可用或缺失：{'；'.join(clean_missing_src[:3])}")
-            elif total_valid_cites > 0:
-                grade = DeliveryGrade.VERIFIED
-            else:
-                # Freshly written & valid on disk, but without machine-verified source citations -> GENERATED
-                grade = DeliveryGrade.GENERATED
-        elif tools_succeeded > 0:
-            if (
-                clean_failed_src
-                or clean_missing_src
-                or "⚠️" in (answer or "")
-                or "待确认" in (answer or "")
-                or clean_anomalies
-            ):
-                grade = DeliveryGrade.NEEDS_CONFIRMATION
-                if clean_failed_src:
-                    reasons.append(f"数据采集存在查询失败：{'；'.join(clean_failed_src[:3])}")
-            else:
-                grade = DeliveryGrade.EXECUTED
-        else:
-            if (
-                clean_failed_src
-                or clean_missing_src
-                or "⚠️" in (answer or "")
-                or "待确认" in (answer or "")
-                or clean_anomalies
-            ):
-                grade = DeliveryGrade.NEEDS_CONFIRMATION
-                if clean_failed_src:
-                    reasons.append(f"数据采集存在查询失败：{'；'.join(clean_failed_src[:3])}")
-            else:
-                grade = DeliveryGrade.REPLIED
-
-        has_truth_drift = bool(
-            missing_files
-            or weak_files
-            or stale_unwritten_files
-            or total_broken_cites > 0
-            or (has_gen_intent and not verified_files and session_status is RunState.COMPLETED)
-            or (template_id == "hourly_patrol" and not clean_checked and tools_succeeded == 0)
+        grade, eff_status, classifier_reasons = classify_delivery_grade(
+            session_status=session_status,
+            drift_reasons=report.drift_reasons,
+            missing_files=missing_files,
+            weak_files=weak_files,
+            stale_unwritten_files=stale_unwritten_files,
+            has_gen_intent=has_gen_intent,
+            verified_files=verified_files,
+            pending_items=pending_items,
+            open_blockers=open_blockers,
+            template_id=template_id,
+            checked_sources=clean_checked,
+            failed_sources=clean_failed_src,
+            required_missing_sources=clean_missing_src,
+            truncated_sources=clean_truncated_src,
+            detected_anomalies=clean_anomalies,
+            tools_succeeded=tools_succeeded,
+            total_valid_cites=total_valid_cites,
+            total_broken_cites=total_broken_cites,
+            total_stale_cites=total_stale_cites,
+            total_missing_heading_cites=total_missing_heading_cites,
+            total_uncited_claims=total_uncited_claims,
+            total_conflicts=total_conflicts,
+            answer=answer,
+            base_status=report.status,
         )
-        if has_truth_drift:
-            eff_status = VerificationStatus.DRIFT_DETECTED
-        elif clean_failed_src or (
-            template_id == "hourly_patrol" and (clean_missing_src or clean_truncated_src)
-        ):
-            eff_status = VerificationStatus.INCONCLUSIVE
-        else:
-            eff_status = report.status
+        reasons: list[str] = list(report.drift_reasons) + evidence_reasons + list(classifier_reasons)
+
         return DeliveryAssessment(
             mission_id=mission_id,
             session_id=session_id,
@@ -959,8 +1092,10 @@ class PeriodicVerifier:
             failed_sources=clean_failed_src,
             required_missing_sources=clean_missing_src,
             truncated_sources=clean_truncated_src,
-            detected_anomalies=clean_anomalies,
+            detected_anomalies=clean_anomalies[:10],
             reasons=tuple(dict.fromkeys(reasons)),
+            template_id=template_id,
+            tools_succeeded=tools_succeeded,
         )
 
     def generate_daily_digest(self, *, day_iso: str = "", record_event: bool = True) -> DailyDigest:

@@ -79,6 +79,7 @@ from daedalus.harness.memory_nebula import (
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
 from daedalus.harness.mobile_bridge import MobileBridge, MobileBridgeError, MobileNotFoundError
+from daedalus.harness.proactive_actions import ProactiveActionEngine
 from daedalus.harness.proactive_sources import harvest_proactive_evidence
 from daedalus.harness.radar import (
     ActivityRadar,
@@ -88,6 +89,7 @@ from daedalus.harness.radar import (
     local_day_iso,
     resolve_report_day,
 )
+from daedalus.harness.share_inbox import ShareInboxStore
 from daedalus.harness.tools.blobs import register_blob_read_tool
 from daedalus.harness.tools.browser import BrowserBackend, register_browser_tools
 from daedalus.harness.tools.coding_repo import register_coding_repo_tool
@@ -98,6 +100,7 @@ from daedalus.harness.tools.sources import register_source_tools
 from daedalus.harness.tools.web import register_web_fetch_tool
 from daedalus.harness.triggers import (
     TASK_PLAN_TEMPLATES,
+    FireDecision,
     TriggerDaemon,
     TriggerRecord,
     detect_local_timezone_name,
@@ -656,6 +659,10 @@ class DotsRuntime:
             max_workers=max(1, int(max_workers)),
             thread_name_prefix="dots-worker",
         )
+        self.shares = ShareInboxStore(store)
+        self.proactive = ProactiveActionEngine(store)
+        self._share_drain_lock = threading.RLock()
+        self._closed = False
         self.triggers = TriggerDaemon(
             store=store,
             missions=self.missions,
@@ -664,6 +671,8 @@ class DotsRuntime:
             channels=self.channels,
             weekly_token_limit=weekly_token_limit,
             timezone=detect_local_timezone_name(),
+            can_dispatch=self._can_dispatch_triggers,
+            on_tick_hook=self._tick_due_commitments,
         )
         self.verifier = PeriodicVerifier(
             store=store,
@@ -683,10 +692,12 @@ class DotsRuntime:
         if self.has_workspace_writer_lock:
             self._reconcile_workspace_on_ownership(start_triggers=False)
         env_triggers = os.environ.get("DAEDALUS_DOTS_TRIGGERS_ENABLED", "").strip().lower()
-        if env_triggers in {"1", "true", "yes"} or (
-            env_triggers not in {"0", "false", "no"}
-            and self.has_workspace_writer_lock
-            and any(t.enabled for t in self.triggers.list_triggers())
+        if self.has_workspace_writer_lock and (
+            env_triggers in {"1", "true", "yes"}
+            or (
+                env_triggers not in {"0", "false", "no"}
+                and any(t.enabled for t in self.triggers.list_triggers())
+            )
         ):
             self.triggers.start()
 
@@ -738,12 +749,63 @@ class DotsRuntime:
                 self.has_workspace_writer_lock = True
             self._reconcile_workspace_on_ownership(start_triggers=True)
 
+    def _can_dispatch_triggers(self) -> bool:
+        """Allow trigger dispatch ONLY when this instance owns the exclusive workspace writer lock."""
+        with self._lock:
+            already_owned = self.has_workspace_writer_lock
+        if already_owned:
+            return True
+        acquired = self._writer_lock.try_acquire()
+        if not acquired:
+            return False
+        with self._lock:
+            self.has_workspace_writer_lock = True
+        self._reconcile_workspace_on_ownership(start_triggers=False)
+        return True
+
+    def _tick_due_commitments(self, now_dt: datetime) -> list[FireDecision]:
+        """Fire persisted one-shot commitment reminders atomically at or after due time."""
+        due_items = self.proactive.claim_due_reminders(now_dt)
+        decisions: list[FireDecision] = []
+        for cmt in due_items:
+            if cmt.mission_id:
+                try:
+                    self.events.publish(
+                        cmt.mission_id,
+                        "commitment_reminder_fired",
+                        cmt.to_dict(),
+                        actor="commitment_scheduler",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            chk_note = f"｜清单：{'、'.join(cmt.checklist[:4])}" if cmt.checklist else ""
+            self.channels.notify(
+                NotificationMessage(
+                    severity=NotificationSeverity.INFO,
+                    title=f"事项提醒 · {cmt.title}",
+                    summary=f"预计截止：{cmt.due_at or cmt.reminder_at}{chk_note}",
+                    mission_id=cmt.mission_id or None,
+                )
+            )
+            decisions.append(
+                FireDecision(
+                    trigger_id=f"commitment:{cmt.commitment_id}",
+                    mission_id=cmt.mission_id or "commitment",
+                    fired=True,
+                    reason="commitment_reminder_fired",
+                    dedup_key=f"cmt:{cmt.commitment_id}:{cmt.reminder_at}",
+                    fires_today=1,
+                    run_id=cmt.commitment_id,
+                )
+            )
+        return decisions
+
     def _ensure_triggers_daemon_started(self) -> None:
-        """Auto-start scheduler when an enabled plan exists and this instance owns the workspace."""
+        """Auto-start scheduler ONLY when this instance owns the exclusive workspace writer lock."""
         env_triggers = os.environ.get("DAEDALUS_DOTS_TRIGGERS_ENABLED", "").strip().lower()
         if env_triggers in {"0", "false", "no"}:
             return
-        if self.has_workspace_writer_lock or env_triggers in {"1", "true", "yes"}:
+        if self.has_workspace_writer_lock:
             self.triggers.start()
 
     def create_trigger(
@@ -922,6 +984,8 @@ class DotsRuntime:
             self._coding_worker_factory = factory
 
     def close(self) -> None:
+        with self._lock:
+            self._closed = True
         self.triggers.stop()
         self._pool.shutdown(wait=True)
         self.radar.close()
@@ -1372,6 +1436,7 @@ class DotsRuntime:
             self.memory,
             default_scope=f"mission:{mission.mission_id}" if is_scheduled else "global",
             allow_global_write=not is_scheduled,
+            allowed_write_scopes=(f"mission:{mission.mission_id}",) if is_scheduled else None,
             taint_provider=lambda: loop.current_tainted,
         )
         register_blob_read_tool(
@@ -1456,6 +1521,8 @@ class DotsRuntime:
         trigger_failed_sources: tuple[str, ...] = (),
         trigger_truncated_sources: tuple[str, ...] = (),
         trigger_detected_anomalies: tuple[str, ...] = (),
+        is_scheduled: bool | None = None,
+        share_batch_ids: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         self._ensure_workspace_writer_ownership()
         with self._lock:
@@ -1550,12 +1617,18 @@ class DotsRuntime:
                     auto_clear_working_memory=eff_config.auto_clear_working_memory,
                 )
 
+            is_scheduled_run = (
+                bool(is_scheduled)
+                or bool(trigger_run_id)
+                or str(actor or "").strip().lower().startswith("trigger:")
+            )
             auth_snapshot: dict[str, Any] = {
                 "enabled_capabilities": list(normalized_caps) if normalized_caps is not None else None,
                 "thinking_effort": eff_config.thinking_effort,
                 "role_preset": eff_config.role_preset,
                 "record_memory": auto_record,
                 "auto_recall_memory": auto_recall,
+                "is_scheduled": is_scheduled_run,
             }
             memory_input_text = user_text if user_text is not None else message
             prior_history = self.events.conversation_history(mission_id)
@@ -1627,7 +1700,6 @@ class DotsRuntime:
                     if normalized_caps is not None
                     else None
                 )
-                is_scheduled_run = bool(trigger_run_id) or str(actor or "").strip().lower().startswith("trigger:")
                 loop = self._build_loop_for_mission(
                     latest,
                     config=eff_config,
@@ -1753,7 +1825,6 @@ class DotsRuntime:
                                 mission_id=mission_id,
                             )
                         )
-                is_scheduled_run = bool(trigger_run_id) or str(actor or "").strip().lower().startswith("trigger:")
                 if eff_config.auto_record_episodic and not save_preference and not is_scheduled_run:
                     try:
                         mem_summary = run_auto_memory_maintenance(
@@ -1877,7 +1948,15 @@ class DotsRuntime:
                     result = _execute()
                 except Exception as error:
                     _handle_failure(error)
+                    if share_batch_ids:
+                        self.shares.mark_status(share_batch_ids, "failed")
                     raise
+                if share_batch_ids:
+                    share_ok = result.status not in {RunState.FAILED, RunState.CANCELLED}
+                    self.shares.mark_status(
+                        share_batch_ids,
+                        "processed" if share_ok else "failed",
+                    )
                 out: dict[str, Any] = {
                     "accepted": True,
                     "completed": True,
@@ -1890,18 +1969,41 @@ class DotsRuntime:
                 return out
 
             def _execute_bg() -> LoopResult | None:
+                share_ok = False
                 try:
-                    return _execute()
+                    res = _execute()
+                    share_ok = res.status not in {RunState.FAILED, RunState.CANCELLED}
+                    return res
                 except Exception as error:  # noqa: BLE001 - surface error over SSE instead of silent drop
                     _handle_failure(error)
                     return None
                 finally:
+                    if share_batch_ids:
+                        try:
+                            self.shares.mark_status(
+                                share_batch_ids,
+                                "processed" if share_ok else "failed",
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                     with self._lock:
                         self._reserved_missions.discard(mission_id)
 
+            bg_actor = actor
             future = self._pool.submit(_execute_bg)
             with self._lock:
                 self._active_futures[mission_id] = future
+            if share_batch_ids:
+                def _on_share_batch_done(_f: Any) -> None:
+                    with self._lock:
+                        is_closed = self._closed
+                    if not is_closed:
+                        try:
+                            self._drain_share_inbox_queue(mission_id, actor=bg_actor)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                future.add_done_callback(_on_share_batch_done)
             submitted_bg = True
             bg_out: dict[str, Any] = {
                 "accepted": True,
@@ -2173,6 +2275,11 @@ class DotsRuntime:
                 and "record_memory" in auth_snapshot
                 else None
             )
+            snap_scheduled = (
+                bool(auth_snapshot.get("is_scheduled", False))
+                if isinstance(auth_snapshot, dict)
+                else False
+            )
             try:
                 resume_payload = self.run_chat(
                     claimed.mission_id,
@@ -2184,6 +2291,7 @@ class DotsRuntime:
                     role_preset=snap_role,
                     enabled_capabilities=snap_caps,
                     record_memory=snap_record,
+                    is_scheduled=snap_scheduled,
                 )
             except Exception as error:
                 self.outbox.release_to_awaiting(
@@ -2997,22 +3105,41 @@ class DotsRuntime:
             scan_result = self.radar.scan(include_remote=include_remote)
 
         resolved_day = resolve_report_day(day_iso) if day_iso.strip() else ""
-        captured = self.radar.list_items(
+        all_captured = self.radar.list_items(
             day_iso=resolved_day,
-            source_kind="" if source_kind == "dots_mission" else source_kind,
-            status=status,
-            include_dismissed=include_dismissed,
-            limit=120,
+            include_dismissed=False,
+            limit=250,
         )
+        live_missions = self._live_mission_radar_items(day_iso=resolved_day)
+        if include_dismissed:
+            captured = self.radar.list_items(
+                day_iso=resolved_day,
+                source_kind="" if source_kind == "dots_mission" else source_kind,
+                status=status,
+                include_dismissed=True,
+                limit=120,
+            )
+        else:
+            captured = [
+                it
+                for it in all_captured
+                if (
+                    not source_kind
+                    or (source_kind != "dots_mission" and it.get("source_kind") == source_kind)
+                )
+                and (not status or it.get("status") == status)
+            ][:120]
         if source_kind == "dots_mission":
             captured = []
         mission_items = (
             []
             if source_kind and source_kind != "dots_mission"
-            else self._live_mission_radar_items(day_iso=resolved_day)
+            else (
+                [it for it in live_missions if it.get("status") == status]
+                if status
+                else list(live_missions)
+            )
         )
-        if status:
-            mission_items = [it for it in mission_items if it["status"] == status]
 
         rank = {"running": 0, "attention": 1, "pending_sync": 2, "completed": 3}
         merged = [*captured, *mission_items]
@@ -3025,11 +3152,8 @@ class DotsRuntime:
             )
         )
 
-        # Compute summary counts across ALL non-dismissed items (ignoring UI filters so badges stay accurate)
-        all_items = [
-            *self.radar.list_items(day_iso=resolved_day, include_dismissed=False, limit=250),
-            *self._live_mission_radar_items(day_iso=resolved_day),
-        ]
+        # Compute summary counts across ALL non-dismissed items using the single scan above.
+        all_items = [*all_captured, *live_missions]
         sources = self.radar.list_sources()
         summary = {
             "total": len(all_items),
@@ -3255,6 +3379,61 @@ class DotsRuntime:
         return report
 
     # ------------------------------------------------- Android Companion & Cross-App Bridge
+    def _drain_share_inbox_queue(
+        self,
+        mission_id: str,
+        *,
+        actor: str = "mobile",
+    ) -> dict[str, Any]:
+        """Claim queued inbound shares and dispatch them as one merged session when inbox is idle."""
+        with self._share_drain_lock:
+            with self._lock:
+                if self._closed:
+                    return {"dispatched": False, "reason": "runtime_closed", "batch_ids": []}
+            if self.is_mission_busy(mission_id):
+                return {"dispatched": False, "reason": "mission_busy", "batch_ids": []}
+            batch = self.shares.claim_queued(mission_id, limit=12)
+            if not batch:
+                return {"dispatched": False, "reason": "queue_empty", "batch_ids": []}
+            batch_ids = tuple(item.share_id for item in batch)
+            if len(batch) == 1:
+                only = batch[0]
+                fname = Path(only.rel_path).name or only.share_id
+                prompt = (
+                    f"我刚从手机（{only.source_app}）分享了一份内容，已存入只读素材 `{fname}`。"
+                    "请帮我快速提炼核心重点、行动建议或待确认事项（标注出处）。"
+                )
+            else:
+                listing = "\n".join(
+                    f"- [{it.source_app}] `{Path(it.rel_path).name}`（{it.title or it.topic or it.share_id}）"
+                    for it in batch
+                )
+                prompt = (
+                    f"我连续从手机分享了 {len(batch)} 份新素材，已全部存入只读 `sources/` 目录：\n"
+                    f"{listing}\n"
+                    "请按主题合并梳理核心重点、行动清单或待确认事项（每条标注对应出处）。"
+                )
+            try:
+                self.run_chat(
+                    mission_id,
+                    message=prompt,
+                    wait=False,
+                    actor=actor,
+                    share_batch_ids=batch_ids,
+                )
+                return {
+                    "dispatched": True,
+                    "reason": "dispatched",
+                    "batch_ids": list(batch_ids),
+                }
+            except (DotsRuntimeError, RuntimeError):
+                self.shares.mark_status(batch_ids, "queued")
+                return {
+                    "dispatched": False,
+                    "reason": "queued_while_busy",
+                    "batch_ids": list(batch_ids),
+                }
+
     def handle_mobile_share(
         self,
         *,
@@ -3267,8 +3446,9 @@ class DotsRuntime:
         auto_chat: bool = True,
         mission_id: str = "",
         actor: str = "mobile",
+        client_share_id: str = "",
     ) -> dict[str, Any]:
-        """Receive Android Share Sheet payload -> store in read-only sources/ + radar (+ optional chat)."""
+        """Receive Android Share Sheet payload -> store durably in ShareInbox + sources/ + radar (+ queued batch)."""
         import base64 as _b64
 
         decoded_body = ""
@@ -3285,7 +3465,8 @@ class DotsRuntime:
         clean_text = self.connectors.scrub_text(text.strip())
         if clean_title:
             parts.append(f"# {clean_title}\n")
-        parts.append(f"- 来源设备/应用：{self.connectors.scrub_text(source_app.strip() or 'Android')[:60]}")
+        clean_app = self.connectors.scrub_text(source_app.strip() or "Android")[:60]
+        parts.append(f"- 来源设备/应用：{clean_app}")
         if clean_url:
             parts.append(f"- 来源链接：{clean_url}")
         parts.append("")
@@ -3296,6 +3477,22 @@ class DotsRuntime:
         doc_content = "\n".join(parts).strip()
         if not doc_content:
             raise DotsRuntimeError("分享内容不能为空")
+
+        content_hash = sha256_text(doc_content)
+        dup = self.shares.find_duplicate(content_hash, client_share_id=client_share_id)
+        if dup is not None:
+            return {
+                "saved": True,
+                "deduplicated": True,
+                "share_id": dup.share_id,
+                "mission_id": dup.mission_id,
+                "mission_url": f"/wings?mission={dup.mission_id}",
+                "saved_file": {"path": dup.rel_path},
+                "processing_status": dup.processing_status,
+                "dispatched": False,
+                "message": "已收下过相同内容，无需重复发送",
+                "share": dup.to_dict(),
+            }
 
         target_mid = mission_id.strip()
         if not target_mid:
@@ -3312,7 +3509,10 @@ class DotsRuntime:
                 )
                 target_mid = created.mission_id
 
-        app_slug = "".join(ch for ch in (source_app or "android").lower() if ch.isalnum() or ch in "-_")[:14] or "android"
+        app_slug = (
+            "".join(ch for ch in (source_app or "android").lower() if ch.isalnum() or ch in "-_")[:14]
+            or "android"
+        )
         raw_name = filename.strip() or f"share-{app_slug}-{new_id('f')[-6:]}.md"
         if not Path(raw_name).suffix:
             raw_name += ".md"
@@ -3323,7 +3523,33 @@ class DotsRuntime:
         )
         ingested_list = ingested_report.get("sources") or []
         saved_file = ingested_list[0] if ingested_list else {"path": f"sources/{raw_name}"}
-        saved_name = Path(saved_file["path"]).name
+        saved_rel = str(saved_file.get("path") or f"sources/{raw_name}")
+        saved_name = Path(saved_rel).name
+
+        share_item, created = self.shares.record_share(
+            source_app=clean_app,
+            title=clean_title or (clean_text.splitlines()[0][:60] if clean_text else saved_name),
+            url=clean_url,
+            text_preview=(clean_text or decoded_body or clean_url)[:600],
+            content_hash=content_hash,
+            client_share_id=client_share_id,
+            rel_path=saved_rel,
+            mission_id=target_mid,
+            processing_status="queued" if auto_chat else "saved",
+        )
+        if not created:
+            return {
+                "saved": True,
+                "deduplicated": True,
+                "share_id": share_item.share_id,
+                "mission_id": share_item.mission_id,
+                "mission_url": f"/wings?mission={share_item.mission_id}",
+                "saved_file": {"path": share_item.rel_path},
+                "processing_status": share_item.processing_status,
+                "dispatched": False,
+                "message": "已收下过相同内容，无需重复发送",
+                "share": share_item.to_dict(),
+            }
 
         headline = clean_title or (clean_text.splitlines()[0][:60] if clean_text else saved_name)
         radar_item = self.radar.ingest_item(
@@ -3334,41 +3560,61 @@ class DotsRuntime:
             deliverables=[saved_name],
             source_kind="local_agent",
             source_label=f"📱 {source_app[:24]}",
-            ref_id=target_mid,
+            ref_id=share_item.share_id,
             day_iso=local_day_iso(0),
         )
 
         dispatched = False
+        message = "已收下只读素材"
         if auto_chat:
-            prompt = (
-                f"我刚从手机（{source_app}）分享了一份内容，已存入只读素材 `{saved_name}`。"
-                "请帮我快速提炼核心重点、行动建议或待确认事项（标注出处）。"
-            )
-            self.run_chat(target_mid, message=prompt, wait=False, actor=actor)
-            dispatched = True
+            drain_res = self._drain_share_inbox_queue(target_mid, actor=actor)
+            dispatched = bool(drain_res.get("dispatched"))
+            message = "已收下并开始整理" if dispatched else "已收下，稍后一起整理"
 
+        live_share = self.shares.find_duplicate(content_hash, client_share_id=client_share_id) or share_item
         return {
+            "saved": True,
+            "deduplicated": False,
+            "share_id": live_share.share_id,
             "mission_id": target_mid,
             "mission_url": f"/wings?mission={target_mid}",
             "saved_file": saved_file,
             "radar_item": radar_item,
+            "processing_status": live_share.processing_status,
             "dispatched": dispatched,
+            "message": message,
+            "share": live_share.to_dict(),
         }
 
     def get_mobile_status(self) -> dict[str, Any]:
-        """Compact live status payload tailored for the Android edge bubble 🫧 & companion client."""
-        snap = self.get_radar_snapshot(scan=False)
-        summary = snap["summary"]
+        """Compact live status projection for Android edge bubble 🫧 without double radar aggregation."""
+        captured = self.radar.list_items(include_dismissed=False, limit=250)
+        live_missions = self._live_mission_radar_items()
+        all_items = [*captured, *live_missions]
+        rank = {"running": 0, "attention": 1, "pending_sync": 2, "completed": 3}
+        all_items.sort(
+            key=lambda it: (
+                rank.get(str(it.get("status") or ""), 9),
+                -datetime.fromisoformat(
+                    str(it.get("observed_at") or utc_now()).replace("Z", "+00:00")
+                ).timestamp(),
+            )
+        )
         pending_approvals = len(
             self.list_approvals(status=OutboxStatus.AWAITING_APPROVAL.value, limit=30)
         )
         pending_actions = self.mobile.list_actions(status="AWAITING_APPROVAL", limit=20)
         approved_actions = self.mobile.list_actions(status="APPROVED", limit=20)
         reconcile_actions = self.mobile.list_actions(status="RECONCILE_REQUIRED", limit=20)
-        running_n = int(summary.get("running") or 0)
+        queued_shares_count = self.shares.count_by_status("queued")
+        pending_commitments_count = len(self.proactive.list_commitments(status="pending", limit=200))
+        running_n = sum(1 for it in all_items if it.get("status") == "running")
+        radar_attn = sum(1 for it in all_items if it.get("status") == "attention")
+        pending_sync_n = sum(1 for it in all_items if it.get("status") == "pending_sync")
+        total_n = len(all_items)
         attn_n = (
-            int(summary.get("attention") or 0)
-            + int(summary.get("pending_sync") or 0)
+            radar_attn
+            + pending_sync_n
             + pending_approvals
             + len(pending_actions)
             + len(reconcile_actions)
@@ -3378,17 +3624,19 @@ class DotsRuntime:
         elif attn_n > 0:
             headline = f"有 {attn_n} 项动态等你留意"
         else:
-            headline = f"共记录 {int(summary.get('total') or 0)} 项成果"
+            headline = f"共记录 {total_n} 项成果"
         return {
             "running_count": running_n,
             "attention_count": attn_n,
-            "total_count": int(summary.get("total") or 0),
+            "total_count": total_n,
             "pending_approvals": pending_approvals,
             "pending_actions_count": len(pending_actions),
             "approved_actions_count": len(approved_actions),
             "reconcile_actions_count": len(reconcile_actions),
+            "queued_shares_count": queued_shares_count,
+            "pending_commitments_count": pending_commitments_count,
             "headline": headline,
-            "top_items": snap["items"][:8],
-            "yesterday_day": snap["yesterday_day"],
-            "today_day": snap["today_day"],
+            "top_items": all_items[:8],
+            "yesterday_day": local_day_iso(-1),
+            "today_day": local_day_iso(0),
         }

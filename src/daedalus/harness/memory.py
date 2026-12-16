@@ -132,6 +132,12 @@ def _normalize_content(text: str) -> str:
     return "\n".join(line.rstrip() for line in str(text).strip().splitlines()).strip()
 
 
+def _canonical_scope(raw: Any, fallback: str = "global") -> str:
+    """Normalize blank or whitespace-only memory scopes consistently across storage and tools."""
+    fb = str(fallback or "").strip() or "global"
+    return str(raw or "").strip() or fb
+
+
 def _tokenize(text: str) -> set[str]:
     """Extract ASCII words plus CJK unigrams/bigrams for bilingual offline matching."""
     lowered = text.lower()
@@ -443,7 +449,7 @@ class PersonalMemoryStore:
         now_iso: str = "",
     ) -> MemoryWriteOutcome:
         """Persist a memory entry with thermodynamic scoring, deduplication & poisoning checks."""
-        clean_scope = scope.strip() or "global"
+        clean_scope = _canonical_scope(scope)
         clean_key = memory_key.strip()[:120]
         normalized = _normalize_content(content)
         if not normalized:
@@ -946,7 +952,7 @@ class PersonalMemoryStore:
         execution_id: str = "",
     ) -> MemoryWriteOutcome:
         """Park an unverified procedural preference proposal for human review."""
-        clean_scope = scope.strip() or "global"
+        clean_scope = _canonical_scope(scope)
         clean_key = memory_key.strip()[:120]
         if not clean_key:
             raise MemoryError("preference proposal requires a non-empty memory_key")
@@ -1827,13 +1833,52 @@ def register_memory_tools(
     *,
     default_scope: str = "global",
     allow_global_write: bool = True,
+    allowed_write_scopes: tuple[str, ...] | None = None,
     taint_provider: Callable[[], bool] | None = None,
 ) -> None:
     """Register controlled memory tools onto a `ToolRegistry`."""
+    eff_default_scope = _canonical_scope(default_scope)
+    if allowed_write_scopes is not None:
+        allowed_scope_set: set[str] | None = {
+            _canonical_scope(s, eff_default_scope) for s in allowed_write_scopes
+        }
+    elif not allow_global_write and eff_default_scope.lower() != "global":
+        allowed_scope_set = {eff_default_scope}
+    else:
+        allowed_scope_set = None
+
+    def _scope_write_denied(scope: str, *, tool_name: str) -> ToolResult | None:
+        if not allow_global_write and scope.lower() == "global":
+            return ToolResult(
+                call_id="",
+                tool_name=tool_name,
+                ok=False,
+                error=(
+                    "scheduled_global_memory_write_denied: scheduled tasks may only write "
+                    "mission-scoped memory"
+                ),
+            )
+        if allowed_scope_set is not None and scope not in allowed_scope_set:
+            return ToolResult(
+                call_id="",
+                tool_name=tool_name,
+                ok=False,
+                error=(
+                    f"scheduled_memory_scope_denied: scope {scope!r} is outside allowed "
+                    f"write scopes {sorted(allowed_scope_set)}"
+                ),
+            )
+        return None
 
     def _recall(args: dict[str, Any]) -> ToolResult:
         query = str(args["query"])
-        scopes = tuple(str(s) for s in args.get("scopes", (default_scope,))) or (default_scope,)
+        scopes = (
+            tuple(
+                _canonical_scope(s, eff_default_scope)
+                for s in args.get("scopes", (eff_default_scope,))
+            )
+            or (eff_default_scope,)
+        )
         raw_layers = args.get("layers") or ()
         layers = tuple(MemoryLayer(str(item)) for item in raw_layers)
         limit = min(max(1, int(args.get("limit", 6))), 20)
@@ -1862,17 +1907,10 @@ def register_memory_tools(
     def _save(args: dict[str, Any]) -> ToolResult:
         layer = MemoryLayer(str(args.get("layer", MemoryLayer.SEMANTIC.value)))
         key = str(args.get("memory_key", ""))
-        scope = str(args.get("scope") or default_scope)
-        if not allow_global_write and scope.strip().lower() == "global":
-            return ToolResult(
-                call_id="",
-                tool_name="memory_save",
-                ok=False,
-                error=(
-                    "scheduled_global_memory_write_denied: scheduled tasks may only write "
-                    "mission-scoped memory"
-                ),
-            )
+        scope = _canonical_scope(args.get("scope"), eff_default_scope)
+        denied = _scope_write_denied(scope, tool_name="memory_save")
+        if denied is not None:
+            return denied
         content = str(args["content"])
         importance = args.get("importance")
         tainted = bool(args.get("tainted", False)) or (
@@ -1915,17 +1953,10 @@ def register_memory_tools(
         )
 
     def _propose_pref(args: dict[str, Any]) -> ToolResult:
-        scope = str(args.get("scope") or default_scope)
-        if not allow_global_write and scope.strip().lower() == "global":
-            return ToolResult(
-                call_id="",
-                tool_name="memory_propose_preference",
-                ok=False,
-                error=(
-                    "scheduled_global_memory_write_denied: scheduled tasks may only propose "
-                    "mission-scoped preferences"
-                ),
-            )
+        scope = _canonical_scope(args.get("scope"), eff_default_scope)
+        denied = _scope_write_denied(scope, tool_name="memory_propose_preference")
+        if denied is not None:
+            return denied
         outcome = memory_store.propose_preference(
             memory_key=str(args["memory_key"]),
             content=str(args["content"]),

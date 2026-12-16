@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from daedalus.service._pydantic_compat import list_field
@@ -34,6 +34,7 @@ from daedalus.harness.memory import MemoryError as HarnessMemoryError
 from daedalus.harness.memory import MemoryPoisoningBlocked
 from daedalus.harness.mobile_bridge import MobileBridgeError, MobileConflictError, MobileNotFoundError
 from daedalus.harness.outbox import OutboxError
+from daedalus.harness.proactive_actions import ProactiveActionError
 from daedalus.harness.radar import RadarError, RadarNotFoundError
 from daedalus.harness.runtime import (
     DotsApprovalNotFound,
@@ -258,6 +259,7 @@ class MobileShareRequest(BaseModel):
     auto_chat: bool = True
     mission_id: str = Field(default="", max_length=120)
     actor: str = Field(default="mobile", max_length=60)
+    client_share_id: str = Field(default="", max_length=120)
 
 
 class MobileNotificationRequest(BaseModel):
@@ -316,6 +318,34 @@ class MobileActionReconcileRequest(BaseModel):
     expected_claim_token: str = Field(default="", max_length=80)
 
 
+class ProactiveActionAcceptRequest(BaseModel):
+    action_type: Literal["create_reminder", "create_checklist", "recall_shares", "confirm_preference"]
+    action_key: str = Field(default="", max_length=160)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    actor: str = Field(default="owner", min_length=1, max_length=60)
+
+
+class ProactiveActionDismissRequest(BaseModel):
+    action_key: str = Field(min_length=1, max_length=160)
+    action_type: str = Field(default="", max_length=60)
+
+
+class CommitmentCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    due_at: str = Field(default="", max_length=64)
+    checklist: list[str] = Field(default_factory=list, max_length=16)
+    reminder_at: str = Field(default="", max_length=64)
+    source_ref: str = Field(default="", max_length=240)
+    source_excerpt: str = Field(default="", max_length=400)
+    mission_id: str = Field(default="", max_length=120)
+
+
+class CommitmentUpdateRequest(BaseModel):
+    status: Literal["pending", "completed", "dismissed"] | None = None
+    checklist: list[str] | None = Field(default=None, max_length=16)
+    reminder_at: str | None = Field(default=None, max_length=64)
+
+
 def _raise_http(error: Exception) -> None:
     if isinstance(
         error,
@@ -340,6 +370,7 @@ def _raise_http(error: Exception) -> None:
             BoundaryViolation,
             HarnessMemoryError,
             HandoffError,
+            ProactiveActionError,
             RadarError,
             MobileBridgeError,
             TriggerError,
@@ -1136,6 +1167,125 @@ def dots_router(state: Any) -> APIRouter:
                 auto_chat=body.auto_chat,
                 mission_id=body.mission_id,
                 actor=body.actor,
+                client_share_id=body.client_share_id,
+            )
+        except Exception as error:
+            _raise_http(error)
+
+    @router.get("/shares")
+    def list_shares(
+        limit: int = Query(default=50, ge=1, le=200),
+        status: str = Query(default=""),
+        query: str = Query(default=""),
+    ) -> dict[str, Any]:
+        try:
+            items = _dots().shares.list_shares(
+                limit=limit,
+                processing_status=status,
+                query=query,
+            )
+            return {"shares": [it.to_dict() for it in items]}
+        except Exception as error:
+            _raise_http(error)
+
+    # ---------------------------------------------- Proactive Next-Step Actions & Commitments
+    @router.get("/proactive/opportunities")
+    def get_proactive_opportunities(
+        mission_id: str = Query(default=""),
+        message: str = Query(default=""),
+        answer: str = Query(default=""),
+        limit: int = Query(default=2, ge=0, le=2),
+    ) -> dict[str, Any]:
+        try:
+            rt = _dots()
+            items = rt.proactive.evaluate_opportunities(
+                rt,
+                mission_id=mission_id,
+                message=message,
+                answer=answer,
+                limit=limit,
+            )
+            return {"opportunities": items}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/proactive/actions/accept")
+    def accept_proactive_action(body: ProactiveActionAcceptRequest) -> dict[str, Any]:
+        try:
+            rt = _dots()
+            return rt.proactive.accept_action(
+                rt,
+                action_type=body.action_type,
+                action_key=body.action_key,
+                payload=body.payload,
+                actor=body.actor,
+            )
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/proactive/actions/dismiss")
+    def dismiss_proactive_action(body: ProactiveActionDismissRequest) -> dict[str, Any]:
+        try:
+            return _dots().proactive.dismiss_action(
+                action_key=body.action_key,
+                action_type=body.action_type,
+            )
+        except Exception as error:
+            _raise_http(error)
+
+    @router.get("/commitments")
+    def list_commitments(
+        status: str = Query(default=""),
+        mission_id: str = Query(default=""),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        try:
+            items = _dots().proactive.list_commitments(
+                status=status,
+                mission_id=mission_id,
+                limit=limit,
+            )
+            return {"commitments": [c.to_dict() for c in items]}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.post("/commitments", status_code=201)
+    def create_commitment(body: CommitmentCreateRequest) -> dict[str, Any]:
+        try:
+            rec = _dots().proactive.create_commitment(
+                title=body.title,
+                due_at=body.due_at,
+                checklist=body.checklist,
+                reminder_at=body.reminder_at,
+                source_ref=body.source_ref,
+                source_excerpt=body.source_excerpt,
+                mission_id=body.mission_id,
+            )
+            return {"commitment": rec.to_dict()}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.patch("/commitments/{commitment_id}")
+    def update_commitment(commitment_id: str, body: CommitmentUpdateRequest) -> dict[str, Any]:
+        try:
+            rec = _dots().proactive.update_commitment(
+                commitment_id,
+                status=body.status,
+                checklist=body.checklist,
+                reminder_at=body.reminder_at,
+            )
+            return {"commitment": rec.to_dict()}
+        except Exception as error:
+            _raise_http(error)
+
+    @router.get("/commitments/{commitment_id}/ics")
+    def export_commitment_ics(commitment_id: str) -> Response:
+        try:
+            ics_text = _dots().proactive.render_ics(commitment_id)
+            return Response(
+                content=ics_text,
+                media_type="text/calendar; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{commitment_id}.ics"'},
             )
         except Exception as error:
             _raise_http(error)

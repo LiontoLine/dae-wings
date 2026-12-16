@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from daedalus.application.identity import OwnerRegistry
 from daedalus.domain.fsm import RunState
 from daedalus.harness.contracts import MissionConstraints, TriggerKind
 from daedalus.harness.evidence import audit_draft_evidence, index_workspace_sources, sha256_text, short_hash
+from daedalus.harness.handoff import HandoffError
 from daedalus.harness.proactive_sources import SourceStatus, harvest_proactive_evidence
 from daedalus.harness.runtime import DotsRuntime, DotsRuntimeError
 from daedalus.harness.triggers import TriggerPlan
@@ -255,15 +257,24 @@ def test_standby_instance_run_chat_refused_and_fallback_reconcile_guards_rowcoun
             assert rec == []
             assert rt1.missions.get_mission(m.mission_id).status is RunState.RUNNING
 
-            # Simulate a RUNNING mission with blank active_session_id whose update matches 0 rows (raced away)
-            rt1.missions.pause_mission(m.mission_id, actor="owner", reason="paused_by_owner")
+            # Race simulation: while reconcile tries to recover `m`, another caller pauses it first
+            # so the fallback UPDATE hits cur.rowcount == 0 and must NOT append a spurious MissionPaused event.
+            orig_recover = rt1.missions.recover_crashed_session
+
+            def _raced_recover(mid_arg: str, **_kw: Any) -> Any:
+                if mid_arg == m.mission_id:
+                    with store1.transaction() as conn:
+                        conn.execute(
+                            "UPDATE missions SET status = 'PAUSED', active_session_id = '' WHERE mission_id = ?",
+                            (m.mission_id,),
+                        )
+                    raise HandoffError("simulated concurrent pause")
+                return orig_recover(mid_arg, **_kw)
+
+            rt1.missions.recover_crashed_session = _raced_recover  # type: ignore[method-assign]
             events_before = len(store1.events_for(f"mission:{m.mission_id}"))
-            with store1.transaction() as conn:
-                conn.execute(
-                    "UPDATE missions SET status = 'PAUSED', active_session_id = '' WHERE mission_id = ?",
-                    (m.mission_id,),
-                )
-            # Direct zero-row fallback check
+            reconciled = rt1.missions.reconcile_orphaned_running_missions()
+            assert reconciled == []
             assert len(store1.events_for(f"mission:{m.mission_id}")) == events_before
             assert ses.session_id
         finally:
@@ -319,16 +330,24 @@ def test_truncated_patrol_and_old_blocked_mission_status_filter(tmp_path: Path) 
             model_factory=lambda: _ScriptedModel(responses),
         )
         try:
-            # Create 1 old PAUSED mission + 35 newer COMPLETED missions
+            # Create 1 old PAUSED mission (3 days ago relative to UTC now) + 35 newer COMPLETED missions
+            now_utc = datetime.now(UTC)
+            old_ts = (now_utc - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
             old_blocked = rt.create_mission(title="OldBlocked", objective="old blocker")
             rt.missions.pause_mission(old_blocked.mission_id, actor="owner", reason="paused_by_owner")
+            with store.transaction() as conn:
+                conn.execute(
+                    "UPDATE missions SET created_at = ?, updated_at = ? WHERE mission_id = ?",
+                    (old_ts, old_ts, old_blocked.mission_id),
+                )
             for idx in range(35):
                 cm = rt.create_mission(title=f"Completed_{idx}", objective="done")
                 s, _ = rt.missions.start_session(cm.mission_id, actor="user")
+                newer_ts = (now_utc - timedelta(minutes=35 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 with store.transaction() as conn:
                     conn.execute(
                         "UPDATE missions SET status = 'COMPLETED', updated_at = ? WHERE mission_id = ?",
-                        (f"2026-12-12T12:{idx:02d}:00Z", cm.mission_id),
+                        (newer_ts, cm.mission_id),
                     )
                     conn.execute(
                         "UPDATE sessions SET status = 'COMPLETED' WHERE session_id = ?",
@@ -337,7 +356,7 @@ def test_truncated_patrol_and_old_blocked_mission_status_filter(tmp_path: Path) 
 
             trg = rt.create_trigger(mission_id="auto", template_id="hourly_patrol", enabled=False)
             plan = rt.triggers.get_plan(trg["trigger_id"])
-            pack_old = harvest_proactive_evidence(rt, mission_id=trg["mission_id"], plan=plan, local_date="2026-12-12")
+            pack_old = harvest_proactive_evidence(rt, mission_id=trg["mission_id"], plan=plan, local_date=now_utc.strftime("%Y-%m-%d"))
             assert any("OldBlocked" in a for a in pack_old.detected_anomalies)
 
             # Create >50 PAUSED missions (triggers SourceStatus.TRUNCATED on missions:active)

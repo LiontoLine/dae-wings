@@ -1089,7 +1089,7 @@
           var gradeCode = String(lastRun.delivery_grade || "").toUpperCase();
           var execStatus = String(lastRun.execution_status || "").toUpperCase();
           var gradeZhMap = {
-            VERIFIED: "已验证",
+            VERIFIED: "文件与来源已核验",
             GENERATED: "已生成",
             EXECUTED: "已执行",
             REPLIED: "已回复",
@@ -2882,23 +2882,23 @@
         ctaLabel: "✨ 打开工作复盘",
         action: "brief",
       });
-    } else if (hour < 11) {
+    } else if (radarItems.length > 0 && hour < 11) {
       personal.push({
         id: "rem-morning-brief",
         category: "reminder",
         priority: 52,
-        badge: "☀️ 早间提醒",
-        speech: "早安！昨晚我把本地提交和白名单通知都汇总好啦，先花十秒看眼「昨日复盘」吧～",
+        badge: "☀️ 晨间动向",
+        speech: "早安！昨晚雷达里记录了 " + radarItems.length + " 条本地/通知线索，想看一眼「昨日复盘」时告诉我～",
         ctaLabel: "✨ 打开昨日复盘",
         action: "brief",
       });
-    } else if (hour >= 19) {
+    } else if (radarItems.length > 0 && hour >= 19) {
       personal.push({
         id: "rem-evening-wrap",
         category: "reminder",
         priority: 52,
-        badge: "🌙 晚间提醒",
-        speech: "忙了一天辛苦啦！点进「今日动态」瞄一眼今天的产出与未完成项，安心收尾～",
+        badge: "🌙 晚间动态",
+        speech: "今天雷达里共有 " + radarItems.length + " 条任务与产出动态，想收尾时可以看看「今日工作复盘」～",
         ctaLabel: "✨ 看看今日工作复盘",
         action: "brief",
       });
