@@ -47,6 +47,9 @@ class CodingExecutionRequest:
     plan_only: bool = False
     max_attempts: int = 2
     isolation: str = "auto"
+    max_files_changed: int = 0
+    max_diff_lines: int = 0
+    max_lines_deleted: int = 0
 
 
 class CodingExecutionBackend(Protocol):
@@ -62,6 +65,9 @@ def _build_bundle(
     target_paths: tuple[str, ...],
     test_command: str,
     isolation: str,
+    max_files_changed: int = 0,
+    max_diff_lines: int = 0,
+    max_lines_deleted: int = 0,
 ) -> SpecBundle:
     criteria = (
         AcceptanceCriterion(
@@ -96,9 +102,24 @@ def _build_bundle(
             goal_id=goal_id,
             fs_whitelist=target_paths,
             isolation=isolation or "auto",
+            max_files_changed=max(0, int(max_files_changed)),
+            max_diff_lines=max(0, int(max_diff_lines)),
+            max_lines_deleted=max(0, int(max_lines_deleted)),
         ),
         meta=MetaSpec.default(),
     )
+
+
+def _check_diff_limits(diff: Any, changed_paths: tuple[str, ...], boundary: BoundarySpec) -> list[str]:
+    violations: list[str] = []
+    if boundary.max_files_changed > 0 and len(changed_paths) > boundary.max_files_changed:
+        violations.append(f"changed {len(changed_paths)} files > max_files_changed ({boundary.max_files_changed})")
+    if boundary.max_lines_deleted > 0 and diff.deletions > boundary.max_lines_deleted:
+        violations.append(f"deleted {diff.deletions} lines > max_lines_deleted ({boundary.max_lines_deleted})")
+    total_lines = diff.insertions + diff.deletions
+    if boundary.max_diff_lines > 0 and total_lines > boundary.max_diff_lines:
+        violations.append(f"diff {total_lines} lines > max_diff_lines ({boundary.max_diff_lines})")
+    return violations
 
 
 class LocalWorktreeCodingBackend:
@@ -135,6 +156,9 @@ class LocalWorktreeCodingBackend:
             target_paths=request.target_paths,
             test_command=request.test_command,
             isolation=request.isolation or self._isolation,
+            max_files_changed=request.max_files_changed,
+            max_diff_lines=request.max_diff_lines,
+            max_lines_deleted=request.max_lines_deleted,
         )
         bundle.validate()
         spec_digest = bundle.digest()
@@ -213,6 +237,13 @@ class LocalWorktreeCodingBackend:
                     revision_feedback = msg
                     break  # Boundary/MetaSpec violation fails closed without retry.
 
+                size_violations = _check_diff_limits(diff, changed, bundle.boundary)
+                if size_violations:
+                    msg = "diff budget violation: " + "; ".join(size_violations)
+                    notes.append(f"attempt {attempt}: {msg}")
+                    revision_feedback = msg
+                    break
+
                 try:
                     assert_outbound_clean(diff.patch, where="coding_repo_diff")
                 except SecretInPayload as leak:
@@ -242,6 +273,10 @@ class LocalWorktreeCodingBackend:
                         break
                     if not post_decision.allowed:
                         notes.append(f"attempt {attempt}: post-test boundary violation: " + "; ".join(post_decision.violations))
+                        break
+                    post_size_violations = _check_diff_limits(post_diff, post_changed, bundle.boundary)
+                    if post_size_violations:
+                        notes.append(f"attempt {attempt}: post-test diff budget violation: " + "; ".join(post_size_violations))
                         break
                     try:
                         assert_outbound_clean(post_diff.patch, where="coding_repo_post_test_diff")
@@ -349,6 +384,9 @@ def register_coding_repo_tool(
             plan_only=bool(args.get("plan_only", False)),
             max_attempts=int(args.get("max_attempts", 2) or 2),
             isolation=isolation,
+            max_files_changed=int(args.get("max_files_changed", 0) or 0),
+            max_diff_lines=int(args.get("max_diff_lines", 0) or 0),
+            max_lines_deleted=int(args.get("max_lines_deleted", 0) or 0),
         )
         return executor.execute(req)
 
@@ -375,6 +413,9 @@ def register_coding_repo_tool(
                     "test_command": {"type": "string"},
                     "plan_only": {"type": "boolean"},
                     "max_attempts": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "max_files_changed": {"type": "integer", "minimum": 0},
+                    "max_diff_lines": {"type": "integer", "minimum": 0},
+                    "max_lines_deleted": {"type": "integer", "minimum": 0},
                 },
                 "additionalProperties": False,
             },

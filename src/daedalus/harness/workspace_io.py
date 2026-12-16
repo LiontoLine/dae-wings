@@ -125,24 +125,60 @@ def list_workspace_files(runtime: Any, mission_id: str, *, max_files: int = 120)
     if not root.is_dir():
         return {"mission_id": mission_id, "workspace_root": str(root), "files": []}
     cap = max(1, min(int(max_files), 500))
+    root_resolved = root.resolve()
+    try:
+        root_stat = root_resolved.stat()
+    except OSError:
+        return {"mission_id": mission_id, "workspace_root": str(root), "files": []}
+
     entries: list[tuple[float, dict[str, Any]]] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_WORKSPACE_DIRS and not d.startswith("."))
-        cur = Path(dirpath)
-        for fname in sorted(filenames):
-            if fname.startswith("."):
+    stack: list[tuple[Path, tuple[str, ...], frozenset[tuple[int, int]]]] = [
+        (root_resolved, (), frozenset({(root_stat.st_dev, root_stat.st_ino)}))
+    ]
+    while stack:
+        cur_dir, rel_parts, ancestors = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                children = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        dirs_to_push: list[tuple[Path, tuple[str, ...], frozenset[tuple[int, int]]]] = []
+        for child in children:
+            name = child.name
+            if name.startswith("."):
                 continue
-            candidate = cur / fname
+            child_parts = (*rel_parts, name)
+            logical_rel = "/".join(child_parts)
+            if matches_any(ALWAYS_DENIED_PATHS, normalize_path(logical_rel)):
+                continue
             try:
-                if candidate.is_symlink():
+                is_link = child.is_symlink()
+                if child.is_dir(follow_symlinks=True):
+                    if name in _IGNORED_WORKSPACE_DIRS:
+                        continue
+                    if is_link and child_parts[0] == "sources":
+                        continue
+                    target = Path(child.path).resolve()
+                    if not target.is_relative_to(root_resolved):
+                        continue
+                    resolved_dir_rel = target.relative_to(root_resolved).as_posix()
+                    if resolved_dir_rel != "." and matches_any(ALWAYS_DENIED_PATHS, normalize_path(resolved_dir_rel)):
+                        continue
+                    dst = target.stat()
+                    dir_key = (dst.st_dev, dst.st_ino)
+                    if dir_key in ancestors:
+                        continue
+                    dirs_to_push.append((target, child_parts, ancestors | {dir_key}))
                     continue
-                resolved = candidate.resolve()
-                if not resolved.is_relative_to(root) or not resolved.is_file():
+                if is_link or not child.is_file(follow_symlinks=False):
+                    continue
+                resolved = Path(child.path).resolve()
+                if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+                    continue
+                resolved_rel = resolved.relative_to(root_resolved).as_posix()
+                if matches_any(ALWAYS_DENIED_PATHS, normalize_path(resolved_rel)):
                     continue
                 st = resolved.stat()
-                rel = resolved.relative_to(root).as_posix()
-                if matches_any(ALWAYS_DENIED_PATHS, normalize_path(rel)):
-                    continue
             except OSError:
                 continue
             suffix = resolved.suffix.lower()
@@ -150,8 +186,8 @@ def list_workspace_files(runtime: Any, mission_id: str, *, max_files: int = 120)
                 (
                     st.st_mtime,
                     {
-                        "path": rel,
-                        "name": fname,
+                        "path": logical_rel,
+                        "name": name,
                         "size_bytes": int(st.st_size),
                         "modified_at": datetime.fromtimestamp(st.st_mtime, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "is_markdown": suffix in {".md", ".markdown"},
@@ -159,6 +195,8 @@ def list_workspace_files(runtime: Any, mission_id: str, *, max_files: int = 120)
                     },
                 )
             )
+        for item in reversed(dirs_to_push):
+            stack.append(item)
     entries.sort(key=lambda item: (-item[0], item[1]["path"]))
     return {
         "mission_id": mission_id,

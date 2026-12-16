@@ -29,9 +29,9 @@ from daedalus.harness.tools.coding_repo import register_coding_repo_tool
 from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
 from daedalus.harness.verifier import _inspect_deliverable_once, _safe_workspace_file
 from daedalus.harness.workspace import LocalDirWorkspace
-from daedalus.harness.workspace_io import DotsRuntimeError, read_workspace_file
+from daedalus.harness.workspace_io import DotsRuntimeError, list_workspace_files, read_workspace_file
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
-from daedalus.infrastructure.git_sandbox import init_repo, initial_commit
+from daedalus.infrastructure.git_sandbox import GitSandbox, init_repo, initial_commit
 from daedalus.infrastructure.sandbox.base import Capability, IsolationReport
 from daedalus.infrastructure.sandbox.host import HostProcessDriver
 from daedalus.infrastructure.sandbox.probe import DriverRegistry, IsolationUnavailable
@@ -180,6 +180,57 @@ def test_sandbox_driver_never_silently_downgrades_and_coding_repo_enforces_metas
         )
         assert not denied.ok and ("Meta-Spec" in denied.error or "protected" in denied.error)
 
+        # T1.1: Diff size limits (`max_files_changed`, `max_diff_lines`, `max_lines_deleted`) fail closed.
+        (repo / "b.py").write_text("y = 1\n", encoding="utf-8")
+        initial_commit(repo, "add b.py")
+        head_before_budget = GitSandbox.main_commit(repo)
+        size_tools = ToolRegistry()
+        register_coding_repo_tool(
+            size_tools,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(
+                ops=(
+                    FileOp(op="write", path="a.py", content="x = 1\nx = 2\nx = 3\nx = 4\nx = 5\n"),
+                    FileOp(op="write", path="b.py", content="y = 2\n"),
+                )
+            ),
+            allowed_repo_roots=(tmp_path,),
+            isolation="host-process",
+        )
+        size_ex = ToolExecutor(size_tools, ActionPolicyEngine(), blob_store=blobs)
+        too_many_files = size_ex.execute(
+            ToolCall(
+                call_id="c-files",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo),
+                    "goal": "touch 2 files with max 1",
+                    "target_paths": ["a.py", "b.py"],
+                    "max_files_changed": 1,
+                },
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not too_many_files.ok and "max_files_changed" in too_many_files.output
+        too_many_lines = size_ex.execute(
+            ToolCall(
+                call_id="c-lines",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo),
+                    "goal": "exceed diff line cap",
+                    "target_paths": ["a.py", "b.py"],
+                    "max_diff_lines": 3,
+                },
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not too_many_lines.ok and "max_diff_lines" in too_many_lines.output
+        assert GitSandbox.main_commit(repo) == head_before_budget
+        fail_ev = store.list_events_by_prefix("coding_repo:", limit=2)
+        assert len(fail_ev) >= 2 and all(ev.event_type == "RunFailed" for ev in fail_ev)
+
 
 def test_event_store_sequence_conflict_and_legacy_db_upgrade_preserves_data(tmp_path: Path) -> None:
     """EventStore enforces monotonic sequences and upgrades older DBs to schema v8 without data loss."""
@@ -267,31 +318,40 @@ def test_workspace_write_verify_and_preview_share_identical_symlink_policy(tmp_p
             (mroot / "real_out").mkdir(parents=True, exist_ok=True)
             (mroot / "real_out" / "report.md").write_text("# 报告\n正文内容\n", encoding="utf-8")
             (mroot / "dir_link").symlink_to(mroot / "real_out", target_is_directory=True)
+            (mroot / "real_out" / "cycle_link").symlink_to(mroot / "real_out", target_is_directory=True)
+            (mroot / "sources").mkdir(exist_ok=True)
+            (mroot / "sources" / "src_dir_link").symlink_to(mroot / "real_out", target_is_directory=True)
             (mroot / "leaf_link.md").symlink_to(mroot / "real_out" / "report.md")
             (mroot / "escape_dir").symlink_to(outside, target_is_directory=True)
 
             ws = LocalDirWorkspace(mroot, blob_store=rt.blob_store)
+            listed_paths = {f["path"] for f in list_workspace_files(rt, mission.mission_id)["files"]}
 
-            # 1) Regular file through internal directory symlink: allowed by write, verify, and preview.
+            # 1) Regular file through internal directory symlink: allowed by write, verify, preview, AND list!
             ws.resolve_path("dir_link/report.md", for_write=True)
             assert _safe_workspace_file(mroot, "dir_link/report.md")[0] is True
             assert _inspect_deliverable_once(mroot, "dir_link/report.md")[0] == "ok"
             assert "正文内容" in read_workspace_file(rt, mission.mission_id, "dir_link/report.md")["content"]
+            assert "dir_link/report.md" in listed_paths
+            assert not any("cycle_link" in p for p in listed_paths)
+            assert not any(p.startswith("sources/src_dir_link") for p in listed_paths)
 
-            # 2) Leaf symlink: refused consistently by write, verify, and preview.
+            # 2) Leaf symlink: refused consistently by write, verify, preview, and list.
             with pytest.raises(BoundaryViolation):
                 ws.resolve_path("leaf_link.md", for_write=True)
             assert _safe_workspace_file(mroot, "leaf_link.md")[0] is False
             assert _inspect_deliverable_once(mroot, "leaf_link.md")[0] == "missing"
             with pytest.raises(DotsRuntimeError):
                 read_workspace_file(rt, mission.mission_id, "leaf_link.md")
+            assert "leaf_link.md" not in listed_paths
 
-            # 3) Escaping symlink: refused consistently by write, verify, and preview.
+            # 3) Escaping symlink: refused consistently by write, verify, preview, and list.
             with pytest.raises(BoundaryViolation):
                 ws.resolve_path("escape_dir/secret.md", for_write=True)
             assert _safe_workspace_file(mroot, "escape_dir/secret.md")[0] is False
             assert _inspect_deliverable_once(mroot, "escape_dir/secret.md")[0] == "missing"
             with pytest.raises(DotsRuntimeError):
                 read_workspace_file(rt, mission.mission_id, "escape_dir/secret.md")
+            assert not any("escape_dir" in p or "secret.md" in p for p in listed_paths)
         finally:
             rt.close()
