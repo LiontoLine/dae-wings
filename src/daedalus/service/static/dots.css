@@ -4814,6 +4814,11 @@ pre,
   flex-wrap: wrap;
 }
 
+.wings-proactive-actions[hidden],
+.wings-proactive-result[hidden] {
+  display: none !important;
+}
+
 .wings-proactive-dismiss {
   color: var(--w-ink-faint);
 }

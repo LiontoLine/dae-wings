@@ -732,6 +732,9 @@ class DotsRuntime:
             exclude_mission_ids=exclude_mids,
         )
         rem_rec = self.proactive.reconcile_orphaned_dispatching_reminders()
+        inprog_rec = self.proactive.reconcile_orphaned_in_progress_actions(
+            active_instance_id=self.instance_id
+        )
         share_rec = self.shares.recover_orphaned_processing()
         for sid in share_rec:
             self.radar.update_item_status_by_ref(
@@ -756,6 +759,7 @@ class DotsRuntime:
             "triggers": trigger_rec,
             "missions": mission_rec,
             "dispatching_reminders_recovered": rem_rec,
+            "in_progress_actions_recovered": inprog_rec,
             "processing_shares_recovered": share_rec,
         }
 
@@ -808,7 +812,7 @@ class DotsRuntime:
             all_delivered = list(dict.fromkeys([*cmt.reminder_delivered_channels, *newly_delivered]))
             failed = [r for r in receipts if not r.ok and not r.skipped]
             if all_delivered and not failed:
-                updated = self.proactive.record_reminder_outcome(
+                updated, applied = self.proactive.record_reminder_outcome_checked(
                     cmt.commitment_id,
                     outcome="delivered",
                     expected_version=cmt.reminder_version,
@@ -819,7 +823,7 @@ class DotsRuntime:
                 ev_type = "commitment_reminder_delivered"
             elif failed:
                 err_msg = "; ".join(f"{r.channel_name}:{r.detail}" for r in failed[:2])
-                updated = self.proactive.record_reminder_outcome(
+                updated, applied = self.proactive.record_reminder_outcome_checked(
                     cmt.commitment_id,
                     outcome="retryable",
                     error=err_msg,
@@ -830,7 +834,7 @@ class DotsRuntime:
                 eff_outcome = updated.reminder_status if updated is not None else "retryable"
                 ev_type = "commitment_reminder_failed"
             else:
-                updated = self.proactive.record_reminder_outcome(
+                updated, applied = self.proactive.record_reminder_outcome_checked(
                     cmt.commitment_id,
                     outcome="unavailable",
                     error="no_enabled_channel",
@@ -839,6 +843,20 @@ class DotsRuntime:
                 )
                 eff_outcome = "unavailable"
                 ev_type = "commitment_reminder_unavailable"
+
+            if not applied:
+                decisions.append(
+                    FireDecision(
+                        trigger_id=f"commitment:{cmt.commitment_id}",
+                        mission_id=cmt.mission_id or "commitment",
+                        fired=False,
+                        reason="commitment_reminder_stale_version",
+                        dedup_key=f"cmt:{cmt.commitment_id}:{cmt.reminder_at}:v{cmt.reminder_version}",
+                        fires_today=0,
+                        run_id=cmt.commitment_id,
+                    )
+                )
+                continue
 
             payload = (updated or cmt).to_dict()
             payload["ics_url"] = ics_url
@@ -1759,6 +1777,14 @@ class DotsRuntime:
                 or bool(trigger_run_id)
                 or str(actor or "").strip().lower().startswith("trigger:")
             )
+            resumed_paused_ids: tuple[str, ...] = ()
+            if (
+                not is_scheduled_run
+                and not share_batch_ids
+                and str(actor or "").strip().lower() not in {"mobile", "recovery"}
+            ):
+                paused_shares = self.shares.list_paused_for_mission(mission_id)
+                resumed_paused_ids = tuple(it.share_id for it in paused_shares)
             auth_snapshot: dict[str, Any] = {
                 "enabled_capabilities": list(normalized_caps) if normalized_caps is not None else None,
                 "thinking_effort": eff_config.thinking_effort,
@@ -1767,6 +1793,7 @@ class DotsRuntime:
                 "auto_recall_memory": auto_recall,
                 "is_scheduled": is_scheduled_run,
                 "share_batch_ids": list(share_batch_ids) if share_batch_ids else [],
+                "resumed_paused_share_ids": list(resumed_paused_ids) if resumed_paused_ids else [],
             }
             memory_input_text = user_text if user_text is not None else message
             prior_history = self.events.conversation_history(mission_id)
@@ -2111,11 +2138,20 @@ class DotsRuntime:
                     result = _execute()
                 except Exception as error:
                     _handle_failure(error)
-                    if share_batch_ids:
-                        self._finalize_share_batch(share_batch_ids, result=None, error=error)
+                    if share_batch_ids or resumed_paused_ids:
+                        self._finalize_share_batch(
+                            share_batch_ids,
+                            resumed_paused_ids=resumed_paused_ids,
+                            result=None,
+                            error=error,
+                        )
                     raise
-                if share_batch_ids:
-                    self._finalize_share_batch(share_batch_ids, result=result)
+                if share_batch_ids or resumed_paused_ids:
+                    self._finalize_share_batch(
+                        share_batch_ids,
+                        resumed_paused_ids=resumed_paused_ids,
+                        result=result,
+                    )
                 with self._lock:
                     self._reserved_missions.discard(mission_id)
                 if result.status is RunState.COMPLETED and self.shares.count_queued_for_mission(mission_id) > 0:
@@ -2147,10 +2183,11 @@ class DotsRuntime:
                     _handle_failure(error)
                     return None
                 finally:
-                    if share_batch_ids:
+                    if share_batch_ids or resumed_paused_ids:
                         try:
                             self._finalize_share_batch(
                                 share_batch_ids,
+                                resumed_paused_ids=resumed_paused_ids,
                                 result=bg_result,
                                 error=bg_err,
                             )
@@ -2827,9 +2864,12 @@ class DotsRuntime:
                     f"源分享文件过大（{st.st_size} bytes），超出只读挂载上限"
                 )
             raw_text = read_utf8_exact(resolved)
-            source_sha = sha256_text(raw_text)
+            canonical_disk = redact_text(raw_text)
+            disk_sha = sha256_text(canonical_disk)
+            expected_sha = str(item.blob_sha256 or "").strip()
+            version_drifted = bool(expected_sha and disk_sha != expected_sha)
 
-            if item.mission_id == clean_target:
+            if item.mission_id == clean_target and not version_drifted:
                 results.append(
                     {
                         **item.to_dict(),
@@ -2837,12 +2877,22 @@ class DotsRuntime:
                         "mounted": True,
                         "already_in_mission": True,
                         "source_mission_id": item.mission_id,
-                        "mounted_sha256": source_sha,
+                        "mounted_sha256": disk_sha,
                     }
                 )
                 continue
 
-            mounted_name = sanitize_source_filename(f"recalled_{item.share_id}_{Path(rel_clean).name}")
+            mount_text = raw_text
+            if version_drifted:
+                try:
+                    mount_text = self.blob_store.get_text(expected_sha)
+                except (FileNotFoundError, ValueError) as blob_err:
+                    raise ProactiveActionError(
+                        f"源分享不可变版本缺失或已损坏（{expected_sha[:8]}）：{blob_err}"
+                    ) from blob_err
+            source_sha = expected_sha or disk_sha
+            disp_name = Path(item.original_filename or rel_clean).name
+            mounted_name = sanitize_source_filename(f"recalled_{item.share_id}_{disp_name}")
             header = (
                 "<!-- Daedalus Authorized Cross-Mission Share Mount\n"
                 f"share_id: {item.share_id}\n"
@@ -2852,9 +2902,9 @@ class DotsRuntime:
                 f"source_app: {item.source_app}\n"
                 "-->\n\n"
             )
-            mounted_content = header + raw_text
+            mounted_content = header + mount_text
             if len(mounted_content.encode("utf-8")) > MAX_SOURCE_UPLOAD_BYTES:
-                mounted_content = raw_text
+                mounted_content = mount_text
             ing_report = self.ingest_sources(
                 clean_target,
                 [{"name": mounted_name, "content": mounted_content}],
@@ -3674,33 +3724,56 @@ class DotsRuntime:
         self,
         share_batch_ids: tuple[str, ...],
         *,
+        resumed_paused_ids: tuple[str, ...] = (),
         result: LoopResult | None,
         error: Exception | None = None,
     ) -> str:
-        """Bind each `ShareItem` & radar entry to real execution status + per-item content read evidence."""
-        if not share_batch_ids:
+        """Bind each `ShareItem` & radar entry to real execution status + content-version read evidence."""
+        if not share_batch_ids and not resumed_paused_ids:
             return ""
+        if isinstance(error, MissionAutoResumeBlockedError):
+            if share_batch_ids:
+                self.shares.mark_status(share_batch_ids, "paused")
+                for sid in share_batch_ids:
+                    self.radar.update_item_status_by_ref(
+                        sid,
+                        status="attention",
+                        outcome="任务已被人工暂停，等待恢复",
+                    )
+            return "paused"
         if error is not None or result is None or result.status in {RunState.FAILED, RunState.CANCELLED}:
-            share_st, radar_st, radar_out = "failed", "attention", "整理执行失败，待重试"
-            self.shares.mark_status(share_batch_ids, share_st)
-            for sid in share_batch_ids:
-                self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
-            return share_st
+            if share_batch_ids:
+                self.shares.mark_status(share_batch_ids, "failed")
+                for sid in share_batch_ids:
+                    self.radar.update_item_status_by_ref(
+                        sid,
+                        status="attention",
+                        outcome="整理执行失败，待重试",
+                    )
+            return "failed"
         if result.status in {RunState.PAUSED, RunState.WAITING_EVENT}:
-            share_st, radar_st, radar_out = "paused", "attention", "会话已暂停，等待人工恢复整理"
-            self.shares.mark_status(share_batch_ids, share_st)
-            for sid in share_batch_ids:
-                self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
-            return share_st
+            if share_batch_ids:
+                self.shares.mark_status(share_batch_ids, "paused")
+                for sid in share_batch_ids:
+                    self.radar.update_item_status_by_ref(
+                        sid,
+                        status="attention",
+                        outcome="会话已暂停，等待人工恢复整理",
+                    )
+            return "paused"
         if result.status is RunState.AWAITING_APPROVAL:
-            share_st, radar_st, radar_out = "awaiting_approval", "attention", "待人工签批后继续整理"
-            self.shares.mark_status(share_batch_ids, share_st)
-            for sid in share_batch_ids:
-                self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
-            return share_st
+            if share_batch_ids:
+                self.shares.mark_status(share_batch_ids, "awaiting_approval")
+                for sid in share_batch_ids:
+                    self.radar.update_item_status_by_ref(
+                        sid,
+                        status="attention",
+                        outcome="待人工签批后继续整理",
+                    )
+            return "awaiting_approval"
         if result.status is RunState.COMPLETED:
             content_read_tools = {"fs_read", "source_read"}
-            read_paths: set[str] = set()
+            observed_reads: list[tuple[str, str]] = []
             for trace in result.traces:
                 call_paths_by_id: dict[str, tuple[str, str]] = {}
                 for tc in trace.tool_calls:
@@ -3727,31 +3800,45 @@ class DotsRuntime:
                     ):
                         raw_path = str(trace.tool_calls[idx].get("path") or "").strip()
                     norm = raw_path.replace("\\", "/").strip().lstrip("./").lstrip("/")
-                    if norm:
-                        read_paths.add(norm)
+                    if not norm:
+                        continue
+                    obs_sha = str(tres.get("blob_sha256") or "").strip()
+                    if not obs_sha and not bool(tres.get("truncated")):
+                        out_txt = str(tres.get("output") or "")
+                        if out_txt:
+                            obs_sha = sha256_text(out_txt)
+                    observed_reads.append((norm, obs_sha))
 
-            items = self.shares.get_shares_by_ids(share_batch_ids)
+            def _item_read_with_version(it: Any) -> bool:
+                rel_norm = str(it.rel_path or "").replace("\\", "/").strip().lstrip("./").lstrip("/")
+                if not rel_norm:
+                    return False
+                fname = Path(rel_norm).name
+                expected_sha = str(getattr(it, "blob_sha256", "") or "").strip()
+                for norm, obs_sha in observed_reads:
+                    path_ok = norm == rel_norm or (
+                        bool(fname)
+                        and norm == f"sources/{fname}"
+                        and (rel_norm == f"sources/{fname}" or rel_norm.endswith(f"/{fname}"))
+                    )
+                    if not path_ok:
+                        continue
+                    if expected_sha and obs_sha and obs_sha != expected_sha:
+                        continue
+                    if expected_sha and not obs_sha:
+                        continue
+                    return True
+                return False
+
+            items = self.shares.get_shares_by_ids(share_batch_ids) if share_batch_ids else []
             all_read = bool(items)
             for it in items:
-                rel_norm = str(it.rel_path or "").replace("\\", "/").strip().lstrip("./").lstrip("/")
-                fname = Path(rel_norm).name if rel_norm else ""
-                was_read = bool(
-                    rel_norm
-                    and (
-                        rel_norm in read_paths
-                        or (
-                            fname
-                            and f"sources/{fname}" in read_paths
-                            and (rel_norm == f"sources/{fname}" or rel_norm.endswith(f"/{fname}"))
-                        )
-                    )
-                )
-                if was_read:
+                if _item_read_with_version(it):
                     self.shares.mark_status((it.share_id,), "processed")
                     self.radar.update_item_status_by_ref(
                         it.share_id,
                         status="completed",
-                        outcome="已读取原文并提炼重点",
+                        outcome="已读取对应版本原文并提炼重点",
                     )
                 else:
                     all_read = False
@@ -3759,15 +3846,30 @@ class DotsRuntime:
                     self.radar.update_item_status_by_ref(
                         it.share_id,
                         status="attention",
-                        outcome="未读取该分享原文，请人工核对",
+                        outcome="未读取该版本分享原文，请人工核对",
                     )
-            return "processed" if all_read else "needs_review"
 
-        share_st, radar_st, radar_out = "needs_review", "attention", "处理状态待确认"
-        self.shares.mark_status(share_batch_ids, share_st)
-        for sid in share_batch_ids:
-            self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
-        return share_st
+            if resumed_paused_ids:
+                paused_items = self.shares.get_shares_by_ids(resumed_paused_ids)
+                for p_it in paused_items:
+                    if p_it.processing_status != "paused":
+                        continue
+                    if _item_read_with_version(p_it):
+                        self.shares.mark_status((p_it.share_id,), "processed")
+                        self.radar.update_item_status_by_ref(
+                            p_it.share_id,
+                            status="completed",
+                            outcome="人工恢复并读取原文完成整理",
+                        )
+            return ("processed" if all_read else "needs_review") if items else "resumed"
+
+        if share_batch_ids:
+            share_st, radar_st, radar_out = "needs_review", "attention", "处理状态待确认"
+            self.shares.mark_status(share_batch_ids, share_st)
+            for sid in share_batch_ids:
+                self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
+            return share_st
+        return ""
 
     def _drain_share_inbox_queue(
         self,
@@ -3784,7 +3886,6 @@ class DotsRuntime:
                 return {"dispatched": False, "reason": "mission_busy", "batch_ids": []}
             mission = self.missions.get_mission(mission_id)
             if mission is not None and mission.status in {
-                RunState.PAUSED,
                 RunState.AWAITING_APPROVAL,
                 RunState.WAITING_EVENT,
                 RunState.CANCELLED,
@@ -3942,19 +4043,34 @@ class DotsRuntime:
         raw_name = filename.strip() or f"share-{app_slug}-{new_id('f')[-6:]}.md"
         if not Path(raw_name).suffix:
             raw_name += ".md"
+        orig_safe_name = sanitize_source_filename(raw_name)
+        canonical_text = redact_text(doc_content)
+        blob_sha = self.blob_store.put_text(canonical_text, redact_secrets=False).sha256
+        target_name = orig_safe_name
+        ws_root = self._mission_workspace_dir(target_mid)
+        existing_source = ws_root / "sources" / orig_safe_name
+        if existing_source.is_file() and not existing_source.is_symlink():
+            try:
+                existing_canonical = redact_text(read_utf8_exact(existing_source))
+                if sha256_text(existing_canonical) != blob_sha:
+                    stem = Path(orig_safe_name).stem[:96]
+                    suffix = Path(orig_safe_name).suffix or ".md"
+                    target_name = sanitize_source_filename(f"{stem}__{blob_sha[:8]}{suffix}")
+            except Exception:  # noqa: BLE001
+                pass
         ingested_report = self.ingest_sources(
             target_mid,
-            [{"name": raw_name, "content": doc_content}],
+            [{"name": target_name, "content": doc_content}],
             actor=actor,
         )
         ingested_list = ingested_report.get("sources") or []
-        saved_file = ingested_list[0] if ingested_list else {"path": f"sources/{raw_name}"}
-        saved_rel = str(saved_file.get("path") or f"sources/{raw_name}")
+        saved_file = ingested_list[0] if ingested_list else {"path": f"sources/{target_name}"}
+        saved_rel = str(saved_file.get("path") or f"sources/{target_name}")
         saved_name = Path(saved_rel).name
 
         share_item, created = self.shares.record_share(
             source_app=clean_app,
-            title=clean_title or (clean_text.splitlines()[0][:60] if clean_text else saved_name),
+            title=clean_title or (clean_text.splitlines()[0][:60] if clean_text else orig_safe_name),
             url=clean_url,
             text_preview=(clean_text or decoded_body or clean_url)[:600],
             content_hash=content_hash,
@@ -3962,6 +4078,8 @@ class DotsRuntime:
             rel_path=saved_rel,
             mission_id=target_mid,
             processing_status="queued" if auto_chat else "saved",
+            original_filename=orig_safe_name,
+            blob_sha256=blob_sha,
         )
         if not created:
             return {

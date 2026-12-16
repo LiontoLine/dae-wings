@@ -602,10 +602,14 @@ class AgentLoop:
         actor: str = "harness",
     ) -> LoopResult:
         """Run one bounded session for `mission_id`, handling handoff, steering, and approvals."""
+        actor_l = str(actor or "").strip().lower()
+        allow_resume_from_user_pause = not (
+            actor_l.startswith("trigger:") or actor_l in {"mobile", "recovery"}
+        )
         session, bundle = self.missions.start_session(
             mission_id,
             actor=actor,
-            allow_resume_from_user_pause=not str(actor or "").strip().lower().startswith("trigger:"),
+            allow_resume_from_user_pause=allow_resume_from_user_pause,
         )
         active_constraints = bundle.mission.constraints
         seen_steering_version = bundle.mission.constraints_version

@@ -134,9 +134,12 @@ class ShareItem:
     received_at: str
     last_used_at: str = ""
     used_count: int = 0
+    original_filename: str = ""
+    blob_sha256: str = ""
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> ShareItem:
+        keys = set(row.keys())
         return cls(
             share_id=str(row["share_id"]),
             source_app=str(row["source_app"]),
@@ -152,6 +155,12 @@ class ShareItem:
             received_at=str(row["received_at"]),
             last_used_at=str(row["last_used_at"]),
             used_count=int(row["used_count"] or 0),
+            original_filename=str(row["original_filename"] or "")
+            if "original_filename" in keys
+            else "",
+            blob_sha256=str(row["blob_sha256"] or "")
+            if "blob_sha256" in keys
+            else "",
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -170,6 +179,8 @@ class ShareItem:
             "received_at": self.received_at,
             "last_used_at": self.last_used_at,
             "used_count": self.used_count,
+            "original_filename": self.original_filename,
+            "blob_sha256": self.blob_sha256,
         }
 
 
@@ -198,10 +209,22 @@ class ShareInboxStore:
                     processing_status TEXT NOT NULL DEFAULT 'saved',
                     received_at TEXT NOT NULL,
                     last_used_at TEXT NOT NULL DEFAULT '',
-                    used_count INTEGER NOT NULL DEFAULT 0
+                    used_count INTEGER NOT NULL DEFAULT 0,
+                    original_filename TEXT NOT NULL DEFAULT '',
+                    blob_sha256 TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(share_items)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("original_filename", "TEXT NOT NULL DEFAULT ''"),
+                ("blob_sha256", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE share_items ADD COLUMN {col_name} {col_ddl}")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_share_items_hash ON share_items (content_hash)"
             )
@@ -277,6 +300,8 @@ class ShareInboxStore:
         mission_id: str,
         topic: str = "",
         processing_status: str = "saved",
+        original_filename: str = "",
+        blob_sha256: str = "",
     ) -> tuple[ShareItem, bool]:
         """Persist a new `ShareItem` idempotently within target mission scope. Returns `(item, created)`."""
         st = str(processing_status or "saved").strip().lower()
@@ -304,8 +329,9 @@ class ShareInboxStore:
                 INSERT INTO share_items (
                     share_id, source_app, title, url, text_preview,
                     content_hash, client_share_id, rel_path, topic,
-                    mission_id, processing_status, received_at, last_used_at, used_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0)
+                    mission_id, processing_status, received_at, last_used_at, used_count,
+                    original_filename, blob_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?)
                 """,
                 (
                     sid,
@@ -320,6 +346,8 @@ class ShareInboxStore:
                     str(mission_id).strip(),
                     st,
                     now,
+                    str(original_filename or "").strip()[:200],
+                    str(blob_sha256 or "").strip()[:128],
                 ),
             )
             row = conn.execute(
@@ -425,6 +453,19 @@ class ShareInboxStore:
             "SELECT DISTINCT mission_id FROM share_items WHERE processing_status = 'queued'"
         ).fetchall()
         return [str(r["mission_id"]) for r in rows if str(r["mission_id"]).strip()]
+
+    def list_paused_for_mission(self, mission_id: str, *, limit: int = 50) -> list[ShareItem]:
+        """Return shares on `mission_id` currently held in `paused` state awaiting resume."""
+        rows = self.store.connection.execute(
+            """
+            SELECT * FROM share_items
+            WHERE mission_id = ? AND processing_status = 'paused'
+            ORDER BY received_at ASC
+            LIMIT ?
+            """,
+            (str(mission_id).strip(), max(1, int(limit))),
+        ).fetchall()
+        return [ShareItem.from_row(r) for r in rows]
 
     def recover_orphaned_processing(self) -> list[str]:
         """Recover crash-orphaned `processing` shares back to `queued` on startup/takeover."""

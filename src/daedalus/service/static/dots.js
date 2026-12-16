@@ -346,14 +346,30 @@
     });
 
     if (isCmtGroup && cmts.length) {
+      var cmtsById = {};
+      for (var ci = 0; ci < cmts.length; ci++) {
+        if (cmts[ci] && cmts[ci].commitment_id) {
+          cmtsById[cmts[ci].commitment_id] = cmts[ci];
+        }
+      }
       var matched = null;
-      for (var i = 0; i < cmts.length; i++) {
-        var c = cmts[i];
-        if (!c || c.title !== group.title) continue;
-        if (group.dueAt && c.due_at !== group.dueAt) continue;
-        if (group.missionId && c.mission_id && c.mission_id !== group.missionId) continue;
-        matched = c;
-        break;
+      // P1.1: Prefer immutable `action_key -> target_id -> commitment_id` binding so due_at edits never orphan history cards.
+      for (var oi = 0; oi < ops.length; oi++) {
+        var opFb = ops[oi] && ops[oi].action_key ? fbMap[ops[oi].action_key] : null;
+        if (opFb && opFb.target_id && cmtsById[opFb.target_id]) {
+          matched = cmtsById[opFb.target_id];
+          break;
+        }
+      }
+      if (!matched) {
+        for (var i = 0; i < cmts.length; i++) {
+          var c = cmts[i];
+          if (!c || c.title !== group.title) continue;
+          if (group.dueAt && c.due_at !== group.dueAt) continue;
+          if (group.missionId && c.mission_id && c.mission_id !== group.missionId) continue;
+          matched = c;
+          break;
+        }
       }
       if (matched) {
         if (matched.status === "completed") {
@@ -5840,6 +5856,8 @@
         if (actionType === "recall_shares" && state.activeMissionId && !payloadObj.mission_id) {
           payloadObj.mission_id = state.activeMissionId;
         }
+        var originMissionId = state.activeMissionId || "";
+        var originInputVal = inputBox ? String(inputBox.value || "") : "";
         proactiveAcceptBtn.disabled = true;
         api("/api/dots/proactive/actions/accept", {
           method: "POST",
@@ -5853,6 +5871,7 @@
           .then(function (res) {
             var resEl = proCard ? proCard.querySelector("[data-proactive-result]") : null;
             var statusPill = proCard ? proCard.querySelector("[data-proactive-status-pill]") : null;
+            var actWrap = proCard ? proCard.querySelector(".wings-proactive-actions") : null;
             if (res && res.commitment) {
               var cmt = res.commitment;
               var icsUrl = "/api/dots/commitments/" + encodeURIComponent(cmt.commitment_id) + "/ics";
@@ -5863,6 +5882,7 @@
                 statusPill.className = "dots-pill ok";
                 statusPill.textContent = cmt.reminder_status === "scheduled" ? "已安排" : "已保存";
               }
+              if (actWrap) actWrap.hidden = true;
               if (resEl) {
                 resEl.hidden = false;
                 resEl.innerHTML =
@@ -5885,7 +5905,10 @@
                   return "「" + (s.title || s.topic || s.mounted_rel_path || s.rel_path) + "」";
                 })
                 .join("、");
-              if (inputBox && res.shares.length) {
+              var stillSameMission = (state.activeMissionId || "") === originMissionId;
+              var draftUntouched = Boolean(inputBox && String(inputBox.value || "") === originInputVal);
+              var wrotePrompt = false;
+              if (stillSameMission && draftUntouched && inputBox && res.shares.length) {
                 inputBox.value =
                   "请结合我之前保存的 " +
                   titles +
@@ -5897,23 +5920,28 @@
                     })
                     .join(" ");
                 if (typeof inputBox.focus === "function") inputBox.focus();
+                wrotePrompt = true;
               }
-              if (state.activeMissionId) {
-                refreshWorkspaceFiles(state.activeMissionId);
+              if (stillSameMission && originMissionId) {
+                refreshWorkspaceFiles(originMissionId);
               }
               if (statusPill) {
                 statusPill.className = "dots-pill ok";
                 statusPill.textContent = "已挂载引用";
               }
+              if (actWrap) actWrap.hidden = true;
               if (resEl) {
                 resEl.hidden = false;
-                resEl.innerHTML = '<span class="dots-pill ok">已关联历史收藏：' + esc(titles || "无") + "</span>";
+                resEl.innerHTML = wrotePrompt
+                  ? '<span class="dots-pill ok">已关联历史收藏：' + esc(titles || "无") + "</span>"
+                  : '<span class="dots-pill ok">已挂载至原会话（未覆盖当前草稿）：' + esc(titles || "无") + "</span>";
               }
             } else if (res && res.memory) {
               if (statusPill) {
                 statusPill.className = "dots-pill ok";
                 statusPill.textContent = "已记住";
               }
+              if (actWrap) actWrap.hidden = true;
               if (resEl) {
                 resEl.hidden = false;
                 resEl.innerHTML = '<span class="dots-pill ok">已确认记住偏好</span>';
