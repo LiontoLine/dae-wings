@@ -21,8 +21,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from daedalus.harness.evidence import audit_draft_evidence, sha256_text, short_hash
+from daedalus.harness.evidence import (
+    MAX_SOURCE_UPLOAD_BYTES,
+    SourceEvidenceError,
+    audit_draft_evidence,
+    read_utf8_exact,
+    sha256_text,
+    short_hash,
+)
 from daedalus.harness.triggers import TriggerPlan
+from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
 
 _ALLOWED_TEXT_SUFFIXES = frozenset({".md", ".txt", ".markdown", ".json", ".yaml", ".yml", ".csv"})
 _SKIP_DIR_NAMES = frozenset({"dots_missions", ".service", "blobs", ".git", "__pycache__", ".venv", "node_modules"})
@@ -69,6 +77,7 @@ class ProactiveEvidencePack:
     failed_sources: tuple[str, ...] = ()
     unavailable_sources: tuple[str, ...] = ()
     required_missing_sources: tuple[str, ...] = ()
+    truncated_sources: tuple[str, ...] = ()
     source_results: tuple[SourceCheckResult, ...] = ()
     detected_anomalies: tuple[str, ...] = ()
     fact_count: int = 0
@@ -85,6 +94,7 @@ class ProactiveEvidencePack:
             "failed_sources": list(self.failed_sources),
             "unavailable_sources": list(self.unavailable_sources),
             "required_missing_sources": list(self.required_missing_sources),
+            "truncated_sources": list(self.truncated_sources),
             "source_results": [r.to_dict() for r in self.source_results],
             "detected_anomalies": list(self.detected_anomalies),
             "fact_count": self.fact_count,
@@ -163,28 +173,36 @@ def _scan_scoped_subdir(
     found: list[tuple[str, str, str]] = []
     truncated = False
     try:
-        candidates: list[Path] = []
+        candidates: list[tuple[str, Path]] = []
         for p in sorted(target_dir.rglob("*")):
             if p.is_symlink() or not p.is_file():
                 continue
-            rel_parts = p.relative_to(base_dir).parts
+            resolved = p.resolve()
+            if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+                continue
+            rel = normalize_path(resolved.relative_to(root_resolved).as_posix())
+            if not rel:
+                continue
+            rel_parts = tuple(rel.split("/"))
             if any(part in _SKIP_DIR_NAMES or part.startswith(".") for part in rel_parts):
                 continue
-            if p.suffix.lower() not in _ALLOWED_TEXT_SUFFIXES:
+            if matches_any(ALWAYS_DENIED_PATHS, rel):
                 continue
-            rel = "/".join(rel_parts)
+            if resolved.suffix.lower() not in _ALLOWED_TEXT_SUFFIXES:
+                continue
             if skip_proactive_snapshots and rel.startswith("sources/proactive-context-"):
                 continue
-            resolved = p.resolve()
-            if not resolved.is_relative_to(root_resolved):
+            if resolved.stat().st_size > MAX_SOURCE_UPLOAD_BYTES:
                 continue
-            candidates.append(p)
+            candidates.append((rel, resolved))
         if len(candidates) > max_files:
             truncated = True
             candidates = candidates[:max_files]
-        for p in candidates:
-            rel = "/".join(p.relative_to(base_dir).parts)
-            raw_txt = p.read_text(encoding="utf-8", errors="replace")
+        for rel, resolved in candidates:
+            try:
+                raw_txt = read_utf8_exact(resolved)
+            except (OSError, SourceEvidenceError):
+                continue
             h = short_hash(sha256_text(raw_txt))
             key_lines = [
                 ln.strip()
@@ -489,12 +507,12 @@ def harvest_proactive_evidence(
                         for rel_d, h, _excerpt in entries:
                             gap_note = ""
                             try:
-                                raw_d = (mission_ws / rel_d).read_text(encoding="utf-8", errors="replace")[:100_000]
+                                raw_d = read_utf8_exact(mission_ws / rel_d)[:100_000]
                                 aud = audit_draft_evidence(mission_ws, rel_d, raw_d)
                                 cited_n = int(aud.get("cited_claims") or 0)
                                 uncited_n = int(aud.get("uncited_claims_count") or 0)
                                 gap_note = f"（有效引用 {cited_n}，缺口 {uncited_n}）"
-                            except OSError:
+                            except (OSError, SourceEvidenceError):
                                 pass
                             draft_lines.append(f"- [本任务草稿] `{rel_d}` @{h}{gap_note}")
                 if draft_errors:
@@ -543,15 +561,24 @@ def harvest_proactive_evidence(
         req = _is_source_required(tpl_id, "approvals:pending")
         appr_lines: list[str] = []
         appr_errors: list[str] = []
+        appr_truncated = False
         try:
-            for ap in runtime.list_approvals(status="AWAITING_APPROVAL", limit=20):
+            outbox_pending = list(runtime.list_approvals(status="AWAITING_APPROVAL", limit=21))
+            if len(outbox_pending) > 20:
+                appr_truncated = True
+                outbox_pending = outbox_pending[:20]
+            for ap in outbox_pending:
                 line = (
                     f"待签批工具 `{ap.get('tool_name', '')}`"
                     f"（任务 {ap.get('mission_id', '')}，outbox={ap.get('outbox_id', '')}）"
                 )
                 appr_lines.append(f"- {line}")
                 anomalies.append(line)
-            for ap in runtime.list_approvals(status="FAILED", limit=20):
+            outbox_failed = list(runtime.list_approvals(status="FAILED", limit=21))
+            if len(outbox_failed) > 20:
+                appr_truncated = True
+                outbox_failed = outbox_failed[:20]
+            for ap in outbox_failed:
                 if ap.get("execution_phase") == "OUTCOME_UNKNOWN":
                     line = (
                         f"结果未知外部动作 `{ap.get('tool_name', '')}`"
@@ -563,11 +590,19 @@ def harvest_proactive_evidence(
             appr_errors.append(f"outbox_query_error: {type(exc).__name__}: {str(exc)[:100]}")
 
         try:
-            for act in runtime.mobile.list_actions(status="AWAITING_APPROVAL", limit=15):
+            mob_pending = list(runtime.mobile.list_actions(status="AWAITING_APPROVAL", limit=16))
+            if len(mob_pending) > 15:
+                appr_truncated = True
+                mob_pending = mob_pending[:15]
+            for act in mob_pending:
                 line = f"待批准手机跨 App 动作 {act.get('target_app', '')}·{act.get('action_kind', '')}"
                 appr_lines.append(f"- {line}")
                 anomalies.append(line)
-            for act in runtime.mobile.list_actions(status="RECONCILE_REQUIRED", limit=15):
+            mob_rec = list(runtime.mobile.list_actions(status="RECONCILE_REQUIRED", limit=16))
+            if len(mob_rec) > 15:
+                appr_truncated = True
+                mob_rec = mob_rec[:15]
+            for act in mob_rec:
                 line = f"手机动作结果未知需核对 {act.get('target_app', '')}·{act.get('action_kind', '')}"
                 appr_lines.append(f"- ⚠️ {line}")
                 anomalies.append(line)
@@ -586,12 +621,21 @@ def harvest_proactive_evidence(
             )
             sections.append(("待审批与异常事项", [f"- ⚠️ 审批数据源查询失败：{'; '.join(appr_errors[:2])}"]))
         else:
+            st_appr = (
+                SourceStatus.TRUNCATED
+                if appr_truncated
+                else (SourceStatus.AVAILABLE if appr_lines else SourceStatus.EMPTY)
+            )
             results.append(
                 SourceCheckResult(
                     source="approvals:pending",
-                    status=SourceStatus.AVAILABLE if appr_lines else SourceStatus.EMPTY,
+                    status=st_appr,
                     required=req,
-                    detail=f"共 {len(appr_lines)} 条待处理审批/异常" if appr_lines else "无待签批动作或结果未知记录",
+                    detail=(
+                        f"已截断：前 {len(appr_lines)} 条待处理审批/异常"
+                        if appr_truncated
+                        else (f"共 {len(appr_lines)} 条待处理审批/异常" if appr_lines else "无待签批动作或结果未知记录")
+                    ),
                     item_count=len(appr_lines),
                 )
             )
@@ -604,67 +648,107 @@ def harvest_proactive_evidence(
     # 5. Active & recent missions (`missions:active`, `missions:recent`)
     mission_specs = [s for s in requested if s.startswith("missions:")]
     if mission_specs:
-        mission_error = ""
-        all_missions: list[dict[str, Any]] = []
-        try:
-            all_missions = list(runtime.list_missions(limit=30))
-        except Exception as exc:  # noqa: BLE001
-            mission_error = f"missions_query_error: {type(exc).__name__}: {str(exc)[:100]}"
-
-        if mission_error:
-            for spec in mission_specs:
+        mission_lines: list[str] = []
+        active_statuses = ("RUNNING", "PAUSED", "AWAITING_APPROVAL", "WAITING_EVENT", "FAILED")
+        for spec in mission_specs:
+            req = _is_source_required(tpl_id, spec)
+            try:
+                if spec == "missions:active":
+                    try:
+                        rows_m = list(runtime.list_missions(limit=51, statuses=active_statuses))
+                    except TypeError:
+                        rows_m = list(runtime.list_missions(limit=51))
+                    trunc_m = len(rows_m) > 50
+                    rows_m = rows_m[:50]
+                    spec_count = 0
+                    for m in rows_m:
+                        mid = str(m.get("mission_id") or "")
+                        if mid == mission_id:
+                            continue
+                        st = str(m.get("status") or "")
+                        if st not in active_statuses:
+                            continue
+                        title = str(m.get("title") or m.get("objective") or mid)[:80]
+                        blockers: list[str] = []
+                        try:
+                            sessions = runtime.missions.list_sessions(mid)
+                            for s in reversed(sessions):
+                                prog = runtime.missions.load_progress(s)
+                                if prog is not None:
+                                    blockers = list(prog.open_blockers[:3])
+                                    break
+                        except Exception:  # noqa: BLE001
+                            pass
+                        b_txt = f"；阻塞：{'、'.join(blockers)}" if blockers else ""
+                        mission_lines.append(f"- [状态 {st}] {title}（{mid}）{b_txt}")
+                        spec_count += 1
+                        if st in {"FAILED", "AWAITING_APPROVAL", "PAUSED"} or blockers:
+                            anomalies.append(f"任务异常/阻塞：{title}（{st}{b_txt}）")
+                    st_spec = (
+                        SourceStatus.TRUNCATED
+                        if trunc_m
+                        else (SourceStatus.AVAILABLE if spec_count else SourceStatus.EMPTY)
+                    )
+                    results.append(
+                        SourceCheckResult(
+                            source=spec,
+                            status=st_spec,
+                            required=req,
+                            detail=(
+                                f"已截断：前 {spec_count} 条异常/活跃任务（超过 50 条上限）"
+                                if trunc_m
+                                else (f"共 {spec_count} 条任务记录" if spec_count else "当前无其他活跃或异常任务")
+                            ),
+                            item_count=spec_count,
+                        )
+                    )
+                else:
+                    rows_r = list(runtime.list_missions(limit=31))
+                    trunc_r = len(rows_r) > 30
+                    rows_r = rows_r[:30]
+                    spec_count = 0
+                    for m in rows_r:
+                        mid = str(m.get("mission_id") or "")
+                        if mid == mission_id:
+                            continue
+                        st = str(m.get("status") or "")
+                        title = str(m.get("title") or m.get("objective") or mid)[:80]
+                        updated_day = str(m.get("updated_at") or m.get("created_at") or "")[:10]
+                        if not updated_day or updated_day in week_days:
+                            mission_lines.append(f"- [{updated_day or local_date} · {st}] {title}（{mid}）")
+                            spec_count += 1
+                    st_spec = (
+                        SourceStatus.TRUNCATED
+                        if trunc_r
+                        else (SourceStatus.AVAILABLE if spec_count else SourceStatus.EMPTY)
+                    )
+                    results.append(
+                        SourceCheckResult(
+                            source=spec,
+                            status=st_spec,
+                            required=req,
+                            detail=(
+                                f"已截断：前 {spec_count} 条近期任务"
+                                if trunc_r
+                                else (f"共 {spec_count} 条近期任务" if spec_count else "当前无其他活跃或异常任务")
+                            ),
+                            item_count=spec_count,
+                        )
+                    )
+            except Exception as exc:  # noqa: BLE001
                 results.append(
                     SourceCheckResult(
                         source=spec,
                         status=SourceStatus.ERROR,
-                        required=_is_source_required(tpl_id, spec),
-                        detail=mission_error,
+                        required=req,
+                        detail=f"missions_query_error: {type(exc).__name__}: {str(exc)[:100]}",
                     )
                 )
+        if mission_lines:
+            fact_count += len(mission_lines)
+            sections.append(("任务进展与阻塞", mission_lines[:25]))
         else:
-            mission_lines: list[str] = []
-            want_active = "missions:active" in mission_specs
-            want_recent = "missions:recent" in mission_specs
-            for m in all_missions:
-                mid = str(m.get("mission_id") or "")
-                if mid == mission_id:
-                    continue
-                st = str(m.get("status") or "")
-                title = str(m.get("title") or m.get("objective") or mid)[:80]
-                updated_day = str(m.get("updated_at") or m.get("created_at") or "")[:10]
-                is_active_issue = st in {"RUNNING", "PAUSED", "AWAITING_APPROVAL", "WAITING_EVENT", "FAILED"}
-                if want_active and is_active_issue:
-                    blockers: list[str] = []
-                    try:
-                        sessions = runtime.missions.list_sessions(mid)
-                        for s in reversed(sessions):
-                            prog = runtime.missions.load_progress(s)
-                            if prog is not None:
-                                blockers = list(prog.open_blockers[:3])
-                                break
-                    except Exception:  # noqa: BLE001
-                        pass
-                    b_txt = f"；阻塞：{'、'.join(blockers)}" if blockers else ""
-                    mission_lines.append(f"- [状态 {st}] {title}（{mid}）{b_txt}")
-                    if st in {"FAILED", "AWAITING_APPROVAL", "PAUSED"} or blockers:
-                        anomalies.append(f"任务异常/阻塞：{title}（{st}{b_txt}）")
-                elif want_recent and (not updated_day or updated_day in week_days):
-                    mission_lines.append(f"- [{updated_day or local_date} · {st}] {title}（{mid}）")
-            for spec in mission_specs:
-                results.append(
-                    SourceCheckResult(
-                        source=spec,
-                        status=SourceStatus.AVAILABLE if mission_lines else SourceStatus.EMPTY,
-                        required=_is_source_required(tpl_id, spec),
-                        detail=f"共 {len(mission_lines)} 条任务记录" if mission_lines else "当前无其他活跃或异常任务",
-                        item_count=len(mission_lines),
-                    )
-                )
-            if mission_lines:
-                fact_count += len(mission_lines)
-                sections.append(("任务进展与阻塞", mission_lines[:25]))
-            else:
-                sections.append(("任务进展与阻塞", ["- 当前无其他活跃或异常任务。"]))
+            sections.append(("任务进展与阻塞", ["- 当前无其他活跃或异常任务。"]))
 
     # Aggregate authoritative status buckets using canonical source specs (details stay in source_results)
     checked = [
@@ -675,6 +759,7 @@ def harvest_proactive_evidence(
     failed = [r.source for r in results if r.status is SourceStatus.ERROR]
     failed_details = [f"{r.source}:{r.detail}" if r.detail else r.source for r in results if r.status is SourceStatus.ERROR]
     unavailable = [r.source for r in results if r.status is SourceStatus.UNAVAILABLE]
+    truncated_list = [r.source for r in results if r.status is SourceStatus.TRUNCATED]
     unavailable_details = [
         f"{r.source}:{r.detail}" if r.detail else r.source
         for r in results
@@ -732,11 +817,11 @@ def harvest_proactive_evidence(
         try:
             sources_dir = mission_ws / "sources"
             sources_dir.mkdir(parents=True, exist_ok=True)
-            # Immutable content-hashed filename prevents same-day re-runs from overwriting cited snapshots!
+            # Immutable content-hashed filename preserves byte-exact UTF-8 across Windows/POSIX!
             snapshot_rel = f"sources/proactive-context-{local_date}-{snapshot_hash}.md"
             target_snap = mission_ws / snapshot_rel
             if not target_snap.exists():
-                target_snap.write_text(snapshot_text, encoding="utf-8")
+                target_snap.write_bytes(snapshot_text.encode("utf-8"))
         except OSError:
             snapshot_rel = ""
 
@@ -763,6 +848,7 @@ def harvest_proactive_evidence(
         failed_sources=tuple(failed),
         unavailable_sources=tuple(unavailable),
         required_missing_sources=tuple(dict.fromkeys(required_missing)),
+        truncated_sources=tuple(truncated_list),
         source_results=tuple(results),
         detected_anomalies=tuple(dict.fromkeys(anomalies)),
         fact_count=fact_count,

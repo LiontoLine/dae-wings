@@ -1826,6 +1826,7 @@ def register_memory_tools(
     memory_store: PersonalMemoryStore,
     *,
     default_scope: str = "global",
+    allow_global_write: bool = True,
     taint_provider: Callable[[], bool] | None = None,
 ) -> None:
     """Register controlled memory tools onto a `ToolRegistry`."""
@@ -1862,6 +1863,16 @@ def register_memory_tools(
         layer = MemoryLayer(str(args.get("layer", MemoryLayer.SEMANTIC.value)))
         key = str(args.get("memory_key", ""))
         scope = str(args.get("scope") or default_scope)
+        if not allow_global_write and scope.strip().lower() == "global":
+            return ToolResult(
+                call_id="",
+                tool_name="memory_save",
+                ok=False,
+                error=(
+                    "scheduled_global_memory_write_denied: scheduled tasks may only write "
+                    "mission-scoped memory"
+                ),
+            )
         content = str(args["content"])
         importance = args.get("importance")
         tainted = bool(args.get("tainted", False)) or (
@@ -1904,10 +1915,21 @@ def register_memory_tools(
         )
 
     def _propose_pref(args: dict[str, Any]) -> ToolResult:
+        scope = str(args.get("scope") or default_scope)
+        if not allow_global_write and scope.strip().lower() == "global":
+            return ToolResult(
+                call_id="",
+                tool_name="memory_propose_preference",
+                ok=False,
+                error=(
+                    "scheduled_global_memory_write_denied: scheduled tasks may only propose "
+                    "mission-scoped preferences"
+                ),
+            )
         outcome = memory_store.propose_preference(
             memory_key=str(args["memory_key"]),
             content=str(args["content"]),
-            scope=str(args.get("scope") or default_scope),
+            scope=scope,
             source_ref=str(args.get("source_ref", "agent_proposal")),
             tainted=bool(args.get("tainted", False))
             or (bool(taint_provider()) if taint_provider is not None else False),

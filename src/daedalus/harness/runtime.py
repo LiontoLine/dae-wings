@@ -13,7 +13,7 @@ import json
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -690,6 +690,14 @@ class DotsRuntime:
         ):
             self.triggers.start()
 
+    def _in_process_active_mission_ids(self) -> set[str]:
+        with self._lock:
+            active = set(self._reserved_missions)
+            for mid, fut in self._active_futures.items():
+                if not fut.done():
+                    active.add(mid)
+            return active
+
     def _reconcile_workspace_on_ownership(self, *, start_triggers: bool = False) -> dict[str, Any]:
         """Atomically reconcile orphaned outbox, trigger receipts, and RUNNING missions once ownership is held."""
         with self._lock:
@@ -697,9 +705,16 @@ class DotsRuntime:
                 return {"reconciled": False}
             self._reconciled_on_ownership = True
         actor = f"startup_reconcile:{self.instance_id}"
-        outbox_rec = self.outbox.reconcile_orphaned_pending(actor=actor)
+        exclude_mids = self._in_process_active_mission_ids()
+        outbox_rec = self.outbox.reconcile_orphaned_pending(
+            actor=actor,
+            active_mission_ids=exclude_mids,
+        )
         trigger_rec = self.triggers.reconcile_orphaned_dispatched(actor=actor)
-        mission_rec = self.missions.reconcile_orphaned_running_missions(actor=actor)
+        mission_rec = self.missions.reconcile_orphaned_running_missions(
+            actor=actor,
+            exclude_mission_ids=exclude_mids,
+        )
         if start_triggers and any(t.enabled for t in self.triggers.list_triggers()):
             self._ensure_triggers_daemon_started()
         return {
@@ -791,8 +806,7 @@ class DotsRuntime:
                             "source_read",
                             "blob_read",
                             "memory_search",
-                            "memory_save",
-                            "memory_propose_preference",
+                            "memory_recall",
                         ),
                         max_daily_tokens=max(10_000, daily_limit),
                     ),
@@ -868,6 +882,7 @@ class DotsRuntime:
                 "failed_sources": list(pack.failed_sources),
                 "unavailable_sources": list(pack.unavailable_sources),
                 "required_missing_sources": list(pack.required_missing_sources),
+                "truncated_sources": list(pack.truncated_sources),
                 "source_results": [r.to_dict() for r in pack.source_results],
                 "detected_anomalies_count": len(pack.detected_anomalies),
                 "snapshot_rel_path": pack.snapshot_rel_path,
@@ -889,6 +904,7 @@ class DotsRuntime:
             trigger_checked_sources=pack.checked_sources,
             trigger_missing_sources=pack.required_missing_sources,
             trigger_failed_sources=pack.failed_sources,
+            trigger_truncated_sources=pack.truncated_sources,
             trigger_detected_anomalies=pack.detected_anomalies,
         )
         return {"async": True, "run_id": run_id}
@@ -986,11 +1002,24 @@ class DotsRuntime:
             )
 
     # ------------------------------------------------------------------ mission CRUD & read
-    def list_missions(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        rows = self.store.connection.execute(
-            "SELECT * FROM missions ORDER BY updated_at DESC, mission_id DESC LIMIT ?",
-            (max(1, int(limit)),),
-        ).fetchall()
+    def list_missions(
+        self,
+        *,
+        limit: int = 50,
+        statuses: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_statuses = [str(s).strip() for s in (statuses or ()) if str(s).strip()]
+        if clean_statuses:
+            placeholders = ",".join("?" for _ in clean_statuses)
+            rows = self.store.connection.execute(
+                f"SELECT * FROM missions WHERE status IN ({placeholders}) ORDER BY updated_at DESC, mission_id DESC LIMIT ?",
+                (*clean_statuses, max(1, int(limit))),
+            ).fetchall()
+        else:
+            rows = self.store.connection.execute(
+                "SELECT * FROM missions ORDER BY updated_at DESC, mission_id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
         items: list[dict[str, Any]] = []
         for row in rows:
             mission = MissionRecord.from_row(row)
@@ -1211,6 +1240,7 @@ class DotsRuntime:
         config: LoopConfig | None = None,
         allowed_tools_override: tuple[str, ...] | None = None,
         auth_snapshot: dict[str, Any] | None = None,
+        is_scheduled: bool = False,
         on_session_started: Callable[[str], None] | None = None,
     ) -> AgentLoop:
         ws_path = (
@@ -1340,7 +1370,8 @@ class DotsRuntime:
         register_memory_tools(
             registry,
             self.memory,
-            default_scope="global",
+            default_scope=f"mission:{mission.mission_id}" if is_scheduled else "global",
+            allow_global_write=not is_scheduled,
             taint_provider=lambda: loop.current_tainted,
         )
         register_blob_read_tool(
@@ -1423,8 +1454,10 @@ class DotsRuntime:
         trigger_checked_sources: tuple[str, ...] = (),
         trigger_missing_sources: tuple[str, ...] = (),
         trigger_failed_sources: tuple[str, ...] = (),
+        trigger_truncated_sources: tuple[str, ...] = (),
         trigger_detected_anomalies: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
         with self._lock:
             fut = self._active_futures.get(mission_id)
             if mission_id in self._reserved_missions or (fut is not None and not fut.done()):
@@ -1594,11 +1627,13 @@ class DotsRuntime:
                     if normalized_caps is not None
                     else None
                 )
+                is_scheduled_run = bool(trigger_run_id) or str(actor or "").strip().lower().startswith("trigger:")
                 loop = self._build_loop_for_mission(
                     latest,
                     config=eff_config,
                     allowed_tools_override=tools_override,
                     auth_snapshot=auth_snapshot,
+                    is_scheduled=is_scheduled_run,
                     on_session_started=lambda sid: owned_session_id.__setitem__(0, sid),
                 )
                 result = loop.run_mission_session(
@@ -1652,6 +1687,7 @@ class DotsRuntime:
                         checked_sources=trigger_checked_sources,
                         missing_sources=trigger_missing_sources,
                         failed_sources=trigger_failed_sources,
+                        truncated_sources=trigger_truncated_sources,
                         detected_anomalies=trigger_detected_anomalies,
                         auto_pause_on_drift=False,
                     )
@@ -1665,6 +1701,8 @@ class DotsRuntime:
                         verified_files=tuple(written_artifacts),
                         checked_sources=trigger_checked_sources,
                         failed_sources=trigger_failed_sources,
+                        required_missing_sources=trigger_missing_sources,
+                        truncated_sources=trigger_truncated_sources,
                         detected_anomalies=trigger_detected_anomalies,
                         reasons=(
                             f"交付核验发生异常，结果需人工确认（{type(ver_err).__name__}: "

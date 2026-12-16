@@ -78,6 +78,14 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def read_utf8_exact(path: Path) -> str:
+    """Read raw UTF-8 bytes verbatim (preserving CRLF) so hashes match across OSes."""
+    raw = path.read_bytes()
+    if b"\x00" in raw:
+        raise SourceEvidenceError(f"检测到二进制内容，暂不支持直接作为文本读取：{path.name!r}")
+    return raw.decode("utf-8", errors="replace")
+
+
 def short_hash(full_sha256: str) -> str:
     return full_sha256[:8] if full_sha256 else ""
 
@@ -560,7 +568,7 @@ def audit_draft_evidence(
         try:
             info = extract_source_snippet(root, path_str, max_chars=64)
             resolved = (root / info["path"]).resolve()
-            full_text = resolved.read_text(encoding="utf-8", errors="replace")
+            full_text = read_utf8_exact(resolved)
             parsed_doc = parse_markdown_document(full_text)
             headings = [str(h["text"]).strip().lower() for h in parsed_doc["headings"]]
             file_meta_cache[path_str] = (str(info["sha256"]), headings)

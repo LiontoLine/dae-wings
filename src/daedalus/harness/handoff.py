@@ -960,6 +960,44 @@ class MissionManager:
             ).fetchone()
             return MissionRecord.from_row(row)
 
+    def pause_block_reason_in_tx(self, conn: sqlite3.Connection, mission_id: str) -> str:
+        """Authoritative mission pause check inside a DB connection/transaction.
+
+        Includes resumption/reopening/completion events so a historical pause cleared
+        by `MissionResumed` or `MissionReopened` never poisons subsequent scheduled runs.
+        """
+        row = conn.execute(
+            """
+            SELECT event_type, actor, payload
+            FROM events
+            WHERE aggregate_id = ?
+              AND event_type IN (
+                  'MissionPaused', 'MissionResumed', 'MissionReopened',
+                  'RunStarted', 'MissionCompleted', 'MissionFailed', 'MissionCancelled'
+              )
+            ORDER BY sequence DESC
+            LIMIT 1
+            """,
+            (f"mission:{mission_id}",),
+        ).fetchone()
+        if row is None or str(row["event_type"]) != "MissionPaused":
+            return ""
+        try:
+            payload = json.loads(str(row["payload"] or "{}"))
+            if not isinstance(payload, dict):
+                payload = {}
+        except json.JSONDecodeError:
+            payload = {}
+        return classify_pause_block_reason(
+            str(row["actor"] or ""),
+            str(payload.get("reason") or ""),
+            payload,
+        )
+
+    def pause_block_reason(self, mission_id: str) -> str:
+        """Return block code (`''` if auto-resumable) for a mission's current pause state."""
+        return self.pause_block_reason_in_tx(self.store.connection, mission_id)
+
     def start_session(
         self,
         mission_id: str,
@@ -996,31 +1034,9 @@ class MissionManager:
                 if mission.status is RunState.WAITING_EVENT:
                     raise MissionAutoResumeBlockedError("mission_waiting_event")
                 if mission.status is RunState.PAUSED:
-                    pause_row = conn.execute(
-                        """
-                        SELECT event_type, actor, payload
-                        FROM events
-                        WHERE aggregate_id = ?
-                          AND event_type IN ('MissionPaused', 'SessionStarted', 'SessionHandoffRecorded')
-                        ORDER BY sequence DESC
-                        LIMIT 1
-                        """,
-                        (f"mission:{mission_id}",),
-                    ).fetchone()
-                    if pause_row is not None and str(pause_row["event_type"]) == "MissionPaused":
-                        try:
-                            p_data = json.loads(str(pause_row["payload"] or "{}"))
-                            if not isinstance(p_data, dict):
-                                p_data = {}
-                        except json.JSONDecodeError:
-                            p_data = {}
-                        block_code = classify_pause_block_reason(
-                            str(pause_row["actor"] or ""),
-                            str(p_data.get("reason") or ""),
-                            p_data,
-                        )
-                        if block_code:
-                            raise MissionAutoResumeBlockedError(block_code)
+                    block_code = self.pause_block_reason_in_tx(conn, mission_id)
+                    if block_code:
+                        raise MissionAutoResumeBlockedError(block_code)
             if mission.status is RunState.RUNNING and mission.active_session_id:
                 active_row = conn.execute(
                     "SELECT * FROM sessions WHERE session_id = ?",
@@ -1722,17 +1738,21 @@ class MissionManager:
         *,
         actor: str = "startup_reconcile",
         reason: str = PauseReason.PROCESS_RESTARTED_WHILE_RUNNING.value,
+        exclude_mission_ids: set[str] | frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Recover all crash-orphaned RUNNING missions & sessions back to resumable PAUSED state.
 
         Must only be called by an instance holding exclusive workspace writer ownership.
         """
+        excluded = {str(x) for x in exclude_mission_ids if str(x)}
         reconciled: list[dict[str, Any]] = []
         running_rows = self.store.connection.execute(
             "SELECT mission_id, active_session_id FROM missions WHERE status = 'RUNNING'"
         ).fetchall()
         for r in running_rows:
             mid = str(r["mission_id"])
+            if mid in excluded:
+                continue
             active_sid = str(r["active_session_id"] or "")
             if active_sid:
                 try:
@@ -1755,25 +1775,27 @@ class MissionManager:
                     pass
             now = utc_now()
             with self.store.transaction() as conn:
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ? AND status = 'RUNNING'",
                     (RunState.PAUSED.value, now, mid),
                 )
-                self._append_mission_event(
-                    mission_id=mid,
-                    execution_id=active_sid or mid,
-                    event_type="MissionPaused",
-                    actor=actor,
-                    payload={"session_id": active_sid, "reason": reason, "recovered": True},
+                if cur.rowcount == 1:
+                    self._append_mission_event(
+                        mission_id=mid,
+                        execution_id=active_sid or mid,
+                        event_type="MissionPaused",
+                        actor=actor,
+                        payload={"session_id": active_sid, "reason": reason, "recovered": True},
+                    )
+            if cur.rowcount == 1:
+                reconciled.append(
+                    {
+                        "mission_id": mid,
+                        "session_id": active_sid,
+                        "status": RunState.PAUSED.value,
+                        "reason": reason,
+                    }
                 )
-            reconciled.append(
-                {
-                    "mission_id": mid,
-                    "session_id": active_sid,
-                    "status": RunState.PAUSED.value,
-                    "reason": reason,
-                }
-            )
 
         now = utc_now()
         with self.store.transaction() as conn:
@@ -1788,17 +1810,20 @@ class MissionManager:
             for sr in stray_sessions:
                 sid = str(sr["session_id"])
                 mid = str(sr["mission_id"])
-                conn.execute(
-                    "UPDATE sessions SET status = ?, finished_at = ?, updated_at = ? WHERE session_id = ?",
+                if mid in excluded:
+                    continue
+                cur = conn.execute(
+                    "UPDATE sessions SET status = ?, finished_at = ?, updated_at = ? WHERE session_id = ? AND status = 'RUNNING'",
                     (RunState.PAUSED.value, now, now, sid),
                 )
-                self._append_session_event(
-                    session_id=sid,
-                    mission_id=mid,
-                    event_type="SessionEnded",
-                    actor=actor,
-                    payload={"status": RunState.PAUSED.value, "reason": reason, "recovered": True},
-                )
+                if cur.rowcount == 1:
+                    self._append_session_event(
+                        session_id=sid,
+                        mission_id=mid,
+                        event_type="SessionEnded",
+                        actor=actor,
+                        payload={"status": RunState.PAUSED.value, "reason": reason, "recovered": True},
+                    )
         return reconciled
 
     def _close_active_running_session_locked(

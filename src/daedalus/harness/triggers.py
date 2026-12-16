@@ -40,7 +40,7 @@ from daedalus.harness.channels import (
     NotificationMessage,
     NotificationSeverity,
 )
-from daedalus.harness.contracts import TriggerKind, classify_pause_block_reason
+from daedalus.harness.contracts import TriggerKind
 from daedalus.harness.handoff import MissionManager
 from daedalus.infrastructure.knowledge import atomic_json
 from daedalus.infrastructure.store.event_store import EventStore
@@ -837,31 +837,8 @@ class TriggerDaemon:
         return result
 
     def _pause_block_reason(self, mission_id: str) -> str:
-        """Distinguish explicit user/drift pauses from resumable budget, handoff, or recovery pauses."""
-        row = self.store.connection.execute(
-            """
-            SELECT event_type, actor, payload
-            FROM events
-            WHERE aggregate_id = ?
-              AND event_type IN ('MissionPaused', 'SessionStarted', 'SessionHandoffRecorded')
-            ORDER BY sequence DESC
-            LIMIT 1
-            """,
-            (f"mission:{mission_id}",),
-        ).fetchone()
-        if row is None or str(row["event_type"]) != "MissionPaused":
-            return ""
-        try:
-            payload = json.loads(str(row["payload"] or "{}"))
-            if not isinstance(payload, dict):
-                payload = {}
-        except json.JSONDecodeError:
-            payload = {}
-        return classify_pause_block_reason(
-            str(row["actor"] or ""),
-            str(payload.get("reason") or ""),
-            payload,
-        )
+        """Delegate pause-authority check to MissionManager so scheduler and session-start match."""
+        return self.missions.pause_block_reason(mission_id)
 
     # ------------------------------------------------------------------ kill switch
     def kill_switch_status(self) -> dict[str, Any]:

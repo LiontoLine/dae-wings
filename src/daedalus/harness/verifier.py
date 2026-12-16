@@ -128,6 +128,8 @@ class DeliveryAssessment:
     conflict_markers: int = 0
     checked_sources: tuple[str, ...] = ()
     failed_sources: tuple[str, ...] = ()
+    required_missing_sources: tuple[str, ...] = ()
+    truncated_sources: tuple[str, ...] = ()
     detected_anomalies: tuple[str, ...] = ()
     reasons: tuple[str, ...] = ()
     verified_at: str = field(default_factory=utc_now)
@@ -152,6 +154,8 @@ class DeliveryAssessment:
             "conflict_markers": self.conflict_markers,
             "checked_sources": list(self.checked_sources),
             "failed_sources": list(self.failed_sources),
+            "required_missing_sources": list(self.required_missing_sources),
+            "truncated_sources": list(self.truncated_sources),
             "detected_anomalies": list(self.detected_anomalies),
             "reasons": list(self.reasons),
             "verified_at": self.verified_at,
@@ -482,13 +486,30 @@ class PeriodicVerifier:
                     for x in (prior_delivery.get("failed_sources") or ())
                     if str(x).strip()
                 ]
-                if prior_failed_src:
+                prior_missing_src = [
+                    str(x).strip()
+                    for x in (prior_delivery.get("required_missing_sources") or ())
+                    if str(x).strip()
+                ]
+                prior_trunc_src = [
+                    str(x).strip()
+                    for x in (prior_delivery.get("truncated_sources") or ())
+                    if str(x).strip()
+                ]
+                if prior_failed_src or prior_missing_src or prior_trunc_src:
                     has_confirmation_gaps = True
+                    gap_details: list[str] = []
+                    if prior_failed_src:
+                        gap_details.append(f"failed={', '.join(prior_failed_src[:3])}")
+                    if prior_missing_src:
+                        gap_details.append(f"missing_required={', '.join(prior_missing_src[:3])}")
+                    if prior_trunc_src:
+                        gap_details.append(f"truncated={', '.join(prior_trunc_src[:3])}")
                     checks.append(
                         VerificationCheck(
                             "proactive_source_health",
                             False,
-                            f"source query failures in latest session: {', '.join(prior_failed_src[:3])}",
+                            f"source completeness gaps in latest session ({'; '.join(gap_details)})",
                         )
                     )
             if claimed_paths:
@@ -673,6 +694,7 @@ class PeriodicVerifier:
         checked_sources: Sequence[str] = (),
         missing_sources: Sequence[str] = (),
         failed_sources: Sequence[str] = (),
+        truncated_sources: Sequence[str] = (),
         detected_anomalies: Sequence[str] = (),
         auto_pause_on_drift: bool = False,
         actor: str = "delivery_verifier",
@@ -797,6 +819,7 @@ class PeriodicVerifier:
         clean_checked = tuple(str(x) for x in checked_sources if str(x).strip())
         clean_missing_src = tuple(str(x) for x in missing_sources if str(x).strip())
         clean_failed_src = tuple(str(x) for x in failed_sources if str(x).strip())
+        clean_truncated_src = tuple(str(x) for x in truncated_sources if str(x).strip())
         clean_anomalies = tuple(str(x) for x in detected_anomalies if str(x).strip())
 
         if session_status in {
@@ -842,6 +865,11 @@ class PeriodicVerifier:
             elif clean_anomalies:
                 grade = DeliveryGrade.NEEDS_CONFIRMATION
                 reasons.append(f"巡检检出 {len(clean_anomalies)} 项待关注异常：{'；'.join(clean_anomalies[:3])}")
+            elif clean_truncated_src:
+                grade = DeliveryGrade.NEEDS_CONFIRMATION
+                reasons.append(
+                    f"巡检仅扫描部分范围（数据已截断），未能确认全量正常：{'；'.join(clean_truncated_src[:3])}"
+                )
             else:
                 grade = DeliveryGrade.VERIFIED
                 reasons.append(f"已完成 {len(clean_checked)} 项巡检核查，未发现异常")
@@ -904,7 +932,9 @@ class PeriodicVerifier:
         )
         if has_truth_drift:
             eff_status = VerificationStatus.DRIFT_DETECTED
-        elif clean_failed_src or (template_id == "hourly_patrol" and clean_missing_src):
+        elif clean_failed_src or (
+            template_id == "hourly_patrol" and (clean_missing_src or clean_truncated_src)
+        ):
             eff_status = VerificationStatus.INCONCLUSIVE
         else:
             eff_status = report.status
@@ -927,6 +957,8 @@ class PeriodicVerifier:
             conflict_markers=total_conflicts,
             checked_sources=clean_checked,
             failed_sources=clean_failed_src,
+            required_missing_sources=clean_missing_src,
+            truncated_sources=clean_truncated_src,
             detected_anomalies=clean_anomalies,
             reasons=tuple(dict.fromkeys(reasons)),
         )
