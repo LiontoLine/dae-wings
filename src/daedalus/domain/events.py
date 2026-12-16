@@ -175,6 +175,22 @@ class Event:
         prefix, separator, rest = self.aggregate_id.partition(":")
         return rest if separator and prefix == "step" else ""
 
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe dictionary view of this immutable event."""
+        return {
+            "event_id": self.event_id,
+            "aggregate_id": self.aggregate_id,
+            "execution_id": self.execution_id,
+            "sequence": self.sequence,
+            "event_type": self.event_type,
+            "actor": self.actor,
+            "payload": dict(self.payload),
+            "schema_version": self.schema_version,
+            "timestamp": self.timestamp,
+            "correlation_id": self.correlation_id,
+            "causation_id": self.causation_id,
+        }
+
     def digest(self) -> str:
         """Digest of the event body, excluding the surrogate event_id."""
         return digest_of(

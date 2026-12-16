@@ -380,7 +380,13 @@ def create_app(settings: Settings | None = None, *, config_path: str = "") -> Fa
         run = state.store.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail=f"historical run not found: {run_id}")
-        events = [ev.to_dict() for ev in state.store.events_for(run_id)]
+        seen: set[str] = set()
+        events: list[dict[str, Any]] = []
+        for agg in (f"run:{run_id}", run_id):
+            for ev in state.store.events_for(agg):
+                if ev.event_id not in seen:
+                    seen.add(ev.event_id)
+                    events.append(ev.to_dict())
         return {"run": run, "events": events}
 
     @app.post("/api/backup")

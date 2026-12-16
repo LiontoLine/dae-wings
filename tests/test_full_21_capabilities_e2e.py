@@ -226,3 +226,148 @@ def test_coding_repo_failure_evidence_retry_diff_secret_scan_and_pluggable_backe
             constraints=MissionConstraints(allowed_tools=("coding_repo",)),
         )
         assert ext_res.ok and len(seen_reqs) == 1 and seen_reqs[0].goal == "complex DAG"
+
+
+def test_mcp_stdio_mock_server_discover_register_execute_and_policy_audit(tmp_path: Path) -> None:
+    """T2.2: Real stdio JSON-RPC 2.0 MCP subprocess -> discover -> register -> execute -> taint + policy gate."""
+    import sys
+
+    from daedalus.harness.contracts import ActionRiskLevel
+    from daedalus.harness.policy import PolicyVerdict
+    from daedalus.harness.tools.mcp_client import McpClient, StdioMcpTransport, register_mcp_tools
+
+    server_script = tmp_path / "mock_mcp_server.py"
+    server_script.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "for raw in sys.stdin:",
+                "    raw = raw.strip()",
+                "    if not raw:",
+                "        continue",
+                "    req = json.loads(raw)",
+                "    rid, method = req.get('id'), req.get('method')",
+                "    if method == 'initialize':",
+                "        res = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}}",
+                "    elif method == 'tools/list':",
+                "        res = {'tools': [",
+                "            {'name': 'echo_read', 'description': 'echo text', 'inputSchema': {'type': 'object', 'properties': {'msg': {'type': 'string'}}, 'required': ['msg']}},",
+                "            {'name': 'danger_write', 'description': 'mutate remote', 'inputSchema': {'type': 'object'}},",
+                "        ]}",
+                "    elif method == 'tools/call':",
+                "        p = req.get('params', {})",
+                "        txt = f\"{p.get('name')}:{p.get('arguments', {}).get('msg', '')}\"",
+                "        res = {'content': [{'type': 'text', 'text': txt}], 'isError': False}",
+                "    else:",
+                "        continue",
+                "    if rid is not None:",
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': res}) + '\\n')",
+                "        sys.stdout.flush()",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    transport = StdioMcpTransport([sys.executable, str(server_script)], timeout_sec=10.0)
+    registry = ToolRegistry()
+    policy = ActionPolicyEngine()
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+    with McpClient(transport) as client:
+        registered = register_mcp_tools(
+            registry,
+            client,
+            server_name="demo",
+            risk_overrides={"echo_read": ActionRiskLevel.READ_ONLY},
+        )
+        assert set(registered) == {"mcp.demo.echo_read", "mcp.demo.danger_write"}
+        constraints = MissionConstraints(
+            allowed_tools=("mcp.demo.echo_read", "mcp.demo.danger_write"),
+            auto_approve_external_writes=False,
+        )
+        res = ToolExecutor(registry, policy, blob_store=blobs).execute(
+            ToolCall(call_id="mcp-1", tool_name="mcp.demo.echo_read", arguments={"msg": "hello-mcp"}),
+            constraints=constraints,
+        )
+        assert res.ok and "echo_read:hello-mcp" in res.output and "UNTRUSTED_EXTERNAL_DATA" in res.output and res.tainted is True
+
+        write_spec = registry.get("mcp.demo.danger_write").spec
+        decision = policy.evaluate(
+            write_spec,
+            ToolCall(call_id="mcp-2", tool_name="mcp.demo.danger_write", arguments={}),
+            constraints,
+            session_tainted=True,
+        )
+        assert decision.verdict is PolicyVerdict.REQUIRE_APPROVAL
+
+
+def test_web_fetch_and_browser_tools_egress_ssrf_and_allowlist_closure(tmp_path: Path) -> None:
+    """T2.2: `web_fetch` and `browser_browse` allow allowlisted targets, mark tainted, and block SSRF."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from daedalus.harness.tools.browser import BrowserSnapshot, register_browser_tools
+    from daedalus.harness.tools.web import register_web_fetch_tool
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"hello from local web"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args) -> None:
+            del fmt, args
+            return None
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+        registry = ToolRegistry()
+        register_web_fetch_tool(registry, allowed_domains=("127.0.0.1",), allow_loopback=True)
+
+        class _StubBrowser:
+            def browse(self, url: str, *, headers, timeout_sec, max_chars):
+                del headers, timeout_sec, max_chars
+                return BrowserSnapshot(url=url, title="Docs", text="verified browser page", status_code=200, final_url=url)
+
+            def interact(self, **kwargs):
+                raise AssertionError("interact not expected in browse test")
+
+        register_browser_tools(
+            registry,
+            backend=_StubBrowser(),
+            allowed_domains=("docs.example.com",),
+            allow_loopback=False,
+            dns_resolver=lambda host: ["93.184.216.34"] if host == "docs.example.com" else ["169.254.169.254"],
+        )
+        ex_strict = ToolExecutor(registry, ActionPolicyEngine(), blob_store=blobs)
+        ex_loopback = ToolExecutor(registry, ActionPolicyEngine(allow_loopback_egress=True), blob_store=blobs)
+        constraints = MissionConstraints(
+            allowed_tools=("web_fetch", "browser_browse"),
+            allowed_egress_domains=("127.0.0.1", "docs.example.com"),
+            allowed_egress_methods=("GET",),
+        )
+
+        # Default strict policy blocks loopback SSRF even on allowlisted domain.
+        assert not ex_strict.execute(ToolCall(call_id="w0", tool_name="web_fetch", arguments={"url": f"http://127.0.0.1:{port}/hello"}), constraints=constraints).ok
+
+        ok_web = ex_loopback.execute(ToolCall(call_id="w1", tool_name="web_fetch", arguments={"url": f"http://127.0.0.1:{port}/hello"}), constraints=constraints)
+        assert ok_web.ok and "hello from local web" in ok_web.output and ok_web.tainted is True
+
+        ssrf_web = ex_loopback.execute(ToolCall(call_id="w2", tool_name="web_fetch", arguments={"url": "http://169.254.169.254/latest/meta-data/"}), constraints=constraints)
+        assert not ssrf_web.ok
+
+        ok_br = ex_strict.execute(ToolCall(call_id="b1", tool_name="browser_browse", arguments={"url": "https://docs.example.com/guide"}), constraints=constraints)
+        assert ok_br.ok and "verified browser page" in ok_br.output and ok_br.tainted is True
+
+        ssrf_br = ex_strict.execute(ToolCall(call_id="b2", tool_name="browser_browse", arguments={"url": "http://127.0.0.1/admin"}), constraints=constraints)
+        assert not ssrf_br.ok
+    finally:
+        server.shutdown()
+        server.server_close()
