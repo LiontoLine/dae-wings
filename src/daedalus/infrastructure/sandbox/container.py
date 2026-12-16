@@ -247,6 +247,8 @@ class ContainerDriver:
             str(min(boundary.process_limit, 512)),
             "--memory",
             f"{boundary.memory_mb}m",
+            "--memory-swap",
+            f"{boundary.memory_mb}m",
             "--cpus",
             str(boundary.cpu_limit),
             "--tmpfs",

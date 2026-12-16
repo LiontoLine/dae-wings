@@ -81,7 +81,7 @@ def test_confinement_network_is_unreachable_in_namespace(runtime):
 
 def test_confinement_memory_limit_is_enforced(runtime):
     boundary = replace(runtime[2], memory_mb=64)
-    result = command(runtime, "block=bytearray(256*1024*1024); print('unexpected allocation')", boundary=boundary)
+    result = command(runtime, "block=b'x'*(256*1024*1024); print('unexpected allocation', len(block))", boundary=boundary)
     assert not result.ok and "unexpected allocation" not in result.stdout
     assert result.exit_code == 137
 
