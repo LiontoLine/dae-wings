@@ -86,10 +86,7 @@ def _record(settings):
             row.get("version") != 1
             or row.get("workspace_digest") != hashlib.sha256(str(settings.workspace.root_path).encode()).hexdigest()
             or row.get("rounds") != ROUNDS
-            or any(
-                not isinstance(row.get(k), str) or not re.fullmatch(r"[0-9a-f]{64}", row[k])
-                for k in ("salt", "password_hash", "session_key")
-            )
+            or any(not isinstance(row.get(k), str) or not re.fullmatch(r"[0-9a-f]{64}", row[k]) for k in ("salt", "password_hash", "session_key"))
         ):
             raise ValueError("invalid credential record")
         return row
@@ -229,11 +226,7 @@ class AccessControl:
     ) -> dict:
         clean_name = (name or "").strip()[:60] or "Android 手机"
         clean_plat = (platform or "android").strip().lower()[:24]
-        caps = [
-            str(c).strip()
-            for c in (capabilities or ["share", "notifications", "bubble", "accessibility"])
-            if str(c).strip()
-        ][:12]
+        caps = [str(c).strip() for c in (capabilities or ["share", "notifications", "bubble", "accessibility"]) if str(c).strip()][:12]
         raw_token = "dwdev_" + secrets.token_hex(24)
         tok_sha = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         now = utc_now()
@@ -605,9 +598,7 @@ def install_access(app, settings):
         report = await run_in_threadpool(run_probe, settings)
         return _page(
             "后台故障恢复验证",
-            "<pre>"
-            + html.escape(json.dumps(report, ensure_ascii=False, indent=2))
-            + '</pre><a href="/auth/setup">返回访问设置</a>',
+            "<pre>" + html.escape(json.dumps(report, ensure_ascii=False, indent=2)) + '</pre><a href="/auth/setup">返回访问设置</a>',
         )
 
     @app.post("/auth/enable")

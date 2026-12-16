@@ -265,9 +265,7 @@ def create_backup(
             "backup schema version %s differs from the running version %s%s",
             verification.schema_version,
             SCHEMA_VERSION,
-            " (it will be migrated on open)"
-            if verification.schema_version < SCHEMA_VERSION
-            else " (this backup was written by a newer Daedalus)",
+            " (it will be migrated on open)" if verification.schema_version < SCHEMA_VERSION else " (this backup was written by a newer Daedalus)",
         )
     if not verification.verified:
         raise BackupError(
@@ -311,8 +309,7 @@ def restore_backup(
     verification = _verify(candidate)
     if not verification.verified:
         raise BackupError(
-            "refusing to restore a snapshot that does not verify: "
-            f"integrity={verification.integrity} sequence_ok={verification.sequence_ok}",
+            f"refusing to restore a snapshot that does not verify: integrity={verification.integrity} sequence_ok={verification.sequence_ok}",
             path=str(candidate),
         )
 
@@ -321,8 +318,7 @@ def restore_backup(
     if target.exists():
         if not force:
             raise BackupError(
-                f"{target} already exists; pass --force to replace it. The current database "
-                "will be moved aside, never deleted.",
+                f"{target} already exists; pass --force to replace it. The current database will be moved aside, never deleted.",
                 path=str(target),
             )
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")

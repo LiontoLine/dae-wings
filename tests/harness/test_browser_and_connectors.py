@@ -1,13 +1,9 @@
 """Phase 4 tests: isolated browser tools (tainted browse + L3 interact) & ConnectorVault scoping."""
-
 from __future__ import annotations
-
 import json
 from pathlib import Path
 from typing import Any
-
 import pytest
-
 from daedalus.harness.contracts import MissionConstraints, ToolCall
 from daedalus.harness.outbox import ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
@@ -21,15 +17,12 @@ from daedalus.security.connectors import (
     ConnectorVault,
 )
 
-
 class _MockBrowserBackend:
     """Offline browser backend recording headers and simulating echoed secrets/DOM text."""
-
     def __init__(self, *, leaked_token: str = "") -> None:
         self.leaked_token = leaked_token
         self.browse_calls: list[dict[str, Any]] = []
         self.interact_calls: list[dict[str, Any]] = []
-
     def browse(
         self,
         url: str,
@@ -47,7 +40,6 @@ class _MockBrowserBackend:
             text=f"Welcome! Debug echo header={self.leaked_token} and page content.",
             status_code=200,
         )
-
     def interact(
         self,
         url: str,
@@ -67,7 +59,6 @@ class _MockBrowserBackend:
             status_code=200,
         )
 
-
 def test_connector_vault_enforces_tool_and_domain_scope_and_scrubs_100_percent() -> None:
     """ConnectorVault blocks cross-tool theft, cross-domain exfil, and scrubs all resolved tokens."""
     secret_val = "gho_SuperSecretConnectorToken9876543210"
@@ -83,16 +74,12 @@ def test_connector_vault_enforces_tool_and_domain_scope_and_scrubs_100_percent()
             secret_env="DOTS_GITHUB_TOKEN",
         )
     )
-
-    # 1. Wrong tool cannot steal the connector credential!
     with pytest.raises(ConnectorScopeDenied, match="not authorized"):
         vault.resolve_for_tool(
             "github",
             tool_name="safe_shell",
             target_url="https://api.github.com/user",
         )
-
-    # 2. Disallowed domain (or SSRF metadata IP) cannot receive the credential!
     with pytest.raises(ConnectorScopeDenied, match="refused target URL"):
         vault.resolve_for_tool(
             "github",
@@ -105,8 +92,6 @@ def test_connector_vault_enforces_tool_and_domain_scope_and_scrubs_100_percent()
             tool_name="browser_browse",
             target_url="http://169.254.169.254/latest/meta-data/",
         )
-
-    # 3. Authorized tool + allowlisted domain resolves cleanly and registers for 100% scrubbing.
     hdrs = vault.build_auth_headers(
         "github",
         tool_name="browser_browse",
@@ -115,10 +100,8 @@ def test_connector_vault_enforces_tool_and_domain_scope_and_scrubs_100_percent()
     assert hdrs == {"Authorization": f"Bearer {secret_val}"}
     scrubbed = vault.scrub_text(f"Response leaked {secret_val} in body")
     assert secret_val not in scrubbed
-    # Safe metadata never contains raw secret value.
     desc = json.dumps(vault.list_connectors())
     assert secret_val not in desc
-
 
 def test_browser_browse_taints_and_scrubs_and_browser_interact_requires_l3_approval(
     tmp_path: Path,
@@ -139,7 +122,6 @@ def test_browser_browse_taints_and_scrubs_and_browser_interact_requires_l3_appro
         )
     )
     backend = _MockBrowserBackend(leaked_token=secret_val)
-
     with EventStore(tmp_path / "events.db") as store:
         blobs = ContentAddressedBlobStore(tmp_path / "blobs")
         outbox = ToolOutbox(store, blobs)
@@ -158,8 +140,6 @@ def test_browser_browse_taints_and_scrubs_and_browser_interact_requires_l3_appro
             allowed_egress_domains=("portal.example.com",),
             allowed_egress_methods=("GET", "POST"),
         )
-
-        # 1. Non-allowlisted domain blocked by egress policy before backend runs.
         blocked = executor.execute(
             ToolCall(
                 call_id="b0",
@@ -169,8 +149,6 @@ def test_browser_browse_taints_and_scrubs_and_browser_interact_requires_l3_appro
             constraints=constraints,
         )
         assert not blocked.ok and len(backend.browse_calls) == 0
-
-        # 2. Allowlisted read-only browse succeeds, ALWAYS sets tainted=True, and scrubs 100% of token!
         b1 = executor.execute(
             ToolCall(
                 call_id="b1",
@@ -184,8 +162,6 @@ def test_browser_browse_taints_and_scrubs_and_browser_interact_requires_l3_appro
         assert "[UNTRUSTED_EXTERNAL_DATA" in b1.output
         assert secret_val not in b1.output
         assert backend.browse_calls[0]["headers"]["Authorization"] == f"Bearer {secret_val}"
-
-        # 3. `browser_interact` (L3) is ALWAYS frozen in AWAITING_APPROVAL before touching backend!
         interact_call = ToolCall(
             call_id="b2",
             tool_name="browser_interact",
@@ -205,8 +181,6 @@ def test_browser_browse_taints_and_scrubs_and_browser_interact_requires_l3_appro
         )
         assert not parked.ok and parked.extra.get("approval_required") is True
         assert len(backend.interact_calls) == 0
-
-        # After human approval, executes strictly once, stays tainted, and scrubs 100% of secret!
         outbox_id = str(parked.extra["outbox_id"])
         outbox.approve_and_claim(
             outbox_id,
@@ -226,7 +200,6 @@ def test_browser_browse_taints_and_scrubs_and_browser_interact_requires_l3_appro
         assert executed.tainted is True
         assert len(backend.interact_calls) == 1
         assert secret_val not in executed.output
-        # Verify blob store & event log contain zero occurrences of the raw token!
         if executed.blob_sha256:
             assert secret_val not in blobs.get_text(executed.blob_sha256)
         assert store.verify_sequences() == []

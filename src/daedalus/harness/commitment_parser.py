@@ -51,16 +51,10 @@ _TIME_EXPR = (
     rf"(?:{_HOUR_PATTERN}\s*{_MIN_PATTERN})?"
 )
 
-_DEADLINE_WEEKDAY_RE = re.compile(
-    rf"(?P<prefix>本|这|下)?周(?P<wd>[一二三四五六日天])\s*{_TIME_EXPR}\s*(?:前|之前|截止)?"
-)
+_DEADLINE_WEEKDAY_RE = re.compile(rf"(?P<prefix>本|这|下)?周(?P<wd>[一二三四五六日天])\s*{_TIME_EXPR}\s*(?:前|之前|截止)?")
 _DEADLINE_REL_DAY_RE = re.compile(rf"(?P<day>今天|今日|明日|明天|后天)\s*{_TIME_EXPR}\s*(?:前|之前|截止)?")
-_DEADLINE_MONTH_DAY_RE = re.compile(
-    rf"(?:(?P<year>\d{{4}})年)?(?P<month>\d{{1,2}})月(?P<day>\d{{1,2}})[日号]\s*{_TIME_EXPR}\s*(?:前|之前|截止)?"
-)
-_CHECKLIST_CLAUSE_RE = re.compile(
-    r"(?:需要|需准备|需提供|请准备|准备|携带|带上|附上|材料包括|材料有|清单|要带|需要带|要)[:：]?\s*([^\n。！？；]+)"
-)
+_DEADLINE_MONTH_DAY_RE = re.compile(rf"(?:(?P<year>\d{{4}})年)?(?P<month>\d{{1,2}})月(?P<day>\d{{1,2}})[日号]\s*{_TIME_EXPR}\s*(?:前|之前|截止)?")
+_CHECKLIST_CLAUSE_RE = re.compile(r"(?:需要|需准备|需提供|请准备|准备|携带|带上|附上|材料包括|材料有|清单|要带|需要带|要)[:：]?\s*([^\n。！？；]+)")
 _ACTION_TITLE_RE = re.compile(
     r"(?:请|记得|务必|要|需)?(?P<act>提交|交齐|交|完成|填报|办理|预约|参加|发送|核对|确认|报销|整理|开)"
     r"(?P<obj>[^\n，,。！？；:：]{1,28})"

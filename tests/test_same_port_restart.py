@@ -18,11 +18,7 @@ from tests.test_terminal_entry import console_fixture
 
 def environment(tmp_path):
     config = tmp_path / "console.toml"
-    config.write_text(
-        "[workspace]\nroot = "
-        + json.dumps(str(tmp_path / "workspace"))
-        + "\n[service]\nport = 13499\n"
-    )
+    config.write_text("[workspace]\nroot = " + json.dumps(str(tmp_path / "workspace")) + "\n[service]\nport = 13499\n")
     return config, load_settings(config)
 
 
@@ -115,9 +111,7 @@ def test_restart_shuts_down_legacy_before_binding_the_same_port(tmp_path, monkey
     config, _ = environment(tmp_path)
     events = []
     monkeypatch.setattr(legacy, "assert_restart_permission", lambda settings: None)
-    monkeypatch.setattr(
-        legacy, "stop_legacy", lambda *a, **k: events.append("legacy-shutdown") or {"old_pid": 1}
-    )
+    monkeypatch.setattr(legacy, "stop_legacy", lambda *a, **k: events.append("legacy-shutdown") or {"old_pid": 1})
 
     class Socket:
         def __enter__(self):
@@ -143,9 +137,7 @@ def test_restart_shuts_down_legacy_before_binding_the_same_port(tmp_path, monkey
         def poll(self):
             return None
 
-    monkeypatch.setattr(
-        control.subprocess, "Popen", lambda *a, **k: events.append("start-new-backend") or Process()
-    )
+    monkeypatch.setattr(control.subprocess, "Popen", lambda *a, **k: events.append("start-new-backend") or Process())
     result = control.command("restart", config)
     assert events == ["legacy-shutdown", "bind-original-port", "start-new-backend"]
     assert result["status"] == "running" and "原端口" in result["message"]
@@ -161,9 +153,7 @@ def test_restart_flag_enters_console_after_restart(tmp_path, monkeypatch):
     # Exercise the actual console path with a controlled service transport.
     monkeypatch.undo()
     config, commands, _, read, output = console_fixture(tmp_path, monkeypatch, ["/detach"])
-    assert (
-        terminal.run_console(config_path=str(config), restart=True, read=read, output=output) == 0
-    )
+    assert terminal.run_console(config_path=str(config), restart=True, read=read, output=output) == 0
     assert commands == ["restart"]
 
 
@@ -205,9 +195,7 @@ def test_explicit_legacy_shutdown_really_terminates_a_disposable_child(tmp_path,
             process.wait(timeout=3)
 
 
-def test_retry_waits_for_a_closing_legacy_process_without_sending_another_signal(
-    tmp_path, monkeypatch
-):
+def test_retry_waits_for_a_closing_legacy_process_without_sending_another_signal(tmp_path, monkeypatch):
     _, settings, calls = legacy_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(legacy, "running", lambda pid: True)
     with pytest.raises(DaedalusError, match="正在正常关闭"):

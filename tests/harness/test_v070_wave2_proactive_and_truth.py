@@ -2,17 +2,13 @@
 """P2 (Active Task Plans, Local Timezone, Receipts, Async Backoff) &
 P3 (6-Level Graded Delivery Truthfulness, Chinese/Space Paths, Radar Status) invariant tests.
 """
-
 from __future__ import annotations
-
 import json
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
-
 from fastapi.testclient import TestClient
-
 from daedalus.application.identity import OwnerRegistry
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
@@ -32,11 +28,8 @@ from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from daedalus.service.app import create_app
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-
-# --------------------------------------------------------------------------- P2-1
 def test_p2_1_local_timezone_cron_scheduling_asia_shanghai(tmp_path: Path) -> None:
     """Asia/Shanghai morning brief (09:00) & weekly report (Fri 17:00) fire on local time, not UTC."""
     with EventStore(tmp_path / "events.db") as store:
@@ -52,7 +45,6 @@ def test_p2_1_local_timezone_cron_scheduling_asia_shanghai(tmp_path: Path) -> No
         )
         m1 = missions.create_mission(title="Morning", objective="Daily brief")
         m2 = missions.create_mission(title="Weekly", objective="Weekly report")
-
         t_morning = daemon.register_trigger(
             mission_id=m1.mission_id,
             template_id="morning_brief",
@@ -63,23 +55,15 @@ def test_p2_1_local_timezone_cron_scheduling_asia_shanghai(tmp_path: Path) -> No
             template_id="weekly_report",
             timezone="Asia/Shanghai",
         )
-
-        # Friday 2026-12-11 09:00 Beijing time == 01:00 UTC -> morning brief fires!
         daemon.tick(now_iso="2026-12-11T01:00:00Z")
         assert [tid for tid, _ in fired] == [t_morning.trigger_id]
-
-        # Friday 2026-12-11 17:00 Beijing time == 09:00 UTC -> weekly report fires, NOT morning brief!
         fired.clear()
         daemon.tick(now_iso="2026-12-11T09:00:00Z")
         assert [tid for tid, _ in fired] == [t_weekly.trigger_id]
-
-        # Saturday 2026-12-12 01:00 Beijing time == Friday 17:00 UTC -> NOTHING fires!
         fired.clear()
         daemon.tick(now_iso="2026-12-11T17:00:00Z")
         assert fired == []
 
-
-# --------------------------------------------------------------------------- P2-2
 def test_p2_2_dedicated_mission_plan_persistence_autostart_and_restart_survival(
     tmp_path: Path,
 ) -> None:
@@ -87,13 +71,10 @@ def test_p2_2_dedicated_mission_plan_persistence_autostart_and_restart_survival(
     ws = tmp_path / "ws_p2"
     app = create_app(Settings(workspace=WorkspaceSettings(root=str(ws))))
     with TestClient(app) as client:
-        # Existing unrelated user chat mission must NOT be hijacked by weekly report!
         unrelated = client.post(
             "/api/dots/missions",
             json={"title": "重构支付接口", "objective": "优化支付网关延迟"},
         ).json()["mission"]
-
-        # Create weekly_report + hourly_patrol via HTTP with mission_id="auto"
         r_weekly = client.post(
             "/api/dots/triggers",
             json={
@@ -109,7 +90,6 @@ def test_p2_2_dedicated_mission_plan_persistence_autostart_and_restart_survival(
         assert w_trg["mission_id"] != unrelated["mission_id"]
         assert w_trg["plan"]["output_path"] == "drafts/weekly/weekly-report-{date}.md"
         assert w_trg["plan"]["task_goal"]
-
         r_hourly = client.post(
             "/api/dots/triggers",
             json={"mission_id": "auto", "template_id": "hourly_patrol"},
@@ -117,8 +97,6 @@ def test_p2_2_dedicated_mission_plan_persistence_autostart_and_restart_survival(
         assert r_hourly.status_code == 201
         assert r_hourly.json()["trigger"]["max_fires_per_day"] == 24
         assert r_hourly.json()["trigger"]["plan"]["notify_mode"] == "attention_only"
-
-    # Simulate restart: brand-new app on same workspace MUST auto-start daemon because enabled plans exist!
     app2 = create_app(Settings(workspace=WorkspaceSettings(root=str(ws))))
     with TestClient(app2) as client2:
         listed = client2.get("/api/dots/triggers").json()
@@ -126,8 +104,6 @@ def test_p2_2_dedicated_mission_plan_persistence_autostart_and_restart_survival(
         assert len(listed["triggers"]) == 2
         assert any(t["plan"]["template_id"] == "weekly_report" for t in listed["triggers"])
 
-
-# --------------------------------------------------------------------------- P2-3
 def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low_noise(
     tmp_path: Path,
 ) -> None:
@@ -140,10 +116,8 @@ def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low
         channels = ChannelDispatcher(channels=(mem_ch,))
         prompts_seen: list[str] = []
         fail_mode = {"fail": True}
-
         class _TriggerModel:
             model = "fake-trigger-model"
-
             def complete(self, messages: list[Message], **_kwargs: Any) -> Completion:
                 prompts_seen.append(messages[-1].content)
                 if fail_mode["fail"]:
@@ -160,7 +134,6 @@ def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low
                     prompt_tokens=20,
                     completion_tokens=20,
                 )
-
         rt = DotsRuntime(
             store=store,
             workspace_root=ws,
@@ -169,7 +142,6 @@ def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low
             channels=channels,
         )
         try:
-            # 1. Register hourly_patrol (attention_only) with short min_interval_sec for deterministic test
             trg = rt.create_trigger(
                 mission_id="auto",
                 template_id="hourly_patrol",
@@ -177,10 +149,8 @@ def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low
                 timezone="Asia/Shanghai",
             )
             tid = trg["trigger_id"]
-            # Fire while model fails asynchronously
             decisions = rt.triggers.tick(now_iso="2026-12-11T02:00:00Z")
             assert len(decisions) == 1 and decisions[0].fired is True
-            # Wait for background worker to settle failure receipt
             deadline = time.monotonic() + 5.0
             runs = []
             while time.monotonic() < deadline:
@@ -190,15 +160,11 @@ def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low
                 time.sleep(0.05)
             assert runs and runs[0].status == "FAILED"
             assert "upstream_quota_exhausted" in runs[0].error
-            # Prompt MUST carry structured business goal, not bare timestamp
             assert any("检查受管任务阻塞项" in p for p in prompts_seen)
-            # Failed run MUST roll back fires_today to 0!
             refreshed = rt.triggers.get_trigger(tid)
             assert refreshed is not None and refreshed.fires_today == 0
         finally:
             rt.close()
-
-        # 2. Restart fresh TriggerDaemon on same DB -> persistent failure backoff STILL blocks premature retry!
         daemon2 = TriggerDaemon(
             store=store,
             missions=MissionManager(store, ContentAddressedBlobStore(ws / "blobs")),
@@ -206,7 +172,6 @@ def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low
             on_fire=lambda *_a: None,
             timezone="Asia/Shanghai",
         )
-        # 10s after failure (< 30 * 2^1 = 60s backoff) -> blocked with backoff_cooling!
         blocked_dec = daemon2._attempt_fire(
             daemon2.get_trigger(tid),
             dedup_key="interval:next_attempt",
@@ -214,8 +179,6 @@ def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low
             now_dt=daemon2._last_failure_at[tid] + __import__("datetime").timedelta(seconds=10),
         )
         assert not blocked_dec.fired and blocked_dec.reason == "backoff_cooling"
-
-        # 3. Now let model succeed on hourly_patrol (attention_only) -> SUCCEEDED receipt & ZERO noisy popups!
         fail_mode["fail"] = False
         mem_ch.messages.clear()
         rt2 = DotsRuntime(
@@ -226,11 +189,9 @@ def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low
             channels=channels,
         )
         try:
-            # Fire well past backoff window (+2 hours past wall-clock failure)
-            future_iso = (
-                __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
-                + __import__("datetime").timedelta(hours=2)
-            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            future_iso = (__import__("datetime").datetime.now(__import__("datetime").timezone.utc) + __import__("datetime").timedelta(hours=2)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
             rt2.triggers.tick(now_iso=future_iso)
             deadline = time.monotonic() + 5.0
             latest = None
@@ -243,20 +204,16 @@ def test_p2_3_async_trigger_receipts_failure_rollback_persistent_backoff_and_low
             assert latest is not None and latest.status == "SUCCEEDED"
             assert latest.delivery_grade == DeliveryGrade.VERIFIED.value
             assert latest.execution_status == "COMPLETED"
-            # Low-noise attention_only MUST NOT emit desktop popup when patrol is clean!
             assert mem_ch.messages == []
         finally:
             rt2.close()
     finally:
         store.close()
 
-
-# --------------------------------------------------------------------------- P3-1 & P3-2
 def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
     tmp_path: Path,
 ) -> None:
     """Distinguish REPLIED / EXECUTED / GENERATED / VERIFIED / NEEDS_CONFIRMATION / PARTIAL & fix radar mapping."""
-    # 1. Chinese & spaces path extractor unit invariant
     extracted = extract_claimed_file_paths(
         [
             '已完成 file:"drafts/2026 年度周报.md" 以及 [已写入] drafts/会议纪要 v2.md',
@@ -267,16 +224,13 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
     assert "drafts/会议纪要 v2.md" in extracted
     assert "drafts/产品 评审.md" in extracted
     assert "reports/汇总.json" in extracted
-
     ws = tmp_path / "ws_p3"
     ws.mkdir()
     store = EventStore(ws / "events.db")
     try:
         scripted: list[str] = []
-
         class _ScriptedModel:
             model = "fake-p3"
-
             def complete(self, _messages: list[Message], **_kwargs: Any) -> Completion:
                 return Completion(
                     text=scripted.pop(0),
@@ -284,7 +238,6 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
                     prompt_tokens=15,
                     completion_tokens=15,
                 )
-
         rt = DotsRuntime(
             store=store,
             workspace_root=ws,
@@ -292,7 +245,6 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
             model_factory=lambda: _ScriptedModel(),
         )
         try:
-            # Case A: Model falsely claims weekly report generated while file DOES NOT EXIST -> PARTIAL / DRIFT!
             m_fake = rt.create_mission(title="FakeWeekly", objective="帮我生成一份本周周报草稿")
             scripted.append(
                 json.dumps(
@@ -307,8 +259,6 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
             assert res_fake["delivery"]["grade"] == DeliveryGrade.PARTIAL.value
             assert res_fake["delivery"]["verification_status"] == VerificationStatus.DRIFT_DETECTED.value
             assert "drafts/2026 年度周报.md" in res_fake["delivery"]["missing_files"]
-
-            # Case B: Real fs_write of Chinese+space draft WITH VERIFIABLE [来源: ...] citation -> VERIFIED!
             m_real = rt.create_mission(title="RealWeekly", objective="帮我生成一份本周周报草稿")
             real_ws = rt._mission_workspace_dir(m_real.mission_id)
             (real_ws / "sources").mkdir(parents=True, exist_ok=True)
@@ -345,8 +295,6 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
             assert res_real["delivery"]["grade"] == DeliveryGrade.VERIFIED.value
             assert res_real["delivery"]["grade_label"] == "已验证"
             assert "drafts/2026 年度周报.md" in res_real["delivery"]["verified_files"]
-
-            # Case B2: Fabricated/non-existent citation MUST be rejected (PARTIAL + DRIFT_DETECTED)!
             m_fake_cite = rt.create_mission(title="FakeCitation", objective="帮我生成一份本周周报草稿")
             scripted.extend(
                 [
@@ -377,8 +325,6 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
             res_fake_cite = rt.run_chat(m_fake_cite.mission_id, message="帮我生成一份本周周报草稿", wait=True)
             assert res_fake_cite["delivery"]["grade"] == DeliveryGrade.PARTIAL.value
             assert res_fake_cite["delivery"]["verification_status"] == VerificationStatus.DRIFT_DETECTED.value
-
-            # Case C: Draft with ⚠️ conflict marker -> NEEDS_CONFIRMATION!
             m_conf = rt.create_mission(title="ConflictDraft", objective="整理会议纪要")
             scripted.extend(
                 [
@@ -408,20 +354,14 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
             )
             res_conf = rt.run_chat(m_conf.mission_id, message="帮我整理会议纪要草稿", wait=True)
             assert res_conf["delivery"]["grade"] == DeliveryGrade.NEEDS_CONFIRMATION.value
-
-            # Case D: Pure Q&A -> REPLIED; PAUSED/CANCELLED missions MUST NEVER map to radar `completed`!
             m_qa = rt.create_mission(title="PureQA", objective="回答技术问题")
-            scripted.append(
-                json.dumps({"action": "final", "thought": "answer", "answer": "SQLite WAL 支持读写并发。"})
-            )
+            scripted.append(json.dumps({"action": "final", "thought": "answer", "answer": "SQLite WAL 支持读写并发。"}))
             res_qa = rt.run_chat(m_qa.mission_id, message="SQLite WAL 有什么特点？", wait=True)
             assert res_qa["delivery"]["grade"] == DeliveryGrade.REPLIED.value
-
             m_paused = rt.create_mission(title="PausedTask", objective="长任务")
             scripted.append(json.dumps({"action": "handoff", "thought": "pause", "reason": "paused_midway"}))
             res_p = rt.run_chat(m_paused.mission_id, message="开始分析", wait=True)
             assert res_p["delivery"]["grade"] == DeliveryGrade.PARTIAL.value
-
             radar_items = {it["item_id"]: it for it in rt._live_mission_radar_items()}
             assert radar_items[f"mission:{m_fake.mission_id}"]["status"] == "attention"
             assert radar_items[f"mission:{m_paused.mission_id}"]["status"] == "attention"
@@ -432,8 +372,6 @@ def test_p3_graded_delivery_chinese_paths_no_fake_completion_and_truthful_radar(
             rt.close()
     finally:
         store.close()
-
-    # Frontend Node contract for delivery_verified + enriched trigger plan/receipt cards
     js_check = (
         "const mod = require('./src/daedalus/service/static/dots.js');"
         "const dHtml = mod.renderTimelineEvent({seq:5, type:'delivery_verified', payload:{"

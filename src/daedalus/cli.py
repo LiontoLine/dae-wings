@@ -141,11 +141,7 @@ def cmd_owners(args: argparse.Namespace) -> int:
             return 0
         if args.action == "revoke":
             removed = registry.revoke(args.owner_id)
-            print(
-                json.dumps(
-                    {"revoked": removed, "owner_id": args.owner_id, **registry.describe()}, indent=2, sort_keys=True
-                )
-            )
+            print(json.dumps({"revoked": removed, "owner_id": args.owner_id, **registry.describe()}, indent=2, sort_keys=True))
             return 0 if removed else 1
         describe = registry.describe()
         if args.action == "status":
@@ -202,9 +198,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         f"  workspace: {settings.workspace.root_path}\n"
         f"  database : {settings.workspace.database_path}"
     )
-    uvicorn.run(
-        app, host=settings.service.host, port=settings.service.port, log_level=args.log_level, proxy_headers=False
-    )
+    uvicorn.run(app, host=settings.service.host, port=settings.service.port, log_level=args.log_level, proxy_headers=False)
     return 0
 
 

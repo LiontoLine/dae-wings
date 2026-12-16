@@ -220,9 +220,7 @@ class ShareInboxStore:
                     conn.execute(f"ALTER TABLE share_items ADD COLUMN {col_name} {col_ddl}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_share_items_hash ON share_items (content_hash)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_share_items_client ON share_items (client_share_id)")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_share_items_queue ON share_items (mission_id, processing_status, received_at)"
-            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_share_items_queue ON share_items (mission_id, processing_status, received_at)")
 
     def _find_duplicate_in_tx(
         self,
@@ -438,9 +436,7 @@ class ShareInboxStore:
         return int(row[0]) if row else 0
 
     def missions_with_queued_shares(self) -> list[str]:
-        rows = self.store.connection.execute(
-            "SELECT DISTINCT mission_id FROM share_items WHERE processing_status = 'queued'"
-        ).fetchall()
+        rows = self.store.connection.execute("SELECT DISTINCT mission_id FROM share_items WHERE processing_status = 'queued'").fetchall()
         return [str(r["mission_id"]) for r in rows if str(r["mission_id"]).strip()]
 
     def list_paused_for_mission(self, mission_id: str, *, limit: int = 50) -> list[ShareItem]:

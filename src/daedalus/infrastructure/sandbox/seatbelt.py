@@ -101,12 +101,9 @@ class SeatbeltDriver:
                 network=Capability(
                     "allow/deny only",
                     False,
-                    "Seatbelt cannot express a domain allowlist; network_policy=allowlist is "
-                    "not enforceable by this driver",
+                    "Seatbelt cannot express a domain allowlist; network_policy=allowlist is not enforceable by this driver",
                 ),
-                resource_limits=Capability(
-                    "rlimit + timeout", False, "partial rlimits; no task-wide memory or total disk quota"
-                ),
+                resource_limits=Capability("rlimit + timeout", False, "partial rlimits; no task-wide memory or total disk quota"),
                 identity=Capability("service user", False, "Seatbelt does not change the uid"),
                 detail=(
                     "seatbelt works, but the requested allowlist network policy cannot be "
@@ -130,9 +127,7 @@ class SeatbeltDriver:
                 True,
                 "`(deny network*)` blocks sockets at runtime, not merely at gate time",
             ),
-            resource_limits=Capability(
-                "rlimit + timeout", False, "partial rlimits plus timeout; no task-wide memory or total disk quota"
-            ),
+            resource_limits=Capability("rlimit + timeout", False, "partial rlimits plus timeout; no task-wide memory or total disk quota"),
             identity=Capability(
                 "service user",
                 False,
@@ -178,9 +173,7 @@ class SeatbeltDriver:
             process_isolation=Capability("seatbelt", False, detail),
             filesystem=Capability("none", False, detail),
             network=Capability("none", False, detail),
-            resource_limits=Capability(
-                "rlimit + timeout", False, "partial rlimits available through the host-process path"
-            ),
+            resource_limits=Capability("rlimit + timeout", False, "partial rlimits available through the host-process path"),
             identity=Capability("service user", False, "no privilege change"),
             detail=detail,
             missing_prerequisites=(missing,),
@@ -297,9 +290,7 @@ class SeatbeltDriver:
                     cwd=str(worktree),
                     env=env,
                     timeout=min(timeout_sec, boundary.max_runtime_sec),
-                    preexec_fn=resource_preexec(timeout_sec=timeout_sec, boundary=boundary)
-                    if os.name == "posix"
-                    else None,
+                    preexec_fn=resource_preexec(timeout_sec=timeout_sec, boundary=boundary) if os.name == "posix" else None,
                 )
                 duration = int((time.monotonic() - started) * 1000)
                 return CommandOutcome(

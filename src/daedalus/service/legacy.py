@@ -122,8 +122,7 @@ def stop_legacy(settings, *, wait_timeout=35) -> dict | None:
         run_id = str(row["run_id"])
         prefix = "/api/runs/" + urllib.parse.quote(run_id, safe="")
         records["details"][run_id] = {
-            name: http_json(settings, prefix + suffix)
-            for name, suffix in (("run", ""), ("specs", "/specs"), ("audit", "/audit"))
+            name: http_json(settings, prefix + suffix) for name, suffix in (("run", ""), ("specs", "/specs"), ("audit", "/audit"))
         }
     backup = None
     try:

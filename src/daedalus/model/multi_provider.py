@@ -329,9 +329,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                     prompt = usage.get("input_tokens", 0)
                     output = usage.get("output_tokens", 0)
                     inc_details = payload.get("incomplete_details") or {}
-                    inc_reason = (
-                        str(inc_details.get("reason") or "length") if isinstance(inc_details, dict) else "length"
-                    )
+                    inc_reason = str(inc_details.get("reason") or "length") if isinstance(inc_details, dict) else "length"
                     raise ModelResponseIncomplete(
                         "模型输出未完成或达到长度上限，请增加输出预算后重试",
                         finish_reason="length" if inc_reason in {"max_output_tokens", "length"} else inc_reason,
@@ -349,12 +347,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                 messages_out = [item for item in payload["output"] if item.get("type") == "message"]
                 if any(item.get("type", "").endswith("_call") for item in payload["output"]):
                     raise ValueError("unrequested tools")
-                text = "".join(
-                    part["text"]
-                    for item in messages_out
-                    for part in item.get("content", [])
-                    if part.get("type") == "output_text"
-                )
+                text = "".join(part["text"] for item in messages_out for part in item.get("content", []) if part.get("type") == "output_text")
                 usage = payload.get("usage") or {}
                 prompt, output = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
                 stop = payload.get("status", "")
@@ -419,13 +412,7 @@ class MultiProviderClient(OpenAICompatibleClient):
         )
 
     def list_models(self):
-        path = (
-            "/models?pageSize=100"
-            if self.api_format == "gemini"
-            else "/models?limit=100"
-            if self.api_format == "anthropic"
-            else "/models"
-        )
+        path = "/models?pageSize=100" if self.api_format == "gemini" else "/models?limit=100" if self.api_format == "anthropic" else "/models"
         payload, safe, _recovered = self._json(path)
         if self.api_format == "gemini":
             values = payload.get("models") if isinstance(payload, dict) else None

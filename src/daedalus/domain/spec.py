@@ -165,8 +165,7 @@ class GoalSpec:
             raise SpecError("SPEC-01 requires at least one acceptance criterion")
         if not any(c.kind in EXECUTABLE_KINDS for c in self.acceptance_criteria):
             raise SpecError(
-                "SPEC-01 acceptance_criteria must contain at least one executable "
-                "assertion; prose alone may not be the only acceptance basis"
+                "SPEC-01 acceptance_criteria must contain at least one executable assertion; prose alone may not be the only acceptance basis"
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -192,9 +191,7 @@ class GoalSpec:
             goal_id=str(raw.get("goal_id", "")),
             objective=str(raw.get("objective", "")),
             invariants=tuple(str(item) for item in raw.get("invariants", ())),
-            acceptance_criteria=tuple(
-                AcceptanceCriterion.from_dict(item) for item in raw.get("acceptance_criteria", ())
-            ),
+            acceptance_criteria=tuple(AcceptanceCriterion.from_dict(item) for item in raw.get("acceptance_criteria", ())),
             risk_level=RiskLevel(str(raw.get("risk_level", "normal"))),
             schema_version=int(raw.get("schema_version", SPEC_SCHEMA_VERSION)),
             version=int(raw.get("spec_version", 1)),
@@ -221,9 +218,7 @@ class RetryPolicy:
             backoff_factor=float(data.get("backoff_factor", 2.0)),
         )
         if policy.max_attempts < 1 or policy.max_attempts > 10:
-            raise SpecError(
-                f"retry_policy.max_attempts must be within 1..10 (no infinite retry), got {policy.max_attempts}"
-            )
+            raise SpecError(f"retry_policy.max_attempts must be within 1..10 (no infinite retry), got {policy.max_attempts}")
         return policy
 
     def to_dict(self) -> dict[str, Any]:
@@ -337,13 +332,9 @@ class PlanSpec:
                 raise SpecError(f"SPEC-02 node_id must be globally unique: {node.node_id}")
             seen.add(node.node_id)
             if node.timeout_sec <= 0:
-                raise SpecError(
-                    f"node {node.node_id}: timeout_sec must be finite and positive (got {node.timeout_sec})"
-                )
+                raise SpecError(f"node {node.node_id}: timeout_sec must be finite and positive (got {node.timeout_sec})")
             if not node.expected_artifacts:
-                raise SpecError(
-                    f"node {node.node_id}: expected_artifacts must be verifiable, i.e. at least one declared artifact"
-                )
+                raise SpecError(f"node {node.node_id}: expected_artifacts must be verifiable, i.e. at least one declared artifact")
 
         for node in self.nodes:
             for dep in node.deps:
@@ -458,9 +449,7 @@ class BoundarySpec:
         if not self.goal_id:
             raise SpecError("SPEC-03 requires the goal_id it bounds")
         if not self.fs_whitelist:
-            raise SpecError(
-                "SPEC-03 requires a non-empty fs_whitelist; an unbounded default is not an acceptable security posture"
-            )
+            raise SpecError("SPEC-03 requires a non-empty fs_whitelist; an unbounded default is not an acceptable security posture")
         if self.network_policy is NetworkPolicy.DENY and self.allowed_domains:
             raise SpecError("SPEC-03 declares network_policy=deny but lists allowed_domains")
         if self.network_policy is NetworkPolicy.ALLOWLIST and not self.allowed_domains:
@@ -473,10 +462,7 @@ class BoundarySpec:
         if self.cpu_limit <= 0:
             raise SpecError("SPEC-03 cpu_limit must be positive")
         if self.isolation not in {"auto", "auto-strict", "host-process", "seatbelt", "container"}:
-            raise SpecError(
-                "SPEC-03 isolation must be one of auto, auto-strict, host-process, seatbelt, "
-                f"container; got {self.isolation!r}"
-            )
+            raise SpecError(f"SPEC-03 isolation must be one of auto, auto-strict, host-process, seatbelt, container; got {self.isolation!r}")
         for name in ("max_files_changed", "max_lines_deleted", "max_diff_lines"):
             if int(getattr(self, name)) < 0:
                 raise SpecError(f"SPEC-03 {name} must be non-negative")
@@ -583,10 +569,7 @@ class MetaSpec:
 
     def validate(self) -> None:
         if not self.protected_paths:
-            raise SpecError(
-                "Meta-Spec must declare protected_paths; an empty protection set means "
-                "the system could self-modify its own regulators"
-            )
+            raise SpecError("Meta-Spec must declare protected_paths; an empty protection set means the system could self-modify its own regulators")
         for capability in (
             "gatekeeper",
             "security_policy",
@@ -697,10 +680,7 @@ class SpecBundle:
         # otherwise the task can never satisfy itself.
         for criterion in self.goal.acceptance_criteria:
             if criterion.path and not self.boundary.allows_path(criterion.path):
-                raise SpecError(
-                    f"acceptance criterion {criterion.criterion_id} inspects "
-                    f"{criterion.path!r}, which SPEC-03 does not whitelist"
-                )
+                raise SpecError(f"acceptance criterion {criterion.criterion_id} inspects {criterion.path!r}, which SPEC-03 does not whitelist")
 
         if self.plan.integrated_acceptance:
             self._validate_integrated_plan()
@@ -708,24 +688,16 @@ class SpecBundle:
             # Legacy plans may narrow individual gates, but must cover the original goal.
             node_criteria = {c.criterion_id for node in self.plan.nodes for c in node.acceptance_criteria}
             if node_criteria:
-                missing = sorted(
-                    c.criterion_id for c in self.goal.acceptance_criteria if c.criterion_id not in node_criteria
-                )
+                missing = sorted(c.criterion_id for c in self.goal.acceptance_criteria if c.criterion_id not in node_criteria)
                 if missing:
-                    raise SpecError(
-                        "node-scoped acceptance criteria do not cover the goal: "
-                        f"{missing} would never be verified by any node"
-                    )
+                    raise SpecError(f"node-scoped acceptance criteria do not cover the goal: {missing} would never be verified by any node")
 
         # Meta-Spec may never be looser than SPEC-03: a protected path must not be
         # declared writable by the very boundary the agent controls.
         for node in self.plan.nodes:
             for artifact in node.expected_artifacts:
                 if self.meta.is_protected(artifact):
-                    raise SpecError(
-                        f"plan node {node.node_id} claims an expected artifact "
-                        f"{artifact!r} that Meta-Spec protects from agent writes"
-                    )
+                    raise SpecError(f"plan node {node.node_id} claims an expected artifact {artifact!r} that Meta-Spec protects from agent writes")
 
     def _validate_integrated_plan(self) -> None:
         """Local gates admit partial work; the integrated goal is mandatory at promotion."""
@@ -736,12 +708,7 @@ class SpecBundle:
             if not node.objective.strip() or len(set(node.deps)) != len(node.deps):
                 raise SpecError(f"node {node.node_id} requires an objective and unique dependencies")
             for path in node.expected_artifacts:
-                if (
-                    not path
-                    or any(mark in path for mark in ("*", "?"))
-                    or not self.boundary.allows_path(path)
-                    or path in owners
-                ):
+                if not path or any(mark in path for mark in ("*", "?")) or not self.boundary.allows_path(path) or path in owners:
                     raise SpecError(f"node {node.node_id} must uniquely own concrete allowed artifacts: {path!r}")
                 owners.add(path)
             criteria = node.acceptance_criteria
@@ -752,9 +719,7 @@ class SpecBundle:
                     raise SpecError(f"duplicate local or goal criterion ID: {criterion.criterion_id}")
                 criterion_ids.add(criterion.criterion_id)
                 if criterion.command and criterion.command in goal_commands:
-                    raise SpecError(
-                        f"node {node.node_id} repeats the integrated goal command; use a specific local check"
-                    )
+                    raise SpecError(f"node {node.node_id} repeats the integrated goal command; use a specific local check")
                 if criterion.path and not self.boundary.allows_path(criterion.path):
                     raise SpecError(f"node {node.node_id} local check path is outside the boundary")
 

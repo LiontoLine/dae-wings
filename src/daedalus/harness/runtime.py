@@ -138,10 +138,7 @@ def _session_error_hint(error: Exception) -> str:
     from daedalus.model.tls import connection_hint
 
     if isinstance(error, ModelResponseIncomplete):
-        return (
-            "本轮输出（含推理链）触及单轮 Token 上限，已自动扩容重试仍被截断；"
-            "建议要求分章节输出，或在模型设置切换常规对话模型后重试。"
-        )
+        return "本轮输出（含推理链）触及单轮 Token 上限，已自动扩容重试仍被截断；建议要求分章节输出，或在模型设置切换常规对话模型后重试。"
     if isinstance(error, DaedalusError):
         hint = connection_hint(error)
         if hint:
@@ -385,9 +382,7 @@ class MissionEventBus:
                     turns.append(("assistant", "\n\n".join(chunks)))
             elif etype == "session_failed":
                 err = str(p.get("error") or "").strip()[:220]
-                _flush_pending_tools(
-                    f"[上一轮在最后一步因异常中断：{err}；请承接以上已有工具结果继续完成]" if err else ""
-                )
+                _flush_pending_tools(f"[上一轮在最后一步因异常中断：{err}；请承接以上已有工具结果继续完成]" if err else "")
         if pending_tools:
             _flush_pending_tools()
         return turns[-max(1, int(max_messages)) :]
@@ -504,9 +499,7 @@ def _build_default_channels() -> ChannelDispatcher:
     }
     webhook_url = os.environ.get("DAEDALUS_DOTS_WEBHOOK_URL", "").strip()
     webhook_secret_env = os.environ.get("DAEDALUS_DOTS_WEBHOOK_SECRET_ENV", "").strip()
-    webhook_domains = tuple(
-        d.strip() for d in os.environ.get("DAEDALUS_DOTS_WEBHOOK_DOMAINS", "").split(",") if d.strip()
-    )
+    webhook_domains = tuple(d.strip() for d in os.environ.get("DAEDALUS_DOTS_WEBHOOK_DOMAINS", "").split(",") if d.strip())
     loopback_env = os.environ.get("DAEDALUS_DOTS_WEBHOOK_ALLOW_LOOPBACK", "").strip().lower()
     webhook_loopback = loopback_env in {
         "1",
@@ -667,9 +660,7 @@ class DotsRuntime:
                 self._drain_share_inbox_queue(q_mid, actor="recovery")
             except Exception:  # noqa: BLE001
                 pass
-        if start_triggers and (
-            any(t.enabled for t in self.triggers.list_triggers()) or self.proactive.has_active_reminders()
-        ):
+        if start_triggers and (any(t.enabled for t in self.triggers.list_triggers()) or self.proactive.has_active_reminders()):
             self._ensure_triggers_daemon_started()
         return {
             "reconciled": True,
@@ -688,9 +679,7 @@ class DotsRuntime:
         if not already_owned:
             acquired = self._writer_lock.try_acquire()
             if not acquired:
-                raise DotsRuntimeError(
-                    "workspace is owned by another active Dae-Wings instance; refusing concurrent write"
-                )
+                raise DotsRuntimeError("workspace is owned by another active Dae-Wings instance; refusing concurrent write")
             with self._lock:
                 self.has_workspace_writer_lock = True
             self._reconcile_workspace_on_ownership(start_triggers=True)
@@ -907,17 +896,14 @@ class DotsRuntime:
         if not target_mid or target_mid.lower() == "auto":
             plan_title = f"[自动计划] {str(name or (tpl['name'] if tpl else '') or '定时任务').strip()}"
             plan_obj = str(
-                task_goal
-                or (tpl["task_goal"] if tpl else "")
-                or f"按计划自动执行定时任务（{schedule_or_pattern or 'scheduled'}）"
+                task_goal or (tpl["task_goal"] if tpl else "") or f"按计划自动执行定时任务（{schedule_or_pattern or 'scheduled'}）"
             ).strip()
             existing = (
                 next(
                     (
                         m
                         for m in self.list_missions(limit=100)
-                        if str(m.get("title") or "") == plan_title
-                        and str(m.get("status") or "") != RunState.CANCELLED.value
+                        if str(m.get("title") or "") == plan_title and str(m.get("status") or "") != RunState.CANCELLED.value
                     ),
                     None,
                 )
@@ -1128,9 +1114,7 @@ class DotsRuntime:
         owner_id = str(actor or "").strip()
         owner = self.identity.get(owner_id) if owner_id else None
         if owner is None:
-            raise OwnerNotRegistered(
-                f"action {action!r} requires a registered owner when identity enforcement is active; got {owner_id!r}"
-            )
+            raise OwnerNotRegistered(f"action {action!r} requires a registered owner when identity enforcement is active; got {owner_id!r}")
         if owner.revoked:
             raise OwnerRevoked(f"owner {owner_id!r} was revoked at {owner.revoked_at} and may not perform {action!r}")
 
@@ -1308,11 +1292,7 @@ class DotsRuntime:
         if row is not None:
             try:
                 env = json.loads(str(row["payload"] or "{}"))
-                if (
-                    isinstance(env, dict)
-                    and env.get("stream_event_type") == "delivery_verified"
-                    and isinstance(env.get("data"), dict)
-                ):
+                if isinstance(env, dict) and env.get("stream_event_type") == "delivery_verified" and isinstance(env.get("data"), dict):
                     recovered = dict(env["data"])
             except json.JSONDecodeError:
                 recovered = None
@@ -1370,9 +1350,7 @@ class DotsRuntime:
         is_scheduled: bool = False,
         on_session_started: Callable[[str], None] | None = None,
     ) -> AgentLoop:
-        ws_path = (
-            Path(mission.workspace_root) if mission.workspace_root else (self._missions_ws_root / mission.mission_id)
-        )
+        ws_path = Path(mission.workspace_root) if mission.workspace_root else (self._missions_ws_root / mission.mission_id)
         ws_path.mkdir(parents=True, exist_ok=True)
         writable_globs = tuple(mission.constraints.writable_paths) if mission.constraints.writable_paths else ("**",)
         workspace = LocalDirWorkspace(
@@ -1536,10 +1514,7 @@ class DotsRuntime:
             NotificationMessage(
                 severity=NotificationSeverity.APPROVAL_REQUIRED,
                 title=f"Dots 审批待确认：{tool_name}",
-                summary=(
-                    f"任务 {mission.title or mission.mission_id} 触发 {risk_level or 'L2/L3'} "
-                    f"动作 {tool_name}{taint_label}，已冻结等待签批。"
-                ),
+                summary=(f"任务 {mission.title or mission.mission_id} 触发 {risk_level or 'L2/L3'} 动作 {tool_name}{taint_label}，已冻结等待签批。"),
                 mission_id=mission.mission_id,
                 outbox_id=outbox_id,
                 risk_level=risk_level,
@@ -1657,15 +1632,9 @@ class DotsRuntime:
                     auto_clear_working_memory=eff_config.auto_clear_working_memory,
                 )
 
-            is_scheduled_run = (
-                bool(is_scheduled) or bool(trigger_run_id) or str(actor or "").strip().lower().startswith("trigger:")
-            )
+            is_scheduled_run = bool(is_scheduled) or bool(trigger_run_id) or str(actor or "").strip().lower().startswith("trigger:")
             resumed_paused_ids: tuple[str, ...] = ()
-            if (
-                not is_scheduled_run
-                and not share_batch_ids
-                and str(actor or "").strip().lower() not in {"mobile", "recovery"}
-            ):
+            if not is_scheduled_run and not share_batch_ids and str(actor or "").strip().lower() not in {"mobile", "recovery"}:
                 paused_shares = self.shares.list_paused_for_mission(mission_id)
                 resumed_paused_ids = tuple(it.share_id for it in paused_shares)
             auth_snapshot: dict[str, Any] = {
@@ -1825,10 +1794,7 @@ class DotsRuntime:
                         required_missing_sources=trigger_missing_sources,
                         truncated_sources=trigger_truncated_sources,
                         detected_anomalies=trigger_detected_anomalies,
-                        reasons=(
-                            f"交付核验发生异常，结果需人工确认（{type(ver_err).__name__}: "
-                            f"{redact_text(str(ver_err))[:160]}）",
-                        ),
+                        reasons=(f"交付核验发生异常，结果需人工确认（{type(ver_err).__name__}: {redact_text(str(ver_err))[:160]}）",),
                     )
                 latest_assessment_holder[0] = assessment
                 with self._lock:
@@ -1857,9 +1823,7 @@ class DotsRuntime:
                         error=(result.stop_reason if not run_ok else ""),
                     )
                     needs_attn = (
-                        not run_ok
-                        or assessment.grade in {DeliveryGrade.PARTIAL, DeliveryGrade.NEEDS_CONFIRMATION}
-                        or bool(result.pending_outbox_ids)
+                        not run_ok or assessment.grade in {DeliveryGrade.PARTIAL, DeliveryGrade.NEEDS_CONFIRMATION} or bool(result.pending_outbox_ids)
                     )
                     if trigger_notify_mode == "always" or (trigger_notify_mode == "attention_only" and needs_attn):
                         sev = NotificationSeverity.ALERT if needs_attn else NotificationSeverity.INFO
@@ -1881,12 +1845,7 @@ class DotsRuntime:
                             session_tainted=result.tainted,
                             actor=actor,
                         )
-                        if (
-                            mem_summary["learned"]
-                            or mem_summary["evolved"]
-                            or mem_summary["proposed"]
-                            or mem_summary["auto_pruned_count"] > 0
-                        ):
+                        if mem_summary["learned"] or mem_summary["evolved"] or mem_summary["proposed"] or mem_summary["auto_pruned_count"] > 0:
                             self.events.publish(
                                 mission_id,
                                 "memory_auto_updated",
@@ -1948,9 +1907,7 @@ class DotsRuntime:
                                 },
                                 actor="runtime",
                             )
-                        elif rec_after.status is OutboxStatus.FAILED and str(rec_after.error).startswith(
-                            "outcome_unknown:"
-                        ):
+                        elif rec_after.status is OutboxStatus.FAILED and str(rec_after.error).startswith("outcome_unknown:"):
                             self.events.publish(
                                 mission_id,
                                 "approval_outcome_unknown",
@@ -2088,11 +2045,7 @@ class DotsRuntime:
                         bg_res = _f.result()
                 except Exception:  # noqa: BLE001
                     bg_res = None
-                if (
-                    bg_res is not None
-                    and bg_res.status is RunState.COMPLETED
-                    and self.shares.count_queued_for_mission(mission_id) > 0
-                ):
+                if bg_res is not None and bg_res.status is RunState.COMPLETED and self.shares.count_queued_for_mission(mission_id) > 0:
                     try:
                         self._drain_share_inbox_queue(mission_id, actor="mobile")
                     except Exception:  # noqa: BLE001
@@ -2126,18 +2079,11 @@ class DotsRuntime:
             current = self.missions.get_mission(mission_id)
             if current is not None:
                 cur_c = current.constraints
-                loosens_auto = (
-                    not cur_c.auto_approve_external_writes and updated_constraints.auto_approve_external_writes
-                )
-                loosens_domains = not set(updated_constraints.allowed_egress_domains).issubset(
-                    set(cur_c.allowed_egress_domains)
-                )
-                loosens_methods = not set(updated_constraints.allowed_egress_methods).issubset(
-                    set(cur_c.allowed_egress_methods)
-                )
+                loosens_auto = not cur_c.auto_approve_external_writes and updated_constraints.auto_approve_external_writes
+                loosens_domains = not set(updated_constraints.allowed_egress_domains).issubset(set(cur_c.allowed_egress_domains))
+                loosens_methods = not set(updated_constraints.allowed_egress_methods).issubset(set(cur_c.allowed_egress_methods))
                 loosens_tools = bool(cur_c.allowed_tools) and (
-                    not updated_constraints.allowed_tools
-                    or not set(updated_constraints.allowed_tools).issubset(set(cur_c.allowed_tools))
+                    not updated_constraints.allowed_tools or not set(updated_constraints.allowed_tools).issubset(set(cur_c.allowed_tools))
                 )
                 if loosens_auto or loosens_domains or loosens_methods or loosens_tools:
                     self._require_enrolled_owner(actor, action="steer_mission_loosen_constraints")
@@ -2150,22 +2096,16 @@ class DotsRuntime:
         self.events.publish(mission_id, "mission_steered", directive.to_dict())
         return {"mission": mission.to_dict(), "directive": directive.to_dict()}
 
-    def _lifecycle_transition(
-        self, fn: Any, event_name: str, mission_id: str, *, actor: str, reason: str
-    ) -> dict[str, Any]:
+    def _lifecycle_transition(self, fn: Any, event_name: str, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
         mission = fn(mission_id, actor=actor, reason=reason)
         self.events.publish(mission_id, event_name, {"actor": actor, "reason": reason, "status": mission.status.value})
         return mission.to_dict()
 
     def pause_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
-        return self._lifecycle_transition(
-            self.missions.pause_mission, "mission_paused", mission_id, actor=actor, reason=reason
-        )
+        return self._lifecycle_transition(self.missions.pause_mission, "mission_paused", mission_id, actor=actor, reason=reason)
 
     def cancel_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
-        return self._lifecycle_transition(
-            self.missions.cancel_mission, "mission_cancelled", mission_id, actor=actor, reason=reason
-        )
+        return self._lifecycle_transition(self.missions.cancel_mission, "mission_cancelled", mission_id, actor=actor, reason=reason)
 
     def recover_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
         session, mission = self.missions.recover_crashed_session(
@@ -2320,34 +2260,20 @@ class DotsRuntime:
                     "approved_by": outcome.owner_id,
                     "verified": outcome.verified,
                     "approval_id": approval_id,
-                    "inherited_capabilities": (
-                        auth_snapshot.get("enabled_capabilities") if isinstance(auth_snapshot, dict) else None
-                    ),
+                    "inherited_capabilities": (auth_snapshot.get("enabled_capabilities") if isinstance(auth_snapshot, dict) else None),
                 },
             )
 
         resume_payload: dict[str, Any] | None = None
         if auto_resume and claimed.mission_id and frozen_call is not None:
             snap_caps = auth_snapshot.get("enabled_capabilities") if isinstance(auth_snapshot, dict) else None
-            snap_effort = (
-                str(auth_snapshot.get("thinking_effort") or "medium") if isinstance(auth_snapshot, dict) else "medium"
-            )
-            snap_role = (
-                str(auth_snapshot.get("role_preset") or "general") if isinstance(auth_snapshot, dict) else "general"
-            )
-            snap_record = (
-                auth_snapshot.get("record_memory")
-                if isinstance(auth_snapshot, dict) and "record_memory" in auth_snapshot
-                else None
-            )
-            snap_scheduled = (
-                bool(auth_snapshot.get("is_scheduled", False)) if isinstance(auth_snapshot, dict) else False
-            )
+            snap_effort = str(auth_snapshot.get("thinking_effort") or "medium") if isinstance(auth_snapshot, dict) else "medium"
+            snap_role = str(auth_snapshot.get("role_preset") or "general") if isinstance(auth_snapshot, dict) else "general"
+            snap_record = auth_snapshot.get("record_memory") if isinstance(auth_snapshot, dict) and "record_memory" in auth_snapshot else None
+            snap_scheduled = bool(auth_snapshot.get("is_scheduled", False)) if isinstance(auth_snapshot, dict) else False
             raw_batch_ids = auth_snapshot.get("share_batch_ids") if isinstance(auth_snapshot, dict) else None
             snap_share_batch_ids = (
-                tuple(str(sid).strip() for sid in raw_batch_ids if str(sid).strip())
-                if isinstance(raw_batch_ids, (list, tuple))
-                else ()
+                tuple(str(sid).strip() for sid in raw_batch_ids if str(sid).strip()) if isinstance(raw_batch_ids, (list, tuple)) else ()
             )
             try:
                 resume_payload = self.run_chat(
@@ -2479,22 +2405,16 @@ class DotsRuntime:
             **_ws_io.index_workspace_sources(root, include_drafts=False, max_files=max_files),
         }
 
-    def mount_shared_sources_to_mission(
-        self, target_mission_id: str, share_ids: Sequence[str], *, actor: str = "owner"
-    ) -> list[dict[str, Any]]:
+    def mount_shared_sources_to_mission(self, target_mission_id: str, share_ids: Sequence[str], *, actor: str = "owner") -> list[dict[str, Any]]:
         return _ws_io.mount_shared_sources_to_mission(self, target_mission_id, share_ids, actor=actor)
 
     def _resolve_historical_source_text(self, mission_id: str, rel_path: str, expected_hash: str) -> str:
         return _ws_io.resolve_historical_source_text(self, mission_id, rel_path, expected_hash)
 
-    def get_source_snippet(
-        self, mission_id: str, rel_path: str, *, heading: str = "", expected_hash: str = ""
-    ) -> dict[str, Any]:
+    def get_source_snippet(self, mission_id: str, rel_path: str, *, heading: str = "", expected_hash: str = "") -> dict[str, Any]:
         return _ws_io.get_source_snippet(self, mission_id, rel_path, heading=heading, expected_hash=expected_hash)
 
-    def read_authorized_blob(
-        self, mission_id: str, digest: str, *, offset: int = 0, limit: int = 128_000
-    ) -> dict[str, Any]:
+    def read_authorized_blob(self, mission_id: str, digest: str, *, offset: int = 0, limit: int = 128_000) -> dict[str, Any]:
         return _ws_io.read_authorized_blob(self, mission_id, digest, offset=offset, limit=limit)
 
     def build_work_brief(self, *, day_iso: str = "") -> dict[str, Any]:

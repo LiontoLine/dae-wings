@@ -375,13 +375,7 @@ def cron_matches(expr: str, dt: datetime, *, tz: tzinfo | None = None) -> bool:
     local_dt = base_dt.astimezone(target_tz)
     # Python weekday(): Monday=0..Sunday=6; standard cron dow: Sunday=0, Monday=1..Saturday=6
     cron_dow = (local_dt.weekday() + 1) % 7
-    return (
-        local_dt.minute in minutes
-        and local_dt.hour in hours
-        and local_dt.day in dom
-        and local_dt.month in months
-        and cron_dow in dow
-    )
+    return local_dt.minute in minutes and local_dt.hour in hours and local_dt.day in dom and local_dt.month in months and cron_dow in dow
 
 
 def compute_file_watch_digest(pattern_spec: str) -> str:
@@ -562,9 +556,7 @@ class TriggerDaemon:
             # Backfill legacy rows so upgraded historical receipts never display execution_status='RUNNING'
             if (
                 added_legacy_cols
-                or conn.execute(
-                    "SELECT 1 FROM trigger_runs WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING' LIMIT 1"
-                ).fetchone()
+                or conn.execute("SELECT 1 FROM trigger_runs WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING' LIMIT 1").fetchone()
                 is not None
             ):
                 conn.execute(
@@ -586,9 +578,7 @@ class TriggerDaemon:
                     WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING'
                     """
                 )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS trigger_runs_trg_started_idx ON trigger_runs (trigger_id, started_at DESC)"
-            )
+            conn.execute("CREATE INDEX IF NOT EXISTS trigger_runs_trg_started_idx ON trigger_runs (trigger_id, started_at DESC)")
 
     def _hydrate_failure_backoff_from_runs(self) -> None:
         """Restore per-trigger failure backoff streaks across restarts without cross-trigger starvation."""
@@ -635,9 +625,7 @@ class TriggerDaemon:
         now_iso = utc_now()
         reconciled: list[dict[str, Any]] = []
         with self.store.transaction() as conn:
-            rows = conn.execute(
-                "SELECT * FROM trigger_runs WHERE status = 'DISPATCHED' ORDER BY started_at ASC"
-            ).fetchall()
+            rows = conn.execute("SELECT * FROM trigger_runs WHERE status = 'DISPATCHED' ORDER BY started_at ASC").fetchall()
             for r in rows:
                 run_id = str(r["run_id"])
                 trigger_id = str(r["trigger_id"])
@@ -900,16 +888,8 @@ class TriggerDaemon:
         elif eff_kind is TriggerKind.INTERVAL:
             parse_interval_seconds(spec)
 
-        eff_min_interval = (
-            int(min_interval_sec)
-            if min_interval_sec is not None
-            else (int(tpl["min_interval_sec"]) if tpl is not None else 60)
-        )
-        eff_max_fires = (
-            int(max_fires_per_day)
-            if max_fires_per_day is not None
-            else (int(tpl["max_fires_per_day"]) if tpl is not None else 24)
-        )
+        eff_min_interval = int(min_interval_sec) if min_interval_sec is not None else (int(tpl["min_interval_sec"]) if tpl is not None else 60)
+        eff_max_fires = int(max_fires_per_day) if max_fires_per_day is not None else (int(tpl["max_fires_per_day"]) if tpl is not None else 24)
 
         eff_tz_name = str(timezone or "").strip()
         if eff_tz_name:
@@ -923,11 +903,7 @@ class TriggerDaemon:
         eff_tpl_id = str(template_id or "").strip() or ("custom" if (name or task_goal or output_path) else "")
         eff_name = str(name or (tpl["name"] if tpl is not None else "")).strip()[:100]
         eff_goal = str(task_goal or (tpl["task_goal"] if tpl is not None else "")).strip()[:600]
-        eff_sources = tuple(
-            str(s).strip()[:160]
-            for s in (data_sources or (tpl["data_sources"] if tpl is not None else ()))
-            if str(s).strip()
-        )
+        eff_sources = tuple(str(s).strip()[:160] for s in (data_sources or (tpl["data_sources"] if tpl is not None else ())) if str(s).strip())
         eff_out = str(output_path if output_path else (tpl["output_path"] if tpl is not None else "")).strip()[:240]
         eff_criteria = str(completion_criteria or (tpl["completion_criteria"] if tpl is not None else "")).strip()[:400]
         eff_notify = str(notify_mode or (tpl["notify_mode"] if tpl is not None else "attention_only")).strip().lower()

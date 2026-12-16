@@ -54,9 +54,7 @@ def token_usage_details(usage: Any) -> dict[str, Any]:
         details = usage.get(key)
         if isinstance(details, dict):
             selected = {
-                name: value
-                for name, value in details.items()
-                if name in {"cached_tokens", "reasoning_tokens"} and type(value) is int and value >= 0
+                name: value for name, value in details.items() if name in {"cached_tokens", "reasoning_tokens"} and type(value) is int and value >= 0
             }
             if selected:
                 result[key] = selected
@@ -171,11 +169,7 @@ class TokenBudget:
         if not pool or headroom <= 0:
             return headroom
         current_peak = max(
-            (
-                t.headroom
-                for t in self._pool_reservations.get(pool, ())
-                if t.active and (scope is None or t.scope == scope)
-            ),
+            (t.headroom for t in self._pool_reservations.get(pool, ()) if t.active and (scope is None or t.scope == scope)),
             default=0,
         )
         return max(0, headroom - current_peak)
@@ -238,9 +232,7 @@ class TokenBudget:
             )
         if self.run_used + run_reserved + run_add > self.max_tokens_per_run:
             raise ModelBudgetExceeded(
-                f"per-run token budget would be exceeded: "
-                f"{self.run_used}+{run_reserved}+{run_add} > "
-                f"{self.max_tokens_per_run}",
+                f"per-run token budget would be exceeded: {self.run_used}+{run_reserved}+{run_add} > {self.max_tokens_per_run}",
                 used=self.run_used,
                 reserved=run_reserved,
                 limit=self.max_tokens_per_run,
@@ -411,11 +403,7 @@ def budgeted_completion(
 
     if budget is None:
         return dispatch()
-    estimate = (
-        estimated
-        if estimated is not None
-        else (sum(len(message.content) for message in messages) + options.get("max_tokens", 4096) + 64)
-    )
+    estimate = estimated if estimated is not None else (sum(len(message.content) for message in messages) + options.get("max_tokens", 4096) + 64)
     with budget.reservation(estimate, headroom=headroom, pool=headroom_pool) as ticket:
         try:
             completion = dispatch()
@@ -443,15 +431,10 @@ class ModelRegistry:
         try:
             return self.clients[role]
         except KeyError:
-            raise ModelError(
-                f"no model client registered for role {role!r}; known roles: {sorted(self.clients)}"
-            ) from None
+            raise ModelError(f"no model client registered for role {role!r}; known roles: {sorted(self.clients)}") from None
 
     def has(self, role: str) -> bool:
         return role in self.clients
 
     def describe(self) -> dict[str, str]:
-        return {
-            role: f"{getattr(client, 'name', '?')}:{getattr(client, 'model', '?')}"
-            for role, client in self.clients.items()
-        }
+        return {role: f"{getattr(client, 'name', '?')}:{getattr(client, 'model', '?')}" for role, client in self.clients.items()}

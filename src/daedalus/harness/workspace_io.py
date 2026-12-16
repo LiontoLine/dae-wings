@@ -30,9 +30,7 @@ from daedalus.harness.workspace import LocalDirWorkspace
 from daedalus.infrastructure.redact import redact_text
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
 
-_IGNORED_WORKSPACE_DIRS = frozenset(
-    {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"}
-)
+_IGNORED_WORKSPACE_DIRS = frozenset({".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"})
 _PREVIEWABLE_SUFFIXES = frozenset(
     {
         ".md",
@@ -85,9 +83,7 @@ def mission_workspace_dir(runtime: Any, mission_id: str) -> Path:
     return (runtime._missions_ws_root / mission.mission_id).resolve()
 
 
-def _resolve_safe_rel_path(
-    root: Path, rel_path: str, *, require_prefix: str = "", exc_cls: type[Exception] = DotsRuntimeError
-) -> tuple[str, Path]:
+def _resolve_safe_rel_path(root: Path, rel_path: str, *, require_prefix: str = "", exc_cls: type[Exception] = DotsRuntimeError) -> tuple[str, Path]:
     clean = str(rel_path or "").strip().replace("\\", "/")
     if require_prefix:
         clean = clean.lstrip("./")
@@ -187,9 +183,7 @@ def read_workspace_file(runtime: Any, mission_id: str, rel_path: str, *, max_byt
     }
 
 
-def ingest_sources(
-    runtime: Any, mission_id: str, files: list[dict[str, str]], *, actor: str = "user"
-) -> dict[str, Any]:
+def ingest_sources(runtime: Any, mission_id: str, files: list[dict[str, str]], *, actor: str = "user") -> dict[str, Any]:
     """Safely upload user files into the agent-immutable `sources/` folder."""
     if not files:
         raise SourceEvidenceError("请至少提供一个素材文件")
@@ -207,9 +201,7 @@ def ingest_sources(
             raise SourceEvidenceError(f"拒绝通过符号链接读取或覆盖素材：{safe_name!r}")
         if existing_target.is_file():
             try:
-                previous_sha = runtime.blob_store.put_bytes(
-                    existing_target.read_bytes(), media_type="text/plain; charset=utf-8"
-                ).sha256
+                previous_sha = runtime.blob_store.put_bytes(existing_target.read_bytes(), media_type="text/plain; charset=utf-8").sha256
             except OSError:
                 previous_sha = ""
         rel, _ = ws.ingest_source(safe_name, clean_content)
@@ -280,9 +272,7 @@ def mount_shared_sources_to_mission(
         src_root = mission_workspace_dir(runtime, item.mission_id)
         if (src_root / "sources").is_symlink():
             raise ProactiveActionError(f"拒绝通过符号链接读取源目录：{item.mission_id}")
-        rel_clean, resolved = _resolve_safe_rel_path(
-            src_root, str(item.rel_path or ""), require_prefix="sources", exc_cls=ProactiveActionError
-        )
+        rel_clean, resolved = _resolve_safe_rel_path(src_root, str(item.rel_path or ""), require_prefix="sources", exc_cls=ProactiveActionError)
         if not resolved.is_file():
             raise ProactiveActionError(f"源分享文件不存在或不可读取：{rel_clean!r}")
         st = resolved.stat()
@@ -311,9 +301,7 @@ def mount_shared_sources_to_mission(
             try:
                 mount_text = runtime.blob_store.get_text(expected_sha)
             except (FileNotFoundError, ValueError) as blob_err:
-                raise ProactiveActionError(
-                    f"源分享不可变版本缺失或已损坏（{expected_sha[:8]}）：{blob_err}"
-                ) from blob_err
+                raise ProactiveActionError(f"源分享不可变版本缺失或已损坏（{expected_sha[:8]}）：{blob_err}") from blob_err
         source_sha = expected_sha or disk_sha
         disp_name = Path(item.original_filename or rel_clean).name
         mounted_name = sanitize_source_filename(f"recalled_{item.share_id}_{disp_name}")
@@ -326,12 +314,7 @@ def mount_shared_sources_to_mission(
         mounted_content = header + mount_text
         if len(mounted_content.encode("utf-8")) > MAX_SOURCE_UPLOAD_BYTES:
             mounted_content = mount_text
-        ing_items = (
-            ingest_sources(
-                runtime, clean_target, [{"name": mounted_name, "content": mounted_content}], actor=actor
-            ).get("sources")
-            or []
-        )
+        ing_items = ingest_sources(runtime, clean_target, [{"name": mounted_name, "content": mounted_content}], actor=actor).get("sources") or []
         mounted_info = ing_items[0] if ing_items else {}
         results.append(
             {
@@ -371,17 +354,11 @@ def resolve_historical_source_text(runtime: Any, mission_id: str, rel_path: str,
     return ""
 
 
-def get_source_snippet(
-    runtime: Any, mission_id: str, rel_path: str, *, heading: str = "", expected_hash: str = ""
-) -> dict[str, Any]:
+def get_source_snippet(runtime: Any, mission_id: str, rel_path: str, *, heading: str = "", expected_hash: str = "") -> dict[str, Any]:
     root = mission_workspace_dir(runtime, mission_id)
-    historical_text = (
-        resolve_historical_source_text(runtime, mission_id, rel_path, expected_hash) if expected_hash.strip() else ""
-    )
+    historical_text = resolve_historical_source_text(runtime, mission_id, rel_path, expected_hash) if expected_hash.strip() else ""
     try:
-        snip = extract_source_snippet(
-            root, rel_path, heading=heading, expected_hash=expected_hash, historical_text=historical_text
-        )
+        snip = extract_source_snippet(root, rel_path, heading=heading, expected_hash=expected_hash, historical_text=historical_text)
     except FileNotFoundError as error:
         raise DotsFileNotFound(str(error)) from error
     except BoundaryViolation as error:
@@ -389,9 +366,7 @@ def get_source_snippet(
     return {"mission_id": mission_id, **snip}
 
 
-def read_authorized_blob(
-    runtime: Any, mission_id: str, digest: str, *, offset: int = 0, limit: int = 128_000
-) -> dict[str, Any]:
+def read_authorized_blob(runtime: Any, mission_id: str, digest: str, *, offset: int = 0, limit: int = 128_000) -> dict[str, Any]:
     """Read a mission-authorized blob (e.g. full >32K answer or archived tool payload)."""
     if runtime.missions.get_mission(mission_id) is None:
         raise DotsMissionNotFound(f"unknown mission {mission_id!r}")

@@ -20,13 +20,9 @@ from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import DaedalusError
 from daedalus.harness.radar import ActivityRadar, _clean_snippet, _to_local_day_and_utc_iso
 
-_ACTION_KINDS = frozenset(
-    {"open_app", "share_text", "tap_text", "input_text", "scroll", "global_back", "read_screen_summary"}
-)
+_ACTION_KINDS = frozenset({"open_app", "share_text", "tap_text", "input_text", "scroll", "global_back", "read_screen_summary"})
 _READ_ONLY_ACTIONS = frozenset({"read_screen_summary", "open_app"})
-_ACTION_STATUSES = frozenset(
-    {"AWAITING_APPROVAL", "APPROVED", "CLAIMED", "EXECUTED", "REJECTED", "FAILED", "RECONCILE_REQUIRED"}
-)
+_ACTION_STATUSES = frozenset({"AWAITING_APPROVAL", "APPROVED", "CLAIMED", "EXECUTED", "REJECTED", "FAILED", "RECONCILE_REQUIRED"})
 _ACTIONABLE_HINTS = (
     "待办",
     "审批",
@@ -110,9 +106,7 @@ class MobileBridge:
                 )
                 """
             )
-            ddl_row = self._conn.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'mobile_actions'"
-            ).fetchone()
+            ddl_row = self._conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'mobile_actions'").fetchone()
             ddl_sql = str(ddl_row["sql"] or "") if ddl_row is not None else ""
             if "RECONCILE_REQUIRED" not in ddl_sql or "claim_token" not in ddl_sql:
                 cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(mobile_actions)").fetchall()}
@@ -166,9 +160,7 @@ class MobileBridge:
             post_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(mobile_actions)").fetchall()}
             if "attempt_no" not in post_cols:
                 self._conn.execute("ALTER TABLE mobile_actions ADD COLUMN attempt_no INTEGER NOT NULL DEFAULT 1")
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS mobile_actions_status_idx ON mobile_actions (status, updated_at)"
-            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS mobile_actions_status_idx ON mobile_actions (status, updated_at)")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS mobile_notifications (
@@ -185,9 +177,7 @@ class MobileBridge:
                 )
                 """
             )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS mobile_notif_day_idx ON mobile_notifications (day_iso, app_package)"
-            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS mobile_notif_day_idx ON mobile_notifications (day_iso, app_package)")
 
     def close(self) -> None:
         with self._lock:
@@ -328,10 +318,7 @@ class MobileBridge:
         is_ro = kind in _READ_ONLY_ACTIONS
         risk = "read_only" if is_ro else "external_mutating"
         status = "APPROVED" if (is_ro and auto_approve_readonly) else "AWAITING_APPROVAL"
-        clean_payload = {
-            str(k)[:40]: (self._scrub_clean(str(v), 400) if isinstance(v, str) else v)
-            for k, v in (payload or {}).items()
-        }
+        clean_payload = {str(k)[:40]: (self._scrub_clean(str(v), 400) if isinstance(v, str) else v) for k, v in (payload or {}).items()}
         now = utc_now()
         action_id = new_id("mact")
         with self._lock, self._conn:
@@ -560,18 +547,12 @@ class MobileBridge:
             existing = self._row_to_action(existing_row)
             cur_status = existing["status"]
             if clean_att and clean_att != existing["attempt_id"]:
-                raise MobileConflictError(
-                    f"attempt_id 不匹配（上报={clean_att!r}，当前={existing['attempt_id']!r}），拒绝跨批次覆盖"
-                )
+                raise MobileConflictError(f"attempt_id 不匹配（上报={clean_att!r}，当前={existing['attempt_id']!r}），拒绝跨批次覆盖")
 
             # Idempotent duplicate result callback after network retry (never double-ingests radar)
             if cur_status in {"EXECUTED", "FAILED"}:
-                tok_matches = (clean_tok and clean_tok == existing["claim_token"]) or (
-                    not clean_tok and not existing["claim_token"]
-                )
-                dev_matches = not existing["claimed_by_device_id"] or (
-                    clean_dev and clean_dev == existing["claimed_by_device_id"]
-                )
+                tok_matches = (clean_tok and clean_tok == existing["claim_token"]) or (not clean_tok and not existing["claim_token"])
+                dev_matches = not existing["claimed_by_device_id"] or (clean_dev and clean_dev == existing["claimed_by_device_id"])
                 if tok_matches and dev_matches:
                     return existing
                 raise MobileConflictError(f"动作已处于终态 {cur_status}，拒绝不匹配的重复上报")
@@ -603,11 +584,7 @@ class MobileBridge:
             elif cur_status == "APPROVED":
                 if clean_tok:
                     raise MobileConflictError("动作尚未领取，不可携带 claim_token 上报")
-                if (
-                    existing["device_id"] not in {"", "android-default"}
-                    and clean_dev
-                    and clean_dev != existing["device_id"]
-                ):
+                if existing["device_id"] not in {"", "android-default"} and clean_dev and clean_dev != existing["device_id"]:
                     raise MobileConflictError("device_id 与目标设备不一致，拒绝上报")
                 cur = self._conn.execute(
                     """

@@ -110,9 +110,7 @@ def apply_file_ops(
             if not isinstance(op.old_text, str) or not op.old_text or not isinstance(op.new_text, str):
                 raise ValueError("replace requires nonempty old_text and string new_text")
             if path not in prepared:
-                prepared[path] = (
-                    original[path] if reject_no_change else sandbox.read_file(path) if resolved.is_file() else None
-                )
+                prepared[path] = original[path] if reject_no_change else sandbox.read_file(path) if resolved.is_file() else None
             before = prepared[path]
             if before is None or before.count(op.old_text) != 1:
                 raise EditPlanMismatch(path, before.count(op.old_text) if before else 0, op.old_text)
@@ -247,11 +245,7 @@ class ModelWorker:
                 worker_id=self.worker_id,
                 error="invalid_worker_payload",
             )
-        tokens = int(
-            getattr(response, "tokens_used", 0)
-            or token_usage_details(getattr(response, "usage", None)).get("total_tokens", 0)
-            or 0
-        )
+        tokens = int(getattr(response, "tokens_used", 0) or token_usage_details(getattr(response, "usage", None)).get("total_tokens", 0) or 0)
         return _apply_checked_ops(
             sandbox,
             context,

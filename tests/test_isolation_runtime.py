@@ -49,8 +49,7 @@ def test_confinement_can_write_mount_but_cannot_read_host_canary(runtime):
     canary.write_text("synthetic isolation marker")
     result = command(
         runtime,
-        "from pathlib import Path; Path('inside.txt').write_text('ok'); "
-        f"assert not Path({str(canary)!r}).exists(); print('confined')",
+        f"from pathlib import Path; Path('inside.txt').write_text('ok'); assert not Path({str(canary)!r}).exists(); print('confined')",
     )
     assert result.ok and "confined" in result.stdout
     assert (box / "inside.txt").read_text() == "ok"
@@ -82,9 +81,7 @@ def test_confinement_network_is_unreachable_in_namespace(runtime):
 
 def test_confinement_memory_limit_is_enforced(runtime):
     boundary = replace(runtime[2], memory_mb=64)
-    result = command(
-        runtime, "block=bytearray(256*1024*1024); print('unexpected allocation')", boundary=boundary
-    )
+    result = command(runtime, "block=bytearray(256*1024*1024); print('unexpected allocation')", boundary=boundary)
     assert not result.ok and "unexpected allocation" not in result.stdout
     assert result.exit_code == 137
 
@@ -113,7 +110,5 @@ def test_confinement_timeout_removes_only_its_container(runtime):
     result = command(runtime, "import time; time.sleep(30)", timeout=1)
     assert result.timed_out and result.exit_code == 124
     name = result.isolation["container_name"]
-    inspect = subprocess.run(
-        [driver.resolve_runtime().binary, "inspect", name], capture_output=True, text=True
-    )
+    inspect = subprocess.run([driver.resolve_runtime().binary, "inspect", name], capture_output=True, text=True)
     assert inspect.returncode != 0 and "no such object" in inspect.stderr.lower()

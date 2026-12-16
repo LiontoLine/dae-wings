@@ -27,14 +27,17 @@ def test_bounded_retrieval_profile_is_scoped_and_keeps_observation():
     from daedalus.model.observed import ObservedClient
 
     client = MultiProviderClient(
-        model="deepseek-flash", base_url="https://api.deepseek.com",
-        request_options={"extra_body": {"reasoning_effort": "high", "top_p": .97}},
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com",
+        request_options={"extra_body": {"reasoning_effort": "high", "top_p": 0.97}},
     )
     derived = client.for_retrieval()
     assert derived.model == client.model and derived.base_url == client.base_url
-    assert client.request_options == {"extra_body": {"reasoning_effort": "high", "top_p": .97}}
+    assert client.request_options == {"extra_body": {"reasoning_effort": "high", "top_p": 0.97}}
     assert derived.request_options["extra_body"] == {
-        "reasoning_effort": "none", "thinking": {"type": "disabled"}, "top_p": .97,
+        "reasoning_effort": "none",
+        "thinking": {"type": "disabled"},
+        "top_p": 0.97,
     }
     assert derived.retrieval_profile == "deepseek_bounded_json_nonthinking"
     custom = MultiProviderClient(model="custom", base_url="https://api.deepseek.com.example.invalid")
@@ -47,7 +50,7 @@ def test_bounded_retrieval_profile_is_scoped_and_keeps_observation():
             return self
 
         def complete(self, messages, **kwargs):
-            return Completion('{}', prompt_tokens=4, completion_tokens=2)
+            return Completion("{}", prompt_tokens=4, completion_tokens=2)
 
     observed = []
     wrapped = ObservedClient(Inner(), observed.append).for_retrieval()
@@ -103,9 +106,7 @@ def test_bounded_retrieval_profile_is_scoped_and_keeps_observation():
             {
                 "candidates": [
                     {
-                        "content": {
-                            "parts": [{"thought": True, "text": "private-thought"}, {"text": "ok"}]
-                        },
+                        "content": {"parts": [{"thought": True, "text": "private-thought"}, {"text": "ok"}]},
                         "finishReason": "STOP",
                     }
                 ],
@@ -120,9 +121,7 @@ def test_bounded_retrieval_profile_is_scoped_and_keeps_observation():
         ),
     ],
 )
-def test_all_protocols_send_correct_wire_format_and_account_reasoning(
-    monkeypatch, protocol, payload, input_tokens, output_tokens
-):
+def test_all_protocols_send_correct_wire_format_and_account_reasoning(monkeypatch, protocol, payload, input_tokens, output_tokens):
     sent = []
 
     def fake(request, **kwargs):
@@ -144,11 +143,7 @@ def test_all_protocols_send_correct_wire_format_and_account_reasoning(
     request = sent[0]
     body = json.loads(request.data)
     headers = {k.lower(): v for k, v in request.header_items()}
-    assert (
-        result.text == "ok"
-        and result.prompt_tokens == input_tokens
-        and result.completion_tokens == output_tokens
-    )
+    assert result.text == "ok" and result.prompt_tokens == input_tokens and result.completion_tokens == output_tokens
     assert "private-thought" not in result.text and SECRET not in repr(result)
     assert SECRET not in request.full_url
     if protocol == "anthropic":
@@ -179,26 +174,16 @@ def test_all_protocols_send_correct_wire_format_and_account_reasoning(
         ("openai_chat", {"choices": [{"message": {"content": "", "tool_calls": [{}]}}]}),
     ],
 )
-def test_unrequested_tools_and_empty_or_incomplete_answers_fail_closed(
-    monkeypatch, protocol, payload
-):
-    monkeypatch.setattr(
-        MultiProviderClient, "_open", staticmethod(lambda *args, **kwargs: response(payload))
-    )
+def test_unrequested_tools_and_empty_or_incomplete_answers_fail_closed(monkeypatch, protocol, payload):
+    monkeypatch.setattr(MultiProviderClient, "_open", staticmethod(lambda *args, **kwargs: response(payload)))
     with pytest.raises(ModelError):
-        MultiProviderClient(api_format=protocol, api_key_resolver=lambda: SECRET).complete(
-            [Message("user", "test")]
-        )
+        MultiProviderClient(api_format=protocol, api_key_resolver=lambda: SECRET).complete([Message("user", "test")])
 
 
-@pytest.mark.parametrize(
-    "status,kind", [(401, ModelError), (429, ModelUnavailable), (503, ModelUnavailable)]
-)
+@pytest.mark.parametrize("status,kind", [(401, ModelError), (429, ModelUnavailable), (503, ModelUnavailable)])
 def test_server_errors_never_echo_the_actual_opaque_key(monkeypatch, status, kind):
     def fail(request, **kwargs):
-        raise urllib.error.HTTPError(
-            request.full_url, status, "failed", {}, io.BytesIO(("bad key " + SECRET).encode())
-        )
+        raise urllib.error.HTTPError(request.full_url, status, "failed", {}, io.BytesIO(("bad key " + SECRET).encode()))
 
     monkeypatch.setattr(MultiProviderClient, "_open", staticmethod(fail))
     with pytest.raises(kind) as caught:
@@ -226,11 +211,7 @@ def test_reasoning_chat_options_and_full_endpoint_normalization(monkeypatch):
     client.complete([Message("user", "test")], max_tokens=55, response_format_json=True)
     body = json.loads(sent[0].data)
     assert sent[0].full_url == "https://example.com/v1/chat/completions"
-    assert (
-        body["max_completion_tokens"] == 55
-        and "temperature" not in body
-        and "response_format" not in body
-    )
+    assert body["max_completion_tokens"] == 55 and "temperature" not in body and "response_format" not in body
 
 
 @pytest.mark.parametrize(
@@ -242,9 +223,7 @@ def test_reasoning_chat_options_and_full_endpoint_normalization(monkeypatch):
             "gemini",
         ),
         (
-            "OPENAI_API_KEY="
-            + SECRET
-            + "\nOPENAI_MODEL=my-model\nOPENAI_BASE_URL=https://example.com/v1",
+            "OPENAI_API_KEY=" + SECRET + "\nOPENAI_MODEL=my-model\nOPENAI_BASE_URL=https://example.com/v1",
             "openai_chat",
         ),
         (
@@ -267,9 +246,7 @@ def test_json_toml_env_claude_and_codex_api_imports(content, protocol):
 @pytest.mark.parametrize(
     "content",
     [
-        '{"roles":{"coder":{"model":"x","base_url":"https://example.com/v1"},"reviewer":{"api_key":"'
-        + SECRET
-        + '"}}}',
+        '{"roles":{"coder":{"model":"x","base_url":"https://example.com/v1"},"reviewer":{"api_key":"' + SECRET + '"}}}',
         '{"model":"x","base_url":"https://user:' + SECRET + '@example.com/v1"}',
         '{"model":"x","base_url":"https://example.com/v1?key=' + SECRET + '"}',
         '{"provider":"unknown","model":"x"}',
@@ -300,19 +277,16 @@ def test_batch_import_routes_native_roles_atomically_and_exports_no_keys(tmp_pat
         assert preview.status_code == 200 and len(preview.json()["profiles"]) == 3
         assert SECRET not in preview.text and client.get("/api/model").json()["roles"] == []
         assert client.post("/api/model/import", json={"content": content}).status_code == 422
-        saved = client.post(
-            "/api/model/import", json={"content": content, "acknowledge_remote": True}
-        )
+        saved = client.post("/api/model/import", json={"content": content, "acknowledge_remote": True})
         assert saved.status_code == 200 and SECRET not in saved.text
         state = app.state.daedalus
-        assert [
-            state.build_model_client(role).api_format for role in ("planner", "coder", "reviewer")
-        ] == ["openai_responses", "anthropic", "gemini"]
+        assert [state.build_model_client(role).api_format for role in ("planner", "coder", "reviewer")] == [
+            "openai_responses",
+            "anthropic",
+            "gemini",
+        ]
         worker, review = state.build_worker(use_model=True, enable_review=True)
-        assert (
-            worker.client.api_format == "anthropic"
-            and review.reviewer.client.api_format == "gemini"
-        )
+        assert worker.client.api_format == "anthropic" and review.reviewer.client.api_format == "gemini"
         exported = client.get("/api/model/export")
         assert SECRET not in exported.text and len(exported.json()["roles"]) == 3
         before = client.get("/api/model").json()
@@ -324,12 +298,7 @@ def test_batch_import_routes_native_roles_atomically_and_exports_no_keys(tmp_pat
                 }
             }
         )
-        assert (
-            client.post(
-                "/api/model/import", json={"content": invalid, "acknowledge_remote": True}
-            ).status_code
-            == 422
-        )
+        assert client.post("/api/model/import", json={"content": invalid, "acknowledge_remote": True}).status_code == 422
         assert client.get("/api/model").json() == before
         assert client.delete("/api/model").json()["roles"] == []
 
@@ -423,9 +392,7 @@ def test_edit_reuses_key_only_for_the_same_endpoint(tmp_path, monkeypatch):
         changed = {**original, "api_key": "", "model": "model-b", "reuse_existing_key": True}
         assert client.post("/api/model/test", json=changed).json()["ok"]
         assert sent[-1]["authorization"] == "Bearer " + SECRET
-        assert client.post(
-            "/api/model/test", json={**changed, "base_url": "https://other.example/v1"}
-        ).json()["ok"]
+        assert client.post("/api/model/test", json={**changed, "base_url": "https://other.example/v1"}).json()["ok"]
         assert "authorization" not in sent[-1]
         assert SECRET not in client.get("/api/model").text
 
@@ -447,10 +414,7 @@ def test_local_export_can_be_reimported_without_inventing_a_credential(tmp_path)
         exported = client.get("/api/model/export").json()
         assert all(not value["api_key_env"] for value in exported["roles"].values())
         client.delete("/api/model")
-        assert (
-            client.post("/api/model/import", json={"content": json.dumps(exported)}).status_code
-            == 200
-        )
+        assert client.post("/api/model/import", json={"content": json.dumps(exported)}).status_code == 200
         assert app.state.daedalus.build_model_client("coder")._api_key() == ""
 
 
@@ -508,12 +472,7 @@ def test_redirect_cannot_forward_credentials():
     from daedalus.model.multi_provider import _NoRedirect
 
     original = Request("https://first.example/v1", headers={"Authorization": "Bearer " + SECRET})
-    assert (
-        _NoRedirect().redirect_request(
-            original, None, 307, "redirect", {}, "https://other.example/v1"
-        )
-        is None
-    )
+    assert _NoRedirect().redirect_request(original, None, 307, "redirect", {}, "https://other.example/v1") is None
 
 
 @pytest.mark.parametrize("host", ["127.0.0.2", "[::1]", "localhost"])
@@ -558,8 +517,6 @@ def test_azure_preset_sends_api_key_header_instead_of_an_identity_token(monkeypa
             ).values()
         )
     )
-    build_client(imported.as_provider(), api_key_resolver=lambda: SECRET).complete(
-        [Message("user", "test")]
-    )
+    build_client(imported.as_provider(), api_key_resolver=lambda: SECRET).complete([Message("user", "test")])
     headers = {k.lower(): v for k, v in sent[0].header_items()}
     assert headers["api-key"] == SECRET and "authorization" not in headers

@@ -57,9 +57,7 @@ class DriverChoice:
             "selected": self.report.driver,
             "reason": self.reason,
             "isolation": self.report.describe(),
-            "considered": [
-                {"driver": name, "available": available, "why": why} for name, available, why in self.considered
-            ],
+            "considered": [{"driver": name, "available": available, "why": why} for name, available, why in self.considered],
         }
 
 
@@ -114,8 +112,7 @@ class DriverRegistry:
             if not report.available:
                 raise IsolationUnavailable(
                     f"isolation level {wanted!r} was requested but is unavailable: "
-                    f"{report.detail}"
-                    + (" Missing: " + "; ".join(report.missing_prerequisites) if report.missing_prerequisites else ""),
+                    f"{report.detail}" + (" Missing: " + "; ".join(report.missing_prerequisites) if report.missing_prerequisites else ""),
                     requested=wanted,
                     missing=list(report.missing_prerequisites),
                 )
@@ -151,8 +148,7 @@ class DriverRegistry:
                     requested=wanted,
                     reason=(
                         f"{name} is the strongest available driver that can honour "
-                        f"network_policy={boundary.network_policy.value}"
-                        + (" with enforced process isolation" if strict else "")
+                        f"network_policy={boundary.network_policy.value}" + (" with enforced process isolation" if strict else "")
                     ),
                     considered=tuple(considered),
                 )
@@ -168,8 +164,7 @@ class DriverRegistry:
         # The host-process driver is always available, so this is unreachable unless the
         # registry was built by hand without it.
         raise IsolationUnavailable(
-            "no sandbox driver is available on this host; the host-process driver should "
-            "always be present, so the registry is misconfigured",
+            "no sandbox driver is available on this host; the host-process driver should always be present, so the registry is misconfigured",
             considered=[{"driver": n, "available": a, "why": w} for n, a, w in considered],
         )
 
@@ -192,10 +187,7 @@ def isolation_documentation() -> dict[str, object]:
                 "filesystem": "enforced at gate time only",
                 "network": "enforced at gate time only",
                 "requires": "nothing",
-                "honest_summary": (
-                    "the weakest level. Fine for trusted, offline, low-risk tasks; do not "
-                    "describe it as container isolation."
-                ),
+                "honest_summary": ("the weakest level. Fine for trusted, offline, low-risk tasks; do not describe it as container isolation."),
             },
             "seatbelt": {
                 "code_isolation": "Git worktree per step",
@@ -214,10 +206,7 @@ def isolation_documentation() -> dict[str, object]:
                 "filesystem": "worktree as the only writable mount, read-only base image",
                 "network": "--network none by default; an allowlist needs extra configuration",
                 "requires": "a running docker or podman daemon",
-                "honest_summary": (
-                    "the strongest level. Verified by running `docker info`, so a CLI with no "
-                    "daemon reports unavailable."
-                ),
+                "honest_summary": ("the strongest level. Verified by running `docker info`, so a CLI with no daemon reports unavailable."),
             },
         },
         "selection": (

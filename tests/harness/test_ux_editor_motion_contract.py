@@ -1,6 +1,5 @@
 # ruff: noqa: RUF001
 """Behavioral contract tests for Dae-Wings editor-grade workbench UX & Nebula on-demand motion.
-
 Verifies:
 1. Smart scroll-pin (`isNearBottom`) & selection protection (never hijacks user scroll).
 2. Single-slot Task Progress Card collapsing tool/turn events across starting / read / write /
@@ -13,58 +12,40 @@ Verifies:
 5. 3D Nebula on-demand rendering loop (`isCameraSettled`, `shouldContinueAnimationLoop`) and
    `prefers-reduced-motion` immediate snap with zero idle rAF drain.
 """
-
 from __future__ import annotations
-
 import json
 import shutil
 import subprocess
 from pathlib import Path
-
 import pytest
-
+from tests.harness.helpers import run_node as _run_node
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC_DIR = REPO_ROOT / "src" / "daedalus" / "service" / "static"
 TEMPLATES_DIR = REPO_ROOT / "src" / "daedalus" / "service" / "templates"
-
-
-def _run_node(js_body: str) -> None:
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("node binary not installed")
-    proc = subprocess.run([node, "-e", js_body], capture_output=True, text=True, timeout=30)
-    assert proc.returncode == 0, f"node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-
 
 def test_editor_scroll_task_card_citation_highlight_and_memory_contracts() -> None:
     dots_js_path = STATIC_DIR / "dots.js"
     dots_html = (TEMPLATES_DIR / "dots.html").read_text(encoding="utf-8")
     dots_js_src = dots_js_path.read_text(encoding="utf-8")
-
-    # Template & DOM wiring invariants
     assert 'id="wings-scroll-bottom-btn"' in dots_html
     assert "hasActiveSelectionInStream" in dots_js_src
     assert "citeRequestSeq" in dots_js_src
     assert "closeCitationPreview(true)" in dots_js_src
     assert "data-retry-attach" in dots_js_src
     assert "setSubmitting(" in dots_js_src
-
     _run_node(
         f"""
 const assert = require("assert");
 global.WingsMD = require({json.dumps(str(STATIC_DIR / "wings-md.js"))});
 const ui = require({json.dumps(str(dots_js_path))});
-
 // 1. Smart scroll threshold (near bottom vs scrolled up reading)
 assert.strictEqual(ui.isNearBottom({{ scrollTop: 940, clientHeight: 500, scrollHeight: 1460 }}), true);
 assert.strictEqual(ui.isNearBottom({{ scrollTop: 320, clientHeight: 500, scrollHeight: 1460 }}), false);
-
 // 2. Single-slot Task Progress Card transitions across all 5 states
 const sStart = ui.summarizeTaskRun([{{ seq: 1, type: "session_started", payload: {{}} }}], {{ role: "notes" }});
 assert.strictEqual(sStart.phase, "working");
 assert(sStart.headline.includes("正在整理会议纪要"), "unexpected start headline: " + sStart.headline);
 assert(!sStart.headline.includes("%"), "must never show fake percentage");
-
 const sRead = ui.summarizeTaskRun([
   {{ seq: 1, type: "session_started", payload: {{}} }},
   {{ seq: 2, type: "tool_called", payload: {{ call_id: "c1", tool_name: "fs_read", arguments: {{ path: "sources/meeting.md" }} }} }},
@@ -75,21 +56,18 @@ assert.deepStrictEqual(sRead.readFiles, ["sources/meeting.md", "sources/notes2.m
 assert(sRead.headline.includes("已读取 meeting.md") && sRead.headline.includes("2 份资料"));
 const readCardHtml = ui.renderTaskCard(sRead);
 assert(readCardHtml.includes("wings-task-sources"), "multiple read files should be expandable");
-
 const sWrite = ui.summarizeTaskRun([
   {{ seq: 5, type: "tool_result", payload: {{ tool_name: "fs_write", ok: true, output_preview: '{{"path":"drafts/minutes.md"}}' }} }},
 ]);
 assert(sWrite.headline.includes("草稿已保存") && sWrite.headline.includes("minutes.md"));
 const writeHtml = ui.renderTaskCard(sWrite);
 assert(writeHtml.includes('data-open-artifact="drafts/minutes.md"'));
-
 const sAppr = ui.summarizeTaskRun([
   {{ seq: 6, type: "approval_parked", payload: {{ tool_name: "browser_interact", outbox_id: "ob_1" }} }},
 ]);
 assert.strictEqual(sAppr.phase, "awaiting_approval");
 assert(sAppr.headline.includes("等你确认"));
 assert(ui.renderTaskCard(sAppr).includes('data-open-approvals="true"'));
-
 const sFailPreserved = ui.summarizeTaskRun([
   {{ seq: 7, type: "tool_result", payload: {{ tool_name: "fs_write", ok: true, output_preview: '{{"path":"drafts/minutes.md"}}' }} }},
   {{ seq: 8, type: "session_failed", payload: {{ error: "model timeout" }} }},
@@ -98,7 +76,6 @@ assert.strictEqual(sFailPreserved.phase, "failed");
 assert(sFailPreserved.headline.includes("未完成 · 已保留草稿 minutes.md"));
 const failHtml = ui.renderTaskCard(sFailPreserved);
 assert(failHtml.includes('data-open-artifact="drafts/minutes.md"') && failHtml.includes("model timeout"));
-
 // Grouping collapses 6 turn/tool events into 1 task card + 1 final answer
 const grouped = ui.groupTimelineItems([
   {{ seq: 1, type: "user_message", payload: {{ message: "整理纪要" }} }},
@@ -115,7 +92,6 @@ assert.strictEqual(grouped[1].kind, "task");
 assert.strictEqual(grouped[1].settled, true);
 assert.strictEqual(grouped[1].summary.headline, "草稿已保存 · minutes.md");
 assert.strictEqual(grouped[2].kind, "event");
-
 // 3. Precision citation highlighting: ONLY exact match on unchanged source gets highlight pulse!
 const exactSnip = {{
   path: "sources/meeting.md",
@@ -130,7 +106,6 @@ const exactSnip = {{
 }};
 assert(ui.renderSourceSnippetMeta(exactSnip).includes("版本一致"));
 assert(ui.renderSourceSnippetBody(exactSnip).includes("is-target-pulse"));
-
 const missingSnip = {{
   path: "sources/meeting.md",
   heading: "不存在的小节",
@@ -146,7 +121,6 @@ const missingMeta = ui.renderSourceSnippetMeta(missingSnip);
 assert(missingMeta.includes("文件版本一致，未定位到该小节"), "must honestly warn missing section: " + missingMeta);
 assert(!missingMeta.includes("dots-pill ok"), "missing section must NOT show green ok badge");
 assert(!ui.renderSourceSnippetBody(missingSnip).includes("is-target-pulse"), "missing section must NOT highlight");
-
 const fuzzySnip = {{
   path: "sources/meeting.md",
   heading: "决策",
@@ -159,7 +133,6 @@ const fuzzySnip = {{
   snippet: "## 已定决策\\n- 内容",
 }};
 assert(!ui.renderSourceSnippetBody(fuzzySnip).includes("is-target-pulse"), "fuzzy match must NOT trigger exact highlight");
-
 // 4. Quiet memory inline strip keeps evolved undo marker
 const memHtml = ui.renderTimelineEvent({{
   seq: 9,
@@ -175,19 +148,16 @@ assert(memHtml.includes('data-stream-mem-evolved="true"'));
 """
     )
 
-
 def test_nebula_on_demand_render_and_reduced_motion_contract() -> None:
     nebula_js_path = STATIC_DIR / "nebula.js"
     nebula_src = nebula_js_path.read_text(encoding="utf-8")
     assert "prefers-reduced-motion: reduce" in nebula_src
     assert "shouldContinueAnimationLoop" in nebula_src
     assert "autoOrbit" not in nebula_src, "3D Corona Australis nebula observatory must stay still by default"
-
     _run_node(
         f"""
 const assert = require("assert");
 const neb = require({json.dumps(str(nebula_js_path))});
-
 const settledCam = {{
   yaw: 0.34, targetYaw: 0.34,
   pitch: 0.22, targetPitch: 0.22,
@@ -195,10 +165,8 @@ const settledCam = {{
   tx: 0, targetTx: 0, ty: 0, targetTy: 0, tz: 0, targetTz: 0,
 }};
 const movingCam = Object.assign({{}}, settledCam, {{ targetYaw: 0.9 }});
-
 assert.strictEqual(neb.isCameraSettled(settledCam), true);
 assert.strictEqual(neb.isCameraSettled(movingCam), false);
-
 // Strictly still at idle (zero rAF drain)
 assert.strictEqual(
   neb.shouldContinueAnimationLoop({{ dragging: false, flightActive: false, cam: settledCam, reducedMotion: false }}),
@@ -222,7 +190,6 @@ assert.strictEqual(
   neb.shouldContinueAnimationLoop({{ dragging: false, flightActive: true, cam: movingCam, reducedMotion: true }}),
   false
 );
-
 // Tainted core hides reinforce button; non-/wings mission_url refused
 const taintedHtml = neb.renderInspectorHtml(
   {{ id: "m1", kind: "memory", label: "x", content: "c", layer: "episodic", temperature: 0.5, tainted: true, verified: false }},
@@ -237,28 +204,22 @@ assert(!badOriginHtml.includes("javascript:alert(1)"), "mission_url must validat
 """
     )
 
-
 def test_wave_a_no_orphan_task_card_protocol_relative_link_and_readonly_brief(
     tmp_path: Path,
 ) -> None:
     """Wave A regression guards: zero orphan task card, no //evil links, zero DB write on GET brief."""
     from fastapi.testclient import TestClient
-
     from daedalus.config import Settings, WorkspaceSettings
     from daedalus.harness.contracts import MemoryLayer
     from daedalus.service.app import create_app
-
-    # 1. No orphan task card above user_message + wings-md.js blocks //evil.example
     _run_node(
         f"""
 const assert = require("assert");
 const wmd = require({json.dumps(str(STATIC_DIR / "wings-md.js"))});
 global.WingsMD = wmd;
 const ui = require({json.dumps(str(STATIC_DIR / "dots.js"))});
-
 const badLinkHtml = wmd.renderMarkdown("[点击](//evil.example/phish)");
 assert(!badLinkHtml.includes('href="//evil.example'), "protocol-relative URL must be rejected: " + badLinkHtml);
-
 const grouped = ui.groupTimelineItems([
   {{ seq: 1, type: "mission_created", payload: {{}} }},
   {{ seq: 2, type: "user_message", payload: {{ message: "第一轮" }} }},
@@ -274,8 +235,6 @@ assert.strictEqual(taskItems.length, 2, "must have exactly 2 task cards (1 per t
 assert(taskItems.every((it) => it.summary.phase === "completed"), "no orphan phase-starting cards allowed");
 """
     )
-
-    # 2. Read-only GET /api/dots/work-brief & /digest MUST NOT mutate memories.temperature in SQLite!
     settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws")))
     app = create_app(settings)
     with TestClient(app) as client:
@@ -305,7 +264,6 @@ assert(taskItems.every((it) => it.summary.phase === "completed"), "no orphan pha
         )
         assert after_temp == pytest.approx(before_temp, abs=1e-9)
 
-
 def test_six_signature_animations_and_motion_discipline() -> None:
     """Verify all 6 signature Dae-Wings animations + calm timing/reduced-motion discipline."""
     dots_html = (TEMPLATES_DIR / "dots.html").read_text(encoding="utf-8")
@@ -315,44 +273,32 @@ def test_six_signature_animations_and_motion_discipline() -> None:
     nebula_js_path = STATIC_DIR / "nebula.js"
     nebula_js_src = nebula_js_path.read_text(encoding="utf-8")
     nebula_css = (STATIC_DIR / "nebula.css").read_text(encoding="utf-8")
-
-    # 1. Send button wing-spread + quiet brand emblem (no perpetual busy flapping)
     assert 'class="wings-send-ico"' in dots_html
     assert "wings-send-wl" in dots_html and "wings-send-wr" in dots_html
     assert "wings-flutter" not in dots_css, "brand logo must stay quiet instead of perpetual flapping"
     assert "triggerSendWingSpread()" in dots_js_src
     assert "is-fresh-lift" in dots_js_src and "is-fresh-lift" in dots_css
-
-    # 2. Magnetic composer drop rim & single-shot chip entrance
     assert ".dots-composer.drag-over" in dots_css
     assert "is-magnet-in" in dots_js_src and "wings-chip-magnet" in dots_css
-
-    # 3. Deliverable card morph CSS + 620ms citation glow + 200ms drawer slide-in
     assert "--w-t-press: 100ms;" in dots_css
     assert "--w-t-state: 160ms;" in dots_css
     assert "--w-t-drawer: 200ms;" in dots_css
     assert "--w-t-cite: 620ms;" in dots_css
     assert "wings-deliverable-morph" in dots_css
-
-    # 4. Shared 4-view sliding indicator + chat scroll memory
     assert 'id="wings-nav-indicator"' in dots_html
     assert "syncNavIndicator" in dots_js_src
     assert "savedChatScrollTop" in dots_js_src
-
-    # 5. 3D Nebula fly-in, settle & return to prior 3D camera (Esc / close)
     assert "capturePreFocusIfNeeded" in nebula_js_src
     assert "exitFocusToPreviousCamera" in nebula_js_src
     assert "neb-insp-settle" in nebula_css
     assert "prefers-reduced-motion: reduce" in dots_css
     assert "prefers-reduced-motion: reduce" in nebula_css
-
     _run_node(
         f"""
 const assert = require("assert");
 global.WingsMD = require({json.dumps(str(STATIC_DIR / "wings-md.js"))});
 const ui = require({json.dumps(str(dots_js_path))});
 const neb = require({json.dumps(str(nebula_js_path))});
-
 // Deliverable Card morph: completed + written file -> Deliverable Card with 预览 · 改稿 · 导出
 const delivSummary = ui.summarizeTaskRun([
   {{ seq: 1, type: "session_started", payload: {{}} }},
@@ -363,7 +309,6 @@ const delivSummary = ui.summarizeTaskRun([
 ], {{ role: "notes" }});
 assert.strictEqual(delivSummary.isDeliverable, true);
 assert.strictEqual(delivSummary.primaryArtifact, "drafts/minutes.md");
-
 // History replay render must NOT include is-morph-finish animation class!
 const histHtml = ui.renderTaskCard(delivSummary);
 assert(histHtml.includes("is-deliverable"), "completed written artifact must render deliverable card");
@@ -373,29 +318,24 @@ assert(histHtml.includes('data-open-artifact="drafts/minutes.md"') && histHtml.i
 assert(histHtml.includes('data-revise-artifact="drafts/minutes.md"') && histHtml.includes(">改稿<"));
 assert(histHtml.includes('data-export-artifact="drafts/minutes.md"') && histHtml.includes(">导出<"));
 assert(histHtml.includes("基于 2 份只读素材生成"));
-
 // Live transition explicitly opts into one-shot is-morph-finish
 const liveMorphHtml = ui.renderTaskCard(delivSummary, {{ morphFinish: true }});
 assert(liveMorphHtml.includes("is-morph-finish"));
-
 // Working / failed runs must NOT become deliverable cards
 const workingSum = ui.summarizeTaskRun([
   {{ seq: 1, type: "tool_result", payload: {{ tool_name: "fs_write", ok: true, output_preview: '{{"path":"drafts/wip.md"}}' }} }},
 ]);
 assert.strictEqual(workingSum.isDeliverable, false);
-
 // Shared sliding nav indicator geometry
 const rect = ui.computeNavIndicatorRect(
   {{ top: 164, left: 8, width: 56, height: 48 }},
   {{ top: 100, left: 8, width: 56, height: 260 }}
 );
 assert.deepStrictEqual(rect, {{ top: 64, left: 0, width: 56, height: 48 }});
-
 // 3D Nebula observatory easeOutQuart + camera snapshot/interpolation
 assert.strictEqual(neb.easeOutQuart(0), 0);
 assert(neb.easeOutQuart(0.5) > 0.9, "easeOutQuart should launch fast and decelerate smoothly");
 assert.strictEqual(neb.easeOutQuart(1), 1);
-
 const camA = neb.snapshotCamera({{ yaw: 0.34, pitch: 0.22, distance: 880, tx: 0, ty: 0, tz: 0 }});
 const camB = {{ yaw: 0.9, pitch: -0.1, distance: 310, tx: 180, ty: -80, tz: 120 }};
 const midC = neb.interpolateCamera(camA, camB, 0.5);
@@ -411,5 +351,3 @@ assert.strictEqual(
 );
 """
     )
-
-

@@ -188,9 +188,7 @@ def is_symbolic_secret_reference(text: str, match: re.Match[str]) -> bool:
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if any(
-                isinstance(target, (ast.Name, ast.Attribute))
-                and target.end_col_offset - len(match.group(1).encode()) == column
-                for target in targets
+                isinstance(target, (ast.Name, ast.Attribute)) and target.end_col_offset - len(match.group(1).encode()) == column for target in targets
             ) and reference(node.value):
                 return True
         elif isinstance(node, ast.keyword) and node.col_offset == column and reference(node.value):
@@ -218,9 +216,7 @@ def redact_text(text: str) -> str:
             result = pattern.sub(f"Bearer {REDACTED}", result)
         elif name == "key_value":
             result = pattern.sub(
-                lambda m, source=result: (
-                    m.group(0) if is_symbolic_secret_reference(source, m) else f"{m.group(1)}={REDACTED}"
-                ),
+                lambda m, source=result: m.group(0) if is_symbolic_secret_reference(source, m) else f"{m.group(1)}={REDACTED}",
                 result,
             )
         else:
@@ -236,8 +232,7 @@ def redact(value: Any, *, _key: str = "") -> Any:
     """
     if isinstance(value, dict):
         return {
-            str(key): (REDACTED if is_secret_key(str(key)) and item not in (None, "") else redact(item, _key=str(key)))
-            for key, item in value.items()
+            str(key): (REDACTED if is_secret_key(str(key)) and item not in (None, "") else redact(item, _key=str(key))) for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
         return [redact(item) for item in value]

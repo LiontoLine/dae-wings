@@ -98,14 +98,9 @@ def run_preflight(settings: Settings, *, requested: str = "", store: Any = None)
 
     report = choice.report
     if not report.process_isolation.enforced:
-        gaps.append(
-            f"no process isolation: commands run as the service user with no namespace or seatbelt ({report.driver})"
-        )
+        gaps.append(f"no process isolation: commands run as the service user with no namespace or seatbelt ({report.driver})")
     if not report.network.enforced:
-        gaps.append(
-            "network_policy is enforced at gate time only: a command can still open a socket "
-            f"at runtime under {report.driver}"
-        )
+        gaps.append(f"network_policy is enforced at gate time only: a command can still open a socket at runtime under {report.driver}")
     if not report.filesystem.enforced:
         gaps.append("filesystem limits are enforced before the write and by the gate, not by the kernel")
     if not report.identity.enforced:
@@ -128,14 +123,8 @@ def run_preflight(settings: Settings, *, requested: str = "", store: Any = None)
     elif settings.identity.required and signers == 0:
         gaps.append("[identity] required = true but no enrolled owner can sign, so high-risk specs cannot be approved")
 
-    notes.append(
-        "the control plane's own guarantees (FSM, gate, event log, worktrees, redaction) do "
-        "not depend on the isolation level"
-    )
-    notes.append(
-        "raise the level with `[policy] network_policy` and SPEC-03 `isolation`, or install a "
-        "container runtime and re-run this command"
-    )
+    notes.append("the control plane's own guarantees (FSM, gate, event log, worktrees, redaction) do not depend on the isolation level")
+    notes.append("raise the level with `[policy] network_policy` and SPEC-03 `isolation`, or install a container runtime and re-run this command")
     return PreflightReport(
         settings_summary=settings.describe(),
         drivers=reports,

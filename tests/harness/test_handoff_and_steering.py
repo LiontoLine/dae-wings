@@ -1,11 +1,7 @@
 """Phase 2 tests: cross-session Artifact handoff, crash recovery, taint carry, & Live Steering."""
-
 from __future__ import annotations
-
 from pathlib import Path
-
 import pytest
-
 from daedalus.domain.fsm import RunState
 from daedalus.harness.contracts import MissionConstraints, ProgressArtifact, WorkspaceKind
 from daedalus.harness.handoff import (
@@ -20,7 +16,6 @@ from daedalus.harness.outbox import ToolOutbox
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 
-
 def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) -> None:
     """Reopening DB/blobs across 3 sessions preserves completed work and rejects silent drift."""
     db_path = tmp_path / "events.db"
@@ -31,8 +26,6 @@ def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) 
         max_tokens_per_session=10_000,
         max_daily_tokens=30_000,
     )
-
-    # --- Process 1: create mission and complete Step 1 ---
     with EventStore(db_path) as store:
         blobs = ContentAddressedBlobStore(blob_dir)
         mgr = MissionManager(store, blobs)
@@ -47,7 +40,6 @@ def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) 
         s1, b1 = mgr.start_session(mission_id)
         assert b1.previous_progress is None
         assert not b1.inherited_taint
-
         art1 = ProgressArtifact(
             mission_id=mission_id,
             session_id=s1.session_id,
@@ -68,8 +60,6 @@ def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) 
         assert s1_done.status is RunState.PAUSED
         assert m1_done.status is RunState.PAUSED
         assert sha1
-
-    # --- Process 2 (fresh EventStore + BlobStore): resume, verify drift guard, complete Step 2 ---
     with EventStore(db_path) as store:
         blobs = ContentAddressedBlobStore(blob_dir)
         mgr = MissionManager(store, blobs)
@@ -81,8 +71,6 @@ def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) 
         assert "COMPLETED (DO NOT REDO):" in brief2
         assert "collect Q1 CSV" in brief2
         assert len(brief2) <= 8000
-
-        # Drift guard: dropping a previously completed item is rejected!
         drifted_drop = ProgressArtifact(
             mission_id=mission_id,
             session_id=s2.session_id,
@@ -99,8 +87,6 @@ def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) 
                 tokens_used_total=800,
                 tainted=False,
             )
-
-        # Drift guard: re-queuing an already-completed item in pending_items is rejected!
         drifted_redo = ProgressArtifact(
             mission_id=mission_id,
             session_id=s2.session_id,
@@ -116,8 +102,6 @@ def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) 
                 expected_constraints_digest=constraints.digest(),
                 previous=b2.previous_progress,
             )
-
-        # Valid monotonic merge succeeds and marks session 2 tainted.
         art2 = merge_progress_artifact(
             b2.previous_progress,
             mission_id=mission_id,
@@ -138,13 +122,9 @@ def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) 
             tainted=True,
             reason="checkpoint_after_q2",
         )
-
-    # --- Process 3: cold restart inherits taint, applies Live Steering, and completes ---
     with EventStore(db_path) as store:
         blobs = ContentAddressedBlobStore(blob_dir)
         mgr = MissionManager(store, blobs)
-
-        # Live Steering updates constraints version without mutating past events.
         new_constraints = MissionConstraints(
             allowed_tools=("fs_read", "fs_write"),
             max_turns_per_session=8,
@@ -160,20 +140,15 @@ def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) 
         assert steered_mission.constraints_version == 2
         assert directive.previous_constraints_digest == constraints.digest()
         assert directive.new_constraints_digest == new_constraints.digest()
-
         s3, b3 = mgr.start_session(mission_id)
-        # Taint persisted across restart until explicitly cleared by a human!
         assert b3.inherited_taint is True
         assert s3.tainted is True
         brief3 = b3.render_system_brief()
         assert "SECURITY_TAINT: ACTIVE" in brief3
         assert "Keep executive summary under 5 bullet points." in brief3
-
-        # Clearing taint requires an explicit non-harness human actor.
         with pytest.raises(HandoffError, match="non-harness"):
             mgr.clear_taint(mission_id, actor="harness")
         mgr.clear_taint(mission_id, actor="owner", reason="verified external CSV values")
-
         art3 = merge_progress_artifact(
             b3.previous_progress,
             mission_id=mission_id,
@@ -197,14 +172,12 @@ def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) 
         assert len(mgr.list_sessions(mission_id)) == 3
         assert store.verify_sequences() == []
 
-
 def test_abrupt_crash_recovery_and_daily_budget_rollover(tmp_path: Path) -> None:
     """Mid-session crash reconciles cleanly; daily token limit enforces & rolls over next UTC day."""
     with EventStore(tmp_path / "events.db") as store:
         blobs = ContentAddressedBlobStore(tmp_path / "blobs")
         outbox = ToolOutbox(store, blobs)
         mgr = MissionManager(store, blobs, outbox=outbox)
-
         constraints = MissionConstraints(max_daily_tokens=2000)
         mission = mgr.create_mission(
             objective="Long running daily digest",
@@ -226,22 +199,14 @@ def test_abrupt_crash_recovery_and_daily_budget_rollover(tmp_path: Path) -> None
             progress=art,
             summary="turn 1 before simulated crash",
         )
-
-        # Simulate abrupt crash: starting a second session while s1 is still RUNNING is refused.
         with pytest.raises(HandoffError, match="recover_crashed_session"):
             mgr.start_session(mission.mission_id, now_override="2026-12-03T08:05:00Z")
-
-        # Recover crashed session back to PAUSED, preserving checkpointed progress & taint.
         rec_s1, rec_m = mgr.recover_crashed_session(mission.mission_id, reason="sigkill_simulated")
         assert rec_s1.status is RunState.PAUSED
         assert rec_m.status is RunState.PAUSED
         assert rec_s1.tainted is True
-
-        # Same UTC day: daily token limit (2000/2000) blocks starting a new session.
         with pytest.raises(DailyBudgetExhausted):
             mgr.start_session(mission.mission_id, now_override="2026-12-03T09:00:00Z")
-
-        # Next UTC day: daily budget rolls over to 0 and Session 2 resumes with verified progress.
         s2, b2 = mgr.start_session(mission.mission_id, now_override="2026-12-04T00:01:00Z")
         assert b2.remaining_daily_tokens == 2000
         assert b2.inherited_taint is True

@@ -1,9 +1,6 @@
 """Phase 4 tests: independent PeriodicVerifier drift detection and daily operational digest."""
-
 from __future__ import annotations
-
 from pathlib import Path
-
 from daedalus.domain.fsm import RunState
 from daedalus.harness.channels import ChannelDispatcher, MemoryChannel, NotificationSeverity
 from daedalus.harness.contracts import (
@@ -21,7 +18,6 @@ from daedalus.harness.verifier import PeriodicVerifier, VerificationStatus
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 
-
 def test_periodic_verifier_detects_false_completion_claim_and_auto_pauses(tmp_path: Path) -> None:
     """False completion claim (missing file or pending outbox) yields DRIFT_DETECTED & auto-pause."""
     ws_dir = tmp_path / "ws"
@@ -37,7 +33,6 @@ def test_periodic_verifier_detects_false_completion_claim_and_auto_pauses(tmp_pa
             missions=missions,
             channels=dispatcher,
         )
-
         constraints = MissionConstraints(allowed_tools=("fs_write",))
         mission = missions.create_mission(
             title="Weekly Report",
@@ -46,8 +41,6 @@ def test_periodic_verifier_detects_false_completion_claim_and_auto_pauses(tmp_pa
             constraints=constraints,
         )
         s1, _ = missions.start_session(mission.mission_id)
-
-        # Model falsely claims `file:report.md` was created, while report.md does NOT exist on disk!
         hallucinated = ProgressArtifact(
             mission_id=mission.mission_id,
             session_id=s1.session_id,
@@ -63,17 +56,13 @@ def test_periodic_verifier_detects_false_completion_claim_and_auto_pauses(tmp_pa
             tainted=False,
             progress=hallucinated,
         )
-
         report = verifier.verify_mission(mission.mission_id, auto_pause_on_drift=True)
         assert report.status is VerificationStatus.DRIFT_DETECTED
         assert report.auto_paused is True
         assert any("does not exist" in reason for reason in report.drift_reasons)
-        # Mission must now be PAUSED automatically and an alert pushed!
         updated = missions.get_mission(mission.mission_id)
         assert updated is not None and updated.status is RunState.PAUSED
         assert any(m.severity is NotificationSeverity.ALERT for m in alerts.messages)
-
-        # Now actually write report.md -> re-verification passes VERIFIED!
         (ws_dir / "report.md").write_text("# Weekly Report\nVerified content.\n", encoding="utf-8")
         ok_report = verifier.verify_mission(
             mission.mission_id,
@@ -82,8 +71,6 @@ def test_periodic_verifier_detects_false_completion_claim_and_auto_pauses(tmp_pa
         )
         assert ok_report.status is VerificationStatus.VERIFIED
         assert ok_report.drift_reasons == ()
-
-        # Unresolved PENDING mid-flight outbox crash is also caught as DRIFT_DETECTED!
         spec = ToolSpec(
             name="send_email",
             description="Send email",
@@ -103,7 +90,6 @@ def test_periodic_verifier_detects_false_completion_claim_and_auto_pauses(tmp_pa
         assert any("PENDING outbox" in r for r in outbox_drift.drift_reasons)
         assert store.verify_sequences() == []
 
-
 def test_periodic_verifier_generates_and_pushes_daily_digest(tmp_path: Path) -> None:
     """Daily digest aggregates missions, tokens, taint, pending approvals, and memory bands."""
     with EventStore(tmp_path / "events.db") as store:
@@ -119,7 +105,6 @@ def test_periodic_verifier_generates_and_pushes_daily_digest(tmp_path: Path) -> 
             channels=dispatcher,
             kill_switch_probe=lambda: False,
         )
-
         m = missions.create_mission(title="Digest Test", objective="Check metrics")
         s, _ = missions.start_session(m.mission_id, now_override="2026-12-03T09:00:00Z")
         missions.checkpoint_turn(s.session_id, turn_count=2, tokens_delta=450, tainted=True)
@@ -131,7 +116,6 @@ def test_periodic_verifier_generates_and_pushes_daily_digest(tmp_path: Path) -> 
             confirmed_by="owner",
             now_iso="2026-12-03T08:00:00Z",
         )
-
         digest = verifier.push_daily_digest(day_iso="2026-12-03")
         assert digest.day == "2026-12-03"
         assert digest.missions_total == 1

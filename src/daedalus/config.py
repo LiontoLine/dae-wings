@@ -269,8 +269,7 @@ class ProviderSettings:
             )
         if is_secret_key(self.model) or "sk-" in self.model:
             raise ConfigError(
-                f"model.{self.name}.model looks like a credential; put the key in the "
-                "environment variable named by api_key_env instead"
+                f"model.{self.name}.model looks like a credential; put the key in the environment variable named by api_key_env instead"
             )
 
 
@@ -295,10 +294,7 @@ class Settings:
         for provider in self.providers.values():
             provider.validate()
         if self.providers and self.default_role not in self.providers:
-            raise ConfigError(
-                f"model.default_role is {self.default_role!r} but no such provider is "
-                f"configured (known: {sorted(self.providers)})"
-            )
+            raise ConfigError(f"model.default_role is {self.default_role!r} but no such provider is configured (known: {sorted(self.providers)})")
         if not self.workspace.root.strip():
             raise ConfigError("workspace.root must not be empty")
 
@@ -414,9 +410,7 @@ def load_settings(
     else:
         path = find_config_file()
         if path is None and require_config:
-            raise ConfigError(
-                f"no {CONFIG_FILENAME} found in this directory or any parent; run `daedalus init` to create one"
-            )
+            raise ConfigError(f"no {CONFIG_FILENAME} found in this directory or any parent; run `daedalus init` to create one")
 
     raw: dict[str, Any] = tomllib.loads(path.read_text(encoding="utf-8")) if path else {}
     settings = _from_mapping(raw, source_path=str(path) if path else "")
@@ -437,8 +431,7 @@ def _from_mapping(raw: dict[str, Any], *, source_path: str) -> Settings:
         unknown = sorted(set(payload) - known)
         if unknown:
             raise ConfigError(
-                f"unknown key(s) in [{name}]: {unknown}. A misspelled setting that is "
-                "silently ignored is worse than a startup failure."
+                f"unknown key(s) in [{name}]: {unknown}. A misspelled setting that is silently ignored is worse than a startup failure."
             )
         if name == "policy":
             payload = dict(payload)

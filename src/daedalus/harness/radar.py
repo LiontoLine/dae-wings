@@ -364,9 +364,7 @@ def _parse_agent_jsonl_summary(path: Path, *, now_ts: float) -> dict[str, Any] |
 
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
         payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-        role = str(
-            obj.get("role") or obj.get("author") or msg.get("role") or payload.get("role") or obj.get("type") or ""
-        ).lower()
+        role = str(obj.get("role") or obj.get("author") or msg.get("role") or payload.get("role") or obj.get("type") or "").lower()
         status_hint = str(obj.get("status") or payload.get("status") or "").lower()
         if status_hint:
             last_status = status_hint
@@ -407,9 +405,7 @@ def _parse_agent_jsonl_summary(path: Path, *, now_ts: float) -> dict[str, Any] |
             break
 
     age_sec = max(0.0, now_ts - stat.st_mtime)
-    is_running = age_sec <= 240.0 and (
-        last_status in {"running", "in_progress", "pending"} or last_role in {"user", "tool"} or last_has_tool
-    )
+    is_running = age_sec <= 240.0 and (last_status in {"running", "in_progress", "pending"} or last_role in {"user", "tool"} or last_has_tool)
 
     dt_local = datetime.fromtimestamp(stat.st_mtime).astimezone()
     day_iso = dt_local.date().isoformat()
@@ -508,9 +504,7 @@ class ActivityRadar:
                 )
                 """
             )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS radar_items_day_idx ON radar_items (day_iso, dismissed, status, observed_at)"
-            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS radar_items_day_idx ON radar_items (day_iso, dismissed, status, observed_at)")
 
     def close(self) -> None:
         with self._lock:
@@ -1318,9 +1312,7 @@ class ActivityRadar:
                     dirnames[:] = []
                     continue
                 dirnames[:] = [
-                    d
-                    for d in dirnames
-                    if d == ".system_generated" or (not d.startswith(".") and d not in {"node_modules", "__pycache__"})
+                    d for d in dirnames if d == ".system_generated" or (not d.startswith(".") and d not in {"node_modules", "__pycache__"})
                 ]
                 for fname in filenames:
                     if not fname.endswith(".jsonl"):

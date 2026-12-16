@@ -80,9 +80,7 @@ class SecretBroker:
             capability=capability,
             scope=scope,
             issued_at=now.isoformat(timespec="microseconds").replace("+00:00", "Z"),
-            expires_at=(now + timedelta(seconds=self.ttl_sec))
-            .isoformat(timespec="microseconds")
-            .replace("+00:00", "Z"),
+            expires_at=(now + timedelta(seconds=self.ttl_sec)).isoformat(timespec="microseconds").replace("+00:00", "Z"),
         )
         self._grants[grant.grant_id] = grant
         return grant
@@ -104,11 +102,7 @@ class SecretBroker:
             if value:
                 self._known_secret_values.add(value)
                 return value
-        raise CapabilityDenied(
-            "no model credential is present in the environment. Set "
-            + " or ".join(candidates)
-            + " before starting the process."
-        )
+        raise CapabilityDenied("no model credential is present in the environment. Set " + " or ".join(candidates) + " before starting the process.")
 
     def available(self, scope: str = "read") -> bool:
         """Whether a credential is present for `scope`, without reading the value out.

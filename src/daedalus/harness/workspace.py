@@ -88,9 +88,7 @@ class LocalDirWorkspace:
         try:
             rel_resolved = candidate.relative_to(self.root).as_posix()
         except ValueError:
-            raise BoundaryViolation(
-                f"resolved path (including symlinks) escapes workspace root: {relative_path!r}"
-            ) from None
+            raise BoundaryViolation(f"resolved path (including symlinks) escapes workspace root: {relative_path!r}") from None
 
         if matches_any(ALWAYS_DENIED_PATHS, rel_resolved):
             raise BoundaryViolation(f"resolved path denied by platform policy: {rel_resolved}")

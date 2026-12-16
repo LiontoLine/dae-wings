@@ -22,11 +22,7 @@ from daedalus.infrastructure.sandbox.container import (
 @pytest.mark.parametrize("parent_exits", [False, True])
 def test_descendants_cannot_keep_running_after_the_command_finishes(tmp_path, parent_exits):
     marker = tmp_path / "survived"
-    child = (
-        "import signal,time;from pathlib import Path;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(1);Path("
-        + repr(str(marker))
-        + ").touch()"
-    )
+    child = "import signal,time;from pathlib import Path;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(1);Path(" + repr(str(marker)) + ").touch()"
     parent = (
         "import subprocess,sys,time;subprocess.Popen([sys.executable,'-c',"
         + repr(child)
@@ -41,18 +37,15 @@ def test_descendants_cannot_keep_running_after_the_command_finishes(tmp_path, pa
             run_command([sys.executable, "-c", parent], timeout=0.3)
         assert "started" in error.value.stdout
     time.sleep(1.1)
-    assert not marker.exists(), (
-        "a descendant survived cleanup and executed after the caller finished"
-    )
+    assert not marker.exists(), "a descendant survived cleanup and executed after the caller finished"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX rlimits")
 def test_resource_limits_use_the_frozen_boundary(tmp_path):
     import resource
+
     inherited_process_limit = resource.getrlimit(resource.RLIMIT_NPROC)[0]
-    boundary = BoundarySpec(
-        boundary_id="B", goal_id="G", max_runtime_sec=10, cpu_limit=1, process_limit=64, disk_mb=2
-    )
+    boundary = BoundarySpec(boundary_id="B", goal_id="G", max_runtime_sec=10, cpu_limit=1, process_limit=64, disk_mb=2)
     code = "import resource,json;print(json.dumps({k:resource.getrlimit(getattr(resource,k))[0] for k in ['RLIMIT_CPU','RLIMIT_FSIZE','RLIMIT_NPROC']}))"
     result = run_command(
         [sys.executable, "-c", code],
@@ -69,7 +62,9 @@ def test_resource_limits_use_the_frozen_boundary(tmp_path):
 def test_task_process_number_does_not_starve_the_shared_desktop_uid(tmp_path):
     boundary = BoundarySpec(boundary_id="B", goal_id="G", process_limit=1)
     result = run_command(
-        ["bash", "-c", "printf ok | cat"], timeout=5, cwd=tmp_path,
+        ["bash", "-c", "printf ok | cat"],
+        timeout=5,
+        cwd=tmp_path,
         preexec_fn=resource_preexec(timeout_sec=5, boundary=boundary),
     )
     assert result.returncode == 0 and result.stdout == "ok", result.stderr
@@ -127,7 +122,9 @@ def test_verification_imports_leave_no_untracked_bytecode(tmp_path, environment)
     module.write_text("VALUE = 41\n")
     outcome = run_command(
         [sys.executable, "-c", "import candidate; assert candidate.VALUE + 1 == 42"],
-        cwd=tmp_path, timeout=10, env=environment,
+        cwd=tmp_path,
+        timeout=10,
+        env=environment,
     )
     assert outcome.returncode == 0, outcome.stderr
     assert not (tmp_path / "__pycache__").exists()

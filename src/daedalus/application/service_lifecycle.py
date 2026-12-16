@@ -64,9 +64,7 @@ class ServiceLifecycle:
 
     def stopped(self):
         with self.lock:
-            self.record["unfinished_runs"] = [
-                str(r["run_id"]) for r in self.store.list_runs() if r["status"] not in TERMINAL_RUNS
-            ]
+            self.record["unfinished_runs"] = [str(r["run_id"]) for r in self.store.list_runs() if r["status"] not in TERMINAL_RUNS]
             if self.record["unfinished_runs"] or not self.store.path.is_file():
                 from daedalus.application.backup import _verify
 

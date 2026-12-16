@@ -30,7 +30,7 @@ def test_interrupted_response_is_never_replayed_and_usage_is_preserved(monkeypat
         payload.pop("usage")
     raw = json.dumps(payload).encode()
     if fault == "truncated":
-        raw = raw[:20] + b'opaque-offline-secret'
+        raw = raw[:20] + b"opaque-offline-secret"
     opened = []
 
     def open_response(*args, **kwargs):

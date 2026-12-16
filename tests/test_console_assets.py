@@ -123,24 +123,14 @@ def test_nebula_html_dom_ids_zero_cdn_and_api_routes(tmp_path: Path) -> None:
     missing = sorted(queried - available)
     assert not missing, f"nebula.js queries missing DOM ids: {missing}"
 
-    with TestClient(
-        create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path / "nebula-routes"))))
-    ) as client:
+    with TestClient(create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path / "nebula-routes"))))) as client:
         routes = {_normalise(p) for p in client.get("/openapi.json").json()["paths"]}
         resp = client.get("/wings/nebula")
         assert resp.status_code == 200
 
-    calls = {
-        _normalise(path)
-        for path in _API_CALL.findall(script)
-        if path.startswith("/api")
-    }
+    calls = {_normalise(path) for path in _API_CALL.findall(script) if path.startswith("/api")}
     assert calls
-    unmatched = sorted(
-        call
-        for call in calls
-        if call not in routes and not any(r.startswith(call + "/") for r in routes)
-    )
+    unmatched = sorted(call for call in calls if call not in routes and not any(r.startswith(call + "/") for r in routes))
     assert not unmatched, f"nebula.js calls unregistered API paths: {unmatched}"
 
 
@@ -151,23 +141,13 @@ def test_every_api_literal_in_dots_js_matches_registered_routes(tmp_path: Path) 
     from daedalus.config import Settings, WorkspaceSettings
     from daedalus.service.app import create_app
 
-    with TestClient(
-        create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path / "route-check"))))
-    ) as client:
+    with TestClient(create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path / "route-check"))))) as client:
         routes = {_normalise(p) for p in client.get("/openapi.json").json()["paths"]}
 
-    calls = {
-        _normalise(path)
-        for path in _API_CALL.findall(DOTS_JS.read_text(encoding="utf-8"))
-        if path.startswith("/api")
-    }
+    calls = {_normalise(path) for path in _API_CALL.findall(DOTS_JS.read_text(encoding="utf-8")) if path.startswith("/api")}
     assert calls
     # Prefix literals like "/api/dots/missions/" are concatenated with dynamic ids at runtime.
-    unmatched = sorted(
-        call
-        for call in calls
-        if call not in routes and not any(r.startswith(call + "/") for r in routes)
-    )
+    unmatched = sorted(call for call in calls if call not in routes and not any(r.startswith(call + "/") for r in routes))
     assert not unmatched, f"dots.js calls unregistered API paths: {unmatched}"
 
 
@@ -223,7 +203,7 @@ def test_wings_owlet_mascot_asset_and_stage_markup() -> None:
     for marker in (
         'id="wings-mascot-stage"',
         'id="wings-mascot-bubble" role="status" aria-live="polite" hidden',
-        'data-mascot-close',
+        "data-mascot-close",
         'id="wings-mascot-btn"',
         'id="wings-mascot-cta"',
         "/static/wings-owlet.png?v=wings-p6-4",

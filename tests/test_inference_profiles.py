@@ -7,9 +7,7 @@ from daedalus.model.multi_provider import MultiProviderClient
 from daedalus.model.observed import ObservedClient
 
 
-@pytest.mark.parametrize(
-    "purpose", ["structured_questions", "structured_plan", "structured_edit", "structured_review"]
-)
+@pytest.mark.parametrize("purpose", ["structured_questions", "structured_plan", "structured_edit", "structured_review"])
 def test_automatic_task_profile_keeps_saved_options_and_endpoint_unchanged(purpose):
     client = MultiProviderClient(
         model="deepseek-flash",
@@ -36,9 +34,7 @@ def test_automatic_task_profile_keeps_saved_options_and_endpoint_unchanged(purpo
     ],
 )
 def test_explicit_user_thinking_preferences_win_over_automatic_policy(extra):
-    client = MultiProviderClient(
-        base_url="https://api.deepseek.com", request_options={"extra_body": extra}
-    )
+    client = MultiProviderClient(base_url="https://api.deepseek.com", request_options={"extra_body": extra})
     assert client.for_task("structured_edit") is client
     assert client.request_options["extra_body"] == extra
 
@@ -63,19 +59,21 @@ def test_derived_profile_dispatches_visible_json_and_keeps_provider_observation(
 
     def reply(self, path, body=None):
         payloads.append(body)
-        return {
-            "model": "deepseek-flash",
-            "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-        }, str, False
+        return (
+            {
+                "model": "deepseek-flash",
+                "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+            str,
+            False,
+        )
 
     monkeypatch.setattr(MultiProviderClient, "_json", reply)
     events = []
     base = MultiProviderClient(model="deepseek-flash", base_url="https://api.deepseek.com")
     client = ObservedClient(base, events.append).for_profile("bounded_json")
-    result = client.complete(
-        [Message("user", "Return JSON")], max_tokens=8192, response_format_json=True
-    )
+    result = client.complete([Message("user", "Return JSON")], max_tokens=8192, response_format_json=True)
     assert result.total_tokens == 15 and payloads[0]["thinking"] == {"type": "disabled"}
     assert payloads[0]["response_format"] == {"type": "json_object"}
     assert events[0]["inference_profile"] == "deepseek_bounded_json"

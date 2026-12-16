@@ -60,8 +60,7 @@ def _reminders(settings, output):
     reminders = report.get("reminders", [])
     for item in reminders:
         print(
-            f"  {item['run_id']} · 待人工审查 · 已验证 {len(item['verified_nodes'])} 个节点，"
-            f"待续 {len(item['frontier'])} 个节点",
+            f"  {item['run_id']} · 待人工审查 · 已验证 {len(item['verified_nodes'])} 个节点，待续 {len(item['frontier'])} 个节点",
             file=output,
         )
     print("中断任务未自动执行。" if reminders else "没有待恢复的中断任务。", file=output)

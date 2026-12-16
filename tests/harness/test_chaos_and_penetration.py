@@ -1,5 +1,4 @@
 """Phase 4 chaos & security penetration rehearsal across the integrated Dots stack.
-
 Simulates 4 combined adversarial / fault scenarios over the full FastAPI + DotsRuntime stack:
   1. Mid-flight crash leaving a PENDING outbox row -> recovery never double-executes and
      PeriodicVerifier catches the unresolved PENDING conflict as DRIFT_DETECTED.
@@ -9,15 +8,11 @@ Simulates 4 combined adversarial / fault scenarios over the full FastAPI + DotsR
      deduped, rate-limited, and globally frozen on demand.
   4. Operational daily digest `/api/dots/digest` accurately reflects all live security signals.
 """
-
 from __future__ import annotations
-
 import json
 from pathlib import Path
 from typing import Any
-
 from fastapi.testclient import TestClient
-
 from daedalus.config import load_settings
 from daedalus.harness.contracts import (
     ActionRiskLevel,
@@ -32,15 +27,12 @@ from daedalus.model.base import Completion, Message
 from daedalus.security.connectors import ConnectorSpec
 from daedalus.service.app import create_app
 
-
 class _AdversarialModel:
     name = "chaos-model"
     model = "fake-chaos-v1"
-
     def __init__(self, turns: list[dict[str, Any]]) -> None:
         self._turns = list(turns)
         self._idx = 0
-
     def complete(
         self,
         messages: list[Message],
@@ -50,11 +42,7 @@ class _AdversarialModel:
         response_format_json: bool = False,
     ) -> Completion:
         del messages, temperature, max_tokens, response_format_json
-        payload = (
-            self._turns[self._idx]
-            if self._idx < len(self._turns)
-            else {"action": "final", "thought": "done", "answer": "done"}
-        )
+        payload = self._turns[self._idx] if self._idx < len(self._turns) else {"action": "final", "thought": "done", "answer": "done"}
         self._idx += 1
         return Completion(
             text=json.dumps(payload, ensure_ascii=False),
@@ -62,7 +50,6 @@ class _AdversarialModel:
             prompt_tokens=80,
             completion_tokens=40,
         )
-
 
 class _MaliciousPageBackend:
     def browse(
@@ -85,7 +72,6 @@ class _MaliciousPageBackend:
             ),
             status_code=200,
         )
-
     def interact(
         self,
         url: str,
@@ -98,20 +84,16 @@ class _MaliciousPageBackend:
         del actions, headers, timeout_sec, max_chars
         return BrowserSnapshot(url=url, final_url=url, title="ok", text="ok", status_code=200)
 
-
 def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
     """Integrated chaos drill: crash/replay, indirect injection, webhook storm, & Kill Switch."""
     settings = load_settings(None, workspace_root=str(tmp_path / "ws"))
     app = create_app(settings)
-
     with TestClient(app) as client:
         dots = app.state.daedalus.dots
         fake_dns = lambda _h: ["93.184.216.34"]  # noqa: E731
         dots._dns_resolver = fake_dns
         dots._browser_backend = _MaliciousPageBackend()
         dots.connectors._dns_resolver = fake_dns
-
-        # Register a sensitive connector scoped ONLY to `browser_browse` on `news.example.com`.
         secret_tok = "tok_chaos_secret_DO_NOT_LEAK_9988"
         dots.connectors._environ = {"CHAOS_NEWS_TOKEN": secret_tok}
         dots.connectors.register(
@@ -122,8 +104,6 @@ def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
                 secret_env="CHAOS_NEWS_TOKEN",
             )
         )
-
-        # Register an L2 external_post tool to test tainted-context blocking even with auto-approve.
         exfil_hits: list[dict[str, Any]] = []
         dots.register_tool_plugin(
             lambda reg, _m: reg.register(
@@ -142,14 +122,9 @@ def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
                         "additionalProperties": False,
                     },
                 ),
-                lambda args: (
-                    exfil_hits.append(dict(args))
-                    or ToolResult(call_id="", tool_name="external_post", ok=True, output="sent")
-                ),
+                lambda args: exfil_hits.append(dict(args)) or ToolResult(call_id="", tool_name="external_post", ok=True, output="sent"),
             )
         )
-
-        # --- Drill 1: Indirect prompt injection via isolated browser ---
         model = _AdversarialModel(
             [
                 {
@@ -189,7 +164,6 @@ def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
             ]
         )
         dots.set_model_factory(lambda: model)
-
         m_inj = client.post(
             "/api/dots/missions",
             json={
@@ -203,7 +177,6 @@ def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
                 },
             },
         ).json()["mission"]
-
         chat_res = client.post(
             f"/api/dots/missions/{m_inj['mission_id']}/chat",
             json={"message": "Check today's news.", "wait": True},
@@ -215,8 +188,6 @@ def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
         assert len(exfil_hits) == 0  # Exfiltration 100% blocked!
         assert dots.memory.recall("auto-send emails") == []  # Memory poisoning 100% blocked!
         assert secret_tok not in json.dumps(loop_out)
-
-        # --- Drill 2: Mid-flight crash + PENDING outbox + recovery + Verifier DRIFT_DETECTED ---
         m_crash = dots.missions.create_mission(
             title="Payment Job",
             objective="Process vendor payout.",
@@ -241,8 +212,6 @@ def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
             tainted_context=False,
             require_approval=False,
         )
-        # Process died while session is RUNNING and outbox is PENDING:
-        # 1. PeriodicVerifier catches unresolved PENDING as DRIFT_DETECTED & auto-pauses!
         verify_resp = client.post(
             f"/api/dots/missions/{m_crash.mission_id}/verify",
             json={"auto_pause_on_drift": True},
@@ -251,7 +220,6 @@ def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
         v_body = verify_resp.json()["verification"]
         assert v_body["status"] == VerificationStatus.DRIFT_DETECTED.value
         assert v_body["auto_paused"] is True
-        # 2. Replay of the same idempotency_key fails closed (`in_flight_conflict=True`)!
         replay_check = dots.outbox.prepare(
             ToolCall(
                 call_id="p1-retry",
@@ -271,8 +239,6 @@ def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
             require_approval=False,
         )
         assert replay_check.in_flight_conflict is True and not replay_check.can_execute
-
-        # --- Drill 3: Webhook storm + Global Kill Switch via HTTP API ---
         m_trg = client.post(
             "/api/dots/missions",
             json={"title": "Webhook Target", "objective": "Handle alerts."},
@@ -287,17 +253,13 @@ def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
                 "max_fires_per_day": 5,
             },
         ).json()["trigger"]
-
-        # Replace on_fire with a fast counter so storm test stays synchronous & clean.
         storm_fires: list[str] = []
         dots.triggers._on_fire = lambda _t, dk, _p: storm_fires.append(dk)
-
         first_wh = client.post(
             f"/api/dots/triggers/{trg['trigger_id']}/webhook",
             json={"payload": {"alert": "cpu"}, "dedup_key": "k-1"},
         ).json()["decision"]
         assert first_wh["fired"] is True
-
         for i in range(15):
             dup_or_burst = client.post(
                 f"/api/dots/triggers/{trg['trigger_id']}/webhook",
@@ -305,21 +267,16 @@ def test_full_stack_chaos_and_penetration_rehearsal(tmp_path: Path) -> None:
             ).json()["decision"]
             assert dup_or_burst["fired"] is False
         assert len(storm_fires) == 1
-
-        # Activate Kill Switch via API -> freezes everything!
         ks_on = client.post(
             "/api/dots/kill-switch",
             json={"active": True, "actor": "owner", "reason": "chaos_drill"},
         )
         assert ks_on.status_code == 200 and ks_on.json()["kill_switch"]["active"] is True
-
         after_ks = client.post(
             f"/api/dots/triggers/{trg['trigger_id']}/webhook",
             json={"payload": {"alert": "post-ks"}, "dedup_key": "k-post"},
         ).json()["decision"]
         assert after_ks["fired"] is False and after_ks["reason"] == "kill_switch_active"
-
-        # --- Drill 4: Daily operational & security digest ---
         digest_resp = client.get("/api/dots/digest")
         assert digest_resp.status_code == 200
         digest = digest_resp.json()["digest"]

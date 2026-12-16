@@ -48,16 +48,12 @@ def create_tls_context() -> ssl.SSLContext:
             try:
                 import certifi
             except ImportError:
-                raise ModelTLSConfigurationError(
-                    "当前 Python 没有可信 CA，且缺少 certifi 证书包；请补齐项目依赖或配置可信 CA"
-                ) from None
+                raise ModelTLSConfigurationError("当前 Python 没有可信 CA，且缺少 certifi 证书包；请补齐项目依赖或配置可信 CA") from None
             context.load_verify_locations(cafile=certifi.where())
         if additional:
             context.load_verify_locations(cafile=additional)
     except (OSError, ValueError):
-        raise ModelTLSConfigurationError(
-            "无法加载 CA 证书，请提供有效的 PEM 证书文件或正确配置 SSL_CERT_FILE / SSL_CERT_DIR"
-        ) from None
+        raise ModelTLSConfigurationError("无法加载 CA 证书，请提供有效的 PEM 证书文件或正确配置 SSL_CERT_FILE / SSL_CERT_DIR") from None
     if context.cert_store_stats()["x509_ca"] == 0 and not capath:
         raise ModelTLSConfigurationError("当前证书配置没有可用的可信 CA，请检查证书包")
     return context
@@ -65,8 +61,7 @@ def create_tls_context() -> ssl.SSLContext:
 
 def verification_failure() -> ModelTLSVerificationError:
     return ModelTLSVerificationError(
-        "HTTPS 证书链校验失败，当前服务不信任这条证书链。请检查 CA 配置、系统时间及 HTTPS 代理；"
-        "企业代理根证书可通过 DAEDALUS_CA_BUNDLE 指定"
+        "HTTPS 证书链校验失败，当前服务不信任这条证书链。请检查 CA 配置、系统时间及 HTTPS 代理；企业代理根证书可通过 DAEDALUS_CA_BUNDLE 指定"
     )
 
 
@@ -74,9 +69,7 @@ def connection_hint(error: DaedalusError, *, discovery=False) -> str:
     if isinstance(error, ModelTLSConfigurationError):
         return "请修复服务使用的 CA 证书配置后重启，再测试连接。"
     if isinstance(error, ModelTLSVerificationError):
-        return (
-            "证书验证发生在 HTTP 请求之前；手填模型 ID 不能解决此错误。请使用可信 CA，或检查是否有 HTTPS 代理替换证书。"
-        )
+        return "证书验证发生在 HTTP 请求之前；手填模型 ID 不能解决此错误。请使用可信 CA，或检查是否有 HTTPS 代理替换证书。"
     status = error.context.get("status")
     if status in {401, 403}:
         return "请检查该服务商的 API Key、账户权限及所属区域。"

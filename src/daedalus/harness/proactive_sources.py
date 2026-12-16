@@ -212,9 +212,7 @@ def _scan_scoped_subdir(
             except (OSError, SourceEvidenceError):
                 continue
             h = short_hash(sha256_text(raw_txt))
-            key_lines = [
-                ln.strip() for ln in raw_txt[:4000].splitlines() if ln.strip() and not ln.strip().startswith("```")
-            ][:5]
+            key_lines = [ln.strip() for ln in raw_txt[:4000].splitlines() if ln.strip() and not ln.strip().startswith("```")][:5]
             excerpt = ("｜摘要：" + " / ".join(key_lines)[:240]) if key_lines else ""
             found.append((rel, h, excerpt))
         return True, found, truncated, ""
@@ -257,11 +255,7 @@ def harvest_proactive_evidence(
         mission_ws = runtime._mission_workspace_dir(mission_id)
     except Exception:  # noqa: BLE001
         mission_ws = None
-    runtime_ws: Path | None = (
-        Path(runtime.workspace_root).expanduser().resolve()
-        if getattr(runtime, "workspace_root", None) is not None
-        else None
-    )
+    runtime_ws: Path | None = Path(runtime.workspace_root).expanduser().resolve() if getattr(runtime, "workspace_root", None) is not None else None
 
     # 1. Git commits (`git:week`, `git:today`) — bounded parallel execution, explicit error vs empty
     git_specs = [s for s in requested if s.startswith("git:")]
@@ -303,10 +297,7 @@ def harvest_proactive_evidence(
                         git_lines.append(f"- [{lbl}] {c}")
             else:
                 with ThreadPoolExecutor(max_workers=min(4, len(repos_capped))) as ex:
-                    futs = [
-                        (lbl, ex.submit(_run_readonly_git_log, rp, since_days=since_days, limit=20))
-                        for lbl, rp in repos_capped
-                    ]
+                    futs = [(lbl, ex.submit(_run_readonly_git_log, rp, since_days=since_days, limit=20)) for lbl, rp in repos_capped]
                     for lbl, fut in futs:
                         ok, commits, err = fut.result()
                         if not ok:
@@ -421,11 +412,7 @@ def harvest_proactive_evidence(
             radar_truncated = len(radar_lines) > 30
             radar_retained = min(len(radar_lines), 30)
             for spec in radar_specs:
-                st_enum = (
-                    SourceStatus.TRUNCATED
-                    if radar_truncated
-                    else (SourceStatus.AVAILABLE if radar_lines else SourceStatus.EMPTY)
-                )
+                st_enum = SourceStatus.TRUNCATED if radar_truncated else (SourceStatus.AVAILABLE if radar_lines else SourceStatus.EMPTY)
                 results.append(
                     SourceCheckResult(
                         source=spec,
@@ -598,10 +585,7 @@ def harvest_proactive_evidence(
                 appr_truncated = True
                 outbox_pending = outbox_pending[:20]
             for ap in outbox_pending:
-                line = (
-                    f"待签批工具 `{ap.get('tool_name', '')}`"
-                    f"（任务 {ap.get('mission_id', '')}，outbox={ap.get('outbox_id', '')}）"
-                )
+                line = f"待签批工具 `{ap.get('tool_name', '')}`（任务 {ap.get('mission_id', '')}，outbox={ap.get('outbox_id', '')}）"
                 appr_lines.append(f"- {line}")
                 anomalies.append(line)
             outbox_failed = list(runtime.list_approvals(status="FAILED", limit=21))
@@ -610,9 +594,7 @@ def harvest_proactive_evidence(
                 outbox_failed = outbox_failed[:20]
             for ap in outbox_failed:
                 if ap.get("execution_phase") == "OUTCOME_UNKNOWN":
-                    line = (
-                        f"结果未知外部动作 `{ap.get('tool_name', '')}`（outbox={ap.get('outbox_id', '')}，需人工核实）"
-                    )
+                    line = f"结果未知外部动作 `{ap.get('tool_name', '')}`（outbox={ap.get('outbox_id', '')}，需人工核实）"
                     appr_lines.append(f"- ⚠️ {line}")
                     anomalies.append(line)
         except Exception as exc:  # noqa: BLE001
@@ -652,11 +634,7 @@ def harvest_proactive_evidence(
         else:
             appr_retained = min(len(appr_lines), 25)
             eff_appr_truncated = appr_truncated or (len(appr_lines) > 25)
-            st_appr = (
-                SourceStatus.TRUNCATED
-                if eff_appr_truncated
-                else (SourceStatus.AVAILABLE if appr_lines else SourceStatus.EMPTY)
-            )
+            st_appr = SourceStatus.TRUNCATED if eff_appr_truncated else (SourceStatus.AVAILABLE if appr_lines else SourceStatus.EMPTY)
             results.append(
                 SourceCheckResult(
                     source="approvals:pending",
@@ -717,11 +695,7 @@ def harvest_proactive_evidence(
                         spec_count += 1
                         if st in {"FAILED", "AWAITING_APPROVAL", "PAUSED"} or blockers:
                             anomalies.append(f"任务异常/阻塞：{title}（{st}{b_txt}）")
-                    st_spec = (
-                        SourceStatus.TRUNCATED
-                        if trunc_m
-                        else (SourceStatus.AVAILABLE if spec_count else SourceStatus.EMPTY)
-                    )
+                    st_spec = SourceStatus.TRUNCATED if trunc_m else (SourceStatus.AVAILABLE if spec_count else SourceStatus.EMPTY)
                     results.append(
                         SourceCheckResult(
                             source=spec,
@@ -750,11 +724,7 @@ def harvest_proactive_evidence(
                         if not updated_day or updated_day in week_days:
                             mission_lines.append(f"- [{updated_day or local_date} · {st}] {title}（{mid}）")
                             spec_count += 1
-                    st_spec = (
-                        SourceStatus.TRUNCATED
-                        if trunc_r
-                        else (SourceStatus.AVAILABLE if spec_count else SourceStatus.EMPTY)
-                    )
+                    st_spec = SourceStatus.TRUNCATED if trunc_r else (SourceStatus.AVAILABLE if spec_count else SourceStatus.EMPTY)
                     results.append(
                         SourceCheckResult(
                             source=spec,
@@ -782,11 +752,7 @@ def harvest_proactive_evidence(
             results = [
                 SourceCheckResult(
                     source=r.source,
-                    status=(
-                        SourceStatus.TRUNCATED
-                        if (r.source.startswith("missions:") and r.status is SourceStatus.AVAILABLE)
-                        else r.status
-                    ),
+                    status=(SourceStatus.TRUNCATED if (r.source.startswith("missions:") and r.status is SourceStatus.AVAILABLE) else r.status),
                     required=r.required,
                     detail=r.detail,
                     item_count=r.item_count,
@@ -802,21 +768,13 @@ def harvest_proactive_evidence(
             sections.append(("任务进展与阻塞", ["- 当前无其他活跃或异常任务。"]))
 
     # Aggregate authoritative status buckets using canonical source specs (details stay in source_results)
-    checked = [
-        r.source for r in results if r.status in {SourceStatus.AVAILABLE, SourceStatus.EMPTY, SourceStatus.TRUNCATED}
-    ]
+    checked = [r.source for r in results if r.status in {SourceStatus.AVAILABLE, SourceStatus.EMPTY, SourceStatus.TRUNCATED}]
     failed = [r.source for r in results if r.status is SourceStatus.ERROR]
-    failed_details = [
-        f"{r.source}:{r.detail}" if r.detail else r.source for r in results if r.status is SourceStatus.ERROR
-    ]
+    failed_details = [f"{r.source}:{r.detail}" if r.detail else r.source for r in results if r.status is SourceStatus.ERROR]
     unavailable = [r.source for r in results if r.status is SourceStatus.UNAVAILABLE]
     truncated_list = [r.source for r in results if r.status is SourceStatus.TRUNCATED]
-    unavailable_details = [
-        f"{r.source}:{r.detail}" if r.detail else r.source for r in results if r.status is SourceStatus.UNAVAILABLE
-    ]
-    missing_all = [
-        r.source for r in results if r.status in {SourceStatus.ERROR, SourceStatus.UNAVAILABLE, SourceStatus.EMPTY}
-    ]
+    unavailable_details = [f"{r.source}:{r.detail}" if r.detail else r.source for r in results if r.status is SourceStatus.UNAVAILABLE]
+    missing_all = [r.source for r in results if r.status in {SourceStatus.ERROR, SourceStatus.UNAVAILABLE, SourceStatus.EMPTY}]
     required_missing: list[str] = []
     for r in results:
         if r.status in {SourceStatus.ERROR, SourceStatus.UNAVAILABLE} and r.required:
@@ -828,9 +786,7 @@ def harvest_proactive_evidence(
 
     # Materialize IMMUTABLE versioned snapshot: `sources/proactive-context-{date}-{short_hash}.md`
     status_lines = [
-        f"- `{r.source}` -> **{r.status.value}**"
-        + ("（必要）" if r.required else "（可选）")
-        + (f"：{r.detail}" if r.detail else "")
+        f"- `{r.source}` -> **{r.status.value}**" + ("（必要）" if r.required else "（可选）") + (f"：{r.detail}" if r.detail else "")
         for r in results
     ]
     md_lines = [

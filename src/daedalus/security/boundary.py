@@ -168,10 +168,7 @@ class BoundaryGuard:
         if manifest in names and lock and lock not in names:
             return BoundaryDecision(
                 allowed=False,
-                violations=(
-                    f"{manifest} changed without the corresponding lock file {lock}; "
-                    "dependency changes must be paired with a lock update",
-                ),
+                violations=(f"{manifest} changed without the corresponding lock file {lock}; dependency changes must be paired with a lock update",),
                 kind="dependency",
             )
         return BoundaryDecision(allowed=True, kind="dependency")
@@ -230,10 +227,7 @@ class BoundaryGuard:
                     "paramiko",
                 ):
                     if any(mod in lv for lv in lowered_views):
-                        violations.append(
-                            f"inline python command references network module {mod!r} while "
-                            f"network_policy=deny: {command.strip()}"
-                        )
+                        violations.append(f"inline python command references network module {mod!r} while network_policy=deny: {command.strip()}")
                         break
         return BoundaryDecision(
             allowed=not violations,

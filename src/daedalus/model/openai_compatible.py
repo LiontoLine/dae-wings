@@ -54,10 +54,7 @@ class OpenAICompatibleClient:
 
     def _api_key(self) -> str:
         if self.api_key_resolver is None:
-            raise ModelError(
-                "no credential resolver configured; the API key must be supplied "
-                "through the SecretBroker, not read directly"
-            )
+            raise ModelError("no credential resolver configured; the API key must be supplied through the SecretBroker, not read directly")
         return self.api_key_resolver()
 
     def complete(

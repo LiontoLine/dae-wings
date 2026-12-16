@@ -169,9 +169,7 @@ class ProactiveActionEngine:
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE commitments ADD COLUMN {col_name} {col_ddl}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_commitments_status ON commitments (status, due_at)")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_commitments_reminder ON commitments (reminder_status, reminder_at)"
-            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_commitments_reminder ON commitments (reminder_status, reminder_at)")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS action_feedback (
@@ -404,9 +402,7 @@ class ProactiveActionEngine:
                 next_retry = ""
             else:
                 next_rem_at = ""
-                next_rem_status = (
-                    "cancelled" if existing.reminder_status in {"scheduled", "retryable", "dispatching"} else ""
-                )
+                next_rem_status = "cancelled" if existing.reminder_status in {"scheduled", "retryable", "dispatching"} else ""
                 next_retry = ""
 
         now = utc_now()
@@ -628,9 +624,7 @@ class ProactiveActionEngine:
         """Recover crash-interrupted `dispatching` reminders to `unknown` so nothing silently drops."""
         now_iso = utc_now()
         with self.store.transaction() as conn:
-            rows = conn.execute(
-                "SELECT commitment_id FROM commitments WHERE reminder_status = 'dispatching'"
-            ).fetchall()
+            rows = conn.execute("SELECT commitment_id FROM commitments WHERE reminder_status = 'dispatching'").fetchall()
             if not rows:
                 return []
             ids = [str(r["commitment_id"]) for r in rows]
@@ -737,9 +731,7 @@ class ProactiveActionEngine:
                     (clean_active,),
                 ).fetchall()
             else:
-                rows = conn.execute(
-                    "SELECT action_key FROM action_executions WHERE result_json = '__IN_PROGRESS__'"
-                ).fetchall()
+                rows = conn.execute("SELECT action_key FROM action_executions WHERE result_json = '__IN_PROGRESS__'").fetchall()
             if not rows:
                 return []
             keys = [str(r["action_key"]) for r in rows]
@@ -896,16 +888,10 @@ class ProactiveActionEngine:
         for idx, cand in enumerate(cands[:2]):
             if cand.get("due_at"):
                 due_dt = parse_iso_utc(cand["due_at"])
-                rem_dt = (
-                    due_dt - timedelta(hours=24)
-                    if due_dt is not None and (due_dt - timedelta(hours=24)) > eff_now
-                    else due_dt
-                )
+                rem_dt = due_dt - timedelta(hours=24) if due_dt is not None and (due_dt - timedelta(hours=24)) > eff_now else due_dt
                 rem_iso = format_utc(rem_dt) if rem_dt is not None else cand["due_at"]
                 already_rem = any(
-                    c.title == cand["title"]
-                    and c.due_at == cand["due_at"]
-                    and c.reminder_status in {"scheduled", "dispatching", "delivered"}
+                    c.title == cand["title"] and c.due_at == cand["due_at"] and c.reminder_status in {"scheduled", "dispatching", "delivered"}
                     for c in pending_cmts
                 )
                 key_rem = f"create_reminder:{scope_prefix}{cand['title']}:{cand['due_at']}"
@@ -958,9 +944,7 @@ class ProactiveActionEngine:
                     )
 
         # Pure knowledge/encyclopedia Q&A stays silent unless explicit share recall was asked.
-        is_pure_qa = bool(
-            not cands and PURE_QA_RE.search(msg_clean) and not _EXPLICIT_SHARE_RECALL_RE.search(msg_clean)
-        )
+        is_pure_qa = bool(not cands and PURE_QA_RE.search(msg_clean) and not _EXPLICIT_SHARE_RECALL_RE.search(msg_clean))
         if not is_pure_qa:
             primary_title = cands[0]["title"] if cands else ""
             query_for_shares = msg_clean or primary_title
@@ -1070,9 +1054,7 @@ class ProactiveActionEngine:
             raise ProactiveActionError(f"unsupported action_type: {action_type!r}")
         data = dict(payload or {})
         raw_key = str(action_key or "").strip()[:160]
-        payload_digest = sha256_hex(
-            json.dumps({"action_type": atype, "payload": data}, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        )
+        payload_digest = sha256_hex(json.dumps({"action_type": atype, "payload": data}, sort_keys=True, ensure_ascii=False).encode("utf-8"))
         eff_key = raw_key or f"{atype}:{new_id('act')}"
         req_mid = str(data.get("mission_id") or "").strip()
         owner_id = str(getattr(runtime, "instance_id", "") or "").strip()[:120]
@@ -1081,9 +1063,7 @@ class ProactiveActionEngine:
         if atype in {"create_checklist", "create_reminder"}:
             channels_obj = getattr(runtime, "channels", None)
             enabled_channels: list[str] = (
-                channels_obj.enabled_channel_names()
-                if channels_obj is not None and hasattr(channels_obj, "enabled_channel_names")
-                else []
+                channels_obj.enabled_channel_names() if channels_obj is not None and hasattr(channels_obj, "enabled_channel_names") else []
             )
             with self.store.transaction() as conn:
                 if raw_key:
@@ -1178,9 +1158,7 @@ class ProactiveActionEngine:
                     self._record_accept_in_tx(conn, eff_key, atype, target_id=rec.commitment_id)
                     has_external = bool(enabled_channels)
                     delivery_hint = (
-                        "已设提醒，到点通知你"
-                        if has_external
-                        else "已设提醒（当前未启用桌面/Webhook 外部渠道，建议导出 .ics 日历或开启通知渠道）"
+                        "已设提醒，到点通知你" if has_external else "已设提醒（当前未启用桌面/Webhook 外部渠道，建议导出 .ics 日历或开启通知渠道）"
                     )
                     result = {
                         "accepted": True,
@@ -1231,11 +1209,7 @@ class ProactiveActionEngine:
                     if existing_exec is not None:
                         ex_digest = str(existing_exec["payload_digest"])
                         ex_json = str(existing_exec["result_json"])
-                        ex_owner = (
-                            str(existing_exec["owner_instance_id"] or "")
-                            if "owner_instance_id" in existing_exec.keys()
-                            else ""
-                        )
+                        ex_owner = str(existing_exec["owner_instance_id"] or "") if "owner_instance_id" in existing_exec.keys() else ""
                         if ex_json == "__IN_PROGRESS__":
                             # Previous owner crashed before losing lock -> take over immediately instead of wedging!
                             stale_foreign = bool(owner_id and ex_owner != owner_id)
@@ -1319,9 +1293,7 @@ class ProactiveActionEngine:
                 else:
                     shares_store.mark_used(selected_ids)
                     refreshed_items = shares_store.get_shares_by_ids(selected_ids)
-                    selected = [
-                        {**it.to_dict(), "mounted_rel_path": it.rel_path, "mounted": False} for it in refreshed_items
-                    ]
+                    selected = [{**it.to_dict(), "mounted_rel_path": it.rel_path, "mounted": False} for it in refreshed_items]
                 self.record_accept(eff_key, atype, target_id=",".join(selected_ids)[:160])
                 result = {"accepted": True, "action_type": atype, "shares": selected}
             else:

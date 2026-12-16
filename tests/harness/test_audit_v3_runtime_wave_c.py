@@ -1,15 +1,11 @@
 """Audit v3 Wave C runtime, trigger, approval, evidence, memory, and context regression suite."""
-
 from __future__ import annotations
-
 import json
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
 import pytest
-
 from daedalus.application.identity import OwnerNotRegistered, OwnerRegistry, Role
 from daedalus.domain.fsm import RunState
 from daedalus.harness.channels import ChannelDispatcher, MemoryChannel, NotificationSeverity
@@ -38,36 +34,17 @@ from daedalus.harness.triggers import TriggerDaemon, TriggerRecord, cron_matches
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message, ModelClient
-
-
-class _ScriptedModel(ModelClient):
-    def __init__(self, responses: list[dict[str, Any]]) -> None:
-        self.model = "scripted-wave-c"
-        self.base_url = "http://127.0.0.1:11434/v1"
-        self._responses = list(responses)
-
-    def complete(self, messages: list[Message], **kwargs: Any) -> Completion:
-        payload = self._responses.pop(0) if self._responses else {"action": "final", "answer": "done"}
-        return Completion(
-            text=json.dumps(payload, ensure_ascii=False),
-            model=self.model,
-            prompt_tokens=10,
-            completion_tokens=10,
-        )
-
+from tests.harness.helpers import CountingScriptedModel as _ScriptedModel
 
 def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_support_tz(
     tmp_path: Path,
 ) -> None:
-    # 1. IANA timezone cron matching (Asia/Shanghai = UTC+8: 09:00 CST == 01:00 UTC)
     from zoneinfo import ZoneInfo
-
     dt_utc_01 = datetime(2026, 12, 7, 1, 0, tzinfo=UTC)
     dt_utc_09 = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
     sh_tz = ZoneInfo("Asia/Shanghai")
     assert cron_matches("0 9 * * *", dt_utc_01, tz=sh_tz) is True
     assert cron_matches("0 9 * * *", dt_utc_09, tz=sh_tz) is False
-
     with EventStore(tmp_path / "events.db") as store:
         alerts = MemoryChannel(name="alerts")
         model = _ScriptedModel(
@@ -84,7 +61,6 @@ def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_
             channels=ChannelDispatcher(channels=(alerts,)),
         )
         try:
-            # 2. Complete a mission, then fire a trigger against it -> MUST reopen COMPLETED!
             mission = runtime.create_mission(
                 objective="Daily check",
                 constraints=MissionConstraints(max_daily_tokens=10_000),
@@ -92,7 +68,6 @@ def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_
             r1 = runtime.run_chat(mission.mission_id, message="initial run", wait=True)
             assert r1["result"]["status"] == "COMPLETED"
             assert runtime.missions.get_mission(mission.mission_id).status is RunState.COMPLETED
-
             trg = runtime.triggers.register_trigger(
                 mission_id=mission.mission_id,
                 kind=TriggerKind.INTERVAL,
@@ -100,17 +75,13 @@ def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_
                 min_interval_sec=0,
                 max_fires_per_day=5,
             )
-            # Trigger fire via runtime callback must succeed on COMPLETED mission!
             res = runtime.triggers.tick(now_iso="2026-12-07T09:00:00Z")
             assert len(res) == 1 and res[0].fired is True
-            # Wait for background triggered chat to complete
             with runtime._lock:
                 fut = runtime._active_futures.get(mission.mission_id)
             if fut is not None:
                 fut.result(timeout=10)
             assert len(runtime.missions.list_sessions(mission.mission_id)) == 2
-
-            # Cancelled mission MUST still be blocked by TriggerDaemon.
             cancelled = runtime.create_mission(objective="Do not run")
             runtime.cancel_mission(cancelled.mission_id, actor="user", reason="stop")
             c_trg = runtime.triggers.register_trigger(
@@ -125,8 +96,6 @@ def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_
                 now_iso="2026-12-07T09:05:00Z",
             )
             assert not c_dec.fired and c_dec.reason == "mission_terminal_or_missing"
-
-            # 3. Anti-storm blocked cooldown: 10 ticks over max_fires_per_day emit ONLY 1 event & 1 alert!
             limited = runtime.create_mission(objective="Budget limited")
             fired_count = {"n": 0}
             daemon = TriggerDaemon(
@@ -145,11 +114,9 @@ def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_
                 max_fires_per_day=1,
             )
             alerts.messages.clear()
-            # Concurrent burst of 8 threads racing on max_fires_per_day=1 -> strictly 1 fire!
             barrier = threading.Barrier(8)
             decisions: list[Any] = []
             d_lock = threading.Lock()
-
             def _worker(i: int) -> None:
                 barrier.wait()
                 dec = daemon.fire_webhook(
@@ -160,7 +127,6 @@ def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_
                 )
                 with d_lock:
                     decisions.append(dec)
-
             threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
             for t in threads:
                 t.start()
@@ -168,8 +134,6 @@ def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_
                 t.join(timeout=10)
             assert sum(1 for d in decisions if d.fired) == 1
             assert fired_count["n"] == 1
-
-            # 10 rapid tick() polls over max_fires_per_day emit ONLY 1 TriggerBlocked event & 1 ALERT!
             poll_trg = daemon.register_trigger(
                 mission_id=limited.mission_id,
                 kind=TriggerKind.INTERVAL,
@@ -184,16 +148,11 @@ def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_
                 poll_decs = [d for d in decs if d.trigger_id == poll_trg.trigger_id]
                 assert len(poll_decs) == 1
                 assert not poll_decs[0].fired and poll_decs[0].reason == "max_fires_per_day_exceeded"
-            blocked_events = [
-                e
-                for e in store.events_for(f"trigger:{poll_trg.trigger_id}", after_sequence=0)
-                if e.event_type == "TriggerBlocked"
-            ]
+            blocked_events = [e for e in store.events_for(f"trigger:{poll_trg.trigger_id}", after_sequence=0) if e.event_type == "TriggerBlocked"]
             assert len(blocked_events) == 1
             assert sum(1 for m in alerts.messages if m.severity is NotificationSeverity.ALERT) == 1
         finally:
             runtime.close()
-
 
 def test_approval_pre_run_failure_rolls_back_outbox_and_preserves_pending_payload(
     tmp_path: Path,
@@ -205,9 +164,7 @@ def test_approval_pre_run_failure_rolls_back_outbox_and_preserves_pending_payloa
                 {
                     "thought": "send mail now",
                     "action": "tool_calls",
-                    "tool_calls": [
-                        {"tool_name": "send_mail", "arguments": {"to": "boss@example.com"}}
-                    ],
+                    "tool_calls": [{"tool_name": "send_mail", "arguments": {"to": "boss@example.com"}}],
                 },
                 {"thought": "done", "action": "final", "answer": "sent after retry"},
             ]
@@ -231,12 +188,8 @@ def test_approval_pre_run_failure_rolls_back_outbox_and_preserves_pending_payloa
                             "properties": {"to": {"type": "string"}},
                         },
                     ),
-                    lambda args: (
-                        executed.append(args)
-                        or ToolResult(call_id="", tool_name="send_mail", ok=True, output="sent")
-                    ),
+                    lambda args: executed.append(args) or ToolResult(call_id="", tool_name="send_mail", ok=True, output="sent"),
                 )
-
             runtime.register_tool_plugin(_register_mail)
             mission = runtime.create_mission(
                 objective="Send summary email",
@@ -248,13 +201,9 @@ def test_approval_pre_run_failure_rolls_back_outbox_and_preserves_pending_payloa
             assert len(approvals) == 1
             outbox_id = approvals[0]["outbox_id"]
             assert runtime._pending_call_path(outbox_id).exists()
-
-            # 1. If run_chat fails synchronously during approve_outbox, outbox MUST revert to AWAITING_APPROVAL!
             orig_run_chat = runtime.run_chat
-
             def _boom(*args, **kwargs):
                 raise RuntimeError("transient dispatch boom")
-
             runtime.run_chat = _boom  # type: ignore[method-assign]
             with pytest.raises(RuntimeError, match="transient dispatch boom"):
                 runtime.approve_outbox(
@@ -264,13 +213,10 @@ def test_approval_pre_run_failure_rolls_back_outbox_and_preserves_pending_payloa
                     wait=True,
                 )
             runtime.run_chat = orig_run_chat  # type: ignore[method-assign]
-
             rec_after_fail = runtime.outbox.get(outbox_id)
             assert rec_after_fail is not None
             assert rec_after_fail.status is OutboxStatus.AWAITING_APPROVAL
             assert runtime._pending_call_path(outbox_id).exists()
-
-            # 2. If pending payload is missing, approve_outbox fails BEFORE claiming PENDING!
             saved_bytes = runtime._pending_call_path(outbox_id).read_bytes()
             runtime._pending_call_path(outbox_id).unlink()
             with pytest.raises(DotsRuntimeError, match="pending call payload missing"):
@@ -282,8 +228,6 @@ def test_approval_pre_run_failure_rolls_back_outbox_and_preserves_pending_payloa
                 )
             assert runtime.outbox.get(outbox_id).status is OutboxStatus.AWAITING_APPROVAL
             runtime._pending_call_path(outbox_id).write_bytes(saved_bytes)
-
-            # 3. Retrying approve_outbox now succeeds and deletes pending file only after tool executes!
             ok_res = runtime.approve_outbox(
                 outbox_id,
                 approved_by="owner",
@@ -296,7 +240,6 @@ def test_approval_pre_run_failure_rolls_back_outbox_and_preserves_pending_payloa
         finally:
             runtime.close()
 
-
 def test_pause_closes_running_session_preserves_progress_and_orders_same_second_sessions(
     tmp_path: Path,
 ) -> None:
@@ -304,8 +247,6 @@ def test_pause_closes_running_session_preserves_progress_and_orders_same_second_
         blobs = ContentAddressedBlobStore(tmp_path / "blobs")
         mgr = MissionManager(store, blobs)
         mission = mgr.create_mission(objective="Multi-session handoff")
-
-        # Session 1 finishes with ProgressArtifact at exact timestamp T
         ts = "2026-12-07T12:00:00Z"
         s1, _ = mgr.start_session(mission.mission_id, now_override=ts)
         art1 = ProgressArtifact(
@@ -325,26 +266,18 @@ def test_pause_closes_running_session_preserves_progress_and_orders_same_second_
             tainted=False,
             now_override=ts,
         )
-
-        # Session 2 starts (RUNNING, no checkpoint) at SAME timestamp T, then user pauses!
         s2, _ = mgr.start_session(mission.mission_id, now_override=ts)
         mgr.pause_mission(mission.mission_id, actor="user", reason="lunch_break")
-
         s2_after = mgr.get_session(s2.session_id)
         assert s2_after is not None
         assert s2_after.status is RunState.PAUSED
         assert s2_after.progress_blob_sha256  # carried forward!
-
-        # Session 3 resumes and inherits Session 1's completed items without data loss!
         s3, bundle3 = mgr.start_session(mission.mission_id, now_override=ts)
         assert bundle3.previous_progress is not None
         assert bundle3.previous_progress.completed_items == ("collected requirements",)
         assert bundle3.previous_progress.pending_items == ("draft architecture",)
-
-        # Same-second sessions must always stay in strict insertion order!
         ordered_ids = [s.session_id for s in mgr.list_sessions(mission.mission_id)]
         assert ordered_ids == [s1.session_id, s2.session_id, s3.session_id]
-
 
 def test_taint_clear_concurrency_display_sync_and_enforced_owner_checks(
     tmp_path: Path,
@@ -360,7 +293,6 @@ def test_taint_clear_concurrency_display_sync_and_enforced_owner_checks(
             display_name="Alice",
         )
         assert identity.enforced is True
-
         runtime = DotsRuntime(
             store=store,
             workspace_root=tmp_path / "ws",
@@ -378,16 +310,11 @@ def test_taint_clear_concurrency_display_sync_and_enforced_owner_checks(
             )
             s1, _ = runtime.missions.start_session(mission.mission_id)
             runtime.missions.checkpoint_turn(s1.session_id, turn_count=1, tokens_delta=50, tainted=True)
-
-            # Cannot clear taint while RUNNING!
             with pytest.raises(DotsRuntimeError, match="RUNNING"):
                 runtime.clear_taint(mission.mission_id, actor="alice", reason="too early")
-
             runtime.pause_mission(mission.mission_id, actor="alice", reason="review")
             assert runtime.describe_mission(mission.mission_id)["tainted"] is True
             assert runtime.list_missions()[0]["tainted"] is True
-
-            # Unregistered actor refused on clear_taint, loosening steer, confirm_memory, kill-switch off!
             with pytest.raises(OwnerNotRegistered):
                 runtime.clear_taint(mission.mission_id, actor="mallory", reason="spoof")
             with pytest.raises(OwnerNotRegistered):
@@ -410,12 +337,9 @@ def test_taint_clear_concurrency_display_sync_and_enforced_owner_checks(
             )
             with pytest.raises(OwnerNotRegistered):
                 runtime.confirm_memory(mem_out.record.memory_id, confirmed_by="mallory")
-
             runtime.set_kill_switch(active=True, actor="user", reason="panic")
             with pytest.raises(OwnerNotRegistered):
                 runtime.set_kill_switch(active=False, actor="mallory", reason="spoof")
-
-            # Registered owner alice succeeds & tainted flag clears cleanly across list + describe!
             runtime.clear_taint(mission.mission_id, actor="alice", reason="reviewed")
             assert runtime.describe_mission(mission.mission_id)["tainted"] is False
             assert runtime.list_missions()[0]["tainted"] is False
@@ -426,27 +350,20 @@ def test_taint_clear_concurrency_display_sync_and_enforced_owner_checks(
         finally:
             runtime.close()
 
-
 def test_evidence_audit_heading_stack_short_table_separator_and_fences(tmp_path: Path) -> None:
     (tmp_path / "sources").mkdir()
     (tmp_path / "sources" / "m.md").write_text("# 评审\n\n## 支付\n上线完成。\n", encoding="utf-8")
-
     draft = """# 本周周报
-
 ## 核心产出
-
 ### 1. 支付网关
 - 完成了支付网关灰度切流并验证无告警
-
 | 模块 | 状态 |
 | - | - |
 | 订单服务 | 本周完成双活容灾切换 |
-
 ~~~markdown
 ## 结论
 - 这段在波浪号代码块里，不应算作缺证据结论
 ~~~
-
 行内代码 ```echo hi``` 不会误开关代码块状态：
 - 这里依然在核心产出下，必须检测出缺证据
 """
@@ -457,11 +374,9 @@ def test_evidence_audit_heading_stack_short_table_separator_and_fences(tmp_path:
     assert any("必须检测出缺证据" in t for t in uncited_texts)
     assert not any("波浪号代码块" in t for t in uncited_texts)
 
-
 def test_memory_dedup_no_taint_downgrade_auto_memory_precision_and_stage4_clamp(
     tmp_path: Path,
 ) -> None:
-    # 1. Unconfirmed tainted dedup write must NEVER poison an existing clean memory.
     with EventStore(tmp_path / "mem.db") as store:
         mem = PersonalMemoryStore(store)
         clean = mem.remember(
@@ -481,17 +396,11 @@ def test_memory_dedup_no_taint_downgrade_auto_memory_precision_and_stage4_clamp(
         )
         assert dup.deduplicated is True
         assert dup.record.tainted is False
-
-    # 2. Descriptive bug reports must NOT trigger procedural preference extraction.
     assert classify_and_extract_candidates("这个开关默认是关闭的，而且线上接口一直报错") == []
     assert classify_and_extract_candidates("The cache always misses under burst traffic.") == []
     real = classify_and_extract_candidates("以后周报默认用结论先行，请始终保留风险段")
     assert any(c.layer is MemoryLayer.PROCEDURAL for c in real)
-
-    # 3. ContextAssembler Stage 4 emergency-clamps a giant single-turn assistant payload!
-    engine = ContextAssembler(
-        ContextBudgetPolicy(max_input_tokens=1800, max_history_chars=40_000, max_history_messages=20)
-    )
+    engine = ContextAssembler(ContextBudgetPolicy(max_input_tokens=1800, max_history_chars=40_000, max_history_messages=20))
     huge_turn = WorkingTurnRecord(
         turn=1,
         thought="big reasoning",

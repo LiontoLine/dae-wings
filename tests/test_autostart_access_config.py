@@ -20,9 +20,7 @@ from daedalus.service.app import create_app
 def saved(tmp_path):
     config = tmp_path / "config.toml"
     config.write_text(
-        "[workspace]\nroot = "
-        + json.dumps(str(tmp_path / "workspace"))
-        + '\n[service] # keep comment\nhost = "127.0.0.1"\nport = 13499\n'
+        "[workspace]\nroot = " + json.dumps(str(tmp_path / "workspace")) + '\n[service] # keep comment\nhost = "127.0.0.1"\nport = 13499\n'
         "\n[execution]\npark_on_escalation = true\n"
     )
     return load_settings(config)
@@ -56,9 +54,7 @@ def test_permission_denial_does_not_claim_existing_supervisor_is_dead(monkeypatc
     assert not control._alive(None)
 
 
-def test_launchagent_preserves_normal_stop_and_contains_no_model_secret(
-    saved, tmp_path, monkeypatch
-):
+def test_launchagent_preserves_normal_stop_and_contains_no_model_secret(saved, tmp_path, monkeypatch):
     monkeypatch.setattr(autostart.sys, "platform", "darwin")
     path = tmp_path / "LaunchAgents/service.plist"
     monkeypatch.setattr(autostart, "plist_for", lambda _: path)
@@ -76,9 +72,7 @@ def test_launchagent_preserves_normal_stop_and_contains_no_model_secret(
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
-def test_launchagent_install_refuses_unsupported_platform_without_side_effects(
-    saved, tmp_path, monkeypatch, platform
-):
+def test_launchagent_install_refuses_unsupported_platform_without_side_effects(saved, tmp_path, monkeypatch, platform):
     monkeypatch.setattr(autostart.sys, "platform", platform)
     path = tmp_path / "LaunchAgents/service.plist"
     monkeypatch.setattr(autostart, "plist_for", lambda _: path)

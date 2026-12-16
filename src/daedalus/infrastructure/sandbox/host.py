@@ -133,6 +133,4 @@ def _probe_rlimits() -> tuple[bool, str]:
     missing = [name for name in required if not hasattr(resource, name)]
     if missing:
         return False, f"this platform lacks {missing}, so the resource boundary is partial"
-    return True, (
-        "RLIMIT_CPU/NOFILE/FSIZE plus wall-clock timeout; inherited uid process limit retained, no task PID cap"
-    )
+    return True, ("RLIMIT_CPU/NOFILE/FSIZE plus wall-clock timeout; inherited uid process limit retained, no task PID cap")

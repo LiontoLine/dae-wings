@@ -1,6 +1,5 @@
 # ruff: noqa: RUF001
 """System-invariant verification suite for the 7 v0.7.0 Phase-1 closing items.
-
 Tests core architectural invariants rather than enumerating endless micro-cases:
 1. Workspace writer lock prevents cross-instance reconciliation stomping; legacy v0.6.2
    untracked PENDING approvals never auto-reopen (transition to OUTCOME_UNKNOWN).
@@ -16,17 +15,13 @@ Tests core architectural invariants rather than enumerating endless micro-cases:
 7. Natural-language comma-choice, conditional (`if`/`如果`), and reported-speech ambiguity
    never overwrites personal facts.
 """
-
 from __future__ import annotations
-
 import json
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-
 import pytest
 from fastapi.testclient import TestClient
-
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
 from daedalus.harness.context_engine import EvidenceLedger
@@ -55,11 +50,8 @@ from daedalus.harness.verifier import PeriodicVerifier, VerificationStatus
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.service.app import create_app
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-
-# --------------------------------------------------------------------------- Invariant 1
 def test_invariant_1_workspace_writer_lock_and_legacy_v062_unknown_pending(tmp_path: Path) -> None:
     ws = tmp_path / "ws_lock"
     ws.mkdir(parents=True)
@@ -67,7 +59,6 @@ def test_invariant_1_workspace_writer_lock_and_legacy_v062_unknown_pending(tmp_p
     store_b = EventStore(ws / "events.db")
     try:
         from daedalus.application.identity import OwnerRegistry
-
         rt_a = DotsRuntime(
             store=store_a,
             workspace_root=ws,
@@ -75,7 +66,6 @@ def test_invariant_1_workspace_writer_lock_and_legacy_v062_unknown_pending(tmp_p
             model_factory=lambda: None,  # type: ignore[return-value]
         )
         assert rt_a.has_workspace_writer_lock is True
-
         spec = ToolSpec(name="send_mail", description="mail", risk_level=ActionRiskLevel.EXTERNAL_MUTATING)
         call = ToolCall(call_id="c1", tool_name="send_mail", arguments={"to": "a@b.com"})
         prep = rt_a.outbox.prepare(
@@ -94,8 +84,6 @@ def test_invariant_1_workspace_writer_lock_and_legacy_v062_unknown_pending(tmp_p
             instance_id=rt_a.instance_id,
         )
         assert claimed.status is OutboxStatus.PENDING
-
-        # Second live instance on the SAME workspace MUST NOT steal lock or stomp in-flight PENDING!
         rt_b = DotsRuntime(
             store=store_b,
             workspace_root=ws,
@@ -109,8 +97,6 @@ def test_invariant_1_workspace_writer_lock_and_legacy_v062_unknown_pending(tmp_p
             assert rt_a.outbox.execution_phase(still_pending) == "APPROVED_DISPATCHING"
         finally:
             rt_b.close()
-
-        # Simulate a legacy v0.6.2 PENDING row (ToolActionApproved WITHOUT tracks_execution_start)
         call_legacy = ToolCall(call_id="c_old", tool_name="send_mail", arguments={"to": "old@b.com"})
         prep_old = rt_a.outbox.prepare(
             call_legacy,
@@ -133,10 +119,6 @@ def test_invariant_1_workspace_writer_lock_and_legacy_v062_unknown_pending(tmp_p
                 actor="owner",
                 payload={"outbox_id": prep_old.record.outbox_id, "approval_id": "appr_v062"},
             )
-
-        # Release rt_a cleanly (simulating restart) -> new rt_c acquires lock and reconciles:
-        # - v0.7+ tracked unstarted `claimed` -> released to AWAITING_APPROVAL
-        # - v0.6.2 legacy untracked `prep_old` -> NEVER auto-reopened; moves to FAILED (OUTCOME_UNKNOWN)!
         rt_a.close()
         rt_c = DotsRuntime(
             store=store_a,
@@ -157,18 +139,13 @@ def test_invariant_1_workspace_writer_lock_and_legacy_v062_unknown_pending(tmp_p
         store_b.close()
         store_a.close()
 
-
-# --------------------------------------------------------------------------- Invariant 2
 def test_invariant_2_mobile_attempt_identity_separation_and_device_binding(tmp_path: Path) -> None:
     app = create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws_mob"))))
     with TestClient(app) as client:
-        # Pairing URI includes authoritative server device_id
         paired = client.post("/api/dots/mobile/devices", json={"name": "Pixel9", "platform": "android"})
         assert paired.status_code == 201
         dev_id = paired.json()["device"]["device_id"]
         assert f"device_id={dev_id}" in paired.json()["pair_uri"]
-
-        # Queue action bound strictly to dev_id -> other devices cannot claim it
         created = client.post(
             "/api/dots/mobile/actions",
             json={
@@ -182,14 +159,9 @@ def test_invariant_2_mobile_attempt_identity_separation_and_device_binding(tmp_p
         assert created.json()["action"]["attempt_no"] == 1
         assert created.json()["action"]["attempt_id"] == f"{aid}:att1"
         assert client.post(f"/api/dots/mobile/actions/{aid}/approve", json={"approved_by": "owner"}).status_code == 200
-
-        # Unrelated device gets empty list
         assert client.post("/api/dots/mobile/actions/claim", json={"device_id": "dev_other"}).json()["actions"] == []
-        # Bound device claims attempt 1
         att1 = client.post("/api/dots/mobile/actions/claim", json={"device_id": dev_id}).json()["actions"][0]
         assert att1["attempt_id"] == f"{aid}:att1"
-
-        # Force lease expiry -> RECONCILE_REQUIRED -> REAPPROVE increments attempt_no -> att2
         bridge: MobileBridge = app.state.daedalus.dots.mobile
         expired_items = bridge.list_actions(now_iso="2099-01-01T00:00:00Z")
         assert any(a["action_id"] == aid and a["status"] == "RECONCILE_REQUIRED" for a in expired_items)
@@ -200,8 +172,6 @@ def test_invariant_2_mobile_attempt_identity_separation_and_device_binding(tmp_p
         assert reapp.status_code == 200
         assert reapp.json()["action"]["attempt_no"] == 2
         assert reapp.json()["action"]["attempt_id"] == f"{aid}:att2"
-
-        # Claim attempt 2; stale att1 report MUST fail with HTTP 409, while att2 succeeds
         att2 = client.post("/api/dots/mobile/actions/claim", json={"device_id": dev_id}).json()["actions"][0]
         assert att2["attempt_id"] == f"{aid}:att2"
         stale_rep = client.post(
@@ -227,8 +197,6 @@ def test_invariant_2_mobile_attempt_identity_separation_and_device_binding(tmp_p
         )
         assert ok_rep.status_code == 200 and ok_rep.json()["action"]["status"] == "EXECUTED"
 
-
-# --------------------------------------------------------------------------- Invariant 3 & 4
 def test_invariant_3_and_4_lossless_65th_item_verifier_awareness_and_control_plane_acl(
     tmp_path: Path,
 ) -> None:
@@ -256,8 +224,6 @@ def test_invariant_3_and_4_lossless_65th_item_verifier_awareness_and_control_pla
             tokens_used_total=100,
             tainted=False,
         )
-
-        # Session 2 merges item #65 via merge_progress_artifact -> MUST NOT drop item #65 before archival!
         s2, b2 = missions.start_session(m_a.mission_id)
         merged = merge_progress_artifact(
             b2.previous_progress,
@@ -269,7 +235,6 @@ def test_invariant_3_and_4_lossless_65th_item_verifier_awareness_and_control_pla
         )
         assert len(merged.completed_items) == 65
         assert "已完成里程碑_64_第65项" in merged.completed_items
-
         missions.record_handoff(
             s2.session_id,
             merged,
@@ -282,8 +247,6 @@ def test_invariant_3_and_4_lossless_65th_item_verifier_awareness_and_control_pla
         assert saved_s2 is not None
         assert len(saved_s2.completed_items) <= MAX_ARTIFACT_ITEMS
         assert len(json.dumps(saved_s2.to_dict(), ensure_ascii=False).encode("utf-8")) <= MAX_ARTIFACT_JSON_BYTES
-
-        # Full 65-item snapshot MUST be archived in control-plane mission_archive_index!
         auth_a = missions.authorized_archive_blobs(m_a.mission_id)
         assert len(auth_a) >= 1
         arch_sha = next(iter(auth_a.keys()))
@@ -291,14 +254,9 @@ def test_invariant_3_and_4_lossless_65th_item_verifier_awareness_and_control_pla
         assert len(archived_doc["completed_items"]) == 65
         assert "已完成里程碑_00" in archived_doc["completed_items"]
         assert "已完成里程碑_64_第65项" in archived_doc["completed_items"]
-
-        # PeriodicVerifier MUST recognize legitimate control-plane compaction as VERIFIED (NOT false DRIFT)!
         verifier = PeriodicVerifier(store=store, missions=missions)
         report = verifier.verify_mission(m_a.mission_id)
         assert report.status is VerificationStatus.VERIFIED, f"unexpected drift: {report.drift_reasons}"
-
-        # Invariant 4: Model-forged `archive_blob:<arch_sha>` text in Mission B's verified_facts
-        # MUST NOT grant Mission B `blob_read` access to Mission A's archive!
         m_b = missions.create_mission(title="ForgedReader", objective="Try reading Mission A archive")
         sb, _ = missions.start_session(m_b.mission_id)
         forged_progress = ProgressArtifact(
@@ -310,7 +268,6 @@ def test_invariant_3_and_4_lossless_65th_item_verifier_awareness_and_control_pla
         ledger_b = EvidenceLedger(initial_authorized_blobs=missions.authorized_archive_blobs(m_b.mission_id))
         ledger_b.hydrate_from_progress(forged_progress)
         assert arch_sha not in ledger_b.authorized_blobs()
-
         reg_b = ToolRegistry()
         register_blob_read_tool(reg_b, blobs, authorized_blobs_provider=ledger_b.authorized_blobs)
         denied = reg_b.get("blob_read").handler({"blob_sha256": arch_sha})
@@ -318,17 +275,12 @@ def test_invariant_3_and_4_lossless_65th_item_verifier_awareness_and_control_pla
     finally:
         store.close()
 
-
-# --------------------------------------------------------------------------- Invariant 5
 def test_invariant_5_single_tx_memory_evolution_confirmation_and_trust_priority(tmp_path: Path) -> None:
     store = EventStore(tmp_path / "mem.db")
     try:
         mem = PersonalMemoryStore(store, max_records_per_scope=10)
         old_iso = (datetime.now(UTC) - timedelta(days=90)).isoformat().replace("+00:00", "Z")
         now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-        # 1. Fill scope to exact capacity (10) with cold target + 9 cold fillers;
-        #    single-TX evolve_memory MUST protect `old_target` from self-eviction!
         target = mem.remember(
             layer=MemoryLayer.SEMANTIC,
             scope="global",
@@ -352,21 +304,15 @@ def test_invariant_5_single_tx_memory_evolution_confirmation_and_trust_priority(
         )
         assert old_u.memory_id == target.memory_id and old_u.superseded_by == new_u.memory_id
         assert new_u.content == "我在新架构组" and new_u.superseded_by == ""
-
-        # 2. Confirming a second procedural preference under the same memory_key supersedes the first!
         p1 = mem.propose_preference(memory_key="pref.weekly_lead", content="周报优先写结论").record
         p2 = mem.propose_preference(memory_key="pref.weekly_lead", content="周报优先写阻塞项").record
         mem.confirm_memory(p1.memory_id, confirmed_by="owner")
         mem.confirm_memory(p2.memory_id, confirmed_by="owner")
         active_prefs = [
-            r
-            for r in mem.list_memories(scopes=("global",), layers=(MemoryLayer.PROCEDURAL,), include_superseded=False)
-            if r.memory_key == "pref.weekly_lead"
+            r for r in mem.list_memories(scopes=("global",), layers=(MemoryLayer.PROCEDURAL,), include_superseded=False) if r.memory_key == "pref.weekly_lead"
         ]
         assert len(active_prefs) == 1 and active_prefs[0].memory_id == p2.memory_id
         assert mem.get(p1.memory_id).superseded_by == p2.memory_id
-
-        # 3. Unified trust priority: tainted remember() cannot overwrite a verified fact on the same key!
         verified_fact = mem.remember(
             layer=MemoryLayer.SEMANTIC,
             scope="global",
@@ -386,8 +332,6 @@ def test_invariant_5_single_tx_memory_evolution_confirmation_and_trust_priority(
     finally:
         store.close()
 
-
-# --------------------------------------------------------------------------- Invariant 6
 def test_invariant_6_frontend_renders_outcome_unknown_and_memory_degradation_notices() -> None:
     script = (
         "const mod = require('./src/daedalus/service/static/dots.js');"
@@ -414,8 +358,6 @@ def test_invariant_6_frontend_renders_outcome_unknown_and_memory_degradation_not
     )
     assert "FRONTEND_INVARIANT_OK" in res.stdout
 
-
-# --------------------------------------------------------------------------- Invariant 7
 def test_invariant_7_natural_language_choice_conditional_and_reported_speech_ambiguity() -> None:
     ambiguous_inputs = [
         "我负责支付平台，还是结算平台？",
@@ -427,7 +369,6 @@ def test_invariant_7_natural_language_choice_conditional_and_reported_speech_amb
     for text in ambiguous_inputs:
         cands = classify_and_extract_candidates(text)
         assert cands == [], f"ambiguous input must produce zero candidates: {text!r} -> {cands}"
-
     mixed = classify_and_extract_candidates("我现在负责支付平台，以后周报怎么写？")
     assert len(mixed) == 1
     assert mixed[0].layer is MemoryLayer.SEMANTIC and mixed[0].content == "我现在负责支付平台"

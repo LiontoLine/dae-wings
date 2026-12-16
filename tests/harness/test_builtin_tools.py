@@ -1,12 +1,9 @@
 """Phase 1 verification: built-in filesystem, safe_shell, web_fetch, and coding_repo tools."""
-
 from __future__ import annotations
-
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-
 from daedalus.application.coding_worker import FileOp, ScriptedWorker
 from daedalus.domain.spec import BoundarySpec, NetworkPolicy
 from daedalus.harness.contracts import MissionConstraints, ToolCall
@@ -23,35 +20,28 @@ from daedalus.infrastructure.sandbox.host import HostProcessDriver
 from daedalus.infrastructure.sandbox.probe import DriverRegistry
 from daedalus.infrastructure.store.event_store import EventStore
 
-
 def test_builtin_filesystem_tools_read_list_write_delete_and_rollback(tmp_path: Path) -> None:
     blobs = ContentAddressedBlobStore(tmp_path / "blobs")
     ws = LocalDirWorkspace(tmp_path / "ws", blob_store=blobs)
     registry = ToolRegistry()
     register_filesystem_tools(registry, ws)
     executor = ToolExecutor(registry, ActionPolicyEngine(), blob_store=blobs)
-    constraints = MissionConstraints(
-        allowed_tools=("fs_read", "fs_list", "fs_write", "fs_delete", "fs_rollback")
-    )
-
+    constraints = MissionConstraints(allowed_tools=("fs_read", "fs_list", "fs_write", "fs_delete", "fs_rollback"))
     w1 = executor.execute(
         ToolCall(call_id="1", tool_name="fs_write", arguments={"path": "docs/note.md", "content": "v1"}),
         constraints=constraints,
     )
     assert w1.ok and w1.snapshot_id
-
     w2 = executor.execute(
         ToolCall(call_id="2", tool_name="fs_write", arguments={"path": "docs/note.md", "content": "v2"}),
         constraints=constraints,
     )
     assert w2.ok and w2.snapshot_id
-
     listed = executor.execute(
         ToolCall(call_id="3", tool_name="fs_list", arguments={}),
         constraints=constraints,
     )
     assert listed.ok and "docs/note.md" in json.loads(listed.output)["entries"]
-
     rb = executor.execute(
         ToolCall(call_id="4", tool_name="fs_rollback", arguments={"snapshot_id": w2.snapshot_id}),
         constraints=constraints,
@@ -62,7 +52,6 @@ def test_builtin_filesystem_tools_read_list_write_delete_and_rollback(tmp_path: 
         constraints=constraints,
     )
     assert read_back.ok and read_back.output == "v1"
-
     deleted = executor.execute(
         ToolCall(call_id="6", tool_name="fs_delete", arguments={"path": "docs/note.md"}),
         constraints=constraints,
@@ -74,12 +63,10 @@ def test_builtin_filesystem_tools_read_list_write_delete_and_rollback(tmp_path: 
     )
     assert rb_del.ok and (tmp_path / "ws/docs/note.md").read_text(encoding="utf-8") == "v1"
 
-
 def test_builtin_safe_shell_runs_allowed_command_and_blocks_forbidden_patterns(tmp_path: Path) -> None:
     blobs = ContentAddressedBlobStore(tmp_path / "blobs")
     ws = LocalDirWorkspace(tmp_path / "ws", blob_store=blobs)
     (tmp_path / "ws/hello.txt").write_text("hi-dots\n", encoding="utf-8")
-
     registry = ToolRegistry()
     host_only = DriverRegistry(drivers={"host-process": HostProcessDriver()})
     register_shell_tool(
@@ -96,14 +83,12 @@ def test_builtin_safe_shell_runs_allowed_command_and_blocks_forbidden_patterns(t
     )
     executor = ToolExecutor(registry, ActionPolicyEngine(), blob_store=blobs)
     constraints = MissionConstraints(allowed_tools=("safe_shell",))
-
     ok_res = executor.execute(
         ToolCall(call_id="s1", tool_name="safe_shell", arguments={"command": "cat hello.txt"}),
         constraints=constraints,
     )
     assert ok_res.ok
     assert "hi-dots" in json.loads(ok_res.output)["stdout"]
-
     for forbidden in (
         "sudo ls",
         "git push origin main",
@@ -116,7 +101,6 @@ def test_builtin_safe_shell_runs_allowed_command_and_blocks_forbidden_patterns(t
             constraints=constraints,
         )
         assert not bad.ok and "boundary_violation" in bad.error
-
 
 def test_builtin_web_fetch_taints_output_and_blocks_redirect_ssrf_bounce(tmp_path: Path) -> None:
     class _Handler(BaseHTTPRequestHandler):
@@ -132,10 +116,8 @@ def test_builtin_web_fetch_taints_output_and_blocks_redirect_ssrf_bounce(tmp_pat
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-
         def log_message(self, format: str, *args: object) -> None:
             return None
-
     server = HTTPServer(("127.0.0.1", 0), _Handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -156,7 +138,6 @@ def test_builtin_web_fetch_taints_output_and_blocks_redirect_ssrf_bounce(tmp_pat
             allowed_egress_domains=("127.0.0.1",),
             allowed_egress_methods=("GET",),
         )
-
         ok_res = executor.execute(
             ToolCall(call_id="w1", tool_name="web_fetch", arguments={"url": f"http://127.0.0.1:{port}/page"}),
             constraints=constraints,
@@ -165,8 +146,6 @@ def test_builtin_web_fetch_taints_output_and_blocks_redirect_ssrf_bounce(tmp_pat
         assert "[UNTRUSTED_EXTERNAL_DATA" in ok_res.output
         assert "Public article" in ok_res.output
         assert "sk-abcdefghijklmnopqrstuvwxyz012345" not in ok_res.output
-
-        # Redirect bounce into cloud metadata IP MUST be blocked!
         bounce = executor.execute(
             ToolCall(call_id="w2", tool_name="web_fetch", arguments={"url": f"http://127.0.0.1:{port}/bounce"}),
             constraints=constraints,
@@ -178,7 +157,6 @@ def test_builtin_web_fetch_taints_output_and_blocks_redirect_ssrf_bounce(tmp_pat
         server.shutdown()
         server.server_close()
 
-
 def test_builtin_coding_repo_tool_drives_verified_daedalus_loop_and_cleans_worktrees(
     tmp_path: Path,
 ) -> None:
@@ -187,15 +165,11 @@ def test_builtin_coding_repo_tool_drives_verified_daedalus_loop_and_cleans_workt
     repo.mkdir(parents=True)
     init_repo(repo)
     (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
-    (repo / "check.py").write_text(
-        "from calc import add\nassert add(2, 3) == 5\n", encoding="utf-8"
-    )
+    (repo / "check.py").write_text("from calc import add\nassert add(2, 3) == 5\n", encoding="utf-8")
     initial_commit(repo, "initial buggy calc")
     before_head = GitSandbox.main_commit(repo)
-
     blobs = ContentAddressedBlobStore(tmp_path / "blobs")
     registry = ToolRegistry()
-
     with EventStore(tmp_path / "events.db") as store:
         register_coding_repo_tool(
             registry,
@@ -210,8 +184,6 @@ def test_builtin_coding_repo_tool_drives_verified_daedalus_loop_and_cleans_workt
         )
         executor = ToolExecutor(registry, ActionPolicyEngine(), blob_store=blobs)
         constraints = MissionConstraints(allowed_tools=("coding_repo",))
-
-        # 1. Plan-only mode does not mutate repo.
         planned = executor.execute(
             ToolCall(
                 call_id="cr-plan",
@@ -228,8 +200,6 @@ def test_builtin_coding_repo_tool_drives_verified_daedalus_loop_and_cleans_workt
         )
         assert planned.ok and json.loads(planned.output)["status"] == "PLANNED"
         assert GitSandbox.main_commit(repo) == before_head
-
-        # 2. Repo outside allowed_repo_roots is rejected.
         outside_repo = tmp_path / "other_repo"
         outside_repo.mkdir()
         init_repo(outside_repo)
@@ -248,8 +218,6 @@ def test_builtin_coding_repo_tool_drives_verified_daedalus_loop_and_cleans_workt
             constraints=constraints,
         )
         assert not refused.ok and "allowed_repo_roots" in refused.error
-
-        # 3. Real verified delivery advances main fast-forward and stores deduplicated receipt.
         delivered = executor.execute(
             ToolCall(
                 call_id="cr-run",

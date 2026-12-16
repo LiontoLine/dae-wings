@@ -162,8 +162,7 @@ class OwnerRegistry:
             "note": (
                 "approvals must be signed by a registered owner"
                 if self.enforced
-                else "identity verification is NOT enforced: no owners are enrolled. "
-                "Approvals are recorded but marked unverified."
+                else "identity verification is NOT enforced: no owners are enrolled. Approvals are recorded but marked unverified."
             ),
         }
 
@@ -341,9 +340,7 @@ class OwnerRegistry:
         """
         owner_id = approved_by.strip()
         if not owner_id:
-            raise SignatureRequired(
-                "an owner decision must name who gave it (Spec §27: the audit has to answer 'who approved')"
-            )
+            raise SignatureRequired("an owner decision must name who gave it (Spec §27: the audit has to answer 'who approved')")
         if not self.enforced:
             return ApprovalOutcome(
                 owner_id=owner_id,
@@ -358,8 +355,7 @@ class OwnerRegistry:
         owner = self.get(owner_id)
         if owner is None:
             raise OwnerNotRegistered(
-                f"owner {owner_id!r} is not registered, and this workspace verifies owner "
-                "decisions. Register them with `daedalus owners add`."
+                f"owner {owner_id!r} is not registered, and this workspace verifies owner decisions. Register them with `daedalus owners add`."
             )
         if owner.revoked:
             raise OwnerRevoked(f"owner {owner_id!r} was revoked at {owner.revoked_at}")
@@ -482,8 +478,7 @@ class OwnerRegistry:
             raise OwnerRevoked(f"owner {owner.owner_id!r} was revoked at {owner.revoked_at}")
         if not owner.secret_env:
             raise SigningKeyUnavailable(
-                f"owner {owner.owner_id!r} has no signing key enrolled, so their approvals "
-                "cannot be verified. Re-enrol them with --secret-env."
+                f"owner {owner.owner_id!r} has no signing key enrolled, so their approvals cannot be verified. Re-enrol them with --secret-env."
             )
         secret = self._env().get(owner.secret_env, "")
         if not secret:

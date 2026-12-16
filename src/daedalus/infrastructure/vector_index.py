@@ -144,9 +144,7 @@ class SQLiteVectorIndex:
                 fresh[key] = (dimension, struct.pack(f"<{dimension}f", *vector))
             if any(cached[key][0] != dimension for key in unique if key in cached):
                 raise ValueError("cached embedding model dimension changed")
-            previous = connection.execute(
-                "SELECT COUNT(*) FROM entries WHERE scope=? AND model=?", (scope, encoder.model_id)
-            ).fetchone()[0]
+            previous = connection.execute("SELECT COUNT(*) FROM entries WHERE scope=? AND model=?", (scope, encoder.model_id)).fetchone()[0]
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 generation = connection.execute("SELECT generation FROM epochs WHERE scope=?", (scope,)).fetchone()

@@ -38,9 +38,7 @@ InvariantCheck = tuple[str, Callable[[], tuple[bool, str]]]
 
 _FILE_CLAIM_QUOTED_RE = re.compile(r'file:["\']([^"\'\n]+)["\']')
 _FILE_CLAIM_UNQUOTED_RE = re.compile(r"file:([^\s,，。；;：:)\]）】\"'`]+)")
-_WRITTEN_TAG_RE = re.compile(
-    r"\[已写入\]\s*([^\s,，。；;：:)\]）】\"'`]+(?:\s+[^\s,，。；;：:)\]）】\"'`]+)*\.[A-Za-z0-9]{1,8})"
-)
+_WRITTEN_TAG_RE = re.compile(r"\[已写入\]\s*([^\s,，。；;：:)\]）】\"'`]+(?:\s+[^\s,，。；;：:)\]）】\"'`]+)*\.[A-Za-z0-9]{1,8})")
 _BACKTICK_PATH_RE = re.compile(r"`((?:drafts|sources|reports|notes|docs|output)/[^`\n]+?\.[A-Za-z0-9]{1,8})`")
 _PLAIN_PATH_RE = re.compile(
     r"(?:^|[\s，,。；;：:(（\[【见在到为于])((?:drafts|sources|reports|notes|docs|output)/[^\s`'\"）)\]】。，,；;：:]+?\.[A-Za-z0-9]{1,8})"
@@ -229,9 +227,7 @@ def classify_delivery_grade(
         if weak_files:
             reasons.append(f"产物文件为空白：{', '.join(weak_files[:4])}")
         if stale_unwritten_files:
-            reasons.append(
-                f"目标文件存在旧版本但本轮未执行写入，拒绝冒充新交付：{', '.join(stale_unwritten_files[:4])}"
-            )
+            reasons.append(f"目标文件存在旧版本但本轮未执行写入，拒绝冒充新交付：{', '.join(stale_unwritten_files[:4])}")
         if has_gen_intent and not verified_files and session_status is RunState.COMPLETED:
             reasons.append("请求要求生成产物文件，但本轮未执行真实写入")
         if template_id == "hourly_patrol" and not clean_checked and tools_succeeded == 0:
@@ -252,9 +248,7 @@ def classify_delivery_grade(
         elif clean_truncated_src or extra_confirmation_gaps:
             grade = DeliveryGrade.NEEDS_CONFIRMATION
             if clean_truncated_src:
-                reasons.append(
-                    f"巡检仅扫描部分范围（数据已截断），未能确认全量正常：{'；'.join(clean_truncated_src[:3])}"
-                )
+                reasons.append(f"巡检仅扫描部分范围（数据已截断），未能确认全量正常：{'；'.join(clean_truncated_src[:3])}")
         else:
             grade = DeliveryGrade.VERIFIED
             reasons.append(f"已完成 {len(clean_checked)} 项巡检核查，未发现异常")
@@ -325,17 +319,11 @@ def classify_delivery_grade(
             grade = DeliveryGrade.REPLIED
 
     has_inconclusive = bool(
-        clean_failed_src
-        or clean_missing_src
-        or clean_truncated_src
-        or extra_confirmation_gaps
-        or base_status is VerificationStatus.INCONCLUSIVE
+        clean_failed_src or clean_missing_src or clean_truncated_src or extra_confirmation_gaps or base_status is VerificationStatus.INCONCLUSIVE
     )
     if has_truth_drift:
         eff_status = VerificationStatus.DRIFT_DETECTED
-    elif has_inconclusive or (
-        grade is DeliveryGrade.NEEDS_CONFIRMATION and bool(clean_anomalies and template_id == "hourly_patrol")
-    ):
+    elif has_inconclusive or (grade is DeliveryGrade.NEEDS_CONFIRMATION and bool(clean_anomalies and template_id == "hourly_patrol")):
         eff_status = VerificationStatus.INCONCLUSIVE
     else:
         eff_status = base_status
@@ -479,9 +467,7 @@ def _inspect_deliverable_once(root: Path, rel: str) -> tuple[str, str, dict[str,
             audit = dict(audit_draft_evidence(root, clean, text))
             # Catch general unresolved/warning/conflict markers inside the draft even on cited lines.
             already_flagged_lines = {
-                int(it.get("line") or 0)
-                for it in (*(audit.get("conflicts") or ()), *(audit.get("unresolved_items") or ()))
-                if isinstance(it, dict)
+                int(it.get("line") or 0) for it in (*(audit.get("conflicts") or ()), *(audit.get("unresolved_items") or ())) if isinstance(it, dict)
             }
             extra_warnings = 0
             for idx, ln in enumerate(text.splitlines(), start=1):
@@ -531,11 +517,7 @@ class PeriodicVerifier:
             return None
         try:
             env = json.loads(str(row["payload"] or "{}"))
-            data = (
-                env.get("data")
-                if isinstance(env, dict) and env.get("stream_event_type") == "delivery_verified"
-                else None
-            )
+            data = env.get("data") if isinstance(env, dict) and env.get("stream_event_type") == "delivery_verified" else None
             if isinstance(data, dict) and str(data.get("session_id") or "") == session_id:
                 return data
         except json.JSONDecodeError:
@@ -581,9 +563,7 @@ class PeriodicVerifier:
                     raise HandoffDriftError("progress blob resolved to empty payload")
                 compaction_verified = False
                 if prev_artifact is not None:
-                    missing_completed = [
-                        item for item in prev_artifact.completed_items if item not in set(artifact.completed_items)
-                    ]
+                    missing_completed = [item for item in prev_artifact.completed_items if item not in set(artifact.completed_items)]
                     if missing_completed:
                         # Distinguish legitimate control-plane compaction from silent progress drop:
                         # items moved out of the 32KB working summary must exist in a trusted archive.
@@ -655,31 +635,16 @@ class PeriodicVerifier:
                     p_str = str(p_rel or "").strip()
                     if p_str and p_str not in claimed_paths:
                         claimed_paths.append(p_str)
-                prior_stale_unwritten = [
-                    str(p).strip() for p in (prior_delivery.get("stale_unwritten_files") or ()) if str(p).strip()
-                ]
+                prior_stale_unwritten = [str(p).strip() for p in (prior_delivery.get("stale_unwritten_files") or ()) if str(p).strip()]
                 if prior_stale_unwritten:
-                    reason = (
-                        f"latest session did not write claimed deliverables on disk: "
-                        f"{', '.join(prior_stale_unwritten[:4])}"
-                    )
+                    reason = f"latest session did not write claimed deliverables on disk: {', '.join(prior_stale_unwritten[:4])}"
                     checks.append(VerificationCheck("turn_write_binding", False, reason))
                     drift_reasons.append(reason)
-                prior_checked_src = [
-                    str(x).strip() for x in (prior_delivery.get("checked_sources") or ()) if str(x).strip()
-                ]
-                prior_failed_src = [
-                    str(x).strip() for x in (prior_delivery.get("failed_sources") or ()) if str(x).strip()
-                ]
-                prior_missing_src = [
-                    str(x).strip() for x in (prior_delivery.get("required_missing_sources") or ()) if str(x).strip()
-                ]
-                prior_trunc_src = [
-                    str(x).strip() for x in (prior_delivery.get("truncated_sources") or ()) if str(x).strip()
-                ]
-                prior_anomalies = [
-                    str(x).strip() for x in (prior_delivery.get("detected_anomalies") or ()) if str(x).strip()
-                ]
+                prior_checked_src = [str(x).strip() for x in (prior_delivery.get("checked_sources") or ()) if str(x).strip()]
+                prior_failed_src = [str(x).strip() for x in (prior_delivery.get("failed_sources") or ()) if str(x).strip()]
+                prior_missing_src = [str(x).strip() for x in (prior_delivery.get("required_missing_sources") or ()) if str(x).strip()]
+                prior_trunc_src = [str(x).strip() for x in (prior_delivery.get("truncated_sources") or ()) if str(x).strip()]
+                prior_anomalies = [str(x).strip() for x in (prior_delivery.get("detected_anomalies") or ()) if str(x).strip()]
                 if prior_failed_src or prior_missing_src or prior_trunc_src:
                     has_confirmation_gaps = True
                     gap_details: list[str] = []
@@ -763,19 +728,13 @@ class PeriodicVerifier:
             "SELECT outbox_id, tool_name, status FROM tool_outbox WHERE mission_id = ?",
             (mission_id,),
         ).fetchall()
-        pending_conflicts = [
-            f"{r['outbox_id']}({r['tool_name']})" for r in outbox_rows if str(r["status"]) == OutboxStatus.PENDING.value
-        ]
+        pending_conflicts = [f"{r['outbox_id']}({r['tool_name']})" for r in outbox_rows if str(r["status"]) == OutboxStatus.PENDING.value]
         if pending_conflicts:
             reason = f"unresolved in-flight PENDING outbox intents: {', '.join(pending_conflicts)}"
             checks.append(VerificationCheck("outbox_reconciliation", False, reason))
             drift_reasons.append(reason)
         elif mission.status is RunState.COMPLETED:
-            unsettled = [
-                f"{r['outbox_id']}({r['status']})"
-                for r in outbox_rows
-                if str(r["status"]) == OutboxStatus.AWAITING_APPROVAL.value
-            ]
+            unsettled = [f"{r['outbox_id']}({r['status']})" for r in outbox_rows if str(r["status"]) == OutboxStatus.AWAITING_APPROVAL.value]
             if unsettled:
                 reason = f"mission COMPLETED while outbox still awaiting approval: {unsettled}"
                 checks.append(VerificationCheck("outbox_reconciliation", False, reason))
@@ -826,11 +785,7 @@ class PeriodicVerifier:
             )
 
         auto_paused = False
-        if (
-            status is VerificationStatus.DRIFT_DETECTED
-            and auto_pause_on_drift
-            and mission.status in {RunState.RUNNING, RunState.WAITING_EVENT}
-        ):
+        if status is VerificationStatus.DRIFT_DETECTED and auto_pause_on_drift and mission.status in {RunState.RUNNING, RunState.WAITING_EVENT}:
             self.missions.pause_mission(
                 mission_id,
                 actor=actor,
@@ -915,9 +870,7 @@ class PeriodicVerifier:
         if template_id == "hourly_patrol" and not expected_norm:
             has_gen_intent = False
         elif template_id:
-            has_gen_intent = bool(
-                expected_norm or (mission is not None and _GENERATION_INTENT_RE.search(mission.objective or ""))
-            )
+            has_gen_intent = bool(expected_norm or (mission is not None and _GENERATION_INTENT_RE.search(mission.objective or "")))
         else:
             has_gen_intent = bool(
                 expected_norm
@@ -928,9 +881,7 @@ class PeriodicVerifier:
 
         claimed_in_answer = extract_claimed_file_paths((answer,))
         requested_in_prompt = (
-            [p for p in extract_claimed_file_paths((user_request,)) if not p.startswith("sources/")]
-            if (has_gen_intent and not template_id)
-            else []
+            [p for p in extract_claimed_file_paths((user_request,)) if not p.startswith("sources/")] if (has_gen_intent and not template_id) else []
         )
         all_claimed: list[str] = []
         for p in (*expected_norm, *written_norm, *claimed_in_answer, *requested_in_prompt):
@@ -985,9 +936,7 @@ class PeriodicVerifier:
                     head_n = len(audit.get("missing_heading_citations") or ())
                     uncited_n = int(audit.get("uncited_claims_count") or 0)
                     conflict_n = (
-                        len(audit.get("conflicts") or ())
-                        + len(audit.get("unresolved_items") or ())
-                        + int(audit.get("extra_warning_markers") or 0)
+                        len(audit.get("conflicts") or ()) + len(audit.get("unresolved_items") or ()) + int(audit.get("extra_warning_markers") or 0)
                     )
                     total_broken_cites += broken_n
                     total_stale_cites += stale_n

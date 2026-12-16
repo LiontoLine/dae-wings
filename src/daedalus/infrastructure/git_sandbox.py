@@ -107,9 +107,7 @@ class GitSandbox:
         base_ref: str = "HEAD",
     ) -> "GitSandbox":
         repo = Path(repo_path).resolve()
-        return GitSandbox.create_from(
-            repo_path=repo, run_root=run_root, name=name, base_commit=GitSandbox.main_commit(repo, base_ref)
-        )
+        return GitSandbox.create_from(repo_path=repo, run_root=run_root, name=name, base_commit=GitSandbox.main_commit(repo, base_ref))
 
     @staticmethod
     def create_from(
@@ -177,9 +175,7 @@ class GitSandbox:
         repo = Path(repo_path).resolve()
         worktree = Path(worktree_path).resolve()
         if not worktree.is_dir():
-            raise GitError(
-                f"cannot resume: worktree {worktree} no longer exists. Re-run the step instead of resuming it."
-            )
+            raise GitError(f"cannot resume: worktree {worktree} no longer exists. Re-run the step instead of resuming it.")
         if not (worktree / ".git").exists():
             raise GitError(f"cannot resume: {worktree} is not a Git worktree")
         head = _git(worktree, ["rev-parse", "HEAD"], check=False)
@@ -255,9 +251,7 @@ class GitSandbox:
             stat=stat,
             untracked=tuple(
                 normalize_path(p)
-                for p in _git(
-                    self.worktree_path, ["ls-files", "--others", "--exclude-standard"], check=True
-                ).stdout.splitlines()
+                for p in _git(self.worktree_path, ["ls-files", "--others", "--exclude-standard"], check=True).stdout.splitlines()
                 if p.strip()
             ),
             insertions=insertions,
@@ -377,14 +371,10 @@ class GitSandbox:
                 command=" ".join(command),
                 exit_code=124,
                 stdout=redact_text(
-                    (expired.stdout or b"").decode("utf-8", "replace")
-                    if isinstance(expired.stdout, bytes)
-                    else (expired.stdout or "")
+                    (expired.stdout or b"").decode("utf-8", "replace") if isinstance(expired.stdout, bytes) else (expired.stdout or "")
                 ),
                 stderr=redact_text(
-                    (expired.stderr or b"").decode("utf-8", "replace")
-                    if isinstance(expired.stderr, bytes)
-                    else (expired.stderr or "")
+                    (expired.stderr or b"").decode("utf-8", "replace") if isinstance(expired.stderr, bytes) else (expired.stderr or "")
                 ),
                 duration_ms=duration,
                 timed_out=True,
@@ -549,11 +539,7 @@ def _checkout_fast_forward(
         for path in untracked.stdout.split("\0"):
             if not path:
                 continue
-            if (
-                path in changed
-                or path in parents
-                or any(path[:offset] in changed for offset, character in enumerate(path) if character == "/")
-            ):
+            if path in changed or path in parents or any(path[:offset] in changed for offset, character in enumerate(path) if character == "/"):
                 raise CommitConflict("target checkout has conflicting untracked or ignored data; handoff refused")
         # Even old == new must pass cleanliness checks; a ref-only prior handoff
         # can leave a stale/dirty checkout and is not proof of usable delivery.

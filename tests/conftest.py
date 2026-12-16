@@ -83,4 +83,3 @@ def failing_tests_pass() -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return completed.returncode == 0
-

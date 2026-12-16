@@ -262,9 +262,7 @@ class MobileNotificationRequest(BaseModel):
 class MobileActionCreateRequest(BaseModel):
     device_id: str = Field(default="android-default", max_length=64)
     target_app: str = Field(min_length=1, max_length=80)
-    action_kind: Literal[
-        "open_app", "share_text", "tap_text", "input_text", "scroll", "global_back", "read_screen_summary"
-    ]
+    action_kind: Literal["open_app", "share_text", "tap_text", "input_text", "scroll", "global_back", "read_screen_summary"]
     payload: dict[str, Any] = Field(default_factory=dict)
     reason: str = Field(default="", max_length=200)
 
@@ -526,9 +524,7 @@ def dots_router(state: Any) -> APIRouter:
                         cursor = evt.seq
                         yield evt.to_sse()
                     return
-                batch = await asyncio.to_thread(
-                    dots.events.wait_for_events, mission_id, after_seq=cursor, timeout_sec=heartbeat_sec
-                )
+                batch = await asyncio.to_thread(dots.events.wait_for_events, mission_id, after_seq=cursor, timeout_sec=heartbeat_sec)
                 if batch:
                     for evt in batch:
                         cursor = evt.seq
@@ -588,15 +584,11 @@ def dots_router(state: Any) -> APIRouter:
         )
 
     @router.get("/memories/nebula")
-    def get_memory_nebula(
-        include_superseded: bool = Query(default=True), include_tainted: bool = Query(default=True)
-    ) -> dict[str, Any]:
+    def get_memory_nebula(include_superseded: bool = Query(default=True), include_tainted: bool = Query(default=True)) -> dict[str, Any]:
         return _dots().memory_nebula(include_superseded=include_superseded, include_tainted=include_tainted)
 
     @router.post("/memories/nebula/seed-demo")
-    def post_seed_demo_nebula(
-        reset: bool = Query(default=False), actor: str = Query(default="owner")
-    ) -> dict[str, Any]:
+    def post_seed_demo_nebula(reset: bool = Query(default=False), actor: str = Query(default="owner")) -> dict[str, Any]:
         return {**_dots().seed_demo_nebula(reset=reset, actor=actor), "nebula": _dots().memory_nebula()}
 
     @router.delete("/memories/nebula/seed-demo")
@@ -610,9 +602,7 @@ def dots_router(state: Any) -> APIRouter:
         limit: int = Query(default=8, ge=1, le=30),
         include_tainted: bool = Query(default=False),
     ) -> dict[str, Any]:
-        hits = _dots().memory.recall(
-            q, scopes=(scope,), limit=limit, include_tainted=include_tainted, reinforce_hits=False
-        )
+        hits = _dots().memory.recall(q, scopes=(scope,), limit=limit, include_tainted=include_tainted, reinforce_hits=False)
         return {"query": q, "hits": [h.to_dict() for h in hits]}
 
     @router.post("/memories", status_code=201)
@@ -673,9 +663,7 @@ def dots_router(state: Any) -> APIRouter:
 
     @router.post("/memories/prune")
     def prune_cold_memories(body: PruneMemoriesRequest) -> dict[str, Any]:
-        r = _dots().memory.forget_cold_memories(
-            scopes=tuple(body.scopes), threshold=body.threshold, dry_run=body.dry_run, actor=body.actor
-        )
+        r = _dots().memory.forget_cold_memories(scopes=tuple(body.scopes), threshold=body.threshold, dry_run=body.dry_run, actor=body.actor)
         return {
             "evaluated": r.evaluated,
             "forgotten_ids": list(r.forgotten_ids),
@@ -694,10 +682,7 @@ def dots_router(state: Any) -> APIRouter:
         dots = _dots()
         templates = [
             {
-                **{
-                    k: (v.value if hasattr(v, "value") else list(v) if isinstance(v, tuple) else v)
-                    for k, v in tpl.items()
-                },
+                **{k: (v.value if hasattr(v, "value") else list(v) if isinstance(v, tuple) else v) for k, v in tpl.items()},
                 "timezone": dots.triggers.timezone_name,
             }
             for tpl in TASK_PLAN_TEMPLATES.values()
@@ -712,9 +697,7 @@ def dots_router(state: Any) -> APIRouter:
         }
 
     @router.get("/triggers/runs")
-    def list_trigger_runs(
-        trigger_id: str = Query(default=""), limit: int = Query(default=30, ge=1, le=200)
-    ) -> dict[str, Any]:
+    def list_trigger_runs(trigger_id: str = Query(default=""), limit: int = Query(default=30, ge=1, le=200)) -> dict[str, Any]:
         return {"runs": [r.to_dict() for r in _dots().triggers.list_runs(trigger_id=trigger_id, limit=limit)]}
 
     @router.post("/triggers", status_code=201)
@@ -755,11 +738,7 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/triggers/{trigger_id}/webhook")
     @_guarded
     def fire_webhook_trigger(trigger_id: str, body: WebhookFireRequest) -> dict[str, Any]:
-        return {
-            "decision": _dots()
-            .triggers.fire_webhook(trigger_id, payload=body.payload, dedup_key=body.dedup_key)
-            .to_dict()
-        }
+        return {"decision": _dots().triggers.fire_webhook(trigger_id, payload=body.payload, dedup_key=body.dedup_key).to_dict()}
 
     @router.get("/kill-switch")
     def get_kill_switch() -> dict[str, Any]:
@@ -835,11 +814,7 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/radar/sources/{source_id}/toggle")
     @_guarded
     def toggle_radar_source(source_id: str, body: RadarSourceToggleRequest) -> dict[str, Any]:
-        return {
-            "source": _dots().radar.update_source(
-                source_id, enabled=body.enabled, fetch_remote=body.fetch_remote, label=body.label
-            )
-        }
+        return {"source": _dots().radar.update_source(source_id, enabled=body.enabled, fetch_remote=body.fetch_remote, label=body.label)}
 
     @router.delete("/radar/sources/{source_id}")
     def delete_radar_source(source_id: str) -> dict[str, Any]:
@@ -953,11 +928,7 @@ def dots_router(state: Any) -> APIRouter:
         status: str = Query(default=""),
         query: str = Query(default=""),
     ) -> dict[str, Any]:
-        return {
-            "shares": [
-                it.to_dict() for it in _dots().shares.list_shares(limit=limit, processing_status=status, query=query)
-            ]
-        }
+        return {"shares": [it.to_dict() for it in _dots().shares.list_shares(limit=limit, processing_status=status, query=query)]}
 
     @router.get("/proactive/opportunities")
     @_guarded
@@ -968,11 +939,7 @@ def dots_router(state: Any) -> APIRouter:
         limit: int = Query(default=2, ge=0, le=2),
     ) -> dict[str, Any]:
         rt = _dots()
-        return {
-            "opportunities": rt.proactive.evaluate_opportunities(
-                rt, mission_id=mission_id, message=message, answer=answer, limit=limit
-            )
-        }
+        return {"opportunities": rt.proactive.evaluate_opportunities(rt, mission_id=mission_id, message=message, answer=answer, limit=limit)}
 
     @router.post("/proactive/actions/accept")
     @_guarded
@@ -998,9 +965,7 @@ def dots_router(state: Any) -> APIRouter:
     ) -> dict[str, Any]:
         rt = _dots()
         return {
-            "commitments": [
-                c.to_dict() for c in rt.proactive.list_commitments(status=status, mission_id=mission_id, limit=limit)
-            ],
+            "commitments": [c.to_dict() for c in rt.proactive.list_commitments(status=status, mission_id=mission_id, limit=limit)],
             "action_feedback": rt.proactive.list_action_feedback(limit=200),
             "enabled_channels": rt.channels.enabled_channel_names(),
         }
@@ -1058,9 +1023,7 @@ def dots_router(state: Any) -> APIRouter:
 
     @router.get("/mobile/actions")
     @_guarded
-    def list_mobile_actions(
-        status: str = Query(default=""), limit: int = Query(default=40, ge=1, le=200)
-    ) -> dict[str, Any]:
+    def list_mobile_actions(status: str = Query(default=""), limit: int = Query(default=40, ge=1, le=200)) -> dict[str, Any]:
         return {"actions": _dots().mobile.list_actions(status=status, limit=limit)}
 
     @router.post("/mobile/actions", status_code=201)
@@ -1089,11 +1052,7 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/mobile/actions/claim")
     @_guarded
     def claim_mobile_actions(body: MobileActionClaimRequest) -> dict[str, Any]:
-        return {
-            "actions": _dots().mobile.claim_next_actions(
-                device_id=body.device_id, limit=body.limit, lease_sec=body.lease_sec
-            )
-        }
+        return {"actions": _dots().mobile.claim_next_actions(device_id=body.device_id, limit=body.limit, lease_sec=body.lease_sec)}
 
     @router.post("/mobile/actions/{action_id}/result")
     @_guarded

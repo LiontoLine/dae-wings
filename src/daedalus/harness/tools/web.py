@@ -131,8 +131,7 @@ def register_web_fetch_tool(
         ToolSpec(
             name="web_fetch",
             description=(
-                "Fetch content from an allowlisted HTTP/HTTPS URL. Output is always marked "
-                "tainted to defend against indirect prompt injection."
+                "Fetch content from an allowlisted HTTP/HTTPS URL. Output is always marked tainted to defend against indirect prompt injection."
             ),
             risk_level=ActionRiskLevel.READ_ONLY,
             input_schema={

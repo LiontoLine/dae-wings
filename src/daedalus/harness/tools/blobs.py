@@ -63,10 +63,7 @@ def register_blob_read_tool(
                     call_id="",
                     tool_name="blob_read",
                     ok=False,
-                    error=(
-                        f"blob_sha256 prefix {raw_digest!r} matched {len(matches)} mission blobs; "
-                        "provide more hex characters"
-                    ),
+                    error=(f"blob_sha256 prefix {raw_digest!r} matched {len(matches)} mission blobs; provide more hex characters"),
                 )
             digest = matches[0]
 
@@ -157,10 +154,7 @@ def register_blob_read_tool(
                 "properties": {
                     "blob_sha256": {
                         "type": "string",
-                        "description": (
-                            "64-char SHA-256 blob handle or unique 8-64 char hex prefix "
-                            "from an earlier tool result or context anchor."
-                        ),
+                        "description": ("64-char SHA-256 blob handle or unique 8-64 char hex prefix from an earlier tool result or context anchor."),
                     },
                     "offset": {
                         "type": "integer",

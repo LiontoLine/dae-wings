@@ -146,20 +146,14 @@ class ServiceState:
             self.store.record_metric(name="provider_attempts", value=1, unit="count", labels=labels)
             self.store.record_metric(name="provider_latency_ms", value=record["latency_ms"], unit="ms", labels=labels)
             if record["usage_known"]:
-                self.store.record_metric(
-                    name="provider_reported_tokens", value=record["tokens"], unit="tokens", labels=labels
-                )
+                self.store.record_metric(name="provider_reported_tokens", value=record["tokens"], unit="tokens", labels=labels)
                 for name in ("prompt_tokens", "completion_tokens"):
                     if record.get(name) is not None:
-                        self.store.record_metric(
-                            name="provider_" + name, value=record[name], unit="tokens", labels=labels
-                        )
+                        self.store.record_metric(name="provider_" + name, value=record[name], unit="tokens", labels=labels)
                 usage = record.get("usage_details", {})
                 cached = usage.get(
                     "prompt_cache_hit_tokens",
-                    usage.get("prompt_tokens_details", {}).get(
-                        "cached_tokens", usage.get("input_tokens_details", {}).get("cached_tokens")
-                    ),
+                    usage.get("prompt_tokens_details", {}).get("cached_tokens", usage.get("input_tokens_details", {}).get("cached_tokens")),
                 )
                 uncached = usage.get("prompt_cache_miss_tokens")
                 for name, value in (("cached_input_tokens", cached), ("uncached_input_tokens", uncached)):
@@ -196,11 +190,7 @@ class ServiceState:
         if self.saved_models.restore_error:
             raise DaedalusError(self.saved_models.restore_error)
         provider = self.settings.provider(wanted)
-        broker = (
-            SecretBroker()
-            if provider.api_format == "openai_chat" and provider.provider == "custom"
-            else SecretBroker(fallback_env_names=())
-        )
+        broker = SecretBroker() if provider.api_format == "openai_chat" and provider.provider == "custom" else SecretBroker(fallback_env_names=())
 
         def resolve() -> str:
             if not provider.api_key_env:
@@ -235,11 +225,7 @@ class ServiceState:
         shared = budget or TokenBudget()
         coder_client = self.build_task_client("coder", "structured_edit")
         worker = build_model_worker(coder_client, budget=shared)
-        review = (
-            SimpleNamespace(reviewer=SimpleNamespace(client=self.build_task_client("reviewer", "structured_review")))
-            if enable_review
-            else None
-        )
+        review = SimpleNamespace(reviewer=SimpleNamespace(client=self.build_task_client("reviewer", "structured_review"))) if enable_review else None
         return worker, review
 
 
@@ -270,13 +256,9 @@ def create_app(settings: Settings | None = None, *, config_path: str = "") -> Fa
     @app.exception_handler(RequestValidationError)
     async def model_validation_error(request: Request, error: RequestValidationError):
         if request.url.path.startswith("/api/model"):
-            return JSONResponse(
-                status_code=422, content={"detail": "模型配置字段无效，请检查字段类型与必填项；输入原文不会回显"}
-            )
+            return JSONResponse(status_code=422, content={"detail": "模型配置字段无效，请检查字段类型与必填项；输入原文不会回显"})
         if request.url.path.startswith("/api/dots"):
-            return JSONResponse(
-                status_code=422, content={"detail": "Dots 请求字段无效，请检查参数类型与必填项；输入原文不会回显"}
-            )
+            return JSONResponse(status_code=422, content={"detail": "Dots 请求字段无效，请检查参数类型与必填项；输入原文不会回显"})
         from fastapi.exception_handlers import request_validation_exception_handler
 
         return await request_validation_exception_handler(request, error)
@@ -380,9 +362,7 @@ def main() -> None:  # pragma: no cover - exercised through the console
         f"  workspace: {settings.workspace.root_path}\n"
         f"  database : {settings.workspace.database_path}"
     )
-    uvicorn.run(
-        app, host=settings.service.host, port=settings.service.port, log_level=args.log_level, proxy_headers=False
-    )
+    uvicorn.run(app, host=settings.service.host, port=settings.service.port, log_level=args.log_level, proxy_headers=False)
 
 
 if __name__ == "__main__":  # pragma: no cover

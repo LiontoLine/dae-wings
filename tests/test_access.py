@@ -110,12 +110,7 @@ def test_authentication_expiry_and_tampering_are_rejected(configured, monkeypatc
 def test_public_peer_and_forwarded_loopback_cannot_access_setup_or_api(configured):
     with client(configured, "198.51.100.15") as api:
         assert api.get("/healthz").status_code == 403
-        assert (
-            api.get(
-                "/api/model", headers={**owner_headers(configured), "X-Forwarded-For": "127.0.0.1"}
-            ).status_code
-            == 403
-        )
+        assert api.get("/api/model", headers={**owner_headers(configured), "X-Forwarded-For": "127.0.0.1"}).status_code == 403
     with client(configured, "192.168.1.5") as api:
         assert api.get("/auth/setup", headers=owner_headers(configured)).status_code == 403
 
@@ -123,30 +118,17 @@ def test_public_peer_and_forwarded_loopback_cannot_access_setup_or_api(configure
 def test_cross_origin_changes_are_rejected_even_with_valid_cookie(configured):
     with client(configured) as api:
         api.post("/auth/login", data={"password": PASSWORD})
-        assert (
-            api.post(
-                "/api/engineering-evaluations", json={}, headers={"Origin": "https://evil.invalid"}
-            ).status_code
-            == 403
-        )
+        assert api.post("/api/engineering-evaluations", json={}, headers={"Origin": "https://evil.invalid"}).status_code == 403
 
 
 def test_setup_requires_local_origin_nonce_and_confirmation(tmp_path):
     settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "workspace")))
     with client(settings) as api:
-        assert (
-            api.post("/auth/setup", data={"password": PASSWORD, "confirm": PASSWORD}).status_code
-            == 403
-        )
+        assert api.post("/auth/setup", data={"password": PASSWORD, "confirm": PASSWORD}).status_code == 403
         page = api.get("/auth/setup")
         nonce = re.search(r'name="csrf" value="([^"]+)"', page.text)[1]
         payload = {"password": PASSWORD, "confirm": PASSWORD, "csrf": nonce}
-        assert (
-            api.post(
-                "/auth/setup", data=payload, headers={"Origin": "https://evil.invalid"}
-            ).status_code
-            == 403
-        )
+        assert api.post("/auth/setup", data=payload, headers={"Origin": "https://evil.invalid"}).status_code == 403
         assert api.post("/auth/setup", data={**payload, "confirm": "different"}).status_code == 422
         response = api.post("/auth/setup", data=payload)
         assert response.status_code == 200 and PASSWORD not in response.text

@@ -25,8 +25,7 @@
     [0.95, 228, 178, 114], // restrained deep amber core edge
     [1.0, 252, 244, 224],  // quiet warm-white peak
   ];
-  function esc(val) { return String(val == null ? "" : val).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
+  function esc(val) { return String(val == null ? "" : val).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
   function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
   function smoothstep(edge0, edge1, x) { var t = clamp((x - edge0) / Math.max(1e-6, edge1 - edge0), 0, 1);
     return t * t * (3 - 2 * t); }
@@ -67,8 +66,7 @@
     for (var i = 1; i < LUT_STOPS.length; i++) { var prev = LUT_STOPS[i - 1];
       var next = LUT_STOPS[i];
       if (u <= next[0]) { var k = (u - prev[0]) / Math.max(1e-6, next[0] - prev[0]);
-        return [Math.round(prev[1] + (next[1] - prev[1]) * k), Math.round(prev[2] + (next[2] - prev[2]) * k),
-          Math.round(prev[3] + (next[3] - prev[3]) * k),]; } }
+        return [Math.round(prev[1] + (next[1] - prev[1]) * k), Math.round(prev[2] + (next[2] - prev[2]) * k), Math.round(prev[3] + (next[3] - prev[3]) * k),]; } }
     var last = LUT_STOPS[LUT_STOPS.length - 1];
     return [last[1], last[2], last[3]]; }
   function layerLabel(layer) { var map = { semantic: "背景事实", procedural: "工作习惯", episodic: "经历记录", working: "临时草稿", };
@@ -111,19 +109,16 @@
     var sinY = Math.sin(cam.yaw);
     var cosP = Math.cos(cam.pitch);
     var sinP = Math.sin(cam.pitch);
-    return { tx: clamp(cam.tx - dxPx * speed * cosY + dyPx * speed * sinP * sinY, -780, 780),
-      ty: clamp(cam.ty - dyPx * speed * cosP, -520, 520),
+    return { tx: clamp(cam.tx - dxPx * speed * cosY + dyPx * speed * sinP * sinY, -780, 780), ty: clamp(cam.ty - dyPx * speed * cosP, -520, 520),
       tz: clamp(cam.tz + dxPx * speed * sinY + dyPx * speed * sinP * cosY, -780, 780), }; }
   function snapshotCamera(cam) { if (!cam) return null;
-    return { yaw: Number(cam.yaw || 0), pitch: Number(cam.pitch || 0), distance: Number(cam.distance || 860),
-      tx: Number(cam.tx || 0), ty: Number(cam.ty || 0), tz: Number(cam.tz || 0), }; }
+    return { yaw: Number(cam.yaw || 0), pitch: Number(cam.pitch || 0), distance: Number(cam.distance || 860), tx: Number(cam.tx || 0), ty: Number(cam.ty || 0), tz: Number(cam.tz || 0), }; }
   function interpolateCamera(fromCam, toCam, rawT) { var e = easeOutQuart(rawT);
     return { yaw: fromCam.yaw + (toCam.yaw - fromCam.yaw) * e, pitch: fromCam.pitch + (toCam.pitch - fromCam.pitch) * e,
       distance: fromCam.distance + (toCam.distance - fromCam.distance) * e, tx: fromCam.tx + (toCam.tx - fromCam.tx) * e,
       ty: fromCam.ty + (toCam.ty - fromCam.ty) * e, tz: fromCam.tz + (toCam.tz - fromCam.tz) * e, }; }
   function isCameraSettled(cam) { if (!cam) return true;
-    return (Math.abs(cam.targetYaw - cam.yaw) < 0.0004 && Math.abs(cam.targetPitch - cam.pitch) < 0.0004 &&
-      Math.abs(cam.targetDistance - cam.distance) < 0.45 && Math.abs(cam.targetTx - cam.tx) < 0.35 &&
+    return (Math.abs(cam.targetYaw - cam.yaw) < 0.0004 && Math.abs(cam.targetPitch - cam.pitch) < 0.0004 && Math.abs(cam.targetDistance - cam.distance) < 0.45 && Math.abs(cam.targetTx - cam.tx) < 0.35 &&
       Math.abs(cam.targetTy - cam.ty) < 0.35 && Math.abs(cam.targetTz - cam.tz) < 0.35); }
   function shouldContinueAnimationLoop(opts) { if (!opts) return false;
     if (opts.dragging) return true;
@@ -152,12 +147,10 @@
       var spread = 95 + Math.min(72, Math.sqrt(Math.max(1, cl.memory_count || 1)) * 32);
       var avgT = Number(cl.avg_temperature || 0.55);
       var tone = avgT >= 0.78 ? "amber_blue" : avgT >= 0.5 ? "ice_blue" : "smoky_slate";
-      var item = Object.assign({}, cl, { cx: clamp(ridgeX, -440, 440), cy: clamp(ridgeY, -240, 240),
-        cz: clamp(ridgeZ, -320, 320), spread: spread, tone: tone, tilt: (h2 - 0.5) * Math.PI * 0.85, });
+      var item = Object.assign({}, cl, { cx: clamp(ridgeX, -440, 440), cy: clamp(ridgeY, -240, 240), cz: clamp(ridgeZ, -320, 320), spread: spread, tone: tone, tilt: (h2 - 0.5) * Math.PI * 0.85, });
       clusters.push(item);
       clusterPos[cid] = item; });
-    for (var sIter = 0; sIter < 14; sIter++) { for (var a = 0; a < clusters.length; a++) {
-        for (var b = a + 1; b < clusters.length; b++) { var ca = clusters[a];
+    for (var sIter = 0; sIter < 14; sIter++) { for (var a = 0; a < clusters.length; a++) { for (var b = a + 1; b < clusters.length; b++) { var ca = clusters[a];
           var cb = clusters[b];
           var dx = cb.cx - ca.cx;
           var dy = cb.cy - ca.cy;
@@ -187,11 +180,9 @@
           ? 0.32 + h3 * 0.42
           : (1.06 - signal * 0.48) * (0.28 + h3 * 0.78);
       var rad = anchor.spread * rFrac;
-      return Object.assign({}, n, { x: anchor.cx + Math.sin(phi) * Math.cos(theta) * rad * 1.15,
-        y: anchor.cy + Math.cos(phi) * rad * 0.74, z: anchor.cz + Math.sin(phi) * Math.sin(theta) * rad * 1.05,
+      return Object.assign({}, n, { x: anchor.cx + Math.sin(phi) * Math.cos(theta) * rad * 1.15, y: anchor.cy + Math.cos(phi) * rad * 0.74, z: anchor.cz + Math.sin(phi) * Math.sin(theta) * rad * 1.05,
         signalStrength: signal, coreRadius: n.kind === "mission" ? 6.5 : 5 + signal * 6.5, }); });
-    for (var nIter = 0; nIter < 14; nIter++) { for (var i = 0; i < nodes.length; i++) {
-        for (var j = i + 1; j < nodes.length; j++) { var na = nodes[i];
+    for (var nIter = 0; nIter < 14; nIter++) { for (var i = 0; i < nodes.length; i++) { for (var j = i + 1; j < nodes.length; j++) { var na = nodes[i];
           var nb = nodes[j];
           var ddx = nb.x - na.x;
           var ddy = nb.y - na.y;
@@ -222,8 +213,7 @@
         var tiltA = cl.tilt || 0;
         var tiltB = (hash01(cl.cluster_id + ":ct") - 0.5) * 0.7;
         for (var p = 0; p < segs; p++) { var ang = (p / segs) * Math.PI * 2;
-          var asym = 1.0 + 0.26 * Math.sin(ang * 2 + hash01(cl.cluster_id + ":p2") * 6.28) +
-            0.16 * Math.cos(ang * 3 + hash01(cl.cluster_id + ":p3") * 6.28) + 0.1 * Math.sin(ang * 5 + sIdx);
+          var asym = 1.0 + 0.26 * Math.sin(ang * 2 + hash01(cl.cluster_id + ":p2") * 6.28) + 0.16 * Math.cos(ang * 3 + hash01(cl.cluster_id + ":p3") * 6.28) + 0.1 * Math.sin(ang * 5 + sIdx);
           var lx = Math.cos(ang) * baseR * asym * 1.15;
           var ly = Math.sin(ang) * baseR * asym * 0.78;
           var lz = Math.sin(ang * 2 + sIdx) * baseR * 0.24;
@@ -238,19 +228,15 @@
         var uh3 = hash01(cl.cluster_id + ":u3:" + u);
         var uAng = uh1 * Math.PI * 2;
         var uRad = cl.spread * (0.45 + uh2 * 0.88);
-        cloudVolumes.push({ cluster_id: cl.cluster_id, species: "umber_veil", variant: u % 4,
-          x: cl.cx + Math.cos(uAng) * uRad * 1.22, y: cl.cy + (uh3 - 0.5) * cl.spread * 1.08,
-          z: cl.cz + Math.sin(uAng) * uRad * 0.9 - 16, radius: 110 + uh2 * 92, rot: (uh3 - 0.5) * Math.PI,
-          alpha: 0.22 + uh1 * 0.12, }); }
+        cloudVolumes.push({ cluster_id: cl.cluster_id, species: "umber_veil", variant: u % 4, x: cl.cx + Math.cos(uAng) * uRad * 1.22, y: cl.cy + (uh3 - 0.5) * cl.spread * 1.08,
+          z: cl.cz + Math.sin(uAng) * uRad * 0.9 - 16, radius: 110 + uh2 * 92, rot: (uh3 - 0.5) * Math.PI, alpha: 0.22 + uh1 * 0.12, }); }
       for (var d = 0; d < 7; d++) { var dh1 = hash01(cl.cluster_id + ":d1:" + d);
         var dh2 = hash01(cl.cluster_id + ":d2:" + d);
         var dh3 = hash01(cl.cluster_id + ":d3:" + d);
         var dAng = dh1 * Math.PI * 2;
         var dRad = cl.spread * (0.35 + dh2 * 0.85);
-        cloudVolumes.push({ cluster_id: cl.cluster_id, species: "dark_dust", variant: d % 4,
-          x: cl.cx + Math.cos(dAng) * dRad * 1.15, y: cl.cy + (dh3 - 0.5) * cl.spread * 0.95,
-          z: cl.cz + Math.sin(dAng) * dRad * 0.95 + (d % 2 === 0 ? 32 : -26), radius: 95 + dh2 * 88, rot: (dh1 - 0.5) * Math.PI,
-          alpha: 0.64 + dh3 * 0.24, }); }
+        cloudVolumes.push({ cluster_id: cl.cluster_id, species: "dark_dust", variant: d % 4, x: cl.cx + Math.cos(dAng) * dRad * 1.15, y: cl.cy + (dh3 - 0.5) * cl.spread * 0.95,
+          z: cl.cz + Math.sin(dAng) * dRad * 0.95 + (d % 2 === 0 ? 32 : -26), radius: 95 + dh2 * 88, rot: (dh1 - 0.5) * Math.PI, alpha: 0.64 + dh3 * 0.24, }); }
       for (var b = 0; b < 8; b++) { var bh1 = hash01(cl.cluster_id + ":b1:" + b);
         var bh2 = hash01(cl.cluster_id + ":b2:" + b);
         var bh3 = hash01(cl.cluster_id + ":b3:" + b);
@@ -258,15 +244,12 @@
         var bx = anchorMem ? anchorMem.x + (bh1 - 0.5) * 65 : cl.cx + (bh1 - 0.5) * cl.spread;
         var by = anchorMem ? anchorMem.y + (bh2 - 0.5) * 52 : cl.cy + (bh2 - 0.5) * cl.spread * 0.8;
         var bz = anchorMem ? anchorMem.z + (bh3 - 0.5) * 60 : cl.cz + (bh3 - 0.5) * cl.spread;
-        cloudVolumes.push({ cluster_id: cl.cluster_id, species: b % 3 === 0 ? "deep_indigo" : "ice_blue", variant: b % 4, x: bx,
-          y: by, z: bz, radius: 82 + bh2 * 76, rot: (bh3 - 0.5) * Math.PI,
+        cloudVolumes.push({ cluster_id: cl.cluster_id, species: b % 3 === 0 ? "deep_indigo" : "ice_blue", variant: b % 4, x: bx, y: by, z: bz, radius: 82 + bh2 * 76, rot: (bh3 - 0.5) * Math.PI,
           alpha: (cl.tone === "smoky_slate" ? 0.24 : 0.36) + bh1 * 0.14, }); }
-      var hotMembers = members.filter(function (m) {
-        return m.kind === "memory" && !m.tainted && (m.pinned || Number(m.temperature || 0) >= 0.72); });
+      var hotMembers = members.filter(function (m) { return m.kind === "memory" && !m.tainted && (m.pinned || Number(m.temperature || 0) >= 0.72); });
       hotMembers.slice(0, 5).forEach(function (hm, hi) { var ah = hash01(hm.id + ":amb");
         cloudVolumes.push({ cluster_id: cl.cluster_id, species: "amber_core", variant: hi % 4, x: hm.x + (ah - 0.5) * 18,
-          y: hm.y + (hash01(hm.id + ":amby") - 0.5) * 16, z: hm.z - 8, radius: 62 + hm.signalStrength * 50,
-          rot: (ah - 0.5) * Math.PI, alpha: 0.32 + hm.signalStrength * 0.16, }); }); });
+          y: hm.y + (hash01(hm.id + ":amby") - 0.5) * 16, z: hm.z - 8, radius: 62 + hm.signalStrength * 50, rot: (ah - 0.5) * Math.PI, alpha: 0.32 + hm.signalStrength * 0.16, }); }); });
     var edges = rawEdges.filter(function (e) { return Boolean(byId[e.source] && byId[e.target]); });
     var bridgeBudget = 0;
     edges.forEach(function (ed, eIdx) { if (bridgeBudget >= 24 || ed.kind === "co_domain") return;
@@ -276,12 +259,9 @@
       bridgeBudget++;
       for (var k = 1; k <= 2; k++) { var frac = k / 3;
         var jh = hash01(ed.source + ":" + ed.target + ":" + k);
-        cloudVolumes.push({ cluster_id: na.cluster_id,
-          species: ed.kind === "evolution" ? "amber_core" : k === 1 ? "umber_veil" : "deep_indigo", variant: (eIdx + k) % 4,
-          x: na.x + (nb.x - na.x) * frac + (jh - 0.5) * 44,
-          y: na.y + (nb.y - na.y) * frac + (hash01("by" + eIdx + k) - 0.5) * 36,
-          z: na.z + (nb.z - na.z) * frac + (hash01("bz" + eIdx + k) - 0.5) * 44, radius: 74 + jh * 52,
-          rot: Math.atan2(nb.y - na.y, nb.x - na.x), alpha: 0.2 + jh * 0.1, }); } });
+        cloudVolumes.push({ cluster_id: na.cluster_id, species: ed.kind === "evolution" ? "amber_core" : k === 1 ? "umber_veil" : "deep_indigo", variant: (eIdx + k) % 4,
+          x: na.x + (nb.x - na.x) * frac + (jh - 0.5) * 44, y: na.y + (nb.y - na.y) * frac + (hash01("by" + eIdx + k) - 0.5) * 36,
+          z: na.z + (nb.z - na.z) * frac + (hash01("bz" + eIdx + k) - 0.5) * 44, radius: 74 + jh * 52, rot: Math.atan2(nb.y - na.y, nb.x - na.x), alpha: 0.2 + jh * 0.1, }); } });
     return { nodes: nodes, edges: edges, byId: byId, clusters: clusters, cloudVolumes: cloudVolumes, }; }
   function computeConnectedSet(selectedId, edges, activeKinds) { var set = {};
     if (!selectedId) return set;
@@ -290,8 +270,7 @@
       if (ed.source === selectedId) set[ed.target] = true;
       if (ed.target === selectedId) set[ed.source] = true; });
     return set; }
-  function renderInspectorHtml(node, edges, byId, clustersById) {
-    if (!node) return '<div class="neb-content-box">点击任意星云亮核即可查看记忆正文、来源任务与关联证据。</div>';
+  function renderInspectorHtml(node, edges, byId, clustersById) { if (!node) return '<div class="neb-content-box">点击任意星云亮核即可查看记忆正文、来源任务与关联证据。</div>';
     var cluster = (clustersById && clustersById[node.cluster_id]) || null;
     var related = (edges || []).filter(function (e) { return e.source === node.id || e.target === node.id; });
     var sigText = Number(node.signalStrength || computeNodeSignalStrength(node)).toFixed(2);
@@ -303,15 +282,11 @@
           if (!other) return "";
           return ('<button type="button" class="neb-edge-item" data-focus-node="' + esc(other.id) + '"><strong>' +
             esc(other.label || other.content) + "</strong><small>" + esc(edgeKindLabel(e.kind)) + " · 相对强度 " +
-            esc(Number(other.signalStrength || computeNodeSignalStrength(other)).toFixed(2)) + "</small></button>"); })
-        .filter(Boolean).join("");
-      return ('<div class="neb-insp-section">' + "<h3>来源任务</h3>" + '<div class="neb-content-box">' +
-        esc(node.title || node.label) + "</div>" + '<div class="neb-meta-grid">' +
+            esc(Number(other.signalStrength || computeNodeSignalStrength(other)).toFixed(2)) + "</small></button>"); }).filter(Boolean).join("");
+      return ('<div class="neb-insp-section">' + "<h3>来源任务</h3>" + '<div class="neb-content-box">' + esc(node.title || node.label) + "</div>" + '<div class="neb-meta-grid">' +
         '<div class="neb-meta-cell"><span>归属星云团</span><strong>' + esc(cluster ? cluster.name : "综合云团") + "</strong></div>" +
-        '<div class="neb-meta-cell"><span>生成记忆核</span><strong>' + esc(node.spawned_count || 0) + " 条</strong></div>" +
-        "</div></div>" + '<div class="neb-insp-section"><h3>关联记忆亮核（' + related.length + "）</h3>" +
-        '<div class="neb-edge-list">' + (spawnedList || '<div class="neb-content-box">暂无关联记忆核。</div>') + "</div></div>" +
-        (safeMissionUrl
+        '<div class="neb-meta-cell"><span>生成记忆核</span><strong>' + esc(node.spawned_count || 0) + " 条</strong></div>" + "</div></div>" + '<div class="neb-insp-section"><h3>关联记忆亮核（' + related.length + "）</h3>" +
+        '<div class="neb-edge-list">' + (spawnedList || '<div class="neb-content-box">暂无关联记忆核。</div>') + "</div></div>" + (safeMissionUrl
           ? '<div class="neb-insp-actions"><a class="neb-btn primary" href="' + esc(safeMissionUrl) + '">前往原对话 ↗</a></div>'
           : "")); }
     var safeOriginUrl = node.origin_mission_id
@@ -324,37 +299,29 @@
           esc(other.label || other.title || other.id) + "</strong><small>" + esc(e.label || edgeKindLabel(e.kind)) + " · 权重 " +
           esc(Number(e.weight || 0).toFixed(2)) + "</small></button>"); }).filter(Boolean).join("");
     var actions = [];
-    if (!node.verified && !node.superseded_by) { actions.push(
-        '<button type="button" class="neb-btn primary" data-neb-confirm="' + esc(node.id) + '">确认并固定</button>'); }
-    if (!node.superseded_by && !node.tainted) { actions.push('<button type="button" class="neb-btn" data-neb-reinforce="' +
-          esc(node.id) + '">升温强化</button>'); }
-    if (!node.pinned && !node.tainted && !node.superseded_by) { actions.push(
-        '<button type="button" class="neb-btn" data-neb-pin="' + esc(node.id) + '">钉选底色</button>'); }
+    if (!node.verified && !node.superseded_by) { actions.push('<button type="button" class="neb-btn primary" data-neb-confirm="' + esc(node.id) + '">确认并固定</button>'); }
+    if (!node.superseded_by && !node.tainted) { actions.push('<button type="button" class="neb-btn" data-neb-reinforce="' + esc(node.id) + '">升温强化</button>'); }
+    if (!node.pinned && !node.tainted && !node.superseded_by) { actions.push('<button type="button" class="neb-btn" data-neb-pin="' + esc(node.id) + '">钉选底色</button>'); }
     if (safeOriginUrl) { actions.push('<a class="neb-btn" href="' + esc(safeOriginUrl) + '">原对话 ↗</a>'); }
     actions.push('<button type="button" class="neb-btn danger" data-neb-delete="' + esc(node.id) + '">遗忘</button>');
-    return ('<div class="neb-insp-section">' + "<h3>记忆正文</h3>" + '<div class="neb-content-box">' +
-      esc(node.content || node.label) + "</div>" + '<div class="neb-meta-grid">' +
+    return ('<div class="neb-insp-section">' + "<h3>记忆正文</h3>" + '<div class="neb-content-box">' + esc(node.content || node.label) + "</div>" + '<div class="neb-meta-grid">' +
       '<div class="neb-meta-cell"><span>相对信号强度</span><strong>' + esc(sigText) + "</strong></div>" +
       '<div class="neb-meta-cell"><span>热力学温度</span><strong>' + esc(Number(node.temperature || 0).toFixed(2)) + " · " +
       esc(tempBandLabel(node.temperature_band)) + "</strong></div>" + '<div class="neb-meta-cell"><span>归属星云团</span><strong>' +
       esc(cluster ? cluster.name : "综合云团") + "</strong></div>" + '<div class="neb-meta-cell"><span>来源 / 命中</span><strong>' +
       esc((node.origin_title ? String(node.origin_title).slice(0, 12) : layerLabel(node.layer)) + " · " + (node.access_count || 0) + "次") +
       "</strong></div>" + "</div></div>" + '<div class="neb-insp-section"><h3>关联证据与记忆（' + related.length + "）</h3>" +
-      '<div class="neb-edge-list">' + (relatedHtml || '<div class="neb-content-box">当前为独立亮核，暂无直接关联边。</div>') + "</div></div>" +
-      '<div class="neb-insp-actions">' + actions.join("") + "</div>"); }
+      '<div class="neb-edge-list">' + (relatedHtml || '<div class="neb-content-box">当前为独立亮核，暂无直接关联边。</div>') + "</div></div>" + '<div class="neb-insp-actions">' + actions.join("") + "</div>"); }
   var NebulaUI = { esc: esc, layerLabel: layerLabel, edgeKindLabel: edgeKindLabel, tempBandLabel: tempBandLabel,
     sampleCoronaLut: sampleCoronaLut, computeNodeSignalStrength: computeNodeSignalStrength, project3D: project3D,
-    panCamera3D: panCamera3D, getDepthTier: getDepthTier, easeOutQuart: easeOutQuart, snapshotCamera: snapshotCamera,
-    interpolateCamera: interpolateCamera, isCameraSettled: isCameraSettled,
-    shouldContinueAnimationLoop: shouldContinueAnimationLoop, computeNebula3DLayout: computeNebula3DLayout,
-    computeConnectedSet: computeConnectedSet, renderInspectorHtml: renderInspectorHtml, };
+    panCamera3D: panCamera3D, getDepthTier: getDepthTier, easeOutQuart: easeOutQuart, snapshotCamera: snapshotCamera, interpolateCamera: interpolateCamera, isCameraSettled: isCameraSettled,
+    shouldContinueAnimationLoop: shouldContinueAnimationLoop, computeNebula3DLayout: computeNebula3DLayout, computeConnectedSet: computeConnectedSet, renderInspectorHtml: renderInspectorHtml, };
   if (typeof module !== "undefined" && module.exports) { module.exports = NebulaUI;
     return; }
   root.NebulaUI = NebulaUI;
   /* Procedural Painterly Corona Australis Volumetric Brushstroke Texture Generator
    * Synthesizes asymmetric domain-warped fBm wisps with frayed dusty edges (never circular balls!) */
-  var SPECIES_PALETTES = { dark_dust: {
-      inner: [2, 2, 4], mid: [9, 7, 7], outer: [26, 17, 13], composite: "source-over", ridgePow: 1.15, }, umber_veil: {
+  var SPECIES_PALETTES = { dark_dust: { inner: [2, 2, 4], mid: [9, 7, 7], outer: [26, 17, 13], composite: "source-over", ridgePow: 1.15, }, umber_veil: {
       inner: [58, 36, 22], mid: [30, 19, 13], outer: [9, 6, 5], composite: "source-over", ridgePow: 1.45, }, deep_indigo: {
       inner: [34, 78, 156], mid: [14, 34, 92], outer: [3, 9, 32], composite: "screen", ridgePow: 1.38, }, ice_blue: {
       inner: [152, 206, 250], mid: [28, 86, 176], outer: [6, 18, 56], composite: "screen", ridgePow: 1.32, }, amber_core: {
@@ -452,8 +419,7 @@
       var gb = hash01("gc_b:" + gc) * Math.PI * 2;
       var gr = Math.pow(hash01("gc_r:" + gc), 1.7) * 135;
       state.deepStars.push({ x: 1180 + Math.cos(ga) * Math.cos(gb) * gr, y: -760 + Math.sin(gb) * gr,
-        z: 1960 + Math.sin(ga) * Math.cos(gb) * gr, r: 0.42 + (1 - gr / 135) * 0.85, alpha: 0.32 + (1 - gr / 135) * 0.56,
-        tint: gc % 3 === 0 ? "#ffe5c0" : "#e5eefc", bright: false, }); }
+        z: 1960 + Math.sin(ga) * Math.cos(gb) * gr, r: 0.42 + (1 - gr / 135) * 0.85, alpha: 0.32 + (1 - gr / 135) * 0.56, tint: gc % 3 === 0 ? "#ffe5c0" : "#e5eefc", bright: false, }); }
     function getTexture(species, variant) { var key = species + ":" + variant;
       if (!state.spriteCache[key]) { state.spriteCache[key] = createPainterlyCloudTexture(species, variant); }
       return state.spriteCache[key]; }
@@ -490,15 +456,11 @@
       state.cam.tz = state.cam.targetTz; }
     function requestRender() { if (state.rafId) return;
       state.rafId = requestAnimationFrame(drawFrame); }
-    function startCameraFlight(targetPose, opts) {
-      var durationMs = opts && typeof opts.durationMs === "number" ? opts.durationMs : 420;
+    function startCameraFlight(targetPose, opts) { var durationMs = opts && typeof opts.durationMs === "number" ? opts.durationMs : 420;
       var onArrive = opts && typeof opts.onArrive === "function" ? opts.onArrive : null;
-      var to = { yaw: typeof targetPose.yaw === "number" ? targetPose.yaw : state.cam.targetYaw,
-        pitch: typeof targetPose.pitch === "number" ? targetPose.pitch : state.cam.targetPitch, distance:
-          typeof targetPose.distance === "number" ? targetPose.distance : state.cam.targetDistance,
-        tx: typeof targetPose.tx === "number" ? targetPose.tx : state.cam.targetTx,
-        ty: typeof targetPose.ty === "number" ? targetPose.ty : state.cam.targetTy,
-        tz: typeof targetPose.tz === "number" ? targetPose.tz : state.cam.targetTz, };
+      var to = { yaw: typeof targetPose.yaw === "number" ? targetPose.yaw : state.cam.targetYaw, pitch: typeof targetPose.pitch === "number" ? targetPose.pitch : state.cam.targetPitch, distance:
+          typeof targetPose.distance === "number" ? targetPose.distance : state.cam.targetDistance, tx: typeof targetPose.tx === "number" ? targetPose.tx : state.cam.targetTx,
+        ty: typeof targetPose.ty === "number" ? targetPose.ty : state.cam.targetTy, tz: typeof targetPose.tz === "number" ? targetPose.tz : state.cam.targetTz, };
       state.cam.targetYaw = to.yaw;
       state.cam.targetPitch = to.pitch;
       state.cam.targetDistance = to.distance;
@@ -509,9 +471,7 @@
         if (onArrive) onArrive();
         requestRender();
         return; }
-      state.camFlight = { from: snapshotCamera(state.cam), to: to,
-        startMs: typeof performance !== "undefined" ? performance.now() : Date.now(), durationMs: durationMs,
-        onArrive: onArrive, };
+      state.camFlight = { from: snapshotCamera(state.cam), to: to, startMs: typeof performance !== "undefined" ? performance.now() : Date.now(), durationMs: durationMs, onArrive: onArrive, };
       requestRender(); }
     function syncReadouts() { var tier = getDepthTier(state.cam.distance);
       var zoomRatio = state.baseDistance / Math.max(120, state.cam.distance);
@@ -539,19 +499,16 @@
       requestRender(); }
     resizeCanvas();
     window.addEventListener("resize", resizeCanvas);
-    if (motionQuery && typeof motionQuery.addEventListener === "function") {
-      motionQuery.addEventListener("change", function (ev) { state.reducedMotion = Boolean(ev.matches);
+    if (motionQuery && typeof motionQuery.addEventListener === "function") { motionQuery.addEventListener("change", function (ev) { state.reducedMotion = Boolean(ev.matches);
         if (state.reducedMotion) { var cb = state.camFlight && state.camFlight.onArrive;
           snapCameraToTarget();
           if (cb) cb();
           requestRender(); } }); }
     function renderCloudDock() { var list = state.clusters || [];
-      var html = '<button type="button" class="neb-cloud-pill' + (!state.activeClusterId ? " active" : "") +
-        '" data-cloud-id="">全部</button>';
+      var html = '<button type="button" class="neb-cloud-pill' + (!state.activeClusterId ? " active" : "") + '" data-cloud-id="">全部</button>';
       html += list.map(function (cl) { var active = state.activeClusterId === cl.cluster_id;
           return ('<button type="button" class="neb-cloud-pill' + (active ? " active" : "") + '" data-cloud-id="' +
-            esc(cl.cluster_id) + '"><span>' + esc(cl.name) + '</span><span class="neb-cloud-meta">' + esc(cl.memory_count) +
-            "</span></button>"); }).join("");
+            esc(cl.cluster_id) + '"><span>' + esc(cl.name) + '</span><span class="neb-cloud-meta">' + esc(cl.memory_count) + "</span></button>"); }).join("");
       if (elCloudList) elCloudList.innerHTML = html; }
     function openInspector(nodeId, animateSettle) { state.selectedId = nodeId || "";
       var node = state.byId[state.selectedId];
@@ -566,10 +523,8 @@
         elInspector.classList.add("is-settling"); } else { elInspector.classList.remove("is-settling"); }
       if (node.kind === "mission") { elInspTitle.textContent = node.title || node.label;
         elInspBadges.innerHTML = '<span class="neb-pill mission">来源任务</span>' + '<span class="neb-pill">生成 ' +
-          esc(node.spawned_count || 0) + " 核</span>" + (node.is_demo ? '<span class="neb-pill warn">示例</span>' : ""); } else {
-        elInspTitle.textContent = node.label;
-        var badges = ['<span class="neb-pill ' + esc(node.temperature_band || "warm") + '">强度 ' +
-            esc(Number(node.signalStrength || 0).toFixed(2)) + "</span>",
+          esc(node.spawned_count || 0) + " 核</span>" + (node.is_demo ? '<span class="neb-pill warn">示例</span>' : ""); } else { elInspTitle.textContent = node.label;
+        var badges = ['<span class="neb-pill ' + esc(node.temperature_band || "warm") + '">强度 ' + esc(Number(node.signalStrength || 0).toFixed(2)) + "</span>",
           '<span class="neb-pill">' + esc(layerLabel(node.layer)) + "</span>",];
         if (node.pinned) badges.push('<span class="neb-pill hot">核心底色</span>');
         if (node.superseded_by) badges.push('<span class="neb-pill cold">已演化归档</span>');
@@ -581,8 +536,7 @@
       elInspBody.innerHTML = renderInspectorHtml(node, state.edges, state.byId, state.clustersById); }
     function capturePreFocusIfNeeded() { if (!state.preFocusCam) { state.preFocusCam = snapshotCamera(state.cam);
         state.preFocusClusterId = state.activeClusterId || ""; } }
-    function flyToNodes(targetNodes, closeUp, durationMs) {
-      var list = targetNodes && targetNodes.length ? targetNodes : state.nodes;
+    function flyToNodes(targetNodes, closeUp, durationMs) { var list = targetNodes && targetNodes.length ? targetNodes : state.nodes;
       if (!list.length) { startCameraFlight({ tx: 0, ty: 0, tz: 0, distance: 880 }, { durationMs: durationMs || 400 });
         return; }
       var cx = 0, cy = 0, cz = 0;
@@ -616,8 +570,7 @@
       var destDist = typeof targetDist === "number" ? targetDist : Math.min(state.cam.targetDistance, 310);
       if (wasOpen || state.reducedMotion) { openInspector(nodeId, false);
         startCameraFlight({ tx: node.x, ty: node.y, tz: node.z, distance: destDist }, { durationMs: 360 }); } else {
-        startCameraFlight({ tx: node.x, ty: node.y, tz: node.z, distance: destDist }, { durationMs: 420, onArrive: function () {
-              if (state.selectedId === nodeId) { openInspector(nodeId, true); } }, }); } }
+        startCameraFlight({ tx: node.x, ty: node.y, tz: node.z, distance: destDist }, { durationMs: 420, onArrive: function () { if (state.selectedId === nodeId) { openInspector(nodeId, true); } }, }); } }
     function exitFocusToPreviousCamera() { state.selectedId = "";
       elInspector.hidden = true;
       elInspector.classList.remove("is-settling");
@@ -632,8 +585,7 @@
     function nodeMatchesFilter(n) { if (state.activeClusterId && n.cluster_id !== state.activeClusterId) return false;
       if (state.tempFilter && n.kind === "memory" && n.temperature_band !== state.tempFilter) { return false; }
       var q = state.searchQuery.trim().toLowerCase();
-      if (q) { var hay = ((n.label || "") + " " + (n.content || "") + " " + (n.memory_key || "") + " " + (n.title || "") + " " +
-          (n.origin_title || "")).toLowerCase();
+      if (q) { var hay = ((n.label || "") + " " + (n.content || "") + " " + (n.memory_key || "") + " " + (n.title || "") + " " + (n.origin_title || "")).toLowerCase();
         if (hay.indexOf(q) === -1) return false; }
       return true; }
     function hitTestCore(sx, sy) { var best = null;
@@ -700,8 +652,7 @@
       syncReadouts();
       ctx.save();
       ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
-      var bgGrad = ctx.createRadialGradient(state.width * 0.48, state.height * 0.46, 24, state.width * 0.5, state.height * 0.5,
-        Math.max(state.width, state.height) * 0.85);
+      var bgGrad = ctx.createRadialGradient(state.width * 0.48, state.height * 0.46, 24, state.width * 0.5, state.height * 0.5, Math.max(state.width, state.height) * 0.85);
       bgGrad.addColorStop(0, "#03050a");
       bgGrad.addColorStop(0.55, "#010205");
       bgGrad.addColorStop(1, "#000002");
@@ -728,8 +679,7 @@
         var vp = project3D(vol.x, vol.y, vol.z, state.cam, state.width, state.height);
         if (!vp.visible) continue;
         var pr = vol.radius * vp.scale;
-        if (pr < 6 || vp.sx + pr < -40 || vp.sx - pr > state.width + 40 || vp.sy + pr < -40 || vp.sy - pr > state.height + 40) {
-          continue; }
+        if (pr < 6 || vp.sx + pr < -40 || vp.sx - pr > state.width + 40 || vp.sy + pr < -40 || vp.sy - pr > state.height + 40) { continue; }
         renderQueue.push({ kind: "volume", depth: vp.depth, vol: vol, p: vp, pr: pr }); }
       renderQueue.sort(function (a, b) { return b.depth - a.depth; });
       var gain = state.signalGain;
@@ -768,11 +718,9 @@
         var haloGrad = ctx.createRadialGradient(p.sx, p.sy, 0, p.sx, p.sy, haloR);
         if (n.kind === "mission") { haloGrad.addColorStop(0, "rgba(216, 236, 255, 0.84)");
           haloGrad.addColorStop(0.32, "rgba(68, 134, 214, 0.34)");
-          haloGrad.addColorStop(1, "rgba(14, 38, 92, 0)"); } else if (n.tainted) {
-          haloGrad.addColorStop(0, "rgba(214, 144, 138, 0.65)");
+          haloGrad.addColorStop(1, "rgba(14, 38, 92, 0)"); } else if (n.tainted) { haloGrad.addColorStop(0, "rgba(214, 144, 138, 0.65)");
           haloGrad.addColorStop(0.38, "rgba(132, 68, 66, 0.22)");
-          haloGrad.addColorStop(1, "rgba(48, 22, 24, 0)"); } else if (isHotAmber) {
-          haloGrad.addColorStop(0, "rgba(255, 246, 228, 0.94)");
+          haloGrad.addColorStop(1, "rgba(48, 22, 24, 0)"); } else if (isHotAmber) { haloGrad.addColorStop(0, "rgba(255, 246, 228, 0.94)");
           haloGrad.addColorStop(0.28, "rgba(224, 152, 68, 0.48)");
           haloGrad.addColorStop(0.62, "rgba(128, 72, 26, 0.16)");
           haloGrad.addColorStop(1, "rgba(16, 28, 56, 0)"); } else { haloGrad.addColorStop(0, "rgba(234, 244, 255, 0.88)");
@@ -795,10 +743,8 @@
         ctx.beginPath();
         ctx.arc(p.sx, p.sy, Math.max(1.8, rCore * 0.42), 0, Math.PI * 2);
         ctx.fill();
-        if (isHotAmber && sig >= 0.85 && p.scale > 0.65 && matches) {
-          drawDelicateGlint(p.sx, p.sy, Math.min(20, rCore * 2.4), "rgba(232,186,124,0.5)", 0.52); }
-        if ((n.tainted || n.superseded_by) && (isSel || isHov || state.cam.distance < 520)) {
-          ctx.strokeStyle = n.tainted ? "rgba(207, 123, 123, 0.6)" : "rgba(148, 164, 188, 0.4)";
+        if (isHotAmber && sig >= 0.85 && p.scale > 0.65 && matches) { drawDelicateGlint(p.sx, p.sy, Math.min(20, rCore * 2.4), "rgba(232,186,124,0.5)", 0.52); }
+        if ((n.tainted || n.superseded_by) && (isSel || isHov || state.cam.distance < 520)) { ctx.strokeStyle = n.tainted ? "rgba(207, 123, 123, 0.6)" : "rgba(148, 164, 188, 0.4)";
           ctx.lineWidth = 0.85;
           ctx.setLineDash([2, 2]);
           ctx.beginPath();
@@ -806,8 +752,7 @@
           ctx.stroke();
           ctx.setLineDash([]); }
         ctx.restore(); }
-      if (state.showContours && state.activeClusterId && state.clustersById[state.activeClusterId]) {
-        var selCluster = state.clustersById[state.activeClusterId];
+      if (state.showContours && state.activeClusterId && state.clustersById[state.activeClusterId]) { var selCluster = state.clustersById[state.activeClusterId];
         var shells = selCluster.contourShells || [];
         var cAlphas = [0.46, 0.3, 0.18];
         shells.forEach(function (sh, sIdx) { ctx.save();
@@ -826,10 +771,8 @@
           if (started && firstPt) ctx.lineTo(firstPt.sx, firstPt.sy);
           ctx.stroke();
           ctx.restore(); }); }
-      if (state.selectedId && state.byId[state.selectedId] && state.projectedById[state.selectedId]) {
-        var selP = state.projectedById[state.selectedId];
-        if (selP.visible) { state.edges.forEach(function (ed) {
-            if (ed.source !== state.selectedId && ed.target !== state.selectedId) return;
+      if (state.selectedId && state.byId[state.selectedId] && state.projectedById[state.selectedId]) { var selP = state.projectedById[state.selectedId];
+        if (selP.visible) { state.edges.forEach(function (ed) { if (ed.source !== state.selectedId && ed.target !== state.selectedId) return;
             var otherId = ed.source === state.selectedId ? ed.target : ed.source;
             var oP = state.projectedById[otherId];
             if (!oP || !oP.visible) return;
@@ -887,8 +830,7 @@
                 : "rgba(202, 218, 238, 0.78)";
             ctx.fillText(ltxt, lx, ly); } }
         ctx.restore(); }
-      if (state.hoverId && state.hoverId !== state.selectedId && state.projectedById[state.hoverId]) {
-        var hp = state.projectedById[state.hoverId];
+      if (state.hoverId && state.hoverId !== state.selectedId && state.projectedById[state.hoverId]) { var hp = state.projectedById[state.hoverId];
         if (hp.visible) { ctx.save();
           ctx.strokeStyle = "rgba(218, 234, 250, 0.48)";
           ctx.lineWidth = 0.9;
@@ -896,8 +838,7 @@
           ctx.arc(hp.sx, hp.sy, 9, 0, Math.PI * 2);
           ctx.stroke();
           ctx.restore(); } }
-      if (state.selectedId && state.projectedById[state.selectedId] && state.byId[state.selectedId]) {
-        var sp = state.projectedById[state.selectedId];
+      if (state.selectedId && state.projectedById[state.selectedId] && state.byId[state.selectedId]) { var sp = state.projectedById[state.selectedId];
         var sn = state.byId[state.selectedId];
         if (sp.visible) { var gap = 10;
           var arm = 26;
@@ -922,12 +863,10 @@
           ctx.font = "500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
           ctx.fillStyle = "rgba(234, 242, 252, 0.88)";
           ctx.textAlign = "left";
-          ctx.fillText(String(sn.label || sn.title || "").slice(0, 22) + "  [" + Number(sn.signalStrength || 0).toFixed(2) +
-              "]", sp.sx + gap + 6, sp.sy - gap - 4);
+          ctx.fillText(String(sn.label || sn.title || "").slice(0, 22) + "  [" + Number(sn.signalStrength || 0).toFixed(2) + "]", sp.sx + gap + 6, sp.sy - gap - 4);
           ctx.restore(); } }
       ctx.restore();
-      if (shouldContinueAnimationLoop({ dragging: Boolean(state.dragMode), flightActive: Boolean(state.camFlight),
-          cam: state.cam, reducedMotion: state.reducedMotion, })) { requestRender(); } }
+      if (shouldContinueAnimationLoop({ dragging: Boolean(state.dragMode), flightActive: Boolean(state.camFlight), cam: state.cam, reducedMotion: state.reducedMotion, })) { requestRender(); } }
     function applyGraphData(data, keepSelection) { state.raw = data;
       var summary = (data && data.summary) || {};
       document.getElementById("kpi-clusters").textContent = String(summary.cluster_count || 0);
@@ -949,8 +888,7 @@
       elEmpty.hidden = state.nodes.length > 0;
       if (state.activeClusterId && !state.clustersById[state.activeClusterId]) { state.activeClusterId = ""; }
       renderCloudDock();
-      if (keepSelection && state.selectedId && state.byId[state.selectedId]) { openInspector(state.selectedId, false); } else {
-        state.selectedId = "";
+      if (keepSelection && state.selectedId && state.byId[state.selectedId]) { openInspector(state.selectedId, false); } else { state.selectedId = "";
         state.preFocusCam = null;
         state.preFocusClusterId = "";
         elInspector.hidden = true;
@@ -958,16 +896,14 @@
         flyToNodes(state.nodes, false, 0);
         snapCameraToTarget(); }
       requestRender(); }
-    function loadNebula(keepSelection) { return api("/api/dots/memories/nebula").then(function (data) {
-          applyGraphData(data, keepSelection); }).catch(function (err) { showToast("加载记忆星云失败：" + err.message); }); }
+    function loadNebula(keepSelection) { return api("/api/dots/memories/nebula").then(function (data) { applyGraphData(data, keepSelection); }).catch(function (err) { showToast("加载记忆星云失败：" + err.message); }); }
     /* Full 3D Orbit + Left/Right/Up/Down Pan + Dolly Zoom + Double-Click Fly-In */
     canvas.addEventListener("contextmenu", function (ev) { ev.preventDefault(); });
     canvas.addEventListener("pointerdown", function (ev) { state.camFlight = null;
       state.pointerMoved = false;
       var wantPan = ev.button === 2 || ev.button === 1 || ev.shiftKey || (ev.button === 0 && state.navMode === "pan");
       state.dragMode = wantPan ? "pan" : "orbit";
-      state.dragStart = { x: ev.clientX, y: ev.clientY, yaw: state.cam.targetYaw, pitch: state.cam.targetPitch,
-        tx: state.cam.targetTx, ty: state.cam.targetTy, tz: state.cam.targetTz, };
+      state.dragStart = { x: ev.clientX, y: ev.clientY, yaw: state.cam.targetYaw, pitch: state.cam.targetPitch, tx: state.cam.targetTx, ty: state.cam.targetTy, tz: state.cam.targetTz, };
       canvas.classList.add("dragging");
       requestRender(); });
     window.addEventListener("pointermove", function (ev) { if (state.dragMode) { var dx = ev.clientX - state.dragStart.x;
@@ -976,8 +912,7 @@
         elTooltip.hidden = true;
         if (state.dragMode === "orbit") { state.cam.targetYaw = state.dragStart.yaw - dx * 0.0055;
           state.cam.targetPitch = clamp(state.dragStart.pitch + dy * 0.005, -1.25, 1.25); } else { var panned = panCamera3D({
-              yaw: state.cam.yaw, pitch: state.cam.pitch, distance: state.cam.distance, focal: state.cam.focal,
-              tx: state.dragStart.tx, ty: state.dragStart.ty, tz: state.dragStart.tz, }, dx, dy);
+              yaw: state.cam.yaw, pitch: state.cam.pitch, distance: state.cam.distance, focal: state.cam.focal, tx: state.dragStart.tx, ty: state.dragStart.ty, tz: state.dragStart.tz, }, dx, dy);
           state.cam.targetTx = panned.tx;
           state.cam.targetTy = panned.ty;
           state.cam.targetTz = panned.tz; }
@@ -991,10 +926,8 @@
       if (hit) { elTooltip.hidden = false;
         elTooltip.style.left = Math.min(window.innerWidth - 275, ev.clientX + 14) + "px";
         elTooltip.style.top = Math.min(window.innerHeight - 90, ev.clientY + 14) + "px";
-        elTooltip.innerHTML = "<strong>" + esc(hit.label || hit.title) + '</strong><div class="neb-tt-mono">' +
-          esc(hit.kind === "mission" ? "来源任务" : layerLabel(hit.layer)) + " · 相对强度 " +
-          esc(Number(hit.signalStrength || 0).toFixed(2)) + (hit.tainted ? " · TAINTED" : "") + "</div>"; } else {
-        elTooltip.hidden = true; } });
+        elTooltip.innerHTML = "<strong>" + esc(hit.label || hit.title) + '</strong><div class="neb-tt-mono">' + esc(hit.kind === "mission" ? "来源任务" : layerLabel(hit.layer)) + " · 相对强度 " +
+          esc(Number(hit.signalStrength || 0).toFixed(2)) + (hit.tainted ? " · TAINTED" : "") + "</div>"; } else { elTooltip.hidden = true; } });
     window.addEventListener("pointerup", function (ev) { if (!state.dragMode) return;
       state.dragMode = "";
       canvas.classList.remove("dragging");
@@ -1038,8 +971,7 @@
       state.cam.targetDistance = clamp(state.cam.targetDistance * 1.32, 155, 1600);
       if (state.reducedMotion) snapCameraToTarget();
       requestRender(); });
-    document.querySelectorAll("[data-temp-filter]").forEach(function (btn) { btn.addEventListener("click", function () {
-        state.tempFilter = btn.dataset.tempFilter || "";
+    document.querySelectorAll("[data-temp-filter]").forEach(function (btn) { btn.addEventListener("click", function () { state.tempFilter = btn.dataset.tempFilter || "";
         document.querySelectorAll("[data-temp-filter]").forEach(function (b) { b.classList.toggle("active", b === btn); });
         requestRender(); }); });
     elSearch.addEventListener("input", function (ev) { state.searchQuery = ev.target.value || "";
@@ -1060,28 +992,20 @@
       elInspector.hidden = true;
       if (shell) shell.dataset.inspectorOpen = "false";
       renderCloudDock();
-      document.querySelectorAll("[data-temp-filter]").forEach(function (b) {
-        b.classList.toggle("active", (b.dataset.tempFilter || "") === ""); });
+      document.querySelectorAll("[data-temp-filter]").forEach(function (b) { b.classList.toggle("active", (b.dataset.tempFilter || "") === ""); });
       state.cam.targetYaw = 0.34;
       state.cam.targetPitch = 0.22;
       flyToNodes(state.nodes, false, 400); });
-    document.getElementById("nebula-refresh").addEventListener("click", function () { loadNebula(true).then(function () {
-        showToast("已刷新本地 3D 记忆星云"); }); });
-    function triggerSeed(reset) { api("/api/dots/memories/nebula/seed-demo" + (reset ? "?reset=true" : ""), { method: "POST" })
-        .then(function (res) { applyGraphData(res.nebula, false);
-          showToast("已载入 " + (res.demo_count || 0) + " 条示例记忆星云（可随时无痕清空）"); }).catch(function (err) {
-          showToast("载入示例失败：" + err.message); }); }
-    btnSeed.addEventListener("click", function () {
-      var hasDemo = Boolean(state.raw && state.raw.summary && state.raw.summary.has_demo);
+    document.getElementById("nebula-refresh").addEventListener("click", function () { loadNebula(true).then(function () { showToast("已刷新本地 3D 记忆星云"); }); });
+    function triggerSeed(reset) { api("/api/dots/memories/nebula/seed-demo" + (reset ? "?reset=true" : ""), { method: "POST" }).then(function (res) { applyGraphData(res.nebula, false);
+          showToast("已载入 " + (res.demo_count || 0) + " 条示例记忆星云（可随时无痕清空）"); }).catch(function (err) { showToast("载入示例失败：" + err.message); }); }
+    btnSeed.addEventListener("click", function () { var hasDemo = Boolean(state.raw && state.raw.summary && state.raw.summary.has_demo);
       triggerSeed(hasDemo); });
     document.getElementById("nebula-empty-seed").addEventListener("click", function () { triggerSeed(false); });
-    btnClearDemo.addEventListener("click", function () { api("/api/dots/memories/nebula/seed-demo", { method: "DELETE" })
-        .then(function (res) { applyGraphData(res.nebula, false);
-          showToast("已清空 " + (res.removed_count || 0) + " 条示例记忆（真实记忆不受影响）"); }).catch(function (err) {
-          showToast("清空失败：" + err.message); }); });
+    btnClearDemo.addEventListener("click", function () { api("/api/dots/memories/nebula/seed-demo", { method: "DELETE" }).then(function (res) { applyGraphData(res.nebula, false);
+          showToast("已清空 " + (res.removed_count || 0) + " 条示例记忆（真实记忆不受影响）"); }).catch(function (err) { showToast("清空失败：" + err.message); }); });
     document.getElementById("nebula-insp-close").addEventListener("click", function () { exitFocusToPreviousCamera(); });
-    document.addEventListener("keydown", function (ev) {
-      var tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
+    document.addEventListener("keydown", function (ev) { var tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
       if (ev.key === "Escape") { if (state.selectedId || state.preFocusCam) { ev.preventDefault();
           exitFocusToPreviousCamera(); }
         return; }
@@ -1107,8 +1031,7 @@
         return; }
       var confirmBtn = ev.target.closest("[data-neb-confirm]");
       if (confirmBtn) { api("/api/dots/memories/" + encodeURIComponent(confirmBtn.dataset.nebConfirm) + "/confirm", {
-          method: "POST", body: JSON.stringify({ confirmed_by: "owner", pin: true }), }).then(function () {
-            showToast("已确认并固定为核心底色");
+          method: "POST", body: JSON.stringify({ confirmed_by: "owner", pin: true }), }).then(function () { showToast("已确认并固定为核心底色");
             loadNebula(true); }).catch(function (err) { showToast("确认失败：" + err.message); });
         return; }
       var reinBtn = ev.target.closest("[data-neb-reinforce]");
@@ -1122,8 +1045,7 @@
             loadNebula(true); }).catch(function (err) { showToast("钉选失败：" + err.message); });
         return; }
       var delBtn = ev.target.closest("[data-neb-delete]");
-      if (delBtn) { api("/api/dots/memories/" + encodeURIComponent(delBtn.dataset.nebDelete), { method: "DELETE", })
-          .then(function () { showToast("已遗忘该条记忆");
+      if (delBtn) { api("/api/dots/memories/" + encodeURIComponent(delBtn.dataset.nebDelete), { method: "DELETE", }).then(function () { showToast("已遗忘该条记忆");
             state.selectedId = "";
             elInspector.hidden = true;
             if (shell) shell.dataset.inspectorOpen = "false";

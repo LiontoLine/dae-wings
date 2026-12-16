@@ -1,6 +1,5 @@
 # ruff: noqa: RUF001
 """Wave 2.4.1 Strict P0 Closure & Supporting Hardening Acceptance Suite.
-
 Verifies every P0 vulnerability and supporting fix from the Wave 2.4 audit:
 - P0.1: Real Node.js execution of `dots.js` (`DOMContentLoaded` + click delegation) confirms zero
   `elInput` references, `recall_shares` populates `inputBox.value` + calls `focus()` + refreshes files,
@@ -18,9 +17,7 @@ Verifies every P0 vulnerability and supporting fix from the Wave 2.4 audit:
   `PATCH /commitments/{id}` `due_at` editing, multi-card rendering, `[不用了]` dismiss-all, and
   reload hydration in `dots.js`.
 """
-
 from __future__ import annotations
-
 import json
 import subprocess
 import threading
@@ -29,10 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-
 import pytest
 from fastapi.testclient import TestClient
-
 from daedalus.application.identity import OwnerRegistry
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
@@ -44,31 +39,7 @@ from daedalus.harness.runtime import DotsRuntime
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from daedalus.service.app import create_app
-
-
-class _ScriptedModel:
-    def __init__(self, responses: list[dict[str, Any]], *, gate: threading.Event | None = None) -> None:
-        self._responses = list(responses)
-        self._gate = gate
-        self.calls = 0
-        self.model = "fake-wave241"
-
-    def complete(self, _messages: list[Message], **_kwargs: Any) -> Completion:
-        self.calls += 1
-        if self._gate is not None and self.calls == 1:
-            self._gate.wait(timeout=5.0)
-        payload = (
-            self._responses.pop(0)
-            if self._responses
-            else {"action": "final", "thought": "done", "answer": "整理完成"}
-        )
-        return Completion(
-            text=json.dumps(payload, ensure_ascii=False),
-            model=self.model,
-            prompt_tokens=16,
-            completion_tokens=16,
-        )
-
+from tests.harness.helpers import CountingScriptedModel as _ScriptedModel
 
 def test_p0_1_real_dots_js_node_execution_multi_card_dismiss_all_and_reload_hydration(
     tmp_path: Path,
@@ -77,12 +48,9 @@ def test_p0_1_real_dots_js_node_execution_multi_card_dismiss_all_and_reload_hydr
     dots_js = Path(__file__).resolve().parents[2] / "src" / "daedalus" / "service" / "static" / "dots.js"
     source_text = dots_js.read_text(encoding="utf-8")
     assert "elInput" not in source_text, "undeclared elInput must not appear anywhere in dots.js"
-
-    # Part A: Pure renderer exports -> multi-commitment cards, independent due_at/reminder_at, dismiss-all, reload hydration
     node_pure_script = f"""
 const assert = require("assert");
 const ui = require({json.dumps(str(dots_js))});
-
 const evt = {{
   seq: 42,
   type: "proactive_opportunities",
@@ -132,7 +100,6 @@ const evt = {{
     ],
   }},
 }};
-
 const freshHtml = ui.renderTimelineEvent(evt);
 const cardMatches = freshHtml.match(/class="wings-proactive-card"/g) || [];
 assert.strictEqual(cardMatches.length, 2, "two distinct deadlines must render two separate cards");
@@ -140,7 +107,6 @@ assert.strictEqual((freshHtml.match(/data-proactive-due/g) || []).length, 2, "ea
 assert.strictEqual((freshHtml.match(/data-proactive-time/g) || []).length, 2, "each reminder card has independent reminder_at");
 assert.ok(freshHtml.includes("rem-1") && freshHtml.includes("chk-1"), "first card carries both action keys");
 assert.ok(freshHtml.includes("data-proactive-dismiss-all"), "dismiss button carries all action keys for the card");
-
 const hydratedHtml = ui.renderTimelineEvent(evt, {{
   commitments: [
     {{
@@ -163,17 +129,13 @@ assert.ok(!hydratedHtml.includes("待你确认"), "neither settled card should r
 """
     proc_a = subprocess.run(["node", "-e", node_pure_script], capture_output=True, text=True)
     assert proc_a.returncode == 0, f"Node pure renderer check failed:\n{proc_a.stderr}\n{proc_a.stdout}"
-
-    # Part B: Full DOMContentLoaded VM execution of dots.js -> click recall_shares & click dismiss-all
     node_vm_script = f"""
 const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
-
 const src = fs.readFileSync({json.dumps(str(dots_js))}, "utf8");
 const apiCalls = [];
 let domReady = null;
-
 function makeEl(id, extra) {{
   const listeners = {{}};
   const attrs = {{}};
@@ -217,7 +179,6 @@ function makeEl(id, extra) {{
   }}, extra || {{}});
   return el;
 }}
-
 const elementsById = {{}};
 const shell = makeEl("dots-shell", {{ dataset: {{ initialMission: "msn_travel_vm" }} }});
 const inputBox = makeEl("dots-input");
@@ -227,7 +188,6 @@ elementsById["dots-shell"] = shell;
 elementsById["dots-input"] = inputBox;
 elementsById["dots-composer-status"] = composerStatus;
 elementsById["dots-stream"] = elStream;
-
 const documentMock = {{
   visibilityState: "visible",
   body: makeEl("body"),
@@ -240,7 +200,6 @@ const documentMock = {{
   createElement: function (tag) {{ return makeEl(tag); }},
   addEventListener: function (ev, fn) {{ if (ev === "DOMContentLoaded") domReady = fn; }},
 }};
-
 const fetchMock = function (url, opts) {{
   const method = (opts && opts.method) || "GET";
   const body = opts && opts.body ? JSON.parse(opts.body) : null;
@@ -278,7 +237,6 @@ const fetchMock = function (url, opts) {{
     json: function () {{ return Promise.resolve(payload); }},
   }});
 }};
-
 const sandbox = {{
   console,
   document: documentMock,
@@ -312,16 +270,13 @@ const sandbox = {{
 }};
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
-
 vm.runInNewContext(src, sandbox, {{ filename: "dots.js" }});
 assert.ok(typeof domReady === "function", "DOMContentLoaded handler must register");
 domReady();
-
 (async () => {{
   await new Promise((r) => setImmediate(r));
   const clickHandlers = elStream._listeners.click || [];
   assert.ok(clickHandlers.length >= 1, "elStream click handler must register");
-
   const statusPill = makeEl();
   const resBox = makeEl();
   const actWrap = makeEl();
@@ -343,10 +298,8 @@ domReady();
     if (sel === "[data-proactive-card]") return proCard;
     return null;
   }};
-
   clickHandlers[0]({{ target: recallBtn }});
   for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
-
   const acceptCall = apiCalls.find((c) => c.url === "/api/dots/proactive/actions/accept");
   assert.ok(acceptCall, "recall_shares accept API must be called");
   assert.strictEqual(acceptCall.body.payload.mission_id, "msn_travel_vm");
@@ -359,7 +312,6 @@ domReady();
     apiCalls.some((c) => c.url === "/api/dots/missions/msn_travel_vm/files"),
     "refreshWorkspaceFiles must be triggered after mounting"
   );
-
   // Also test [不用了] dismiss-all dispatches both action_keys
   const dismissBtn = makeEl();
   dismissBtn.dataset = {{
@@ -377,7 +329,6 @@ domReady();
   }};
   clickHandlers[0]({{ target: dismissBtn }});
   for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
-
   const dismissedKeys = apiCalls
     .filter((c) => c.url === "/api/dots/proactive/actions/dismiss")
     .map((c) => c.body.action_key);
@@ -389,8 +340,6 @@ domReady();
 """
     proc_b = subprocess.run(["node", "-e", node_vm_script], capture_output=True, text=True)
     assert proc_b.returncode == 0, f"Node VM click execution failed:\n{proc_b.stderr}\n{proc_b.stdout}"
-
-    # Part C: Failed mount MUST raise before mark_used() so used_count stays 0!
     ws = tmp_path / "ws_mount_fail"
     ws.mkdir()
     with EventStore(ws / "events.db") as store:
@@ -410,7 +359,6 @@ domReady();
                 mission_id=inbox.mission_id,
                 auto_chat=False,
             )
-            # Delete source file on disk before recall -> mount fails!
             (ws / "dots_missions" / inbox.mission_id / "sources" / "qingcheng.md").unlink()
             with pytest.raises(ProactiveActionError):
                 rt.accept_proactive_action(
@@ -422,7 +370,6 @@ domReady();
             assert live_sh.used_count == 0
         finally:
             rt.close()
-
 
 def test_p0_2_cross_mission_share_mount_and_real_agent_loop_read(tmp_path: Path) -> None:
     """Recall mounts ShareItem read-only into target mission sources/, blocks symlinks, and AgentLoop reads it."""
@@ -447,8 +394,6 @@ def test_p0_2_cross_mission_share_mount_and_real_agent_loop_read(tmp_path: Path)
                 auto_chat=False,
             )
             sid = sh["share_id"]
-
-            # Symlink source file must be rejected cleanly without updating used_count
             sym_sh = rt.handle_mobile_share(
                 title="符号链接测试",
                 text="ok",
@@ -468,8 +413,6 @@ def test_p0_2_cross_mission_share_mount_and_real_agent_loop_read(tmp_path: Path)
                     payload={"share_ids": [sym_sh["share_id"]], "mission_id": travel.mission_id},
                 )
             assert rt.shares.get_shares_by_ids([sym_sh["share_id"]])[0].used_count == 0
-
-            # Real cross-mission mount into `travel`
             acc = rt.accept_proactive_action(
                 action_type="recall_shares",
                 action_key="recall-travel-1",
@@ -479,13 +422,10 @@ def test_p0_2_cross_mission_share_mount_and_real_agent_loop_read(tmp_path: Path)
             assert mounted_rel.startswith("sources/recalled_")
             assert acc["shares"][0]["mounted"] is True
             assert acc["shares"][0]["used_count"] == 1
-
             mounted_file = ws / "dots_missions" / travel.mission_id / mounted_rel
             assert mounted_file.is_file()
             mounted_text = mounted_file.read_text(encoding="utf-8")
             assert sid in mounted_text and "CHENGDU-9527" in mounted_text
-
-            # Now a real AgentLoop in `travel` reads the mounted file with `fs_read`!
             observed_contents: list[str] = []
             read_model = _ScriptedModel(
                 [
@@ -511,7 +451,6 @@ def test_p0_2_cross_mission_share_mount_and_real_agent_loop_read(tmp_path: Path)
             assert any("CHENGDU-9527" in out for out in observed_contents)
         finally:
             rt.close()
-
 
 def test_p0_3_per_share_content_read_verification_rejects_fs_list_and_title_parroting(
     tmp_path: Path,
@@ -550,8 +489,6 @@ def test_p0_3_per_share_content_read_verification_rejects_fs_list_and_title_parr
                 auto_chat=False,
             )
             id1, id2, id3 = s1["share_id"], s2["share_id"], s3["share_id"]
-
-            # Case 1: fs_list ONLY -> all 3 MUST be `needs_review` + radar `attention`
             rt.set_model_factory(
                 lambda: _ScriptedModel(
                     [
@@ -569,18 +506,10 @@ def test_p0_3_per_share_content_read_verification_rejects_fs_list_and_title_parr
             for sid in (id1, id2, id3):
                 assert rt.shares.get_shares_by_ids([sid])[0].processing_status == "needs_review"
                 assert rt.radar.get_item(f"ingest:{sid}")["status"] == "attention"
-
-            # Case 2: Title parroting with 0 tool calls -> MUST still be `needs_review`!
-            rt.set_model_factory(
-                lambda: _ScriptedModel(
-                    [{"action": "final", "thought": "parrot", "answer": "a_food.md b_traffic.md c_hotel.md 已整理"}]
-                )
-            )
+            rt.set_model_factory(lambda: _ScriptedModel([{"action": "final", "thought": "parrot", "answer": "a_food.md b_traffic.md c_hotel.md 已整理"}]))
             rt.run_chat(inbox.mission_id, message="再说一遍", wait=True, share_batch_ids=(id1, id2, id3))
             for sid in (id1, id2, id3):
                 assert rt.shares.get_shares_by_ids([sid])[0].processing_status == "needs_review"
-
-            # Case 3: Read ONLY #1 out of 3 -> #1 `processed`+`completed`, #2 & #3 `needs_review`+`attention`!
             rt.set_model_factory(
                 lambda: _ScriptedModel(
                     [
@@ -599,8 +528,6 @@ def test_p0_3_per_share_content_read_verification_rejects_fs_list_and_title_parr
             for unread_id in (id2, id3):
                 assert rt.shares.get_shares_by_ids([unread_id])[0].processing_status == "needs_review"
                 assert rt.radar.get_item(f"ingest:{unread_id}")["status"] == "attention"
-
-            # Case 4: Read remaining #2 & #3 -> both transition to `processed` + `completed`!
             rt.set_model_factory(
                 lambda: _ScriptedModel(
                     [
@@ -623,10 +550,8 @@ def test_p0_3_per_share_content_read_verification_rejects_fs_list_and_title_parr
         finally:
             rt.close()
 
-
 def test_p0_4_paused_and_approval_share_lifecycle_and_sync_wait_drain(tmp_path: Path) -> None:
     """PAUSED shares do not auto-restart; AWAITING_APPROVAL inherits share_batch_ids; wait=True drains queue."""
-    # Part A: User pauses running share batch -> share stays `paused`, NO queued self-restart!
     ws_pause = tmp_path / "ws_p04_pause"
     ws_pause.mkdir()
     pause_gate = threading.Event()
@@ -652,26 +577,21 @@ def test_p0_4_paused_and_approval_share_lifecycle_and_sync_wait_drain(tmp_path: 
             )
             sid = sh["share_id"]
             mid = sh["mission_id"]
-
-            # Wait briefly until background run started & hits pause_gate, then user pauses mission
             deadline = time.time() + 3.0
             while time.time() < deadline and pause_model.calls < 1:
                 time.sleep(0.02)
             rt_p.pause_mission(mid, actor="owner", reason="user_paused_during_share")
             pause_gate.set()
-
             deadline = time.time() + 4.0
             while time.time() < deadline:
                 cur = rt_p.shares.get_shares_by_ids([sid])[0]
                 if cur.processing_status == "paused":
                     break
                 time.sleep(0.05)
-
             time.sleep(0.2)
             final_s = rt_p.shares.get_shares_by_ids([sid])[0]
             assert final_s.processing_status == "paused"
             assert pause_model.calls == 1, f"expected zero restart after PAUSED, saw {pause_model.calls} calls"
-            # Another inbound share while paused stays `queued` and refuses to awaken paused mission
             sh_extra = rt_p.handle_mobile_share(
                 title="暂停期间新分享",
                 text="等待恢复后再处理。",
@@ -683,8 +603,6 @@ def test_p0_4_paused_and_approval_share_lifecycle_and_sync_wait_drain(tmp_path: 
             assert pause_model.calls == 1
         finally:
             rt_p.close()
-
-    # Part B: AWAITING_APPROVAL -> `awaiting_approval` -> `approve_outbox` preserves `share_batch_ids` -> settles!
     ws_appr = tmp_path / "ws_p04_appr"
     ws_appr.mkdir()
     with EventStore(ws_appr / "events.db") as store_a:
@@ -713,9 +631,7 @@ def test_p0_4_paused_and_approval_share_lifecycle_and_sync_wait_drain(tmp_path: 
             inbox = rt_a.create_mission(
                 title="📱 手机分享收件箱",
                 objective="inbox",
-                constraints=MissionConstraints(
-                    allowed_tools=("ext_send", "fs_read", "fs_list", "fs_write")
-                ),
+                constraints=MissionConstraints(allowed_tools=("ext_send", "fs_read", "fs_list", "fs_write")),
             )
             sh_ap = rt_a.handle_mobile_share(
                 title="需签批同步笔记",
@@ -744,11 +660,9 @@ def test_p0_4_paused_and_approval_share_lifecycle_and_sync_wait_drain(tmp_path: 
             )
             assert park_res["result"]["status"] == "AWAITING_APPROVAL"
             assert rt_a.shares.get_shares_by_ids([ap_sid])[0].processing_status == "awaiting_approval"
-
             pending = rt_a.list_approvals(mission_id=inbox.mission_id, status="AWAITING_APPROVAL")
             assert len(pending) == 1
             outbox_id = pending[0]["outbox_id"]
-
             rt_a.set_model_factory(
                 lambda: _ScriptedModel(
                     [
@@ -767,18 +681,14 @@ def test_p0_4_paused_and_approval_share_lifecycle_and_sync_wait_drain(tmp_path: 
             assert rt_a.radar.get_item(f"ingest:{ap_sid}")["status"] == "completed"
         finally:
             rt_a.close()
-
-    # Part C: Synchronous `wait=True` normal chat holds inbox busy while share arrives -> drains after `COMPLETED`!
     ws_sync = tmp_path / "ws_p04_sync"
     ws_sync.mkdir()
     sync_gate = threading.Event()
     sync_started = threading.Event()
-
     class _SyncThenShareModel:
         def __init__(self) -> None:
             self.calls = 0
             self.model = "fake-sync-drain"
-
         def complete(self, _messages: list[Message], **_kwargs: Any) -> Completion:
             self.calls += 1
             if self.calls == 1:
@@ -794,7 +704,6 @@ def test_p0_4_paused_and_approval_share_lifecycle_and_sync_wait_drain(tmp_path: 
             else:
                 payload = {"action": "final", "thought": "done", "answer": "已读完排队分享"}
             return Completion(text=json.dumps(payload), model=self.model, prompt_tokens=10, completion_tokens=10)
-
     sync_model = _SyncThenShareModel()
     with EventStore(ws_sync / "events.db") as store_s:
         rt_s = DotsRuntime(
@@ -806,14 +715,11 @@ def test_p0_4_paused_and_approval_share_lifecycle_and_sync_wait_drain(tmp_path: 
         try:
             inbox = rt_s.create_mission(title="📱 手机分享收件箱", objective="inbox")
             holder: dict[str, Any] = {}
-
             def _run_sync() -> None:
                 holder["out"] = rt_s.run_chat(inbox.mission_id, message="同步对话", wait=True)
-
             t = threading.Thread(target=_run_sync, daemon=True)
             t.start()
             assert sync_started.wait(timeout=3.0)
-
             sh_q = rt_s.handle_mobile_share(
                 title="同步期间入队分享",
                 text="等待同步对话结束后自动消化。",
@@ -822,11 +728,9 @@ def test_p0_4_paused_and_approval_share_lifecycle_and_sync_wait_drain(tmp_path: 
                 auto_chat=True,
             )
             assert sh_q["dispatched"] is False and sh_q["processing_status"] == "queued"
-
             sync_gate.set()
             t.join(timeout=5.0)
             assert holder["out"]["result"]["status"] == "COMPLETED"
-
             deadline = time.time() + 5.0
             while time.time() < deadline:
                 cur = rt_s.shares.get_shares_by_ids([sh_q["share_id"]])[0]
@@ -837,12 +741,10 @@ def test_p0_4_paused_and_approval_share_lifecycle_and_sync_wait_drain(tmp_path: 
         finally:
             rt_s.close()
 
-
 def test_supporting_channel_dedup_version_guard_valarm_atomic_idempotency_and_multiclause_parser(
     tmp_path: Path,
 ) -> None:
     """Verifies supporting Wave 2.4.1 reliability & UX updates end to end."""
-    # 1. Multi-event parser preserves separate clause titles & deadlines
     ref_now = datetime(2026, 12, 16, 7, 50, 0, tzinfo=UTC)
     cands = extract_commitment_candidates(
         "明天上午九点交材料，后天晚上八点开会",
@@ -853,38 +755,31 @@ def test_supporting_channel_dedup_version_guard_valarm_atomic_idempotency_and_mu
     assert "材料" in cands[0]["title"] and "开会" not in cands[0]["title"]
     assert "开会" in cands[1]["title"]
     assert cands[0]["due_at"] != cands[1]["due_at"]
-
-    # 2. Multi-channel retry deduplication + reminder_version optimistic lock + `.ics` VALARM
     class _CountingOkChannel:
         def __init__(self, name: str) -> None:
             self.name = name
             self.enabled = True
             self.sent_count = 0
-
         def send(self, _msg: NotificationMessage) -> DeliveryReceipt:
             self.sent_count += 1
             return DeliveryReceipt(channel_name=self.name, ok=True, detail="ok")
-
     class _OnceFailChannel:
         def __init__(self, name: str) -> None:
             self.name = name
             self.enabled = True
             self.fail_next = True
             self.sent_count = 0
-
         def send(self, _msg: NotificationMessage) -> DeliveryReceipt:
             self.sent_count += 1
             if self.fail_next:
                 self.fail_next = False
                 return DeliveryReceipt(channel_name=self.name, ok=False, detail="timeout")
             return DeliveryReceipt(channel_name=self.name, ok=True, detail="recovered")
-
     ws = tmp_path / "ws_supporting"
     ws.mkdir()
     mac_ch = _CountingOkChannel("macos")
     hook_ch = _OnceFailChannel("webhook")
     channels = ChannelDispatcher([mac_ch, hook_ch])  # type: ignore[list-item]
-
     with EventStore(ws / "events.db") as store:
         rt = DotsRuntime(
             store=store,
@@ -905,23 +800,17 @@ def test_supporting_channel_dedup_version_guard_valarm_atomic_idempotency_and_mu
             assert acc["has_external_channel"] is True
             assert "到点通知你" in acc["delivery_hint"]
             assert "BEGIN:VALARM" in acc["ics"] and "TRIGGER:-PT121M" in acc["ics"]
-
             cid = acc["commitment"]["commitment_id"]
-            # Tick #1: macOS succeeds, webhook fails -> retryable with reminder_delivered_channels=["macos"]
             rt.triggers.tick(now_iso="2026-12-16T10:00:00Z")
             c_mid = rt.proactive.get_commitment(cid)
             assert c_mid is not None and c_mid.reminder_status == "retryable"
             assert c_mid.reminder_delivered_channels == ("macos",)
             assert mac_ch.sent_count == 1 and hook_ch.sent_count == 1
-
-            # Tick #2 (+65s): macOS MUST BE SKIPPED (still sent_count == 1), webhook succeeds -> `delivered`!
             rt.triggers.tick(now_iso="2026-12-16T10:01:05Z")
             c_done = rt.proactive.get_commitment(cid)
             assert c_done is not None and c_done.reminder_status == "delivered"
             assert mac_ch.sent_count == 1, f"macOS duplicated! count={mac_ch.sent_count}"
             assert hook_ch.sent_count == 2
-
-            # Version lock: claim reminder -> user edits reminder_at (bumps version) -> stale outcome is ignored!
             c2 = rt.create_commitment(title="版本冲突测试", due_at=due_dt, reminder_at=rem_dt)
             c2_id = c2["commitment_id"]
             claimed = rt.proactive.claim_due_reminders(now_dt=t0)
@@ -931,8 +820,6 @@ def test_supporting_channel_dedup_version_guard_valarm_atomic_idempotency_and_mu
             edited = rt.update_commitment(c2_id, due_at="2026-12-16T13:00:00Z", reminder_at=new_rem)
             assert edited["reminder_version"] == old_ver + 1
             assert edited["reminder_status"] == "scheduled"
-
-            # Stale worker tries to write `retryable` with old_ver -> must NOT clobber edited schedule!
             rt.proactive.record_reminder_outcome(
                 c2_id,
                 outcome="retryable",
@@ -944,8 +831,6 @@ def test_supporting_channel_dedup_version_guard_valarm_atomic_idempotency_and_mu
             assert after_stale.reminder_status == "scheduled"
             assert after_stale.reminder_at == new_rem
             assert after_stale.due_at == "2026-12-16T13:00:00Z"
-
-            # Mission-scoped client_share_id: same client_share_id across different missions stays distinct
             m1 = rt.create_mission(title="M1", objective="1")
             m2 = rt.create_mission(title="M2", objective="2")
             s_m1 = rt.handle_mobile_share(
@@ -965,20 +850,16 @@ def test_supporting_channel_dedup_version_guard_valarm_atomic_idempotency_and_mu
             assert s_m1["share_id"] != s_m2["share_id"]
         finally:
             rt.close()
-
-    # 3. Concurrent atomic idempotency + live status replay hydration + honest no-channel hint + HTTP contract
     ws_http = tmp_path / "ws_http_p0"
     app = create_app(Settings(workspace=WorkspaceSettings(root=str(ws_http))))
     with TestClient(app) as client:
         rt_h: DotsRuntime = app.state.daedalus.dots
-        # No external channels enabled in fresh TestClient app -> honest `has_external_channel=False`
         barrier = threading.Barrier(4)
         payload = {
             "title": "并发幂等提醒",
             "due_at": (datetime.now(UTC) + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "reminder_at": (datetime.now(UTC) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
-
         def _worker() -> dict[str, Any]:
             barrier.wait(timeout=3.0)
             return rt_h.accept_proactive_action(
@@ -986,11 +867,9 @@ def test_supporting_channel_dedup_version_guard_valarm_atomic_idempotency_and_mu
                 action_key="concurrent-same-key",
                 payload=payload,
             )
-
         with ThreadPoolExecutor(max_workers=4) as pool:
             futs = [pool.submit(_worker) for _ in range(4)]
             results = [f.result(timeout=5.0) for f in futs]
-
         created_ids = {r["commitment"]["commitment_id"] for r in results}
         assert len(created_ids) == 1
         assert sum(1 for r in results if r.get("idempotent_replay")) == 3
@@ -998,8 +877,6 @@ def test_supporting_channel_dedup_version_guard_valarm_atomic_idempotency_and_mu
         first_non_replay = next(r for r in results if not r.get("idempotent_replay"))
         assert first_non_replay["has_external_channel"] is False
         assert "未启用" in first_non_replay["delivery_hint"]
-
-        # Complete the commitment, then replay `action_key` -> must reflect live `completed` status!
         patch_res = client.patch(
             f"/api/dots/commitments/{only_id}",
             json={"status": "completed", "due_at": "2026-12-20T10:00:00Z"},
@@ -1007,7 +884,6 @@ def test_supporting_channel_dedup_version_guard_valarm_atomic_idempotency_and_mu
         assert patch_res.status_code == 200
         assert patch_res.json()["commitment"]["status"] == "completed"
         assert patch_res.json()["commitment"]["due_at"] == "2026-12-20T10:00:00Z"
-
         replayed = rt_h.accept_proactive_action(
             action_type="create_reminder",
             action_key="concurrent-same-key",
@@ -1015,7 +891,6 @@ def test_supporting_channel_dedup_version_guard_valarm_atomic_idempotency_and_mu
         )
         assert replayed.get("idempotent_replay") is True
         assert replayed["commitment"]["status"] == "completed"
-
         list_res = client.get("/api/dots/commitments")
         assert list_res.status_code == 200
         body = list_res.json()

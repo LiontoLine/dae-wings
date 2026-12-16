@@ -274,11 +274,7 @@ class EvidenceLedger:
                     if stripped.startswith("#"):
                         first_heading = stripped[:80]
                         break
-                summary = (
-                    f"{first_heading} ({len(content)} chars)"
-                    if first_heading
-                    else _compact_one_line(raw_out or f"updated {path}", 140)
-                )
+                summary = f"{first_heading} ({len(content)} chars)" if first_heading else _compact_one_line(raw_out or f"updated {path}", 140)
                 self.add_entry(
                     EvidenceEntry(
                         entry_id=f"artifact:{path}",
@@ -341,9 +337,7 @@ class EvidenceLedger:
                     return
                 if isinstance(parsed.get("sources"), list):
                     listed = [
-                        f"{s.get('path')} @{s.get('short_hash', '')}".strip()
-                        for s in parsed["sources"][:8]
-                        if isinstance(s, dict) and s.get("path")
+                        f"{s.get('path')} @{s.get('short_hash', '')}".strip() for s in parsed["sources"][:8] if isinstance(s, dict) and s.get("path")
                     ]
                     if listed:
                         self.add_entry(
@@ -360,11 +354,7 @@ class EvidenceLedger:
                         )
                     return
                 if isinstance(parsed.get("open_tasks"), list) and parsed["open_tasks"]:
-                    tasks = [
-                        f"{t.get('path', '')}: {t.get('text', '')}".strip(": ")
-                        for t in parsed["open_tasks"][:5]
-                        if isinstance(t, dict)
-                    ]
+                    tasks = [f"{t.get('path', '')}: {t.get('text', '')}".strip(": ") for t in parsed["open_tasks"][:5] if isinstance(t, dict)]
                     self.add_entry(
                         EvidenceEntry(
                             entry_id="source_open_tasks",
@@ -475,9 +465,7 @@ class WorkingTurnRecord:
 
     def render_tool_results_message(self, *, distilled: bool = False) -> str:
         if self.protocol_error:
-            return (
-                f"PROTOCOL_ERROR: {self.protocol_error}. Reply with a single valid JSON object matching the protocol."
-            )
+            return f"PROTOCOL_ERROR: {self.protocol_error}. Reply with a single valid JSON object matching the protocol."
         if not distilled:
             return "TOOL_RESULTS:\n" + json.dumps(self.tool_observations, ensure_ascii=False, separators=(",", ":"))
         compact_obs: list[dict[str, Any]] = []
@@ -571,9 +559,7 @@ def _build_working_state_anchor(
     if blockers:
         lines.append("BLOCKERS: " + " | ".join(_compact_one_line(b, 100) for b in blockers))
     if steering_directives:
-        lines.append(
-            "ACTIVE_HUMAN_STEERING: " + " ; ".join(_compact_one_line(s, 140) for s in steering_directives[-4:])
-        )
+        lines.append("ACTIVE_HUMAN_STEERING: " + " ; ".join(_compact_one_line(s, 140) for s in steering_directives[-4:]))
 
     evidence_block = ledger.render_for_anchor(
         max_tokens=max_evidence_tokens,
@@ -695,12 +681,7 @@ class ContextAssembler:
             # so Turn 1 of a fresh mission stays ultra-clean, while resumed or multi-turn
             # tasks always get the U-shaped recency anchor!
             needs_anchor = bool(
-                working_turns
-                or clean_prior
-                or steering_directives
-                or ledger.entries
-                or progress.completed_items
-                or progress.pending_items
+                working_turns or clean_prior or steering_directives or ledger.entries or progress.completed_items or progress.pending_items
             )
             if needs_anchor:
                 anchor_text = _build_working_state_anchor(
@@ -725,9 +706,7 @@ class ContextAssembler:
                 task_sections.append(folded_turns_summary)
                 slot_turns += estimate_tokens(folded_turns_summary)
             if steering_directives and not turns_kept:
-                steer_body = "HUMAN_LIVE_STEERING (AUTHORITATIVE CONSTRAINTS):\n" + "\n".join(
-                    f"- {d}" for d in steering_directives[-6:]
-                )
+                steer_body = "HUMAN_LIVE_STEERING (AUTHORITATIVE CONSTRAINTS):\n" + "\n".join(f"- {d}" for d in steering_directives[-6:])
                 task_sections.append(steer_body)
                 slot_steer += estimate_tokens(steer_body)
 
@@ -781,9 +760,7 @@ class ContextAssembler:
                 if is_last_turn:
                     prefix_blocks: list[str] = []
                     if steering_directives:
-                        steer_body = "HUMAN_LIVE_STEERING (AUTHORITATIVE CONSTRAINTS):\n" + "\n".join(
-                            f"- {d}" for d in steering_directives[-6:]
-                        )
+                        steer_body = "HUMAN_LIVE_STEERING (AUTHORITATIVE CONSTRAINTS):\n" + "\n".join(f"- {d}" for d in steering_directives[-6:])
                         prefix_blocks.append(steer_body)
                         slot_steer += estimate_tokens(steer_body)
                     if anchor_text:
@@ -911,9 +888,7 @@ class ContextAssembler:
                 prior_summary = _fold_prior_history(clean_prior)[:1200]
                 prior_items = []
             if folded_turns:
-                folded_turns_summary = "[CONTEXT_COMPACTED] Earlier turns folded:\n" + "\n".join(
-                    r.folded_one_line() for r in folded_turns[-4:]
-                )
+                folded_turns_summary = "[CONTEXT_COMPACTED] Earlier turns folded:\n" + "\n".join(r.folded_one_line() for r in folded_turns[-4:])
             sys_text = _trim_relevant_memories_section(sys_text)
             anchor_ev_tokens = min(anchor_ev_tokens, 420)
             anchor_ev_items = 5

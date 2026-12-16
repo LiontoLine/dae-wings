@@ -29,11 +29,7 @@ def default_config() -> Path:
     path = root / "console.toml"
     if not path.exists():
         root.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            "[workspace]\nroot = "
-            + json.dumps(str(root / "workspace"))
-            + '\n[service]\nhost = "127.0.0.1"\nport = 13499\n'
-        )
+        path.write_text("[workspace]\nroot = " + json.dumps(str(root / "workspace")) + '\n[service]\nhost = "127.0.0.1"\nport = 13499\n')
         path.chmod(0o600)
     return path
 
@@ -107,11 +103,7 @@ def request_control(settings, action: str, note: str = "") -> dict:
 def pending_note(settings) -> str:
     _, state_path, request_path = _paths(settings)
     state, request = _read(state_path), _read(request_path)
-    if (
-        managed_control(settings)["managed"]
-        and request.get("token") == state.get("token")
-        and request.get("backend_pid") == os.getpid()
-    ):
+    if managed_control(settings)["managed"] and request.get("token") == state.get("token") and request.get("backend_pid") == os.getpid():
         return str(request.get("note", ""))[:2000]
     return ""
 
@@ -123,9 +115,7 @@ def _health(settings, child_pid: int) -> dict:
         host = "127.0.0.1"
     from daedalus.service.access import owner_headers
 
-    request = urllib.request.Request(
-        f"http://{host}:{settings.service.port}/api/health", headers=owner_headers(settings)
-    )
+    request = urllib.request.Request(f"http://{host}:{settings.service.port}/api/health", headers=owner_headers(settings))
     with opener.open(request, timeout=2) as response:
         payload = json.load(response)
     if payload.get("process_id") != child_pid or not payload.get("service_session_id"):
@@ -218,11 +208,7 @@ def supervise(config: Path, *, ready_timeout: float = 30, lock_timeout: float = 
             if ready:
                 while child.poll() is None and not stop.is_set():
                     request = _read(request_path)
-                    if (
-                        request.get("token") == token
-                        and request.get("backend_pid") == child.pid
-                        and request.get("action") in {"stop", "restart"}
-                    ):
+                    if request.get("token") == token and request.get("backend_pid") == child.pid and request.get("action") in {"stop", "restart"}:
                         action = request["action"]
                         break
                     stop.wait(0.2)
@@ -298,9 +284,7 @@ def command(action: str, config: Path, *, open_browser=False, wait_timeout=35) -
         deadline = time.monotonic() + wait_timeout
         while time.monotonic() < deadline:
             current = _read(state_path)
-            if current.get("status") == "stopped" and (
-                current.get("checkpoint_saved") is False or current.get("exit_code", 0) != 0
-            ):
+            if current.get("status") == "stopped" and (current.get("checkpoint_saved") is False or current.get("exit_code", 0) != 0):
                 raise DaedalusError("服务已退出，但断点保存未获确认；不会自动重开。请检查工作区 .service/service.log")
             if current.get("status") == "stopped" and action == "stop":
                 return {

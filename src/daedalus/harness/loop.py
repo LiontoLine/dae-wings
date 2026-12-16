@@ -79,14 +79,8 @@ class LoopConfig:
 
 
 _THINKING_GUIDANCE: dict[str, str] = {
-    "low": (
-        "Thinking effort: LOW (fast). Be concise and direct, avoid unnecessary extra tool "
-        "hops, and deliver a clear answer promptly."
-    ),
-    "medium": (
-        "Thinking effort: MEDIUM (balanced). Plan clearly, verify key facts with tools when "
-        "needed, and present well-structured results."
-    ),
+    "low": ("Thinking effort: LOW (fast). Be concise and direct, avoid unnecessary extra tool hops, and deliver a clear answer promptly."),
+    "medium": ("Thinking effort: MEDIUM (balanced). Plan clearly, verify key facts with tools when needed, and present well-structured results."),
     "high": (
         "Thinking effort: HIGH (deep). Decompose the task thoroughly, cross-check files and "
         "assumptions before concluding, highlight risks/trade-offs, and deliver a comprehensive "
@@ -104,9 +98,7 @@ _ROLE_GUIDANCE: dict[str, str] = {
         "Role preset: Meeting & Notes Specialist. Separate '已决定', '待确认', and '行动项' (- [ ] / - [x]). "
         "Cite source headings, flag conflicting notes explicitly, and write '未明确' for missing owners or dates."
     ),
-    "coder": (
-        "Role preset: Supervised Engineering Specialist. Confirm target repo/scope and use verified tools cleanly."
-    ),
+    "coder": ("Role preset: Supervised Engineering Specialist. Confirm target repo/scope and use verified tools cleanly."),
 }
 
 
@@ -526,18 +518,10 @@ class AgentLoop:
                 core = self.memory.core_memories(scopes=scopes, limit=8)
                 if core:
                     core_ids = {m.memory_id for m in core}
-                    core_lines = [
-                        f"- [{m.layer.value} T={m.live_temperature():.2f}] "
-                        f"{m.memory_key or m.memory_id}: {m.content[:240]}"
-                        for m in core
-                    ]
+                    core_lines = [f"- [{m.layer.value} T={m.live_temperature():.2f}] {m.memory_key or m.memory_id}: {m.content[:240]}" for m in core]
                     sections.append("=== CORE MEMORY BASELINE (HOT) ===\n" + "\n".join(core_lines))
 
-                recall_query = (
-                    f"{bundle.mission.objective}\n{user_message.strip()}".strip()
-                    if user_message.strip()
-                    else bundle.mission.objective
-                )
+                recall_query = f"{bundle.mission.objective}\n{user_message.strip()}".strip() if user_message.strip() else bundle.mission.objective
                 recalled = self.memory.recall(
                     recall_query,
                     scopes=scopes,
@@ -547,8 +531,7 @@ class AgentLoop:
                 extra_hits = [h for h in recalled if h.record.memory_id not in core_ids]
                 if extra_hits:
                     mem_lines = [
-                        f"- [{h.record.layer.value} T={h.temperature:.2f}] "
-                        f"{h.record.memory_key or h.record.memory_id}: {h.rendered_content[:240]}"
+                        f"- [{h.record.layer.value} T={h.temperature:.2f}] {h.record.memory_key or h.record.memory_id}: {h.rendered_content[:240]}"
                         for h in extra_hits
                     ]
                     recalled_block = "=== RELEVANT PERSONAL MEMORIES ===\n" + "\n".join(mem_lines)
@@ -563,9 +546,7 @@ class AgentLoop:
         if recalled_block:
             sections.append(recalled_block)
 
-        sections.append(
-            "=== REGISTERED TOOLS ===\n" + json.dumps(tool_specs, ensure_ascii=False, separators=(",", ":"))
-        )
+        sections.append("=== REGISTERED TOOLS ===\n" + json.dumps(tool_specs, ensure_ascii=False, separators=(",", ":")))
         return "\n\n".join(sections)
 
     def _format_observation(self, result: Any) -> dict[str, Any]:
@@ -739,9 +720,7 @@ class AgentLoop:
                 rec_after = self.executor.outbox.get(oid) if self.executor.outbox is not None else None
                 if rec_after is None or rec_after.status.value != "AWAITING_APPROVAL":
                     resolved_ids.add(oid)
-            remaining_blockers = tuple(
-                b for b in current_progress.open_blockers if not any(oid in b for oid in resolved_ids)
-            )
+            remaining_blockers = tuple(b for b in current_progress.open_blockers if not any(oid in b for oid in resolved_ids))
             current_progress = ProgressArtifact(
                 mission_id=current_progress.mission_id,
                 session_id=current_progress.session_id,
@@ -751,9 +730,7 @@ class AgentLoop:
                 open_blockers=remaining_blockers,
                 constraints_digest=active_constraints.digest(),
             )
-            initial_parts.append(
-                "APPROVED_OUTBOX_RESULTS:\n" + json.dumps(approved_obs, ensure_ascii=False, separators=(",", ":"))
-            )
+            initial_parts.append("APPROVED_OUTBOX_RESULTS:\n" + json.dumps(approved_obs, ensure_ascii=False, separators=(",", ":")))
 
         current_task_content = "\n\n".join(initial_parts)
         current_user_ask = user_message.strip() or bundle.mission.objective
@@ -768,9 +745,7 @@ class AgentLoop:
         persisted_tokens = 0
         turns_executed = 0
         final_answer = ""
-        target_status = (
-            external_target_status if externally_stopped and external_target_status is not None else RunState.PAUSED
-        )
+        target_status = external_target_status if externally_stopped and external_target_status is not None else RunState.PAUSED
         stop_reason = external_stop_reason if externally_stopped else "max_turns_reached"
         started_mono = time.monotonic()
 
@@ -834,9 +809,7 @@ class AgentLoop:
                 latest_mission = self.missions.get_mission(mission_id)
                 if latest_mission is not None:
                     if latest_mission.constraints_version > seen_steering_version:
-                        new_directives = [
-                            d for d in latest_mission.steering_history if d.version > seen_steering_version
-                        ]
+                        new_directives = [d for d in latest_mission.steering_history if d.version > seen_steering_version]
                         active_constraints = latest_mission.constraints
                         seen_steering_version = latest_mission.constraints_version
                         current_progress = _apply_progress_patch(
@@ -845,9 +818,7 @@ class AgentLoop:
                             constraints_digest=active_constraints.digest(),
                         )
                         for directive in new_directives:
-                            steering_directives.append(
-                                f"[v{directive.version} by {directive.actor}] {directive.instruction}"
-                            )
+                            steering_directives.append(f"[v{directive.version} by {directive.actor}] {directive.instruction}")
                         self._emit(
                             "steering_applied",
                             mission_id=mission_id,
@@ -998,8 +969,7 @@ class AgentLoop:
                                 Message(
                                     role="user",
                                     content=(
-                                        "上一轮回复因达到长度上限被截断。请继续输出完整且合法的"
-                                        "单个 JSON 对象，保持结构精炼清晰，避免再次超长。"
+                                        "上一轮回复因达到长度上限被截断。请继续输出完整且合法的单个 JSON 对象，保持结构精炼清晰，避免再次超长。"
                                     ),
                                 ),
                             ]
@@ -1174,9 +1144,7 @@ class AgentLoop:
                         turn=turn,
                         call_id=call.call_id,
                         tool_name=call.tool_name,
-                        arguments_preview=redact_text(
-                            json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":"))
-                        )[:240],
+                        arguments_preview=redact_text(json.dumps(call.arguments, ensure_ascii=False, separators=(",", ":")))[:240],
                     )
                     res = self.executor.execute(
                         call,
@@ -1380,9 +1348,7 @@ class AgentLoop:
                     self.memory.clear_working(f"session:{session.session_id}", actor=actor)
                 except Exception:  # noqa: BLE001 - non-fatal scratchpad cleanup
                     pass
-            if self.config.auto_record_episodic and (
-                target_status is RunState.COMPLETED or current_progress.completed_items
-            ):
+            if self.config.auto_record_episodic and (target_status is RunState.COMPLETED or current_progress.completed_items):
                 summary_text = redact_text(
                     f"Mission {bundle.mission.title or mission_id} session {session.session_id} "
                     f"finished with {target_status.value} ({stop_reason}). "

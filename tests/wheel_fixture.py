@@ -10,9 +10,7 @@ from pathlib import Path
 import zipfile
 
 
-def make_wheel(
-    root: Path, name="demo-dep", version="1.0", *, requires=(), extra_files=None
-) -> Path:
+def make_wheel(root: Path, name="demo-dep", version="1.0", *, requires=(), extra_files=None) -> Path:
     dist = name.replace("-", "_")
     prefix = f"{dist}-{version}.dist-info"
     metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"

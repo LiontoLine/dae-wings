@@ -153,9 +153,7 @@ class ToolOutbox:
         return OutboxRecord.from_row(row) if row else None
 
     def get_by_idempotency_key(self, idempotency_key: str) -> OutboxRecord | None:
-        row = self.store.connection.execute(
-            "SELECT * FROM tool_outbox WHERE idempotency_key = ?", (idempotency_key,)
-        ).fetchone()
+        row = self.store.connection.execute("SELECT * FROM tool_outbox WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
         return OutboxRecord.from_row(row) if row else None
 
     def prepare(
@@ -175,9 +173,7 @@ class ToolOutbox:
         now = utc_now()
 
         with self.store.transaction() as connection:
-            existing_row = connection.execute(
-                "SELECT * FROM tool_outbox WHERE idempotency_key = ?", (idem_key,)
-            ).fetchone()
+            existing_row = connection.execute("SELECT * FROM tool_outbox WHERE idempotency_key = ?", (idem_key,)).fetchone()
             if existing_row is not None:
                 record = OutboxRecord.from_row(existing_row)
                 if record.tool_name != spec.name or record.args_digest != args_digest:

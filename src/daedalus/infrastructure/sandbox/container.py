@@ -93,9 +93,7 @@ class ContainerDriver:
         runtime = self.resolve_runtime()
         if runtime is None:
             return self._unavailable(
-                "no working container runtime found. Probed: "
-                + ", ".join(CANDIDATE_BINARIES)
-                + ". A CLI without a running daemon is not a runtime."
+                "no working container runtime found. Probed: " + ", ".join(CANDIDATE_BINARIES) + ". A CLI without a running daemon is not a runtime."
             )
         return IsolationReport(
             driver=self.name,
@@ -125,12 +123,9 @@ class ContainerDriver:
             identity=Capability(
                 "non-root",
                 True,
-                "uses the service user's non-root UID/GID where available, otherwise nobody; "
-                "all capabilities dropped and no-new-privileges",
+                "uses the service user's non-root UID/GID where available, otherwise nobody; all capabilities dropped and no-new-privileges",
             ),
-            detail=(
-                f"container isolation through {runtime.binary} ({'rootless' if runtime.rootless else 'rootful daemon'})"
-            ),
+            detail=(f"container isolation through {runtime.binary} ({'rootless' if runtime.rootless else 'rootful daemon'})"),
         )
 
     def resolve_runtime(self) -> ContainerRuntime | None:
@@ -199,8 +194,7 @@ class ContainerDriver:
             identity=Capability("service user", False, "no privilege change"),
             detail=detail,
             missing_prerequisites=(
-                "install and start a container runtime (for example `colima start`, or "
-                "Docker Desktop) so that `docker info` succeeds",
+                "install and start a container runtime (for example `colima start`, or Docker Desktop) so that `docker info` succeeds",
             ),
         )
 
@@ -282,8 +276,7 @@ class ContainerDriver:
         runtime = self.resolve_runtime()
         if runtime is None:
             raise ContainerUnavailable(
-                "no usable container runtime: `docker info` and `podman info` both failed. "
-                "Select the host-process or seatbelt driver instead."
+                "no usable container runtime: `docker info` and `podman info` both failed. Select the host-process or seatbelt driver instead."
             )
         argv = self.build_argv(
             runtime=runtime,

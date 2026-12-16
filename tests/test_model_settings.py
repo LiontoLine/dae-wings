@@ -52,9 +52,7 @@ def test_a_non_loopback_endpoint_requires_an_acknowledgement() -> None:
     operator says they know, and the reason names the host.
     """
     with pytest.raises(ModelOverrideRejected) as caught:
-        model_settings.build(
-            base_url="https://api.example.com/v1", model="gpt-4o-mini", api_key="k"
-        )
+        model_settings.build(base_url="https://api.example.com/v1", model="gpt-4o-mini", api_key="k")
     assert "不是本机地址" in str(caught.value)
     assert "api.example.com" in str(caught.value)
 
@@ -92,14 +90,10 @@ def test_a_key_pasted_into_the_model_field_is_refused() -> None:
 
 def test_loopback_endpoints_need_no_acknowledgement() -> None:
     for host in ("127.0.0.1", "localhost", "127.0.0.53"):
-        override = model_settings.build(
-            base_url=f"http://{host}:11434/v1", model="m", api_key=""
-        )
+        override = model_settings.build(base_url=f"http://{host}:11434/v1", model="m", api_key="")
         assert override.is_loopback, host
     # An empty key is legitimate for a local runtime and must not be refused.
-    assert model_settings.build(
-        base_url="http://127.0.0.1:11434/v1", model="m", api_key=""
-    ).fingerprint() == ""
+    assert model_settings.build(base_url="http://127.0.0.1:11434/v1", model="m", api_key="").fingerprint() == ""
 
 
 def test_the_timeout_is_bounded() -> None:
@@ -114,9 +108,7 @@ def test_the_timeout_is_bounded() -> None:
 
 def test_the_key_is_never_returned_and_only_a_fingerprint_is() -> None:
     """Everything the console sees about the key is a fingerprint it cannot reverse."""
-    override = model_settings.build(
-        base_url="http://127.0.0.1:11434/v1", model="m", api_key=SECRET
-    )
+    override = model_settings.build(base_url="http://127.0.0.1:11434/v1", model="m", api_key=SECRET)
     payload = override.describe()
     rendered = json.dumps(payload, ensure_ascii=False)
     assert SECRET not in rendered
@@ -124,17 +116,13 @@ def test_the_key_is_never_returned_and_only_a_fingerprint_is() -> None:
     assert payload["key_fingerprint"]
     assert SECRET not in payload["key_fingerprint"]
     # Stable, so two keys can be told apart, and different keys give different tags.
-    other = model_settings.build(
-        base_url="http://127.0.0.1:11434/v1", model="m", api_key=SECRET + "x"
-    )
+    other = model_settings.build(base_url="http://127.0.0.1:11434/v1", model="m", api_key=SECRET + "x")
     assert other.fingerprint() != override.fingerprint()
 
 
 def test_temporary_override_does_not_claim_secure_persistence() -> None:
     """Building a temporary connection cannot imply a successful keychain save."""
-    override = model_settings.build(
-        base_url="http://127.0.0.1:11434/v1", model="m", api_key=SECRET
-    )
+    override = model_settings.build(base_url="http://127.0.0.1:11434/v1", model="m", api_key=SECRET)
     assert override.describe()["persisted"] is False
     report = model_settings.report(_settings(Path("/tmp")), override)
     assert report["persisted"] is False
@@ -143,7 +131,7 @@ def test_temporary_override_does_not_claim_secure_persistence() -> None:
 
 
 def test_the_report_says_where_each_value_came_from(tmp_path, monkeypatch) -> None:
-    """"Which model is answering?" has three possible answers and they must be distinguishable."""
+    """ "Which model is answering?" has three possible answers and they must be distinguishable."""
     settings = _settings(tmp_path)
     monkeypatch.setenv("DAEDALUS_TEST_KEY", "from-the-environment")
 
@@ -153,9 +141,7 @@ def test_the_report_says_where_each_value_came_from(tmp_path, monkeypatch) -> No
     assert configured["roles"][0]["key"] == "环境变量 DAEDALUS_TEST_KEY"
     assert configured["roles"][0]["model"] == "configured-model"
 
-    override = model_settings.build(
-        base_url="http://127.0.0.1:9999/v1", model="typed-in-console", api_key=SECRET
-    )
+    override = model_settings.build(base_url="http://127.0.0.1:9999/v1", model="typed-in-console", api_key=SECRET)
     replaced = model_settings.report(settings, override)
     assert replaced["roles"][0]["source"] == "界面填写（当前会话）"
     assert replaced["roles"][0]["model"] == "typed-in-console"
@@ -174,9 +160,7 @@ def test_a_missing_environment_key_is_reported_not_implied(tmp_path, monkeypatch
 
 
 def test_a_remote_override_is_flagged_in_the_report(tmp_path) -> None:
-    override = model_settings.build(
-        base_url="https://api.example.com/v1", model="m", api_key="k", acknowledged_remote=True
-    )
+    override = model_settings.build(base_url="https://api.example.com/v1", model="m", api_key="k", acknowledged_remote=True)
     report = model_settings.report(_settings(tmp_path), override)
     assert report["remote_warning"], "a remote endpoint must be stated, not left implicit"
     assert report["roles"][0]["loopback"] is False
@@ -192,9 +176,7 @@ def test_a_scoped_override_leaves_the_other_roles_on_the_config(tmp_path) -> Non
         },
         default_role="planner",
     )
-    scoped = model_settings.build(
-        base_url="http://127.0.0.1:11434/v1", model="only-the-coder", role="coder"
-    )
+    scoped = model_settings.build(base_url="http://127.0.0.1:11434/v1", model="only-the-coder", role="coder")
     report = model_settings.report(settings, scoped)
     by_role = {row["role"]: row for row in report["roles"]}
     assert by_role["coder"]["model"] == "only-the-coder"
@@ -221,17 +203,13 @@ def test_the_client_uses_the_override_without_touching_the_environment(tmp_path,
         with pytest.raises(DaedalusError):
             client.complete([])  # the resolver runs and finds no credential
 
-        state.model_override = model_settings.build(
-            base_url="http://127.0.0.1:11434/v1", model="typed", api_key=SECRET
-        )
+        state.model_override = model_settings.build(base_url="http://127.0.0.1:11434/v1", model="typed", api_key=SECRET)
         client = state.build_model_client("planner")
         assert client.model == "typed"
         assert client.base_url == "http://127.0.0.1:11434/v1"
         # An empty key on a local endpoint is passed through rather than refused.
         assert client._api_key() == SECRET
-        state.model_override = model_settings.build(
-            base_url="http://127.0.0.1:11434/v1", model="typed", api_key=""
-        )
+        state.model_override = model_settings.build(base_url="http://127.0.0.1:11434/v1", model="typed", api_key="")
         assert state.build_model_client("planner")._api_key() == ""
     finally:
         state.close(drain=False)
@@ -255,9 +233,14 @@ def test_the_console_can_set_and_clear_the_endpoint_over_http(tmp_path) -> None:
         assert initial["override"] is None
         assert initial["roles"][0]["source"] == "配置文件"
 
-        saved = client.post("/api/model", json={
-            "base_url": "http://127.0.0.1:11434/v1", "model": "typed", "api_key": SECRET,
-        })
+        saved = client.post(
+            "/api/model",
+            json={
+                "base_url": "http://127.0.0.1:11434/v1",
+                "model": "typed",
+                "api_key": SECRET,
+            },
+        )
         assert saved.status_code == 200, saved.text
         body = saved.json()
         assert body["override"]["model"] == "typed"
@@ -271,9 +254,14 @@ def test_the_console_can_set_and_clear_the_endpoint_over_http(tmp_path) -> None:
 
 def test_a_remote_endpoint_without_acknowledgement_is_a_422(tmp_path) -> None:
     with _client(tmp_path) as client:
-        response = client.post("/api/model", json={
-            "base_url": "https://api.example.com/v1", "model": "m", "api_key": "k",
-        })
+        response = client.post(
+            "/api/model",
+            json={
+                "base_url": "https://api.example.com/v1",
+                "model": "m",
+                "api_key": "k",
+            },
+        )
         assert response.status_code == 422, response.text
         assert "不是本机地址" in response.json()["detail"]
         # And the endpoint is unchanged, so a refused override cannot half-apply.
@@ -283,9 +271,14 @@ def test_a_remote_endpoint_without_acknowledgement_is_a_422(tmp_path) -> None:
 def test_testing_a_dead_endpoint_reports_why_rather_than_raising(tmp_path) -> None:
     """The whole point of the button: find out here, not after typing a task."""
     with _client(tmp_path) as client:
-        result = client.post("/api/model/test", json={
-            "base_url": "http://127.0.0.1:9/v1", "model": "m", "timeout_sec": 5,
-        })
+        result = client.post(
+            "/api/model/test",
+            json={
+                "base_url": "http://127.0.0.1:9/v1",
+                "model": "m",
+                "timeout_sec": 5,
+            },
+        )
         assert result.status_code == 200, result.text
         body = result.json()
         assert body["ok"] is False
@@ -300,20 +293,23 @@ def test_the_key_is_not_written_anywhere_the_database_or_log_can_reach(tmp_path)
     import sqlite3
 
     with _client(tmp_path) as client:
-        assert client.post("/api/model", json={
-            "base_url": "http://127.0.0.1:11434/v1", "model": "typed", "api_key": SECRET,
-        }).status_code == 200
+        assert (
+            client.post(
+                "/api/model",
+                json={
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "model": "typed",
+                    "api_key": SECRET,
+                },
+            ).status_code
+            == 200
+        )
         settings = client.app.state.daedalus.settings  # type: ignore[attr-defined]
         database = Path(settings.workspace.database_path)
 
     connection = sqlite3.connect(str(database))
     try:
-        tables = [
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        ]
+        tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         for table in tables:
             columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
             for column in columns:
@@ -345,9 +341,7 @@ def test_the_override_works_when_the_config_has_no_model_at_all(tmp_path) -> Non
         report = model_settings.report(state.settings, state.model_override)
         assert report["roles"] == [], "nothing is configured, and the panel says so"
 
-        state.model_override = model_settings.build(
-            base_url="http://127.0.0.1:11434/v1", model="typed", api_key="k"
-        )
+        state.model_override = model_settings.build(base_url="http://127.0.0.1:11434/v1", model="typed", api_key="k")
         client = state.build_model_client("planner")
         assert client.model == "typed"
         assert client.base_url == "http://127.0.0.1:11434/v1"
@@ -375,13 +369,26 @@ def test_the_console_can_be_used_with_no_model_configured_over_http(tmp_path) ->
         assert report["roles"] == []
         assert report["override"] is None
 
-        assert client.post("/api/model", json={
-            "base_url": "http://127.0.0.1:11434/v1", "model": "typed", "api_key": SECRET,
-        }).status_code == 200
+        assert (
+            client.post(
+                "/api/model",
+                json={
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "model": "typed",
+                    "api_key": SECRET,
+                },
+            ).status_code
+            == 200
+        )
         # The runtime now has a model to call, so probing the endpoint fails at connection time
         # rather than at missing configuration — an actionable transport error.
-        started = client.post("/api/model/test", json={
-            "base_url": "http://127.0.0.1:11434/v1", "model": "typed", "api_key": SECRET,
-        })
+        started = client.post(
+            "/api/model/test",
+            json={
+                "base_url": "http://127.0.0.1:11434/v1",
+                "model": "typed",
+                "api_key": SECRET,
+            },
+        )
         assert started.status_code == 200
         assert started.json()["ok"] is False and "没有配置任何模型" not in started.text

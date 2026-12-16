@@ -1,15 +1,11 @@
 """Phase 1 verification: ToolRegistry schema validation, truncation, and stdio/HTTP MCP clients."""
-
 from __future__ import annotations
-
 import json
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-
 import pytest
-
 from daedalus.harness.contracts import (
     ActionRiskLevel,
     MissionConstraints,
@@ -34,10 +30,8 @@ from daedalus.harness.tools.registry import (
 )
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
-
 _MOCK_STDIO_MCP_SERVER = r"""
 import json, sys
-
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -99,7 +93,6 @@ for line in sys.stdin:
     sys.stdout.flush()
 """
 
-
 def test_schema_validation_rejects_bad_types_booleans_as_ints_and_extra_keys() -> None:
     schema = {
         "type": "object",
@@ -111,7 +104,6 @@ def test_schema_validation_rejects_bad_types_booleans_as_ints_and_extra_keys() -
         "additionalProperties": False,
     }
     validate_arguments(schema, {"name": "alpha", "count": 5})
-
     for bad in (
         {"name": "alpha"},  # missing count
         {"name": "alpha", "count": True},  # bool is NOT integer
@@ -121,7 +113,6 @@ def test_schema_validation_rejects_bad_types_booleans_as_ints_and_extra_keys() -
     ):
         with pytest.raises(SchemaValidationError):
             validate_arguments(schema, bad)
-
 
 def test_executor_redacts_secrets_deduplicates_and_truncates_large_output(tmp_path: Path) -> None:
     registry = ToolRegistry()
@@ -133,7 +124,6 @@ def test_executor_redacts_secrets_deduplicates_and_truncates_large_output(tmp_pa
     )
     raw = "prefix sk-abcdefghijklmnopqrstuvwxyz012345 " + ("line of data\n" * 60)
     registry.register(spec, lambda _args: ToolResult(call_id="", tool_name="big_reader", ok=True, output=raw))
-
     blobs = ContentAddressedBlobStore(tmp_path / "blobs")
     executor = ToolExecutor(registry, ActionPolicyEngine(), blob_store=blobs)
     res = executor.execute(
@@ -146,12 +136,10 @@ def test_executor_redacts_secrets_deduplicates_and_truncates_large_output(tmp_pa
     assert "sk-abcdefghijklmnopqrstuvwxyz012345" not in full_blob
     assert len(full_blob) > 500
 
-
 def test_stdio_mcp_client_discovers_calls_taints_and_gates_writes(tmp_path: Path) -> None:
     """Real stdio MCP server: read-only echo succeeds tainted; write tool parks in outbox for approval."""
     server_script = tmp_path / "mock_mcp.py"
     server_script.write_text(_MOCK_STDIO_MCP_SERVER, encoding="utf-8")
-
     blobs = ContentAddressedBlobStore(tmp_path / "blobs")
     registry = ToolRegistry()
     transport = StdioMcpTransport([sys.executable, "-u", str(server_script)], timeout_sec=10.0)
@@ -165,15 +153,12 @@ def test_stdio_mcp_client_discovers_calls_taints_and_gates_writes(tmp_path: Path
             tainted_output=True,
         )
         assert sorted(names) == ["mcp.demo.create_ticket", "mcp.demo.echo"]
-
         outbox = ToolOutbox(store, blobs)
         executor = ToolExecutor(registry, ActionPolicyEngine(), outbox=outbox, blob_store=blobs)
         constraints = MissionConstraints(
             allowed_tools=("mcp.demo.echo", "mcp.demo.create_ticket"),
             auto_approve_external_writes=False,
         )
-
-        # L0 MCP tool runs and returns wrapped tainted output.
         r1 = executor.execute(
             ToolCall(call_id="m1", tool_name="mcp.demo.echo", arguments={"text": "hello"}),
             constraints=constraints,
@@ -184,8 +169,6 @@ def test_stdio_mcp_client_discovers_calls_taints_and_gates_writes(tmp_path: Path
         assert r1.ok and r1.tainted
         assert "ECHO:hello" in r1.output
         assert "[UNTRUSTED_EXTERNAL_DATA" in r1.output
-
-        # Invalid MCP arguments are rejected by strict schema before touching server.
         r_bad = executor.execute(
             ToolCall(call_id="m-bad", tool_name="mcp.demo.echo", arguments={"wrong": 1}),
             constraints=constraints,
@@ -194,8 +177,6 @@ def test_stdio_mcp_client_discovers_calls_taints_and_gates_writes(tmp_path: Path
             turn=2,
         )
         assert not r_bad.ok and "invalid_arguments" in r_bad.error
-
-        # L2 MCP write tool parks for human approval, then runs once approved.
         call_ticket = ToolCall(
             call_id="m2",
             tool_name="mcp.demo.create_ticket",
@@ -224,12 +205,10 @@ def test_stdio_mcp_client_discovers_calls_taints_and_gates_writes(tmp_path: Path
         )
         assert r_done.ok and "TICKET:Fix bug" in r_done.output
 
-
 def test_http_mcp_transport_enforces_egress_and_calls_loopback_server() -> None:
     """HttpMcpTransport refuses non-allowlisted endpoints and succeeds on allowlisted loopback."""
     with pytest.raises(McpError, match="egress policy"):
         HttpMcpTransport("https://evil.example.com/mcp", allowed_domains=("allowed.example.com",))
-
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
@@ -248,10 +227,8 @@ def test_http_mcp_transport_enforces_egress_and_calls_loopback_server() -> None:
             self.send_header("Content-Length", str(len(encoded)))
             self.end_headers()
             self.wfile.write(encoded)
-
         def log_message(self, format: str, *args: object) -> None:
             return None
-
     server = HTTPServer(("127.0.0.1", 0), _Handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)

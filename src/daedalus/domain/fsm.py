@@ -91,9 +91,7 @@ NEUTRAL_STATES: frozenset[str] = frozenset(
 LEASE_HOLDING_STATES: frozenset[str] = frozenset({StepState.LEASED.value, StepState.RUNNING.value})
 
 #: A step still able to progress. The complement of the two above plus COMMITTED.
-UNSETTLED_STATES: frozenset[str] = (
-    frozenset(state.value for state in StepState) - FAILED_STATES - NEUTRAL_STATES - {StepState.COMMITTED.value}
-)
+UNSETTLED_STATES: frozenset[str] = frozenset(state.value for state in StepState) - FAILED_STATES - NEUTRAL_STATES - {StepState.COMMITTED.value}
 
 
 def execution_counters(states) -> dict[str, int]:
@@ -347,8 +345,7 @@ def resolve_transition(
     """
     if (current, event_type) in ILLEGAL_TRANSITIONS:
         raise IllegalTransition(
-            f"Refusing illegal transition {current.value} -[{event_type}]-> : "
-            "this transition is explicitly forbidden by the state machine",
+            f"Refusing illegal transition {current.value} -[{event_type}]-> : this transition is explicitly forbidden by the state machine",
             aggregate_id="",
             from_state=current.value,
             event_type=event_type,

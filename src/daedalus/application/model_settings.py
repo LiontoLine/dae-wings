@@ -215,9 +215,7 @@ def build(
     from daedalus.config import is_secret_key
 
     if is_secret_key(cleaned_model) or cleaned_model.startswith("sk-"):
-        raise ModelOverrideRejected(
-            "模型名看起来是一把密钥。密钥请填在单独的「API key」栏里，否则它会被当成模型名发出去并写进记录。"
-        )
+        raise ModelOverrideRejected("模型名看起来是一把密钥。密钥请填在单独的「API key」栏里，否则它会被当成模型名发出去并写进记录。")
     if len(cleaned_model) > 200:
         raise ModelOverrideRejected("模型名过长（超过 200 字符）")
 
@@ -242,8 +240,7 @@ def build(
     )
     if not candidate.is_loopback and not acknowledged_remote:
         raise ModelOverrideRejected(
-            f"{candidate.host} 不是本机地址。指向它意味着每次模型调用都会把仓库内容发到"
-            "这台机器之外。确认的话请勾选「我知道内容会离开本机」。"
+            f"{candidate.host} 不是本机地址。指向它意味着每次模型调用都会把仓库内容发到这台机器之外。确认的话请勾选「我知道内容会离开本机」。"
         )
     return candidate
 
@@ -293,9 +290,7 @@ def report(settings, override: ModelOverride | None, overrides: dict | None = No
             )
             continue
         provider = settings.providers[name]
-        configured_broker = (
-            SecretBroker() if provider.api_format == "openai_chat" and provider.provider == "custom" else broker
-        )
+        configured_broker = SecretBroker() if provider.api_format == "openai_chat" and provider.provider == "custom" else broker
         has_env = bool(provider.api_key_env) and configured_broker.available(provider.api_key_env)
         roles.append(
             {
@@ -322,13 +317,8 @@ def report(settings, override: ModelOverride | None, overrides: dict | None = No
         "overrides": {name: value.describe() for name, value in overrides.items()},
         "supported_api_formats": ["openai_chat", "openai_responses", "anthropic", "gemini"],
         "missing_roles": [name for name in ("planner", "coder", "reviewer") if name not in names],
-        "note": (
-            "安全保存的连接会在重启后自动恢复；临时连接只在当前会话生效。"
-            "密钥保存在系统钥匙串，不写入连接配置、数据库、事件日志或导出文件。"
-        ),
+        "note": ("安全保存的连接会在重启后自动恢复；临时连接只在当前会话生效。密钥保存在系统钥匙串，不写入连接配置、数据库、事件日志或导出文件。"),
         "remote_warning": (
-            "当前生效的接口不是本机地址，每次模型调用都会把仓库内容发到那台机器之外。"
-            if override is not None and not override.is_loopback
-            else ""
+            "当前生效的接口不是本机地址，每次模型调用都会把仓库内容发到那台机器之外。" if override is not None and not override.is_loopback else ""
         ),
     }

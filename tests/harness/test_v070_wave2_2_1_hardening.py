@@ -3,17 +3,13 @@
 manual/auto verification parity, pause-lifecycle cleanup, writer-lock exclusivity,
 CRLF cross-platform hashes, and truncated patrol honesty.
 """
-
 from __future__ import annotations
-
 import json
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-
 import pytest
-
 from daedalus.application.identity import OwnerRegistry
 from daedalus.domain.fsm import RunState
 from daedalus.harness.contracts import MissionConstraints, TriggerKind
@@ -25,22 +21,7 @@ from daedalus.harness.triggers import TriggerPlan
 from daedalus.harness.verifier import DeliveryGrade, VerificationStatus
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
-
-
-class _ScriptedModel:
-    def __init__(self, responses: list[dict[str, Any]]) -> None:
-        self._responses = list(responses)
-        self.model = "fake-hardening"
-
-    def complete(self, _messages: list[Message], **_kwargs: Any) -> Completion:
-        payload = self._responses.pop(0)
-        return Completion(
-            text=json.dumps(payload, ensure_ascii=False),
-            model=self.model,
-            prompt_tokens=20,
-            completion_tokens=20,
-        )
-
+from tests.harness.helpers import CountingScriptedModel as _ScriptedModel
 
 def test_boundary_denied_paths_and_scheduled_global_memory_isolation(tmp_path: Path) -> None:
     """Proactive scanner skips ALWAYS_DENIED_PATHS; scheduled runs cannot write global memory."""
@@ -48,7 +29,6 @@ def test_boundary_denied_paths_and_scheduled_global_memory_isolation(tmp_path: P
     ws.mkdir()
     (ws / "sources").mkdir()
     (ws / "sources" / "ok-note.md").write_text("# Valid\n- safe fact\n", encoding="utf-8")
-    # `.txt`/`.md` files that pass extension filtering MUST still be blocked by ALWAYS_DENIED_PATHS (`**/id_rsa*`, `**/id_ed25519*`, `**/.ssh/**`, `**/.env`, `**/*.pem`, `**/*.key`).
     (ws / "sources" / "id_rsa.txt").write_text("PRIVATE KEY DATA\n", encoding="utf-8")
     (ws / "sources" / "id_ed25519.md").write_text("ED25519 PRIVATE\n", encoding="utf-8")
     (ws / "sources" / ".env").write_text("SECRET_TOKEN=dot_env_secret\n", encoding="utf-8")
@@ -56,7 +36,6 @@ def test_boundary_denied_paths_and_scheduled_global_memory_isolation(tmp_path: P
     (ws / "sources" / "server.pem").write_text("PEM_DATA\n", encoding="utf-8")
     (ws / "sources" / ".ssh").mkdir()
     (ws / "sources" / ".ssh" / "config.txt").write_text("Host prod\n", encoding="utf-8")
-
     with EventStore(ws / "events.db") as store:
         scripted: list[dict[str, Any]] = [
             {
@@ -91,19 +70,23 @@ def test_boundary_denied_paths_and_scheduled_global_memory_isolation(tmp_path: P
             assert auto_mission is not None
             assert "memory_save" not in auto_mission.constraints.allowed_tools
             assert "memory_propose_preference" not in auto_mission.constraints.allowed_tools
-
             plan = rt.triggers.get_plan(trg["trigger_id"])
             pack = harvest_proactive_evidence(rt, mission_id=trg["mission_id"], plan=plan, local_date="2026-12-12")
             assert "ok-note.md" in pack.rendered_context
-            for denied in ("id_rsa.txt", "id_ed25519.md", "config.env", "server.pem", ".env", "Host prod", "dot_env_secret"):
+            for denied in (
+                "id_rsa.txt",
+                "id_ed25519.md",
+                "config.env",
+                "server.pem",
+                ".env",
+                "Host prod",
+                "dot_env_secret",
+            ):
                 assert denied not in pack.rendered_context
-
             m_tools = rt.create_mission(
                 title="ScheduledMemIsolation",
                 objective="test isolation",
-                constraints=MissionConstraints(
-                    allowed_tools=("memory_save", "memory_propose_preference", "memory_recall")
-                ),
+                constraints=MissionConstraints(allowed_tools=("memory_save", "memory_propose_preference", "memory_recall")),
             )
             res = rt.run_chat(m_tools.mission_id, message="run", actor="trigger:trg_x", wait=True)
             tool_results = res["result"]["traces"][0]["tool_results"]
@@ -112,11 +95,8 @@ def test_boundary_denied_paths_and_scheduled_global_memory_isolation(tmp_path: P
             assert tool_results[2]["ok"] is False
             assert rt.memory.list_memories(scopes=("global",), include_unverified=True) == []
             assert len(rt.memory.list_memories(scopes=(f"mission:{m_tools.mission_id}",), include_unverified=True)) == 1
-
-            # Direct registry check on memory_propose_preference when allow_global_write=False
             from daedalus.harness.memory import register_memory_tools
             from daedalus.harness.tools.registry import ToolRegistry
-
             reg = ToolRegistry()
             register_memory_tools(
                 reg,
@@ -130,7 +110,6 @@ def test_boundary_denied_paths_and_scheduled_global_memory_isolation(tmp_path: P
             assert prop_res.ok is False and "scheduled_global_memory_write_denied" in prop_res.error
         finally:
             rt.close()
-
 
 def test_manual_verify_mission_refuses_upgrade_when_required_source_missing(tmp_path: Path) -> None:
     """Manual verify_mission() shares required_missing_sources & NEVER upgrades NEEDS_CONFIRMATION to VERIFIED."""
@@ -182,7 +161,6 @@ def test_manual_verify_mission_refuses_upgrade_when_required_source_missing(tmp_
         finally:
             rt.close()
 
-
 def test_user_pause_then_manual_resume_and_complete_allows_next_scheduled_run(tmp_path: Path) -> None:
     """Historical MissionPaused MUST NOT poison subsequent scheduled runs after user resumes & completes."""
     ws = tmp_path / "ws_pause_resume"
@@ -207,14 +185,11 @@ def test_user_pause_then_manual_resume_and_complete_allows_next_scheduled_run(tm
             )
             mid = trg["mission_id"]
             tid = trg["trigger_id"]
-            # User pauses then manually resumes & completes
             rt.pause_mission(mid, actor="owner", reason="paused_by_owner")
             assert rt.missions.pause_block_reason(mid) == "mission_paused_by_user"
             rt.run_chat(mid, message="现在继续完成", actor="user", wait=True)
             assert rt.missions.get_mission(mid).status is RunState.COMPLETED
             assert rt.missions.pause_block_reason(mid) == ""
-
-            # Next scheduled slot fires normally without hitting historical MissionPaused!
             dec = rt.triggers.tick(now_iso="2026-12-12T04:00:00Z")
             assert any(d.trigger_id == tid and d.fired for d in dec)
             deadline = time.monotonic() + 5.0
@@ -227,7 +202,6 @@ def test_user_pause_then_manual_resume_and_complete_allows_next_scheduled_run(tm
             assert runs and runs[0].status == "SUCCEEDED"
         finally:
             rt.close()
-
 
 def test_standby_instance_run_chat_refused_and_fallback_reconcile_guards_rowcount(tmp_path: Path) -> None:
     """Standby runtime refuses run_chat(); reconcile excludes live missions and emits no event on 0-row update."""
@@ -251,16 +225,10 @@ def test_standby_instance_run_chat_refused_and_fallback_reconcile_guards_rowcoun
             ses, _ = rt1.missions.start_session(m.mission_id, actor="user")
             with pytest.raises(DotsRuntimeError, match="writer|concurrent"):
                 rt2.run_chat(m.mission_id, message="hi", wait=True)
-
-            # Reconcile excluding m.mission_id leaves RUNNING mission & session untouched
             rec = rt1.missions.reconcile_orphaned_running_missions(exclude_mission_ids={m.mission_id})
             assert rec == []
             assert rt1.missions.get_mission(m.mission_id).status is RunState.RUNNING
-
-            # Race simulation: while reconcile tries to recover `m`, another caller pauses it first
-            # so the fallback UPDATE hits cur.rowcount == 0 and must NOT append a spurious MissionPaused event.
             orig_recover = rt1.missions.recover_crashed_session
-
             def _raced_recover(mid_arg: str, **_kw: Any) -> Any:
                 if mid_arg == m.mission_id:
                     with store1.transaction() as conn:
@@ -270,7 +238,6 @@ def test_standby_instance_run_chat_refused_and_fallback_reconcile_guards_rowcoun
                         )
                     raise HandoffError("simulated concurrent pause")
                 return orig_recover(mid_arg, **_kw)
-
             rt1.missions.recover_crashed_session = _raced_recover  # type: ignore[method-assign]
             events_before = len(store1.events_for(f"mission:{m.mission_id}"))
             reconciled = rt1.missions.reconcile_orphaned_running_missions()
@@ -281,7 +248,6 @@ def test_standby_instance_run_chat_refused_and_fallback_reconcile_guards_rowcoun
             rt2.close()
             rt1.close()
 
-
 def test_crlf_cross_platform_hash_parity_across_harvest_index_and_audit(tmp_path: Path) -> None:
     """CRLF files produce identical hashes across proactive_sources, index_workspace_sources, and audit_draft_evidence."""
     ws = tmp_path / "ws_crlf"
@@ -290,10 +256,8 @@ def test_crlf_cross_platform_hash_parity_across_harvest_index_and_audit(tmp_path
     (ws / "drafts").mkdir()
     crlf_bytes = b"# Win Notes\r\n\r\n- Windows CRLF metric improved 15%.\r\n"
     (ws / "sources" / "win-notes.md").write_bytes(crlf_bytes)
-
     idx = index_workspace_sources(ws, include_drafts=False)
     idx_hash = idx["sources"][0]["short_hash"]
-
     with EventStore(ws / "events.db") as store:
         rt = DotsRuntime(store=store, workspace_root=ws, identity=OwnerRegistry(store), model_factory=lambda: None)  # type: ignore[return-value]
         try:
@@ -316,7 +280,6 @@ def test_crlf_cross_platform_hash_parity_across_harvest_index_and_audit(tmp_path
         finally:
             rt.close()
 
-
 def test_truncated_patrol_and_old_blocked_mission_status_filter(tmp_path: Path) -> None:
     """TRUNCATED patrol never returns VERIFIED; old blocked mission still found past 30 newer completed ones."""
     ws = tmp_path / "ws_trunc"
@@ -330,7 +293,6 @@ def test_truncated_patrol_and_old_blocked_mission_status_filter(tmp_path: Path) 
             model_factory=lambda: _ScriptedModel(responses),
         )
         try:
-            # Create 1 old PAUSED mission (3 days ago relative to UTC now) + 35 newer COMPLETED missions
             now_utc = datetime.now(UTC)
             old_ts = (now_utc - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
             old_blocked = rt.create_mission(title="OldBlocked", objective="old blocker")
@@ -353,21 +315,15 @@ def test_truncated_patrol_and_old_blocked_mission_status_filter(tmp_path: Path) 
                         "UPDATE sessions SET status = 'COMPLETED' WHERE session_id = ?",
                         (s.session_id,),
                     )
-
             trg = rt.create_trigger(mission_id="auto", template_id="hourly_patrol", enabled=False)
             plan = rt.triggers.get_plan(trg["trigger_id"])
             pack_old = harvest_proactive_evidence(rt, mission_id=trg["mission_id"], plan=plan, local_date=now_utc.strftime("%Y-%m-%d"))
             assert any("OldBlocked" in a for a in pack_old.detected_anomalies)
-
-            # Create >50 PAUSED missions (triggers SourceStatus.TRUNCATED on missions:active)
             for idx in range(52):
                 pm = rt.create_mission(title=f"Paused_{idx}", objective="paused")
                 rt.missions.pause_mission(pm.mission_id, actor="owner", reason="paused_by_owner")
-
             pack_trunc = harvest_proactive_evidence(rt, mission_id=trg["mission_id"], plan=plan, local_date="2026-12-12")
             assert "missions:active" in pack_trunc.truncated_sources
-
-            # Even if anomalies list were empty while truncated_sources is non-empty, verifier MUST NOT claim VERIFIED
             assess = rt.verifier.evaluate_session_delivery(
                 trg["mission_id"],
                 session_id="sess_trunc",

@@ -34,8 +34,7 @@ class ValidationClaim:
             "decision": self.decision,
             "review_notes": self.review_notes,
             "natural_language_assessments": [
-                {"criterion_id": key, "status": status, "evidence": evidence}
-                for key, status, evidence in self.natural_language_assessments
+                {"criterion_id": key, "status": status, "evidence": evidence} for key, status, evidence in self.natural_language_assessments
             ],
         }
 
@@ -69,9 +68,7 @@ class ValidationClaim:
             report_digest=str(report["report_digest"]),
             decision=decision,
             review_notes=review_notes.strip(),
-            natural_language_assessments=tuple(
-                sorted((r["criterion_id"], r["status"], r["evidence"].strip()) for r in rows)
-            ),
+            natural_language_assessments=tuple(sorted((r["criterion_id"], r["status"], r["evidence"].strip()) for r in rows)),
         )
 
 

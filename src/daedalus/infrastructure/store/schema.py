@@ -1,13 +1,8 @@
-"""SQLite schema (Spec §18, §19).
-
-Two classes of table live here and they must never be confused:
-
-* **Event log** — `events`. Append-only, the authoritative record of *what happened*.
-* **Projections** — `runs`, `steps`, `leases`, `specs`, `artifacts`, `gate_results`,
-  `idempotency`. Derived, rebuildable from the event log, and the fast read path.
-
-`PRAGMA user_version` carries the schema version, as in AgentPanelX. A database
-written by a newer Daedalus is refused rather than silently misinterpreted.
+"""
+SQLite schema (Spec §18, §19). Two classes of table live here and they must never be confused: * **Event log** — `events`. Append-only,
+the authoritative record of *what happened*. * **Projections** — `runs`, `steps`, `leases`, `specs`, `artifacts`, `gate_results`, `idempotency`. Derived,
+rebuildable from the event log, and the fast read path. `PRAGMA user_version` carries the schema version,
+as in AgentPanelX. A database written by a newer Daedalus is refused rather than silently misinterpreted.
 """
 
 from __future__ import annotations
@@ -16,158 +11,68 @@ import re
 import sqlite3
 
 _INTAKES_TABLE = """
-    CREATE TABLE IF NOT EXISTS intakes (
-        intake_id TEXT PRIMARY KEY,
-        repo_path TEXT NOT NULL,
-        objective TEXT NOT NULL,
-        model TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'QUESTIONING'
-            CHECK (status IN ('QUESTIONING', 'DERIVED', 'FROZEN', 'ABANDONED')),
-        questions TEXT NOT NULL DEFAULT '[]',
-        answers TEXT NOT NULL DEFAULT '[]',
-        rejections TEXT NOT NULL DEFAULT '[]',
-        spec_digest TEXT NOT NULL DEFAULT '',
-        run_id TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    )
-    """
+    CREATE TABLE IF NOT EXISTS intakes ( intake_id TEXT PRIMARY KEY, repo_path TEXT NOT NULL, objective TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'QUESTIONING' CHECK (status IN ('QUESTIONING', 'DERIVED', 'FROZEN', 'ABANDONED')), questions TEXT NOT NULL DEFAULT '[]',
+    answers TEXT NOT NULL DEFAULT '[]', rejections TEXT NOT NULL DEFAULT '[]', spec_digest TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL )
+"""
 
 _INTAKES_INDEX = "CREATE INDEX IF NOT EXISTS intakes_created_idx ON intakes (created_at)"
 
 _V8_BLOBS_TABLE = """
-    CREATE TABLE IF NOT EXISTS blobs (
-        blob_sha256 TEXT PRIMARY KEY,
-        media_type TEXT NOT NULL DEFAULT 'application/octet-stream',
-        raw_bytes INTEGER NOT NULL DEFAULT 0,
-        stored_bytes INTEGER NOT NULL DEFAULT 0,
-        compressed INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        last_accessed_at TEXT NOT NULL
-    )
-    """
+    CREATE TABLE IF NOT EXISTS blobs ( blob_sha256 TEXT PRIMARY KEY, media_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    raw_bytes INTEGER NOT NULL DEFAULT 0, stored_bytes INTEGER NOT NULL DEFAULT 0, compressed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+    last_accessed_at TEXT NOT NULL )
+"""
 
 _V8_MISSIONS_TABLE = """
-    CREATE TABLE IF NOT EXISTS missions (
-        mission_id TEXT PRIMARY KEY,
-        title TEXT NOT NULL DEFAULT '',
-        objective TEXT NOT NULL,
-        workspace_root TEXT NOT NULL DEFAULT '',
-        workspace_kind TEXT NOT NULL DEFAULT 'local_dir'
-            CHECK (workspace_kind IN ('local_dir', 'git_repo', 'ephemeral')),
-        status TEXT NOT NULL DEFAULT 'PENDING'
-            CHECK (status IN (
-                'PENDING', 'RUNNING', 'PAUSED', 'WAITING_EVENT',
-                'AWAITING_APPROVAL', 'COMPLETED', 'FAILED', 'CANCELLED'
-            )),
-        constraints_json TEXT NOT NULL DEFAULT '{}',
-        active_session_id TEXT NOT NULL DEFAULT '',
-        daily_token_limit INTEGER NOT NULL DEFAULT 0,
-        tokens_used_today INTEGER NOT NULL DEFAULT 0,
-        budget_day TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    )
-    """
+    CREATE TABLE IF NOT EXISTS missions ( mission_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', objective TEXT NOT NULL,
+    workspace_root TEXT NOT NULL DEFAULT '', workspace_kind TEXT NOT NULL DEFAULT 'local_dir' CHECK (workspace_kind IN ('local_dir', 'git_repo', 'ephemeral')),
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ( 'PENDING', 'RUNNING', 'PAUSED', 'WAITING_EVENT', 'AWAITING_APPROVAL', 'COMPLETED', 'FAILED',
+    'CANCELLED' )), constraints_json TEXT NOT NULL DEFAULT '{}', active_session_id TEXT NOT NULL DEFAULT '', daily_token_limit INTEGER NOT NULL DEFAULT 0,
+    tokens_used_today INTEGER NOT NULL DEFAULT 0, budget_day TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL )
+"""
 
 _V8_MISSIONS_INDEX = "CREATE INDEX IF NOT EXISTS missions_status_idx ON missions (status, updated_at)"
 
 _V8_SESSIONS_TABLE = """
-    CREATE TABLE IF NOT EXISTS sessions (
-        session_id TEXT PRIMARY KEY,
-        mission_id TEXT NOT NULL,
-        parent_session_id TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'PENDING'
-            CHECK (status IN (
-                'PENDING', 'RUNNING', 'PAUSED', 'WAITING_EVENT',
-                'AWAITING_APPROVAL', 'COMPLETED', 'FAILED', 'CANCELLED'
-            )),
-        spec_digest TEXT NOT NULL DEFAULT '',
-        progress_blob_sha256 TEXT NOT NULL DEFAULT '',
-        tainted INTEGER NOT NULL DEFAULT 0,
-        turn_count INTEGER NOT NULL DEFAULT 0,
-        tokens_used INTEGER NOT NULL DEFAULT 0,
-        started_at TEXT NOT NULL DEFAULT '',
-        finished_at TEXT NOT NULL DEFAULT '',
-        updated_at TEXT NOT NULL
-    )
-    """
+    CREATE TABLE IF NOT EXISTS sessions ( session_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, parent_session_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ( 'PENDING', 'RUNNING', 'PAUSED', 'WAITING_EVENT', 'AWAITING_APPROVAL', 'COMPLETED', 'FAILED',
+    'CANCELLED' )), spec_digest TEXT NOT NULL DEFAULT '', progress_blob_sha256 TEXT NOT NULL DEFAULT '', tainted INTEGER NOT NULL DEFAULT 0,
+    turn_count INTEGER NOT NULL DEFAULT 0, tokens_used INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL DEFAULT '', finished_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL )
+"""
 
 _V8_SESSIONS_INDEX = "CREATE INDEX IF NOT EXISTS sessions_mission_idx ON sessions (mission_id, updated_at)"
 
 _V8_TOOL_OUTBOX_TABLE = """
-    CREATE TABLE IF NOT EXISTS tool_outbox (
-        outbox_id TEXT PRIMARY KEY,
-        idempotency_key TEXT NOT NULL UNIQUE,
-        mission_id TEXT NOT NULL DEFAULT '',
-        session_id TEXT NOT NULL DEFAULT '',
-        tool_name TEXT NOT NULL,
-        risk_level TEXT NOT NULL
-            CHECK (risk_level IN (
-                'read_only', 'reversible_local',
-                'external_mutating', 'privileged_irreversible'
-            )),
-        args_digest TEXT NOT NULL,
-        tainted_context INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL DEFAULT 'PENDING'
-            CHECK (status IN ('PENDING', 'AWAITING_APPROVAL', 'EXECUTED', 'REJECTED', 'FAILED')),
-        approval_id TEXT NOT NULL DEFAULT '',
-        result_blob_sha256 TEXT NOT NULL DEFAULT '',
-        error TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        executed_at TEXT NOT NULL DEFAULT '',
-        updated_at TEXT NOT NULL
-    )
-    """
+    CREATE TABLE IF NOT EXISTS tool_outbox ( outbox_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, mission_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '', tool_name TEXT NOT NULL, risk_level TEXT NOT NULL CHECK (risk_level IN ( 'read_only', 'reversible_local',
+    'external_mutating', 'privileged_irreversible' )), args_digest TEXT NOT NULL, tainted_context INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'AWAITING_APPROVAL', 'EXECUTED', 'REJECTED', 'FAILED')),
+    approval_id TEXT NOT NULL DEFAULT '', result_blob_sha256 TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+    executed_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL )
+"""
 
 _V8_TOOL_OUTBOX_INDEX = "CREATE INDEX IF NOT EXISTS tool_outbox_session_idx ON tool_outbox (session_id, status)"
 
 _V8_MEMORIES_TABLE = """
-    CREATE TABLE IF NOT EXISTS memories (
-        memory_id TEXT PRIMARY KEY,
-        scope TEXT NOT NULL DEFAULT 'global',
-        layer TEXT NOT NULL
-            CHECK (layer IN ('working', 'episodic', 'semantic', 'procedural')),
-        memory_key TEXT NOT NULL DEFAULT '',
-        content TEXT NOT NULL,
-        content_sha256 TEXT NOT NULL,
-        source_ref TEXT NOT NULL DEFAULT '',
-        confidence REAL NOT NULL DEFAULT 1.0,
-        importance REAL NOT NULL DEFAULT 0.5,
-        temperature REAL NOT NULL DEFAULT 0.5,
-        stability_hours REAL NOT NULL DEFAULT 168.0,
-        access_count INTEGER NOT NULL DEFAULT 0,
-        pinned INTEGER NOT NULL DEFAULT 0,
-        superseded_by TEXT NOT NULL DEFAULT '',
-        last_accessed_at TEXT NOT NULL DEFAULT '',
-        verified INTEGER NOT NULL DEFAULT 0,
-        tainted INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        UNIQUE (scope, layer, content_sha256)
-    )
-    """
+    CREATE TABLE IF NOT EXISTS memories ( memory_id TEXT PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'global', layer TEXT NOT NULL CHECK (layer IN ('working',
+    'episodic', 'semantic', 'procedural')), memory_key TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, content_sha256 TEXT NOT NULL,
+    source_ref TEXT NOT NULL DEFAULT '', confidence REAL NOT NULL DEFAULT 1.0, importance REAL NOT NULL DEFAULT 0.5, temperature REAL NOT NULL DEFAULT 0.5,
+    stability_hours REAL NOT NULL DEFAULT 168.0, access_count INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+    superseded_by TEXT NOT NULL DEFAULT '', last_accessed_at TEXT NOT NULL DEFAULT '', verified INTEGER NOT NULL DEFAULT 0, tainted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (scope, layer, content_sha256) )
+"""
 
 _V8_MEMORIES_INDEX = "CREATE INDEX IF NOT EXISTS memories_scope_layer_idx ON memories (scope, layer, updated_at)"
 
 _V8_TRIGGERS_TABLE = """
-    CREATE TABLE IF NOT EXISTS triggers (
-        trigger_id TEXT PRIMARY KEY,
-        mission_id TEXT NOT NULL,
-        kind TEXT NOT NULL
-            CHECK (kind IN ('cron', 'interval', 'webhook', 'file_watch')),
-        schedule_or_pattern TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        min_interval_sec INTEGER NOT NULL DEFAULT 60,
-        max_fires_per_day INTEGER NOT NULL DEFAULT 24,
-        fires_today INTEGER NOT NULL DEFAULT 0,
-        budget_day TEXT NOT NULL DEFAULT '',
-        last_fired_at TEXT NOT NULL DEFAULT '',
-        last_dedup_key TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    )
-    """
+    CREATE TABLE IF NOT EXISTS triggers ( trigger_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('cron', 'interval',
+    'webhook', 'file_watch')), schedule_or_pattern TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, min_interval_sec INTEGER NOT NULL DEFAULT 60,
+    max_fires_per_day INTEGER NOT NULL DEFAULT 24, fires_today INTEGER NOT NULL DEFAULT 0, budget_day TEXT NOT NULL DEFAULT '',
+    last_fired_at TEXT NOT NULL DEFAULT '', last_dedup_key TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL )
+"""
 
 _V8_TRIGGERS_INDEX = "CREATE INDEX IF NOT EXISTS triggers_mission_idx ON triggers (mission_id, enabled)"
 
@@ -188,17 +93,10 @@ _V8_STATEMENTS: tuple[str, ...] = (
 SCHEMA_VERSION = 8
 
 _OWNERS_TABLE = """
-    CREATE TABLE IF NOT EXISTS owners (
-        owner_id TEXT PRIMARY KEY,
-        display_name TEXT NOT NULL DEFAULT '',
-        role TEXT NOT NULL DEFAULT 'viewer'
-            CHECK (role IN ('viewer', 'operator', 'reviewer', 'owner')),
-        secret_env TEXT NOT NULL DEFAULT '',
-        key_fingerprint TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        revoked_at TEXT NOT NULL DEFAULT ''
-    )
-    """
+    CREATE TABLE IF NOT EXISTS owners ( owner_id TEXT PRIMARY KEY, display_name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'viewer' CHECK (role IN ('viewer', 'operator', 'reviewer', 'owner')), secret_env TEXT NOT NULL DEFAULT '',
+    key_fingerprint TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, revoked_at TEXT NOT NULL DEFAULT '' )
+"""
 
 _EXECUTIONS_TABLE = """
     CREATE TABLE IF NOT EXISTS executions (
@@ -227,29 +125,14 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     _INTAKES_INDEX,
     *_V8_STATEMENTS,
     """
-    CREATE TABLE runs (
-        run_id TEXT PRIMARY KEY,
-        goal_id TEXT NOT NULL,
-        execution_id TEXT NOT NULL UNIQUE,
-        spec_digest TEXT NOT NULL,
-        parent_execution_id TEXT,
-        replay_from_commit TEXT,
-        status TEXT NOT NULL
-            CHECK (status IN (
-                'PENDING', 'RUNNING', 'AWAITING_APPROVAL', 'COMPLETED',
-                'PARTIAL_FAILURE', 'FAILED', 'CANCELLED'
-            )),
-        base_commit TEXT NOT NULL DEFAULT '',
-        worktree_path TEXT NOT NULL DEFAULT '',
-        branch TEXT NOT NULL DEFAULT '',
-        correlation_id TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    )
-    """,
+    CREATE TABLE runs ( run_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, execution_id TEXT NOT NULL UNIQUE, spec_digest TEXT NOT NULL, parent_execution_id TEXT,
+    replay_from_commit TEXT, status TEXT NOT NULL CHECK (status IN ( 'PENDING', 'RUNNING', 'AWAITING_APPROVAL', 'COMPLETED', 'PARTIAL_FAILURE', 'FAILED',
+    'CANCELLED' )), base_commit TEXT NOT NULL DEFAULT '', worktree_path TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+    correlation_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL )
+""",
     """
     CREATE INDEX runs_goal_idx ON runs (goal_id, created_at)
-    """,
+""",
     """
     CREATE TABLE specs (
         spec_digest TEXT PRIMARY KEY,
@@ -276,148 +159,71 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """,
     """
     CREATE INDEX specs_goal_idx ON specs (goal_id, spec_version)
-    """,
+""",
     """
-    CREATE TABLE steps (
-        step_id TEXT PRIMARY KEY,
-        run_id TEXT NOT NULL,
-        execution_id TEXT NOT NULL,
-        node_id TEXT NOT NULL,
-        objective TEXT NOT NULL DEFAULT '',
-        intent TEXT NOT NULL DEFAULT '',
-        deps TEXT NOT NULL DEFAULT '[]',
-        expected_artifacts TEXT NOT NULL DEFAULT '[]',
-        allowed_tools TEXT NOT NULL DEFAULT '[]',
-        state TEXT NOT NULL,
-        attempt INTEGER NOT NULL DEFAULT 0,
-        max_attempts INTEGER NOT NULL DEFAULT 3,
-        timeout_sec INTEGER NOT NULL DEFAULT 300,
-        spec_digest TEXT NOT NULL,
-        base_commit TEXT NOT NULL DEFAULT '',
-        lease_id TEXT,
-        worker_id TEXT,
-        lease_expires_at TEXT,
-        revision_of TEXT NOT NULL DEFAULT '',
-        last_failure TEXT NOT NULL DEFAULT '',
-        granted_attempts INTEGER NOT NULL DEFAULT 0,
-        worktree_path TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        UNIQUE (run_id, node_id, execution_id)
-    )
-    """,
+    CREATE TABLE steps ( step_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, execution_id TEXT NOT NULL, node_id TEXT NOT NULL, objective TEXT NOT NULL DEFAULT '',
+    intent TEXT NOT NULL DEFAULT '', deps TEXT NOT NULL DEFAULT '[]', expected_artifacts TEXT NOT NULL DEFAULT '[]', allowed_tools TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, timeout_sec INTEGER NOT NULL DEFAULT 300,
+    spec_digest TEXT NOT NULL, base_commit TEXT NOT NULL DEFAULT '', lease_id TEXT, worker_id TEXT, lease_expires_at TEXT,
+    revision_of TEXT NOT NULL DEFAULT '', last_failure TEXT NOT NULL DEFAULT '', granted_attempts INTEGER NOT NULL DEFAULT 0,
+    worktree_path TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (run_id, node_id, execution_id) )
+""",
     """
     CREATE INDEX steps_run_state_idx ON steps (run_id, state)
-    """,
+""",
     """
     CREATE INDEX steps_ready_idx ON steps (execution_id, state, step_id)
-    """,
+""",
     """
-    CREATE TABLE events (
-        global_sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-        event_id TEXT NOT NULL UNIQUE,
-        aggregate_id TEXT NOT NULL,
-        execution_id TEXT NOT NULL,
-        sequence INTEGER NOT NULL,
-        event_type TEXT NOT NULL,
-        schema_version INTEGER NOT NULL,
-        actor TEXT NOT NULL,
-        timestamp TEXT NOT NULL,
-        correlation_id TEXT NOT NULL DEFAULT '',
-        causation_id TEXT NOT NULL DEFAULT '',
-        payload TEXT NOT NULL,
-        body_digest TEXT NOT NULL,
-        UNIQUE (aggregate_id, sequence)
-    )
-    """,
+    CREATE TABLE events ( global_sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, aggregate_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL, sequence INTEGER NOT NULL, event_type TEXT NOT NULL, schema_version INTEGER NOT NULL, actor TEXT NOT NULL,
+    timestamp TEXT NOT NULL, correlation_id TEXT NOT NULL DEFAULT '', causation_id TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL, body_digest TEXT NOT NULL,
+    UNIQUE (aggregate_id, sequence) )
+""",
     """
     CREATE INDEX events_execution_idx ON events (execution_id, global_sequence)
-    """,
+""",
     """
     CREATE INDEX events_type_idx ON events (event_type, global_sequence)
-    """,
+""",
     """
     CREATE INDEX events_correlation_idx ON events (correlation_id)
-    """,
+""",
     """
-    CREATE TABLE leases (
-        lease_id TEXT PRIMARY KEY,
-        step_id TEXT NOT NULL,
-        execution_id TEXT NOT NULL,
-        worker_id TEXT NOT NULL,
-        attempt INTEGER NOT NULL,
-        acquired_at TEXT NOT NULL,
-        expire_at TEXT NOT NULL,
-        released_at TEXT,
-        outcome TEXT NOT NULL DEFAULT ''
-            CHECK (outcome IN ('', 'COMPLETED', 'EXPIRED', 'RELEASED', 'REVOKED'))
-    )
-    """,
+    CREATE TABLE leases ( lease_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, execution_id TEXT NOT NULL, worker_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    acquired_at TEXT NOT NULL, expire_at TEXT NOT NULL, released_at TEXT, outcome TEXT NOT NULL DEFAULT '' CHECK (outcome IN ('', 'COMPLETED', 'EXPIRED',
+    'RELEASED', 'REVOKED')) )
+""",
     """
     CREATE INDEX leases_step_idx ON leases (step_id, acquired_at)
-    """,
+""",
     """
     CREATE INDEX leases_live_idx ON leases (execution_id, expire_at) WHERE released_at IS NULL
-    """,
+""",
     """
-    CREATE TABLE artifacts (
-        artifact_digest TEXT PRIMARY KEY,
-        step_id TEXT NOT NULL,
-        execution_id TEXT NOT NULL,
-        parent_commit TEXT NOT NULL DEFAULT '',
-        changed_files TEXT NOT NULL DEFAULT '[]',
-        patch_digest TEXT NOT NULL DEFAULT '',
-        spec_digest TEXT NOT NULL DEFAULT '',
-        node_spec_digest TEXT NOT NULL DEFAULT '',
-        dependency_digest TEXT NOT NULL DEFAULT '',
-        toolchain_digest TEXT NOT NULL DEFAULT '',
-        code_base_digest TEXT NOT NULL DEFAULT '',
-        input_artifact_digest TEXT NOT NULL DEFAULT '',
-        execution_log_ref TEXT NOT NULL DEFAULT '',
-        gate_result_ref TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT '',
-        worker_id TEXT NOT NULL DEFAULT '',
-        sandbox_image TEXT NOT NULL DEFAULT '',
-        model TEXT NOT NULL DEFAULT '',
-        document TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    )
-    """,
+    CREATE TABLE artifacts ( artifact_digest TEXT PRIMARY KEY, step_id TEXT NOT NULL, execution_id TEXT NOT NULL, parent_commit TEXT NOT NULL DEFAULT '',
+    changed_files TEXT NOT NULL DEFAULT '[]', patch_digest TEXT NOT NULL DEFAULT '', spec_digest TEXT NOT NULL DEFAULT '',
+    node_spec_digest TEXT NOT NULL DEFAULT '', dependency_digest TEXT NOT NULL DEFAULT '', toolchain_digest TEXT NOT NULL DEFAULT '',
+    code_base_digest TEXT NOT NULL DEFAULT '', input_artifact_digest TEXT NOT NULL DEFAULT '', execution_log_ref TEXT NOT NULL DEFAULT '',
+    gate_result_ref TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', worker_id TEXT NOT NULL DEFAULT '', sandbox_image TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '', document TEXT NOT NULL, created_at TEXT NOT NULL )
+""",
     """
     CREATE INDEX artifacts_step_idx ON artifacts (step_id, created_at)
-    """,
+""",
     """
-    CREATE TABLE gate_results (
-        gate_result_id TEXT PRIMARY KEY,
-        step_id TEXT NOT NULL,
-        execution_id TEXT NOT NULL,
-        artifact_digest TEXT NOT NULL,
-        tier INTEGER NOT NULL CHECK (tier IN (1, 2)),
-        decision TEXT NOT NULL
-            CHECK (decision IN ('PASS', 'APPROVE', 'REVISE', 'FAIL', 'ESCALATE')),
-        subject_digest TEXT NOT NULL DEFAULT '',
-        reasons TEXT NOT NULL DEFAULT '[]',
-        violations TEXT NOT NULL DEFAULT '[]',
-        confidence REAL,
-        evidence TEXT NOT NULL DEFAULT '{}',
-        created_at TEXT NOT NULL
-    )
-    """,
+    CREATE TABLE gate_results ( gate_result_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, execution_id TEXT NOT NULL, artifact_digest TEXT NOT NULL,
+    tier INTEGER NOT NULL CHECK (tier IN (1, 2)), decision TEXT NOT NULL CHECK (decision IN ('PASS', 'APPROVE', 'REVISE', 'FAIL', 'ESCALATE')),
+    subject_digest TEXT NOT NULL DEFAULT '', reasons TEXT NOT NULL DEFAULT '[]', violations TEXT NOT NULL DEFAULT '[]', confidence REAL,
+    evidence TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL )
+""",
     """
     CREATE INDEX gate_results_step_idx ON gate_results (step_id, tier, created_at)
-    """,
+""",
     """
-    CREATE TABLE idempotency (
-        idempotency_key TEXT PRIMARY KEY,
-        execution_id TEXT NOT NULL,
-        step_id TEXT NOT NULL,
-        operation_type TEXT NOT NULL,
-        state TEXT NOT NULL CHECK (state IN ('IN_PROGRESS', 'COMPLETED')),
-        result TEXT NOT NULL DEFAULT '{}',
-        created_at TEXT NOT NULL,
-        completed_at TEXT
-    )
-    """,
+    CREATE TABLE idempotency ( idempotency_key TEXT PRIMARY KEY, execution_id TEXT NOT NULL, step_id TEXT NOT NULL, operation_type TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('IN_PROGRESS', 'COMPLETED')), result TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, completed_at TEXT )
+""",
     """
     CREATE TABLE approvals (
         approval_id TEXT PRIMARY KEY,
@@ -447,66 +253,40 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """,
     """
     CREATE INDEX approvals_run_idx ON approvals (run_id, created_at)
-    """,
+""",
     """
     CREATE INDEX approvals_step_idx ON approvals (step_id, created_at)
-    """,
+""",
     """
-    CREATE TABLE workers (
-        worker_id TEXT PRIMARY KEY,
-        kind TEXT NOT NULL,
-        status TEXT NOT NULL
-            CHECK (status IN ('IDLE', 'BUSY', 'CRASHED', 'RETIRED')),
-        current_step_id TEXT,
-        last_heartbeat_at TEXT,
-        started_at TEXT NOT NULL,
-        notes TEXT NOT NULL DEFAULT ''
-    )
-    """,
+    CREATE TABLE workers ( worker_id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('IDLE', 'BUSY', 'CRASHED', 'RETIRED')),
+    current_step_id TEXT, last_heartbeat_at TEXT, started_at TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '' )
+""",
     """
-    CREATE TABLE timeline (
-        timeline_id INTEGER PRIMARY KEY AUTOINCREMENT,
-        run_id TEXT NOT NULL,
-        execution_id TEXT NOT NULL,
-        step_id TEXT NOT NULL DEFAULT '',
-        event_id TEXT NOT NULL,
-        event_type TEXT NOT NULL,
-        actor TEXT NOT NULL DEFAULT '',
-        summary TEXT NOT NULL DEFAULT '',
-        severity TEXT NOT NULL DEFAULT 'info'
-            CHECK (severity IN ('debug', 'info', 'warning', 'error', 'critical')),
-        created_at TEXT NOT NULL
-    )
-    """,
+    CREATE TABLE timeline ( timeline_id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, execution_id TEXT NOT NULL, step_id TEXT NOT NULL DEFAULT '',
+    event_id TEXT NOT NULL, event_type TEXT NOT NULL, actor TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'info' CHECK (severity IN ('debug', 'info', 'warning', 'error', 'critical')), created_at TEXT NOT NULL )
+""",
     """
     CREATE INDEX timeline_run_idx ON timeline (run_id, timeline_id)
-    """,
+""",
     """
-    CREATE TABLE metrics (
-        metric_id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        value REAL NOT NULL,
-        unit TEXT NOT NULL DEFAULT '',
-        run_id TEXT NOT NULL DEFAULT '',
-        step_id TEXT NOT NULL DEFAULT '',
-        labels TEXT NOT NULL DEFAULT '{}',
-        recorded_at TEXT NOT NULL
-    )
-    """,
+    CREATE TABLE metrics ( metric_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, value REAL NOT NULL, unit TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '', step_id TEXT NOT NULL DEFAULT '', labels TEXT NOT NULL DEFAULT '{}', recorded_at TEXT NOT NULL )
+""",
     _OWNERS_TABLE,
     """
     CREATE INDEX owners_role_idx ON owners (role, revoked_at)
-    """,
+""",
     _EXECUTIONS_TABLE,
     """
     CREATE INDEX executions_run_idx ON executions (run_id, started_at)
-    """,
+""",
     """
     CREATE INDEX workers_heartbeat_idx ON workers (last_heartbeat_at)
-    """,
+""",
     """
     CREATE INDEX metrics_name_idx ON metrics (name, recorded_at)
-    """,
+""",
 )
 
 MIGRATIONS: dict[int, tuple[str, ...]] = {
@@ -549,14 +329,15 @@ def _missing_tables(connection: sqlite3.Connection, names: tuple[str, ...]) -> l
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:
-    """Create the schema, migrate an older one, or refuse a newer one."""
+    """
+    Create the schema, migrate an older one, or refuse a newer one.
+    """
     row = connection.execute("PRAGMA user_version").fetchone()
     current = int(row[0]) if row else 0
 
     if current > SCHEMA_VERSION:
         raise RuntimeError(
-            f"database schema version {current} is newer than supported {SCHEMA_VERSION}; "
-            "refusing to open (a newer Daedalus wrote this file)"
+            f"database schema version {current} is newer than supported {SCHEMA_VERSION}; refusing to open (a newer Daedalus wrote this file)"
         )
     if current == 0:
         for statement in _INITIAL_SCHEMA:
@@ -606,11 +387,9 @@ _LEADING_COMMENT = re.compile(r"^(?:\s*(?:--[^\n]*(?:\n|$)|/\*.*?\*/))+", re.DOT
 
 
 def _without_leading_comments(statement: str) -> str:
-    """The statement with any leading comments and whitespace removed.
-
-    Repeated because a comment can follow a comment, and `lstrip`ed at the end because a block
-    comment leaves its trailing newline behind — which would defeat the anchor just as surely
-    as the comment itself.
+    """
+    The statement with any leading comments and whitespace removed. Repeated because a comment can follow a comment,
+    and `lstrip`ed at the end because a block comment leaves its trailing newline behind — which would defeat the anchor just as surely as the comment itself.
     """
     previous = statement
     stripped = _LEADING_COMMENT.sub("", statement)
@@ -621,11 +400,9 @@ def _without_leading_comments(statement: str) -> str:
 
 
 def _column_already_present(connection: sqlite3.Connection, statement: str) -> bool:
-    """True when an `ADD COLUMN` migration has already been applied.
-
-    Migrations are meant to be re-runnable: an operator who hand-fixed a database, or a
-    version marker that lagged a partially applied change, must not be wedged by
-    `duplicate column name`. Being idempotent is what makes that a non-event.
+    """
+    True when an `ADD COLUMN` migration has already been applied. Migrations are meant to be re-runnable: an operator who hand-fixed a database,
+    or a version marker that lagged a partially applied change, must not be wedged by `duplicate column name`. Being idempotent is what makes that a non-event.
     """
     match = _ADD_COLUMN.match(_without_leading_comments(statement))
     if match is None:

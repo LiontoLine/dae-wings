@@ -83,8 +83,7 @@ class PlaywrightBrowserBackend:
             from playwright.sync_api import sync_playwright
         except ImportError as error:
             raise BrowserUnavailableError(
-                "Playwright is not installed; install optional browser dependency "
-                "or run inside a browser-enabled sandbox container"
+                "Playwright is not installed; install optional browser dependency or run inside a browser-enabled sandbox container"
             ) from error
         return sync_playwright
 
@@ -357,9 +356,7 @@ def register_browser_tools(
     registry.register(
         ToolSpec(
             name="browser_browse",
-            description=(
-                "Read-only isolated browser inspection of an allowlisted URL (output is always marked tainted)."
-            ),
+            description=("Read-only isolated browser inspection of an allowlisted URL (output is always marked tainted)."),
             risk_level=ActionRiskLevel.READ_ONLY,
             requires_network=True,
             produces_tainted_output=True,
@@ -380,8 +377,7 @@ def register_browser_tools(
         ToolSpec(
             name="browser_interact",
             description=(
-                "Authenticated or mutating browser form interaction (L3 privileged: "
-                "requires explicit approval and always returns tainted output)."
+                "Authenticated or mutating browser form interaction (L3 privileged: requires explicit approval and always returns tainted output)."
             ),
             risk_level=ActionRiskLevel.PRIVILEGED_IRREVERSIBLE,
             requires_network=True,

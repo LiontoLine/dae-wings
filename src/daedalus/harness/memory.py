@@ -467,10 +467,7 @@ class PersonalMemoryStore:
                         "source_ref": source_ref,
                     },
                 )
-            raise MemoryPoisoningBlocked(
-                "tainted input cannot write privileged, procedural, or pinned memory "
-                "without explicit human confirmation"
-            )
+            raise MemoryPoisoningBlocked("tainted input cannot write privileged, procedural, or pinned memory without explicit human confirmation")
 
         verified = False
         requires_confirmation = False
@@ -1050,9 +1047,7 @@ class PersonalMemoryStore:
             record = MemoryRecord.from_row(row)
             target_layer = promote_layer or record.layer
             default_imp, default_stab, _ = LAYER_THERMO_DEFAULTS[target_layer]
-            next_imp = (
-                max(record.importance, default_imp) if importance is None else max(0.0, min(1.0, float(importance)))
-            )
+            next_imp = max(record.importance, default_imp) if importance is None else max(0.0, min(1.0, float(importance)))
             next_stab = max(record.stability_hours, default_stab)
             next_pinned = record.pinned if pin is None else bool(pin)
             heated_temp = compute_memory_temperature(
@@ -1225,16 +1220,13 @@ class PersonalMemoryStore:
             if tainted and (existing.verified or existing.is_privileged or existing.pinned):
                 raise MemoryPoisoningBlocked("tainted source cannot supersede verified, privileged, or pinned memory")
             if (existing.is_privileged or existing.pinned) and not has_human_confirm:
-                raise MemoryPoisoningBlocked(
-                    "evolving privileged or pinned memory requires explicit human confirmation"
-                )
+                raise MemoryPoisoningBlocked("evolving privileged or pinned memory requires explicit human confirmation")
 
             is_priv = is_privileged_memory(existing.layer, existing.memory_key) or existing.is_privileged
             eff_pinned = bool(existing.pinned and has_human_confirm and not tainted)
             if tainted and (is_priv or eff_pinned) and not has_human_confirm:
                 raise MemoryPoisoningBlocked(
-                    "tainted input cannot write privileged, procedural, or pinned memory "
-                    "without explicit human confirmation"
+                    "tainted input cannot write privileged, procedural, or pinned memory without explicit human confirmation"
                 )
             eff_verified = bool(has_human_confirm and not tainted) or (existing.verified and not tainted)
             eff_tainted = bool(tainted and not has_human_confirm)
@@ -1813,18 +1805,13 @@ def register_memory_tools(
                 call_id="",
                 tool_name=tool_name,
                 ok=False,
-                error=(
-                    f"scheduled_memory_scope_denied: scope {scope!r} is outside allowed "
-                    f"write scopes {sorted(allowed_scope_set)}"
-                ),
+                error=(f"scheduled_memory_scope_denied: scope {scope!r} is outside allowed write scopes {sorted(allowed_scope_set)}"),
             )
         return None
 
     def _recall(args: dict[str, Any]) -> ToolResult:
         query = str(args["query"])
-        scopes = tuple(_canonical_scope(s, eff_default_scope) for s in args.get("scopes", (eff_default_scope,))) or (
-            eff_default_scope,
-        )
+        scopes = tuple(_canonical_scope(s, eff_default_scope) for s in args.get("scopes", (eff_default_scope,))) or (eff_default_scope,)
         raw_layers = args.get("layers") or ()
         layers = tuple(MemoryLayer(str(item)) for item in raw_layers)
         limit = min(max(1, int(args.get("limit", 6))), 20)
@@ -1865,10 +1852,7 @@ def register_memory_tools(
                 call_id="",
                 tool_name="memory_save",
                 ok=False,
-                error=(
-                    "privileged_memory_denied: use memory_propose_preference with human approval "
-                    "for procedural/preference memories"
-                ),
+                error=("privileged_memory_denied: use memory_propose_preference with human approval for procedural/preference memories"),
             )
         outcome = memory_store.remember(
             layer=layer,
@@ -1906,8 +1890,7 @@ def register_memory_tools(
             content=str(args["content"]),
             scope=scope,
             source_ref=str(args.get("source_ref", "agent_proposal")),
-            tainted=bool(args.get("tainted", False))
-            or (bool(taint_provider()) if taint_provider is not None else False),
+            tainted=bool(args.get("tainted", False)) or (bool(taint_provider()) if taint_provider is not None else False),
         )
         return ToolResult(
             call_id="",

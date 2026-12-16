@@ -139,9 +139,7 @@ def test_role_reference_cannot_be_moved_to_another_role(tmp_path, vault):
         store.resolve(store.load()["reviewer"])
 
 
-def test_batch_vault_failure_and_metadata_failure_keep_previous_profile(
-    tmp_path, vault, monkeypatch
-):
+def test_batch_vault_failure_and_metadata_failure_keep_previous_profile(tmp_path, vault, monkeypatch):
     store = SavedModelProfiles(tmp_path)
     store.save({"": candidate()})
     before = store.path.read_bytes(), dict(vault.values)
@@ -184,9 +182,7 @@ def test_locked_delete_can_retry_without_losing_reference(tmp_path, vault):
     assert not store.load() and not vault.values
 
 
-@pytest.mark.parametrize(
-    "bad", ["{broken", '{"version":99,"profiles":{}}', '{"version":1,"profiles":{"coder":12}}']
-)
+@pytest.mark.parametrize("bad", ["{broken", '{"version":99,"profiles":{}}', '{"version":1,"profiles":{"coder":12}}'])
 def test_corrupt_metadata_fails_closed_and_can_be_cleared(tmp_path, vault, bad):
     store = SavedModelProfiles(tmp_path)
     store.directory.mkdir()
@@ -292,9 +288,7 @@ def test_secure_save_failure_keeps_runtime_and_temporary_mode_works(tmp_path, va
     assert_workspace_clean(app.state.daedalus.settings.workspace.root_path)
     with TestClient(create_app(settings(tmp_path))) as client:
         assert client.get("/api/model").json()["roles"] == []
-        assert client.get("/api/service").json()["previous_session"][
-            "model_connections_need_reentry"
-        ]
+        assert client.get("/api/service").json()["previous_session"]["model_connections_need_reentry"]
 
 
 def test_import_preview_never_writes_and_persisted_native_roles_restore(tmp_path, vault):
@@ -321,10 +315,11 @@ def test_import_preview_never_writes_and_persisted_native_roles_restore(tmp_path
         assert not any(s in exported for s in [SECRET, OTHER, "credential_ref"])
     app = create_app(config)
     with TestClient(app):
-        assert [
-            app.state.daedalus.build_model_client(r).api_format
-            for r in ("planner", "coder", "reviewer")
-        ] == ["openai_chat", "anthropic", "gemini"]
+        assert [app.state.daedalus.build_model_client(r).api_format for r in ("planner", "coder", "reviewer")] == [
+            "openai_chat",
+            "anthropic",
+            "gemini",
+        ]
     assert_workspace_clean(config.workspace.root_path)
 
 

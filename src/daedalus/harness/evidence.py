@@ -315,9 +315,7 @@ def index_workspace_sources(
                 continue
             in_sources_dir = rel.startswith("sources/")
             priority = 0 if in_sources_dir else 1
-            raw_candidates.append(
-                (priority, -st.st_mtime, rel, resolved, int(st.st_size), is_draft, in_sources_dir, fname)
-            )
+            raw_candidates.append((priority, -st.st_mtime, rel, resolved, int(st.st_size), is_draft, in_sources_dir, fname))
 
     raw_candidates.sort(key=lambda row: (row[0], row[1], row[2]))
     truncated = len(raw_candidates) > cap
@@ -641,9 +639,7 @@ def audit_draft_evidence(
         if (task_match and task_match.group(1) == " ") or "未明确" in stripped:
             unresolved_items.append({"line": line_no, "heading": current_heading, "text": stripped[:220]})
 
-        is_fact_section = any(
-            hint in h_title.lower() for _lvl, h_title in heading_stack for hint in _FACT_HEADING_HINTS
-        )
+        is_fact_section = any(hint in h_title.lower() for _lvl, h_title in heading_stack for hint in _FACT_HEADING_HINTS)
 
         bullet_match = _BULLET_RE.match(line)
         if bullet_match:

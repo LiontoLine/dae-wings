@@ -234,31 +234,20 @@ def build_work_brief(runtime: Any, *, day_iso: str = "") -> dict[str, Any]:
     if recent_drafts:
         md_lines.extend(["", "## 近期草稿与出处核验"])
         for d in recent_drafts[:12]:
-            cov = (
-                f"{round(float(d['coverage_ratio']) * 100)}%"
-                if d.get("evaluated") and d.get("coverage_ratio") is not None
-                else "未评估"
-            )
+            cov = f"{round(float(d['coverage_ratio']) * 100)}%" if d.get("evaluated") and d.get("coverage_ratio") is not None else "未评估"
             extra = "".join(
                 [
                     f" · 过期 {d['stale_citations_count']}" if d.get("stale_citations_count") else "",
-                    f" · 小节未命中 {d['missing_heading_citations_count']}"
-                    if d.get("missing_heading_citations_count")
-                    else "",
+                    f" · 小节未命中 {d['missing_heading_citations_count']}" if d.get("missing_heading_citations_count") else "",
                 ]
             )
-            md_lines.append(
-                f"- `{d['path']}`（出处定位覆盖：{cov} · 有效 {d['cited_claims']} / 缺口 {d['uncited_claims_count']}{extra} · 待人核对）"
-            )
+            md_lines.append(f"- `{d['path']}`（出处定位覆盖：{cov} · 有效 {d['cited_claims']} / 缺口 {d['uncited_claims_count']}{extra} · 待人核对）")
     if pending_decisions:
         md_lines.extend(["", "## 待决策与审批事项"])
         md_lines.extend(f"- {p['title']}：{p.get('detail', '')}" for p in pending_decisions[:12])
     if evidence_gaps:
         md_lines.extend(["", "## 证据缺口与版本漂移"])
-        md_lines.extend(
-            f"- `{g.get('draft_path', '')}` L{g.get('line', '?')} · {g['reason']}：{g.get('text', '')[:120]}"
-            for g in evidence_gaps[:15]
-        )
+        md_lines.extend(f"- `{g.get('draft_path', '')}` L{g.get('line', '?')} · {g['reason']}：{g.get('text', '')[:120]}" for g in evidence_gaps[:15])
     if changed_sources:
         md_lines.extend(["", "## 关联素材动态"])
         md_lines.extend(
@@ -402,14 +391,10 @@ def get_radar_snapshot(
     if source_kind == "dots_mission":
         captured = []
     elif include_dismissed:
-        captured = runtime.radar.list_items(
-            day_iso=resolved_day, source_kind=source_kind, status=status, include_dismissed=True, limit=120
-        )
+        captured = runtime.radar.list_items(day_iso=resolved_day, source_kind=source_kind, status=status, include_dismissed=True, limit=120)
     else:
         captured = [
-            it
-            for it in all_captured
-            if (not source_kind or it.get("source_kind") == source_kind) and (not status or it.get("status") == status)
+            it for it in all_captured if (not source_kind or it.get("source_kind") == source_kind) and (not status or it.get("status") == status)
         ][:120]
     mission_items = (
         []
@@ -499,9 +484,7 @@ def build_daily_report(
     remote_git = [it for it in day_items if it["source_kind"] == "remote_git"]
     local_agents = [it for it in day_items if it["source_kind"] == "local_agent"]
     active_alerts = [
-        it
-        for it in runtime.radar.list_items(include_dismissed=False, limit=60)
-        if it["status"] in {"running", "attention", "pending_sync"}
+        it for it in runtime.radar.list_items(include_dismissed=False, limit=60) if it["status"] in {"running", "attention", "pending_sync"}
     ]
 
     open_followups: list[dict[str, Any]] = []
@@ -531,8 +514,7 @@ def build_daily_report(
         )
 
     highlights = [
-        f"[{it['source_label']}] {it['title']}"
-        + (f" — {it['outcome'] or it['summary']}" if (it["outcome"] or it["summary"]) else "")
+        f"[{it['source_label']}] {it['title']}" + (f" — {it['outcome'] or it['summary']}" if (it["outcome"] or it["summary"]) else "")
         for it in [*local_git, *remote_git, *local_agents, *mission_items][:8]
     ]
     title_prefix = "昨日全域工作复盘" if is_yesterday else "全域工作复盘"
@@ -569,9 +551,7 @@ def build_daily_report(
                 delivs = "、".join(it.get("deliverables") or [])
                 detail = it.get("outcome") or it.get("summary")
                 md_lines.append(
-                    f"- **{it['title']}**（{it['source_label']}）"
-                    + (f"：{detail}" if detail else "")
-                    + (f" 〔文件: {delivs}〕" if delivs else "")
+                    f"- **{it['title']}**（{it['source_label']}）" + (f"：{detail}" if detail else "") + (f" 〔文件: {delivs}〕" if delivs else "")
                 )
     if open_followups:
         md_lines.extend(["", "## 待跟进与待确认"])
@@ -593,9 +573,7 @@ def build_daily_report(
     }
     if push:
         headline = f"Git 本地 {len(local_git)} / 线上 {len(remote_git)} · 本机 Agent {len(local_agents)} · 待跟进 {len(open_followups)}"
-        report.update(
-            _push_channel_summary(runtime, title=f"Dae-Wings {title_prefix} · {target_day}", headline=headline)
-        )
+        report.update(_push_channel_summary(runtime, title=f"Dae-Wings {title_prefix} · {target_day}", headline=headline))
     return report
 
 
@@ -633,9 +611,7 @@ def finalize_share_batch(
     observed_reads: list[tuple[str, str]] = []
     for trace in result.traces:
         call_paths = {
-            str(tc.get("call_id") or "").strip(): str(tc.get("path") or "").strip()
-            for tc in trace.tool_calls
-            if str(tc.get("call_id") or "").strip()
+            str(tc.get("call_id") or "").strip(): str(tc.get("path") or "").strip() for tc in trace.tool_calls if str(tc.get("call_id") or "").strip()
         }
         for idx, tres in enumerate(trace.tool_results):
             if not bool(tres.get("ok")) or str(tres.get("tool_name") or "").strip() not in {"fs_read", "source_read"}:
@@ -646,8 +622,7 @@ def finalize_share_batch(
                 not raw_path
                 and not cid
                 and idx < len(trace.tool_calls)
-                and str(trace.tool_calls[idx].get("tool_name") or "").strip()
-                == str(tres.get("tool_name") or "").strip()
+                and str(trace.tool_calls[idx].get("tool_name") or "").strip() == str(tres.get("tool_name") or "").strip()
             ):
                 raw_path = str(trace.tool_calls[idx].get("path") or "").strip()
             norm = raw_path.replace("\\", "/").strip().lstrip("./").lstrip("/")
@@ -666,9 +641,7 @@ def finalize_share_batch(
         expected_sha = str(getattr(it, "blob_sha256", "") or "").strip()
         for norm, obs_sha in observed_reads:
             path_ok = norm == rel_norm or (
-                bool(fname)
-                and norm == f"sources/{fname}"
-                and (rel_norm == f"sources/{fname}" or rel_norm.endswith(f"/{fname}"))
+                bool(fname) and norm == f"sources/{fname}" and (rel_norm == f"sources/{fname}" or rel_norm.endswith(f"/{fname}"))
             )
             if path_ok and (not expected_sha or (obs_sha and obs_sha == expected_sha)):
                 return True
@@ -680,21 +653,15 @@ def finalize_share_batch(
         ok_read = _read_with_version(it)
         if ok_read:
             runtime.shares.mark_status((it.share_id,), "processed")
-            runtime.radar.update_item_status_by_ref(
-                it.share_id, status="completed", outcome="已读取对应版本原文并提炼重点"
-            )
+            runtime.radar.update_item_status_by_ref(it.share_id, status="completed", outcome="已读取对应版本原文并提炼重点")
         else:
             all_read = False
             runtime.shares.mark_status((it.share_id,), "needs_review")
-            runtime.radar.update_item_status_by_ref(
-                it.share_id, status="attention", outcome="未读取该版本分享原文，请人工核对"
-            )
+            runtime.radar.update_item_status_by_ref(it.share_id, status="attention", outcome="未读取该版本分享原文，请人工核对")
     for p_it in runtime.shares.get_shares_by_ids(resumed_paused_ids) if resumed_paused_ids else ():
         if p_it.processing_status == "paused" and _read_with_version(p_it):
             runtime.shares.mark_status((p_it.share_id,), "processed")
-            runtime.radar.update_item_status_by_ref(
-                p_it.share_id, status="completed", outcome="人工恢复并读取原文完成整理"
-            )
+            runtime.radar.update_item_status_by_ref(p_it.share_id, status="completed", outcome="人工恢复并读取原文完成整理")
     return ("processed" if all_read else "needs_review") if items else "resumed"
 
 
@@ -723,10 +690,7 @@ def drain_share_inbox_queue(runtime: Any, mission_id: str, *, actor: str = "mobi
             only = batch[0]
             prompt = f"我刚从手机（{only.source_app}）分享了一份内容，已存入只读素材 `{Path(only.rel_path).name or only.share_id}`。请帮我快速提炼核心重点、行动建议或待确认事项（标注出处）。"
         else:
-            listing = "\n".join(
-                f"- [{it.source_app}] `{Path(it.rel_path).name}`（{it.title or it.topic or it.share_id}）"
-                for it in batch
-            )
+            listing = "\n".join(f"- [{it.source_app}] `{Path(it.rel_path).name}`（{it.title or it.topic or it.share_id}）" for it in batch)
             prompt = f"我连续从手机分享了 {len(batch)} 份新素材，已全部存入只读 `sources/` 目录：\n{listing}\n请按主题合并梳理核心重点、行动清单或待确认事项（每条标注对应出处）。"
         try:
             runtime.run_chat(mission_id, message=prompt, wait=False, actor=actor, share_batch_ids=batch_ids)
@@ -753,9 +717,7 @@ def handle_mobile_share(
     decoded_body = ""
     if content_base64.strip():
         try:
-            decoded_body = _b64.b64decode(content_base64.strip(), validate=True)[:524_288].decode(
-                "utf-8", errors="replace"
-            )
+            decoded_body = _b64.b64decode(content_base64.strip(), validate=True)[:524_288].decode("utf-8", errors="replace")
         except (ValueError, UnicodeDecodeError) as error:
             raise DotsRuntimeError(f"分享文件内容解码失败：{error}") from error
 
@@ -832,15 +794,10 @@ def handle_mobile_share(
     if existing_source.is_file() and not existing_source.is_symlink():
         try:
             if sha256_text(redact_text(read_utf8_exact(existing_source))) != blob_sha:
-                target_name = sanitize_source_filename(
-                    f"{Path(orig_safe_name).stem[:96]}__{blob_sha[:8]}{Path(orig_safe_name).suffix or '.md'}"
-                )
+                target_name = sanitize_source_filename(f"{Path(orig_safe_name).stem[:96]}__{blob_sha[:8]}{Path(orig_safe_name).suffix or '.md'}")
         except Exception:  # noqa: BLE001
             pass
-    ing_list = (
-        ingest_sources(runtime, target_mid, [{"name": target_name, "content": doc_content}], actor=actor).get("sources")
-        or []
-    )
+    ing_list = ingest_sources(runtime, target_mid, [{"name": target_name, "content": doc_content}], actor=actor).get("sources") or []
     saved_file = ing_list[0] if ing_list else {"path": f"sources/{target_name}"}
     saved_rel = str(saved_file.get("path") or f"sources/{target_name}")
     saved_name = Path(saved_rel).name
@@ -884,14 +841,9 @@ def handle_mobile_share(
         ref_id=share_item.share_id,
         day_iso=local_day_iso(0),
     )
-    dispatched = (
-        bool(drain_share_inbox_queue(runtime, target_mid, actor=actor).get("dispatched")) if auto_chat else False
-    )
+    dispatched = bool(drain_share_inbox_queue(runtime, target_mid, actor=actor).get("dispatched")) if auto_chat else False
     msg = ("已收下并开始整理" if dispatched else "已收下，稍后一起整理") if auto_chat else "已收下只读素材"
-    live_share = (
-        runtime.shares.find_duplicate(content_hash, client_share_id=client_share_id, mission_id=target_mid)
-        or share_item
-    )
+    live_share = runtime.shares.find_duplicate(content_hash, client_share_id=client_share_id, mission_id=target_mid) or share_item
     return {
         "saved": True,
         "deduplicated": False,

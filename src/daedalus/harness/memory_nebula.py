@@ -173,9 +173,7 @@ def _classify_cluster_id(rec: MemoryRecord, live_temp: float) -> str:
     key = (rec.memory_key or "").lower()
     hay = f"{key} {rec.content}".lower()
 
-    if key.startswith("profile.") or any(
-        kw in hay for kw in ("研发效能", "基础架构", "团队", "部门", "转到", "obsidian", "飞书", "常用工具")
-    ):
+    if key.startswith("profile.") or any(kw in hay for kw in ("研发效能", "基础架构", "团队", "部门", "转到", "obsidian", "飞书", "常用工具")):
         if key.startswith("pref.") or rec.layer is MemoryLayer.PROCEDURAL:
             pass
         else:
@@ -298,8 +296,7 @@ def build_memory_nebula(
     session_to_mission: dict[str, str] = {}
     try:
         for row in store.connection.execute(
-            "SELECT mission_id, title, objective, status, created_at, updated_at "
-            "FROM missions ORDER BY updated_at DESC LIMIT 250"
+            "SELECT mission_id, title, objective, status, created_at, updated_at FROM missions ORDER BY updated_at DESC LIMIT 250"
         ).fetchall():
             d = dict(row)
             missions_by_id[str(d["mission_id"])] = d
@@ -339,9 +336,7 @@ def build_memory_nebula(
             demo_count += 1
 
         cluster_id = _classify_cluster_id(rec, live_temp)
-        origin_id, origin_title, real_mid, origin_is_demo = _resolve_origin_mission(
-            rec, missions_by_id, session_to_mission
-        )
+        origin_id, origin_title, real_mid, origin_is_demo = _resolve_origin_mission(rec, missions_by_id, session_to_mission)
 
         # Short display label for star canvas
         short_label = (rec.memory_key or "").strip()
@@ -376,8 +371,7 @@ def build_memory_nebula(
             "updated_at": rec.updated_at,
             "last_accessed_at": rec.last_accessed_at,
             "radius": round(
-                7.5
-                + min(10.0, rec.importance * 5.0 + math.log1p(rec.access_count) * 2.4 + (2.5 if rec.pinned else 0.0)),
+                7.5 + min(10.0, rec.importance * 5.0 + math.log1p(rec.access_count) * 2.4 + (2.5 if rec.pinned else 0.0)),
                 2,
             ),
         }

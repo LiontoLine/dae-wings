@@ -369,10 +369,7 @@ class ToolExecutor:
         truncated = raw_result.truncated
         bounded_output = redacted_output
         if spec.max_output_chars > 0 and len(bounded_output) > spec.max_output_chars:
-            bounded_output = (
-                bounded_output[: spec.max_output_chars]
-                + f"\n...[truncated; full redacted output stored in blob {blob_sha or 'n/a'}]"
-            )
+            bounded_output = bounded_output[: spec.max_output_chars] + f"\n...[truncated; full redacted output stored in blob {blob_sha or 'n/a'}]"
             truncated = True
 
         tainted = bool(spec.produces_tainted_output or raw_result.tainted)

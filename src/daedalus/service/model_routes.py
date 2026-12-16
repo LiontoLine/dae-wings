@@ -160,17 +160,12 @@ def model_router(state: Any) -> APIRouter:
                 and existing
                 and existing.base_url == candidate.base_url
                 and existing.api_format == candidate.api_format
-                and (
-                    existing.applies_to(request.role or state.settings.default_role)
-                    or (not request.role and existing.role == "coder")
-                )
+                and (existing.applies_to(request.role or state.settings.default_role) or (not request.role and existing.role == "coder"))
             ):
                 key = state.saved_models.resolve(existing) if existing.credential_ref else existing.api_key
                 candidate = replace(candidate, api_key=key, api_key_env=existing.api_key_env)
             elif request.reuse_existing_key and not candidate.api_key and not candidate.api_key_env:
-                base_cfg = state.settings.providers.get(
-                    request.role or state.settings.default_role
-                ) or state.settings.providers.get("coder")
+                base_cfg = state.settings.providers.get(request.role or state.settings.default_role) or state.settings.providers.get("coder")
                 if (
                     base_cfg is not None
                     and base_cfg.base_url.rstrip("/") == candidate.base_url.rstrip("/")

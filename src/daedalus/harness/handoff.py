@@ -145,9 +145,7 @@ def _decode_constraints_envelope(
         version = max(1, int(parsed.get("version", 1)))
         constraints = MissionConstraints.from_dict(parsed["constraints"])
         raw_steering = parsed.get("steering") or []
-        steering = tuple(
-            SteeringDirective.from_dict(item, mission_id=mission_id) for item in raw_steering if isinstance(item, dict)
-        )
+        steering = tuple(SteeringDirective.from_dict(item, mission_id=mission_id) for item in raw_steering if isinstance(item, dict))
         taint_cleared = str(parsed.get("taint_cleared_at_session", ""))
         return version, constraints, steering, taint_cleared
     return 1, MissionConstraints.from_dict(parsed), (), ""
@@ -301,13 +299,9 @@ def validate_progress_artifact(
 ) -> None:
     """Validate structural bounds, identity binding, and anti-drift monotonicity."""
     if artifact.mission_id != expected_mission_id:
-        raise HandoffDriftError(
-            f"progress artifact mission_id mismatch: {artifact.mission_id!r} != {expected_mission_id!r}"
-        )
+        raise HandoffDriftError(f"progress artifact mission_id mismatch: {artifact.mission_id!r} != {expected_mission_id!r}")
     if artifact.session_id != expected_session_id:
-        raise HandoffDriftError(
-            f"progress artifact session_id mismatch: {artifact.session_id!r} != {expected_session_id!r}"
-        )
+        raise HandoffDriftError(f"progress artifact session_id mismatch: {artifact.session_id!r} != {expected_session_id!r}")
     if expected_constraints_digest and artifact.constraints_digest != expected_constraints_digest:
         raise HandoffDriftError("progress artifact constraints_digest drifted from active mission constraints")
 
@@ -513,9 +507,7 @@ def merge_progress_artifact(
     prior_facts = previous.verified_facts if previous is not None else ()
     merged_completed = _normalize_items_lossless((*prior_completed, *completed_items))
     completed_set = set(merged_completed)
-    filtered_pending = _normalize_items_lossless(
-        tuple(item for item in pending_items if " ".join(str(item).strip().split()) not in completed_set)
-    )
+    filtered_pending = _normalize_items_lossless(tuple(item for item in pending_items if " ".join(str(item).strip().split()) not in completed_set))
     merged_facts = _normalize_items_lossless((*prior_facts, *verified_facts))
     cleaned_blockers = _normalize_items_lossless(open_blockers)
     return ProgressArtifact(
@@ -557,10 +549,7 @@ class ColdStartBundle:
             f"ALLOWED_TOOLS: {', '.join(c.allowed_tools) or '(any registered)'}",
         ]
         if c.allowed_egress_domains:
-            lines.append(
-                f"ALLOWED_EGRESS: domains={', '.join(c.allowed_egress_domains)} "
-                f"methods={', '.join(c.allowed_egress_methods)}"
-            )
+            lines.append(f"ALLOWED_EGRESS: domains={', '.join(c.allowed_egress_domains)} methods={', '.join(c.allowed_egress_methods)}")
         if self.remaining_daily_tokens is not None:
             lines.append(f"REMAINING_DAILY_TOKENS: {self.remaining_daily_tokens}")
         if self.inherited_taint:
@@ -593,10 +582,7 @@ class ColdStartBundle:
         if self.pending_outbox:
             lines.append("PENDING_APPROVAL_OUTBOX:")
             for rec in self.pending_outbox[:8]:
-                lines.append(
-                    f"  - outbox_id={rec.outbox_id} tool={rec.tool_name} "
-                    f"status={rec.status.value} args_digest={rec.args_digest[:12]}"
-                )
+                lines.append(f"  - outbox_id={rec.outbox_id} tool={rec.tool_name} status={rec.status.value} args_digest={rec.args_digest[:12]}")
 
         text = "\n".join(lines)
         if len(text) > max_chars:
@@ -644,13 +630,8 @@ class MissionManager:
                 )
                 """
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS mission_archive_idx_mission "
-                "ON mission_archive_index (mission_id, created_at)"
-            )
-            meta_row = conn.execute(
-                "SELECT value FROM harness_meta WHERE key = 'archive_index_backfilled_v1'"
-            ).fetchone()
+            conn.execute("CREATE INDEX IF NOT EXISTS mission_archive_idx_mission ON mission_archive_index (mission_id, created_at)")
+            meta_row = conn.execute("SELECT value FROM harness_meta WHERE key = 'archive_index_backfilled_v1'").fetchone()
             index_has_rows = conn.execute("SELECT 1 FROM mission_archive_index LIMIT 1").fetchone() is not None
             sessions_exist = conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is not None
             # Run backfill once on upgraded DBs (or if archive index was cleared while sessions exist);
@@ -681,11 +662,7 @@ class MissionManager:
                     if not mid or not sid:
                         continue
                     ev_tainted = bool(data.get("tainted", False)) or bool(r["session_tainted"])
-                    arch_type = (
-                        "handoff_compaction"
-                        if str(r["event_type"]) == "SessionHandoffRecorded"
-                        else "checkpoint_compaction"
-                    )
+                    arch_type = "handoff_compaction" if str(r["event_type"]) == "SessionHandoffRecorded" else "checkpoint_compaction"
                     self._record_archive_index_in_tx(
                         conn,
                         mission_id=mid,
@@ -852,11 +829,7 @@ class MissionManager:
             """,
             (mission_id, session_id),
         ).fetchall()
-        return tuple(
-            str(r["blob_sha256"]).strip().lower()
-            for r in rows
-            if _is_sha256_hex(str(r["blob_sha256"] or "").strip().lower())
-        )
+        return tuple(str(r["blob_sha256"]).strip().lower() for r in rows if _is_sha256_hex(str(r["blob_sha256"] or "").strip().lower()))
 
     def create_mission(
         self,
@@ -984,9 +957,7 @@ class MissionManager:
                 raise HandoffError(f"unknown mission_id: {mission_id!r}")
             mission = MissionRecord.from_row(m_row)
             if mission.status in RUN_TERMINAL:
-                raise HandoffError(
-                    f"cannot start session on terminal mission {mission_id!r} (status={mission.status.value})"
-                )
+                raise HandoffError(f"cannot start session on terminal mission {mission_id!r} (status={mission.status.value})")
             if is_auto_trigger:
                 # Re-check pause / approval / event-wait authority INSIDE the write transaction
                 # so a user clicking Pause between trigger dispatch and worker execution NEVER races!
@@ -1013,8 +984,7 @@ class MissionManager:
             tokens_today = mission.tokens_used_today if mission.budget_day == today else 0
             if mission.daily_token_limit > 0 and tokens_today >= mission.daily_token_limit:
                 raise DailyBudgetExhausted(
-                    f"mission {mission_id!r} exhausted daily token limit "
-                    f"({tokens_today}/{mission.daily_token_limit} on {today})"
+                    f"mission {mission_id!r} exhausted daily token limit ({tokens_today}/{mission.daily_token_limit} on {today})"
                 )
 
             # Validate FSM transition to RUNNING.
@@ -1121,9 +1091,7 @@ class MissionManager:
 
         pending_outbox = self._pending_outbox_for_mission(mission_id)
         remaining_daily = (
-            max(0, updated_mission.daily_token_limit - updated_mission.tokens_used_today)
-            if updated_mission.daily_token_limit > 0
-            else None
+            max(0, updated_mission.daily_token_limit - updated_mission.tokens_used_today) if updated_mission.daily_token_limit > 0 else None
         )
         bundle = ColdStartBundle(
             mission=updated_mission,
@@ -1305,8 +1273,7 @@ class MissionManager:
                 raise HandoffDriftError(f"session {session_id!r} lost ownership of mission {mission.mission_id!r}")
             if mission.status is not RunState.RUNNING or session.status is not RunState.RUNNING:
                 raise HandoffDriftError(
-                    f"session {session_id!r} cannot checkpoint while mission={mission.status.value}, "
-                    f"session={session.status.value}"
+                    f"session {session_id!r} cannot checkpoint while mission={mission.status.value}, session={session.status.value}"
                 )
 
             blob_ref: BlobRef | None = None
@@ -1434,8 +1401,7 @@ class MissionManager:
                 raise HandoffDriftError(f"session {session_id!r} lost ownership of mission {mission.mission_id!r}")
             if mission.status is not RunState.RUNNING or session.status is not RunState.RUNNING:
                 raise HandoffDriftError(
-                    f"session {session_id!r} cannot record handoff while mission={mission.status.value}, "
-                    f"session={session.status.value}"
+                    f"session {session_id!r} cannot record handoff while mission={mission.status.value}, session={session.status.value}"
                 )
 
             previous_progress: ProgressArtifact | None = None
@@ -1689,9 +1655,7 @@ class MissionManager:
         """
         excluded = {str(x) for x in exclude_mission_ids if str(x)}
         reconciled: list[dict[str, Any]] = []
-        running_rows = self.store.connection.execute(
-            "SELECT mission_id, active_session_id FROM missions WHERE status = 'RUNNING'"
-        ).fetchall()
+        running_rows = self.store.connection.execute("SELECT mission_id, active_session_id FROM missions WHERE status = 'RUNNING'").fetchall()
         for r in running_rows:
             mid = str(r["mission_id"])
             if mid in excluded:
@@ -1846,9 +1810,7 @@ class MissionManager:
             mission = MissionRecord.from_row(m_row)
             next_state = resolve_run_transition(mission.status, transition_event)
             if close_session:
-                self._close_active_running_session_locked(
-                    conn, mission, next_state=next_state, actor=actor, reason=reason, now=now
-                )
+                self._close_active_running_session_locked(conn, mission, next_state=next_state, actor=actor, reason=reason, now=now)
             conn.execute(
                 "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
                 (next_state.value, now, mission_id),
@@ -1860,9 +1822,7 @@ class MissionManager:
                 actor=actor,
                 payload={"reason": reason[:240]},
             )
-            return MissionRecord.from_row(
-                conn.execute("SELECT * FROM missions WHERE mission_id = ?", (mission_id,)).fetchone()
-            )
+            return MissionRecord.from_row(conn.execute("SELECT * FROM missions WHERE mission_id = ?", (mission_id,)).fetchone())
 
     def pause_mission(self, mission_id: str, *, actor: str = "user", reason: str = "paused_by_user") -> MissionRecord:
         return self._transition_mission(
@@ -1874,9 +1834,7 @@ class MissionManager:
             close_session=True,
         )
 
-    def cancel_mission(
-        self, mission_id: str, *, actor: str = "user", reason: str = "cancelled_by_user"
-    ) -> MissionRecord:
+    def cancel_mission(self, mission_id: str, *, actor: str = "user", reason: str = "cancelled_by_user") -> MissionRecord:
         return self._transition_mission(
             mission_id,
             transition_event="RunCancelled",
