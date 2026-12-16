@@ -117,13 +117,23 @@ def stop_legacy(settings, *, wait_timeout=35) -> dict | None:
         raise DaedalusError("端口由其他程序占用，不能当作 Daedalus 关闭")
     # Preserve what the old API can still read before its process releases open DB handles.
     # This view is NOT called a database backup and never authorises an automatic resume.
-    records = {"health": health, "runs": http_json(settings, "/api/runs"), "details": {}}
-    for row in records["runs"].get("runs", []):
-        run_id = str(row["run_id"])
-        prefix = "/api/runs/" + urllib.parse.quote(run_id, safe="")
-        records["details"][run_id] = {
-            name: http_json(settings, prefix + suffix) for name, suffix in (("run", ""), ("specs", "/specs"), ("audit", "/audit"))
-        }
+    records: dict[str, object] = {"health": health, "runs": {"runs": []}, "details": {}}
+    try:
+        runs_payload = http_json(settings, "/api/runs")
+        records["runs"] = runs_payload
+        details: dict[str, object] = {}
+        for row in runs_payload.get("runs", []):
+            run_id = str(row["run_id"])
+            prefix = "/api/runs/" + urllib.parse.quote(run_id, safe="")
+            details[run_id] = {
+                name: http_json(settings, prefix + suffix) for name, suffix in (("run", ""), ("specs", "/specs"), ("audit", "/audit"))
+            }
+        records["details"] = details
+    except (OSError, ValueError, DaedalusError):
+        try:
+            records["missions"] = http_json(settings, "/api/dots/missions")
+        except (OSError, ValueError, DaedalusError):
+            records["missions"] = {"missions": []}
     backup = None
     try:
         result = http_json(settings, "/api/backup?label=before-terminal-restart", post=True)

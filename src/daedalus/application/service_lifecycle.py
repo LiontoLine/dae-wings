@@ -62,9 +62,40 @@ class ServiceLifecycle:
             self.record.update(status="stopping", note=redact_text(note)[:2000], stop_requested_at=utc_now())
             atomic_json(self.path, self.record)
 
+    def _unfinished_missions(self, active: set[str] = frozenset()) -> list[dict]:  # type: ignore[assignment]
+        try:
+            rows = self.store.connection.execute(
+                """
+                SELECT mission_id, title, status, updated_at
+                FROM missions
+                WHERE status IN ('RUNNING', 'PAUSED', 'AWAITING_APPROVAL', 'WAITING_EVENT')
+                ORDER BY updated_at DESC
+                LIMIT 20
+                """
+            ).fetchall()
+        except (sqlite3.OperationalError, AttributeError):
+            return []
+        reminders: list[dict] = []
+        for row in rows:
+            mid = str(row["mission_id"])
+            if mid in active:
+                continue
+            reminders.append(
+                {
+                    "mission_id": mid,
+                    "run_id": mid,
+                    "title": str(row["title"] or ""),
+                    "status": str(row["status"] or ""),
+                    "updated_at": str(row["updated_at"] or ""),
+                }
+            )
+        return reminders
+
     def stopped(self):
         with self.lock:
-            self.record["unfinished_runs"] = [str(r["run_id"]) for r in self.store.list_runs() if r["status"] not in TERMINAL_RUNS]
+            unfinished = [str(r["run_id"]) for r in self.store.list_runs() if r["status"] not in TERMINAL_RUNS]
+            unfinished.extend(m["mission_id"] for m in self._unfinished_missions() if m["mission_id"] not in unfinished)
+            self.record["unfinished_runs"] = unfinished
             if self.record["unfinished_runs"] or not self.store.path.is_file():
                 from daedalus.application.backup import _verify
 
@@ -80,10 +111,10 @@ class ServiceLifecycle:
             atomic_json(self.path, self.record)
 
     def describe(self, active=()) -> dict:
-        del active
+        active_ids = {str(x) for x in active}
         return {
             **self.record,
             "previous_session": self.previous,
-            "reminders": [],
+            "reminders": self._unfinished_missions(active_ids),
             "policy": "启动仅提醒；中断任务需人工审查后显式继续",
         }

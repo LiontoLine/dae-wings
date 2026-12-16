@@ -33,18 +33,13 @@ def console_fixture(tmp_path, monkeypatch, lines):
             }
         if path == "/api/health":
             return {"workspace": str(tmp_path / "workspace")}
-        if path.endswith("/recovery"):
-            return {
-                "last_verified_node": "first",
-                "integration_head": "verified-commit",
-                "frontier": [{"node_id": "second", "objective": "continue here"}],
-                "blockers": [],
-                "busy": False,
-                "checkpoint_digest": "exact-checkpoint",
-            }
-        if path == "/api/owners":
-            return {"enforced": False}
-        return {"accepted": True}
+        if path == "/api/dots/missions":
+            return {"missions": [{"mission_id": "task-1", "title": "演示任务", "status": "PAUSED"}]}
+        if path == "/api/dots/missions/task-1":
+            return {"mission": {"mission_id": "task-1", "title": "演示任务", "status": "PAUSED"}, "latest_handoff": {"summary": "已保存断点"}}
+        if path == "/api/dots/approvals":
+            return {"approvals": []}
+        return {"ok": True}
 
     monkeypatch.setattr(terminal, "command", control)
     monkeypatch.setattr(terminal, "_api", api)
@@ -74,23 +69,47 @@ def test_ctrl_c_saves_and_stops_the_managed_backend(tmp_path, monkeypatch):
     assert "保存断点" in output.getvalue()
 
 
-@pytest.mark.parametrize("resume", [False, True])
-def test_review_only_saves_and_continuation_requires_a_separate_command(tmp_path, monkeypatch, resume):
-    lines = ["/review task-1", "operator", "verified first node", "y"] + (["/resume task-1"] if resume else []) + ["/detach"]
+@pytest.mark.parametrize("confirm", [False, True])
+def test_review_is_read_only_and_recover_requires_explicit_confirmation(tmp_path, monkeypatch, confirm):
+    lines = ["/review task-1", "/recover task-1", "operator", "verified checkpoint", "y" if confirm else "n", "/detach"]
     config, commands, requests, read, output = console_fixture(tmp_path, monkeypatch, lines)
     assert terminal.run_console(config_path=str(config), read=read, output=output) == 0
     posts = [(path, body) for path, body in requests if body is not None]
-    assert posts[0][0] == "/api/runs/task-1/recovery-review"
-    assert posts[0][1]["checkpoint_digest"] == "exact-checkpoint"
-    assert any(path.endswith("/resume") for path, _ in posts) == resume
+    if confirm:
+        assert posts == [("/api/dots/missions/task-1/recover", {"actor": "operator", "reason": "verified checkpoint"})]
+    else:
+        assert posts == []
+        assert "任务保持暂停" in output.getvalue()
+    assert "审查仅查看状态" in output.getvalue()
     assert commands == ["start"]
 
 
-def test_declining_review_leaves_task_unchanged(tmp_path, monkeypatch):
-    config, _, requests, read, output = console_fixture(tmp_path, monkeypatch, ["/review task-1", "operator", "pending", "n", "/detach"])
-    terminal.run_console(config_path=str(config), read=read, output=output)
-    assert all(body is None for _, body in requests)
-    assert "任务保持暂停" in output.getvalue()
+def test_terminal_routes_and_management_endpoints_exist_on_real_app(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from daedalus.cli import main
+    from daedalus.config import load_settings
+    from daedalus.service.app import create_app
+
+    cfg = tmp_path / "daedalus.toml"
+    ws = tmp_path / "ws"
+    assert main(["init", "--path", str(cfg), "--workspace", str(ws)]) == 0
+    settings = load_settings(cfg)
+    assert settings.workspace.root_path.resolve() == ws.resolve()
+    app = create_app(settings)
+    with TestClient(app) as client:
+        mid = client.post("/api/dots/missions", json={"objective": "断点恢复验证", "title": "断点恢复验证"}).json()["mission"]["mission_id"]
+        app.state.daedalus.dots.missions.start_session(mid, actor="owner")
+        svc = client.get("/api/service")
+        assert svc.status_code == 200
+        assert any(r["mission_id"] == mid for r in svc.json()["reminders"])
+        assert client.get("/api/dots/missions").status_code == 200
+        assert client.get(f"/api/dots/missions/{mid}").status_code == 200
+        assert client.get("/api/dots/approvals").status_code == 200
+        assert client.post(f"/api/dots/missions/{mid}/recover", json={"actor": "owner", "reason": "ok"}).status_code == 200
+        assert client.get("/api/backups").status_code == 200
+        owners = client.get("/api/owners")
+        assert owners.status_code == 200 and "owners" in owners.json()
 
 
 def test_startup_refusal_preserves_the_console_without_stopping_an_old_service(tmp_path, monkeypatch):

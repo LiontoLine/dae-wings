@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from daedalus import __version__
 from daedalus.application import model_settings
-from daedalus.application.backup import BackupError, create_backup, restore_backup
+from daedalus.application.backup import BackupError, create_backup, list_backups, restore_backup
 from daedalus.application.coding_worker import build_model_worker
 from daedalus.application.identity import OwnerRegistry
 from daedalus.application.observability import configure_logging, get_logger
@@ -59,25 +59,36 @@ class RestoreRequest(BaseModel):
 
 
 class _ServiceDispatcher:
-    """Lightweight lifecycle placeholder preserving `/api/health` and `/api/service` contracts."""
+    """Thin adapter exposing live `DotsRuntime` in-flight missions to `/api/health` and `/api/service`."""
+
+    def __init__(self) -> None:
+        self._dots: DotsRuntime | None = None
+        self._accepting = True
+
+    def attach(self, dots: DotsRuntime) -> None:
+        self._dots = dots
 
     def start(self) -> None:
-        return None
+        self._accepting = True
 
     def shutdown(self, *, wait: bool = True) -> None:
         del wait
+        self._accepting = False
 
     def request_stop(self) -> None:
-        return None
+        self._accepting = False
 
     def busy_runs(self) -> list[str]:
-        return []
+        if self._dots is None:
+            return []
+        return sorted(self._dots._in_process_active_mission_ids())
 
     def active_runs(self) -> list[str]:
-        return []
+        return self.busy_runs()
 
     def describe(self) -> dict[str, Any]:
-        return {"accepting": True, "status": "wings-runtime", "active_runs": []}
+        active = self.busy_runs()
+        return {"accepting": self._accepting, "status": "wings-runtime", "active_runs": active}
 
 
 class ServiceState:
@@ -109,6 +120,7 @@ class ServiceState:
             ),
             console_base_url=f"http://{settings.service.host}:{settings.service.port}",
         )
+        self.dispatcher.attach(self.dots)
         self._closed = False
 
     def close(self, *, drain: bool = True) -> None:
@@ -314,6 +326,14 @@ def create_app(settings: Settings | None = None, *, config_path: str = "") -> Fa
         from daedalus.application.preflight import run_preflight
 
         return run_preflight(state.settings, requested=isolation_level, store=state.store).describe()
+
+    @app.get("/api/backups")
+    def backups() -> dict[str, Any]:
+        return {"backups": [item.describe() for item in list_backups(state.settings.workspace)]}
+
+    @app.get("/api/owners")
+    def owners(include_revoked: bool = False) -> dict[str, Any]:
+        return {**state.identity.describe(), "owners": [owner.to_payload() for owner in state.identity.list(include_revoked=include_revoked)]}
 
     @app.post("/api/backup")
     def backup(label: str = "") -> dict[str, Any]:

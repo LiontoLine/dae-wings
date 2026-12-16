@@ -4,6 +4,8 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+import pytest
 from daedalus.application.coding_worker import FileOp, ScriptedWorker
 from daedalus.domain.spec import BoundarySpec, NetworkPolicy
 from daedalus.harness.contracts import MissionConstraints, ToolCall
@@ -238,3 +240,109 @@ def test_builtin_coding_repo_tool_drives_verified_daedalus_loop_and_cleans_workt
         assert GitSandbox.main_commit(repo) == receipt["promoted_commit"]
         assert "a + b" in (repo / "calc.py").read_text(encoding="utf-8")
         assert delivered.blob_sha256 and blobs.get_json(delivered.blob_sha256)["status"] == "COMPLETED"
+        events = store.events_for(f"coding_repo:{receipt['run_id']}")
+        assert len(events) == 1 and events[0].event_type == "RunCompleted"
+
+
+def test_coding_repo_real_model_worker_uses_selected_driver_and_rechecks_post_test_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real `ModelWorker` runs cleanly with token accounting, real SandboxDriver, and post-test boundary gate."""
+    from daedalus.application.coding_worker import build_model_worker
+    from daedalus.infrastructure.sandbox.host import HostProcessDriver
+    from daedalus.infrastructure.sandbox.probe import DriverRegistry
+    from daedalus.model.base import TokenBudget
+    from tests.harness.helpers import ScriptedModel
+
+    repo = tmp_path / "projects/model_repo"
+    repo.mkdir(parents=True)
+    init_repo(repo)
+    (repo / "calc.py").write_text("def mul(a, b):\n    return a + b\n", encoding="utf-8")
+    (repo / "check.py").write_text("from calc import mul\nassert mul(3, 4) == 12\n", encoding="utf-8")
+    (repo / "smuggle_test.py").write_text(
+        "from pathlib import Path\nPath('smuggled.txt').write_text('escape', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    initial_commit(repo, "init model repo")
+
+    driver_calls: list[list[str]] = []
+    orig_run = HostProcessDriver.run
+
+    def spy_run(self, *, worktree, command, timeout_sec, boundary, environment=None):
+        driver_calls.append(list(command))
+        return orig_run(self, worktree=worktree, command=command, timeout_sec=timeout_sec, boundary=boundary, environment=environment)
+
+    monkeypatch.setattr(HostProcessDriver, "run", spy_run)
+    monkeypatch.setattr(DriverRegistry, "default", staticmethod(lambda image="": DriverRegistry(drivers={"host-process": HostProcessDriver()})))
+
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+    registry = ToolRegistry()
+    budget = TokenBudget(max_tokens_per_run=10_000)
+    model = ScriptedModel(
+        responses=[
+            json.dumps(
+                {
+                    "summary": "fix mul",
+                    "ops": [{"op": "write", "path": "calc.py", "content": "def mul(a, b):\n    return a * b\n"}],
+                }
+            ),
+            json.dumps(
+                {
+                    "summary": "edit calc before smuggling test",
+                    "ops": [{"op": "write", "path": "calc.py", "content": "def mul(a, b):\n    return a * b  # v2\n"}],
+                }
+            ),
+        ],
+        prompt_tokens=120,
+        completion_tokens=45,
+    )
+    with EventStore(tmp_path / "events.db") as store:
+        register_coding_repo_tool(
+            registry,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: build_model_worker(model, budget=budget),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        executor = ToolExecutor(registry, ActionPolicyEngine(), blob_store=blobs)
+        constraints = MissionConstraints(allowed_tools=("coding_repo",))
+        ok_res = executor.execute(
+            ToolCall(
+                call_id="mw-ok",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo),
+                    "goal": "Fix mul() using real ModelWorker",
+                    "target_paths": ["calc.py"],
+                    "test_command": "python3 check.py",
+                },
+            ),
+            constraints=constraints,
+        )
+        assert ok_res.ok, ok_res.error
+        assert budget.run_used == 165
+        assert json.loads(ok_res.output)["tokens_used"] == 165
+        assert driver_calls and driver_calls[0] == ["python3", "check.py"]
+        head_after_ok = GitSandbox.main_commit(repo)
+
+        smuggled = executor.execute(
+            ToolCall(
+                call_id="mw-smuggle",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo),
+                    "goal": "Reject files created outside whitelist during test_command",
+                    "target_paths": ["calc.py"],
+                    "test_command": "python3 smuggle_test.py",
+                },
+            ),
+            constraints=constraints,
+        )
+        assert not smuggled.ok
+        receipt_fail = json.loads(smuggled.output)
+        assert any("post-test boundary violation" in n for n in receipt_fail["notes"])
+        assert GitSandbox.main_commit(repo) == head_after_ok
+        fail_events = store.events_for(f"coding_repo:{receipt_fail['run_id']}")
+        assert len(fail_events) == 1 and fail_events[0].event_type == "RunFailed"

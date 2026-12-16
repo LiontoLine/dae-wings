@@ -210,3 +210,26 @@ def test_retry_waits_for_a_closing_legacy_process_without_sending_another_signal
     result = legacy.stop_legacy(settings)
     assert result["old_pid"] == 765432 and len(calls) == 1
     assert not (settings.workspace.root_path / ".service/legacy-pending.json").exists()
+
+
+def test_stop_legacy_handles_unmanaged_wings_instance_without_legacy_runs_endpoint(tmp_path, monkeypatch):
+    _, settings, calls = legacy_fixture(tmp_path, monkeypatch)
+
+    def http_wings(settings, path, post=False):
+        if path == "/api/health":
+            return {"status": "ok", "dispatcher": {"status": "wings-runtime"}, "workspace": str(tmp_path / "ws")}
+        if path == "/openapi.json":
+            return {"info": {"title": "Daedalus"}}
+        if path == "/api/runs":
+            raise DaedalusError("HTTP 404: Not Found")
+        if path == "/api/dots/missions":
+            return {"missions": [{"mission_id": "m-1", "status": "PAUSED"}]}
+        if path.startswith("/api/backup"):
+            return {"verified": True, "path": "backup.sqlite"}
+        raise AssertionError(f"unexpected path {path}")
+
+    monkeypatch.setattr(legacy, "http_json", http_wings)
+    result = legacy.stop_legacy(settings)
+    assert calls == [(765432, signal.SIGTERM)]
+    snapshot = json.loads(Path(result["snapshot"]).read_text())
+    assert snapshot["records"]["missions"]["missions"][0]["mission_id"] == "m-1"

@@ -554,10 +554,14 @@ def _cast(key: str, raw: str, caster: type) -> Any:
     return raw
 
 
-def write_example_config(path: str | Path, *, force: bool = False) -> Path:
+def write_example_config(path: str | Path, *, force: bool = False, workspace_root: str = "") -> Path:
     target = Path(path).expanduser()
     if target.exists() and not force:
         raise ConfigError(f"{target} already exists; pass force=True to overwrite")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(EXAMPLE_CONFIG, encoding="utf-8")
+    text = EXAMPLE_CONFIG
+    if workspace_root:
+        escaped = workspace_root.replace("\\", "\\\\").replace('"', '\\"')
+        text = text.replace('root = "./.daedalus"', f'root = "{escaped}"', 1)
+    target.write_text(text, encoding="utf-8")
     return target

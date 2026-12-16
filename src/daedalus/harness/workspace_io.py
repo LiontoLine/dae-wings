@@ -83,7 +83,14 @@ def mission_workspace_dir(runtime: Any, mission_id: str) -> Path:
     return (runtime._missions_ws_root / mission.mission_id).resolve()
 
 
-def _resolve_safe_rel_path(root: Path, rel_path: str, *, require_prefix: str = "", exc_cls: type[Exception] = DotsRuntimeError) -> tuple[str, Path]:
+def _resolve_safe_rel_path(
+    root: Path,
+    rel_path: str,
+    *,
+    require_prefix: str = "",
+    allow_internal_symlinks: bool = False,
+    exc_cls: type[Exception] = DotsRuntimeError,
+) -> tuple[str, Path]:
     clean = str(rel_path or "").strip().replace("\\", "/")
     if require_prefix:
         clean = clean.lstrip("./")
@@ -94,17 +101,20 @@ def _resolve_safe_rel_path(root: Path, rel_path: str, *, require_prefix: str = "
         raise exc_cls(f"workspace path traversal refused: {rel_path!r}")
     if require_prefix and (len(parts) < 2 or parts[0] != require_prefix):
         raise exc_cls(f"收藏素材不在受保护 {require_prefix}/ 目录内：{rel_path!r}")
+    strict_symlink = bool(require_prefix) or not allow_internal_symlinks or parts[0] == "sources"
     cur = root
     for part in parts:
         cur = cur / part
-        if cur.is_symlink():
+        if strict_symlink and cur.is_symlink():
             raise exc_cls(f"拒绝通过符号链接读取/挂载（symlink read refused）：{rel_path!r}")
     resolved = cur.resolve()
-    anchor = (root / require_prefix).resolve() if require_prefix else root
+    root_resolved = root.resolve()
+    anchor = (root_resolved / require_prefix).resolve() if require_prefix else root_resolved
     if not resolved.is_relative_to(anchor):
         raise exc_cls(f"workspace path escape refused: {rel_path!r}")
-    rel_posix = resolved.relative_to(root).as_posix()
-    if matches_any(ALWAYS_DENIED_PATHS, normalize_path(rel_posix)):
+    rel_posix = resolved.relative_to(root_resolved).as_posix()
+    logical_posix = "/".join(parts)
+    if matches_any(ALWAYS_DENIED_PATHS, normalize_path(rel_posix)) or matches_any(ALWAYS_DENIED_PATHS, normalize_path(logical_posix)):
         raise exc_cls(f"workspace path denied by security policy: {rel_posix!r}")
     return rel_posix, resolved
 
@@ -159,7 +169,7 @@ def list_workspace_files(runtime: Any, mission_id: str, *, max_files: int = 120)
 
 def read_workspace_file(runtime: Any, mission_id: str, rel_path: str, *, max_bytes: int = 200_000) -> dict[str, Any]:
     root = mission_workspace_dir(runtime, mission_id)
-    rel_posix, resolved = _resolve_safe_rel_path(root, rel_path)
+    rel_posix, resolved = _resolve_safe_rel_path(root, rel_path, allow_internal_symlinks=True)
     if not resolved.exists() or not resolved.is_file():
         raise DotsFileNotFound(f"workspace file not found: {rel_posix!r}")
     st = resolved.stat()

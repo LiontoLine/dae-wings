@@ -56,4 +56,6 @@ jobs:
       - name: Installed wheel smoke check
         run: |
           python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
-          python scripts/check_installed_console.py "$RUNNER_TEMP/wheel"
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install "$RUNNER_TEMP"/wheel/*.whl httpx
+          "$RUNNER_TEMP/wheel-venv/bin/python" scripts/check_installed_console.py --expected-root "$RUNNER_TEMP/wheel-venv"

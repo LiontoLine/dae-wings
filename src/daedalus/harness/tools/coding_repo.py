@@ -67,7 +67,6 @@ def _build_bundle(
                     node_id="step-1",
                     objective=goal,
                     expected_artifacts=target_paths,
-                    extra={"acceptance_criteria": [criteria.criterion_id]},
                 ),
             ),
         ),
@@ -77,7 +76,7 @@ def _build_bundle(
             fs_whitelist=target_paths,
             isolation=isolation or "auto",
         ),
-        meta=MetaSpec(),
+        meta=MetaSpec.default(),
     )
 
 
@@ -92,7 +91,7 @@ def register_coding_repo_tool(
     identity: OwnerRegistry | None = None,
 ) -> None:
     """Register `coding_repo`, exposing isolated Git worktree coding + test gating."""
-    del store, identity
+    del identity
     resolved_roots = tuple(Path(r).resolve() for r in allowed_repo_roots)
 
     def _assert_repo_allowed(repo: Path) -> None:
@@ -117,6 +116,7 @@ def register_coding_repo_tool(
             test_command=test_command,
             isolation=isolation,
         )
+        bundle.validate()
         spec_digest = bundle.digest()
         if plan_only:
             plan_payload = {
@@ -148,6 +148,7 @@ def register_coding_repo_tool(
         commits: list[str] = []
         promoted_commit = ""
         status = "FAILED"
+        actual_driver = driver_choice.report.driver
         try:
             sandbox = GitSandbox.create(repo_path=repo, run_root=ephemeral_wt_root, name=run_id)
             worker = worker_provider(repo, goal)
@@ -160,25 +161,42 @@ def register_coding_repo_tool(
                 attempt=1,
             )
             outcome = worker.implement(sandbox, ctx)
+            guard = BoundaryGuard(boundary=bundle.boundary, meta=bundle.meta)
             if not outcome.ok:
                 notes.append(outcome.error or outcome.execution_log or "worker failed")
             else:
                 diff = sandbox.diff()
                 changed = tuple(sorted(set(diff.files) | set(diff.untracked)))
-                decision = BoundaryGuard(boundary=bundle.boundary, meta=bundle.meta).check_paths(changed)
+                decision = guard.check_paths(changed)
                 if not changed:
                     notes.append("worker produced no file changes")
                 elif not decision.allowed:
                     notes.append("boundary violation: " + "; ".join(decision.violations))
                 elif test_command:
-                    cmd = sandbox.run(shlex.split(test_command), network=False, boundary=bundle.boundary)
+                    cmd = driver_choice.driver.run(
+                        worktree=sandbox.worktree_path,
+                        command=shlex.split(test_command),
+                        timeout_sec=bundle.boundary.max_runtime_sec,
+                        boundary=bundle.boundary,
+                        environment={"PYTHONDONTWRITEBYTECODE": "1"},
+                    )
+                    if cmd.driver:
+                        actual_driver = cmd.driver
                     if not cmd.ok:
                         notes.append(f"test_command failed ({cmd.exit_code}): {cmd.combined(800)}")
                     else:
-                        commit_sha = sandbox.commit(goal)
-                        promoted_commit = sandbox.integrate(branch, goal)
-                        commits.append(commit_sha)
-                        status = "COMPLETED"
+                        post_diff = sandbox.diff()
+                        post_changed = tuple(sorted(set(post_diff.files) | set(post_diff.untracked)))
+                        post_decision = guard.check_paths(post_changed)
+                        if not post_changed:
+                            notes.append("test_command cleared all file changes")
+                        elif not post_decision.allowed:
+                            notes.append("post-test boundary violation: " + "; ".join(post_decision.violations))
+                        else:
+                            commit_sha = sandbox.commit(goal)
+                            promoted_commit = sandbox.integrate(branch, goal)
+                            commits.append(commit_sha)
+                            status = "COMPLETED"
                 else:
                     commit_sha = sandbox.commit(goal)
                     promoted_commit = sandbox.integrate(branch, goal)
@@ -201,9 +219,24 @@ def register_coding_repo_tool(
                     }
                 ],
                 "notes": notes,
-                "isolation": driver_choice.report.driver,
+                "isolation": actual_driver,
+                "tokens_used": int(outcome.tokens_used),
             }
             ref = blob_store.put_json(receipt)
+            store.append(
+                aggregate_id=f"coding_repo:{run_id}",
+                execution_id=execution_id,
+                event_type="RunCompleted" if status == "COMPLETED" else "RunFailed",
+                actor="coding_repo",
+                payload={
+                    "run_id": run_id,
+                    "spec_digest": spec_digest,
+                    "status": status,
+                    "promoted_commit": promoted_commit,
+                    "isolation": actual_driver,
+                    "notes": notes[:10],
+                },
+            )
             return ToolResult(
                 call_id="",
                 tool_name="coding_repo",

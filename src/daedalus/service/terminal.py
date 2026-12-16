@@ -18,8 +18,9 @@ from daedalus.service.control import command, default_config
 HELP = """/start       开启后端       /stop        保存断点并关闭后端
 /restart     保存断点并重启 /status      查看服务状态
 /reminders   查看启动提醒   /tasks       查看任务
-/review ID   人工审查断点   /resume ID   明确继续已审查的任务
-/open        打开网页       /detach      保留后端，退出终端
+/approvals   查看待审批动作 /review ID   查看任务断点状态
+/recover ID  人工确认并恢复 /open        打开网页
+/detach      保留后端，退出终端
 /quit 或 Ctrl+C             保存断点，关闭后端并退出"""
 
 
@@ -59,10 +60,14 @@ def _reminders(settings, output):
         print("上次备注：" + str(previous["note"]), file=output)
     reminders = report.get("reminders", [])
     for item in reminders:
-        print(
-            f"  {item['run_id']} · 待人工审查 · 已验证 {len(item['verified_nodes'])} 个节点，待续 {len(item['frontier'])} 个节点",
-            file=output,
-        )
+        if "mission_id" in item:
+            title = f"《{item['title']}》" if item.get("title") else ""
+            print(f"  {item['mission_id']}{title} · {item.get('status', 'PAUSED')} · 待人工确认", file=output)
+        else:
+            print(
+                f"  {item['run_id']} · 待人工审查 · 已验证 {len(item.get('verified_nodes', []))} 个节点，待续 {len(item.get('frontier', []))} 个节点",
+                file=output,
+            )
     print("中断任务未自动执行。" if reminders else "没有待恢复的中断任务。", file=output)
 
 
@@ -75,45 +80,29 @@ def _require_managed_backend(settings):
         raise DaedalusError("后端与终端的工作区不同，拒绝恢复任务")
 
 
-def _review(settings, run_id, read, output):
-    from daedalus.application.identity import OwnerRegistry
-    from daedalus.infrastructure.store import EventStore
+def _inspect_mission(settings, mission_id: str, output) -> dict:
+    encoded = urllib.parse.quote(mission_id, safe="")
+    payload = _api(settings, f"/api/dots/missions/{encoded}")
+    mission = payload.get("mission") or payload
+    print(f"任务：{mission.get('mission_id', mission_id)} · {mission.get('title') or '未命名任务'}", file=output)
+    print(f"当前状态：{mission.get('status', 'UNKNOWN')}", file=output)
+    handoff = payload.get("latest_handoff") or {}
+    if handoff.get("summary"):
+        print("最近进度摘要：" + str(handoff["summary"])[:240], file=output)
+    return payload
 
+
+def _recover(settings, mission_id: str, read, output) -> None:
     _require_managed_backend(settings)
-    encoded = urllib.parse.quote(run_id, safe="")
-    view = _api(settings, f"/api/runs/{encoded}/recovery")
-    print("最近已验证节点：" + (view["last_verified_node"] or "无"), file=output)
-    print("保留的集成提交：" + (view["integration_head"] or "不可用"), file=output)
-    for node in view["frontier"]:
-        print(f"  待续 {node['node_id']}：{node['objective']}", file=output)
-    if view.get("busy") or view["blockers"]:
-        raise DaedalusError("；".join(view["blockers"]) or "任务仍在执行或排队，请等待停止")
-    reviewer = read("审查者：").strip()
-    note = read("审查备注：").strip()
-    if read("已核对上述节点？输入 y 仅保存审查，任务不启动：[y/N] ").strip().lower() != "y":
-        print("未保存审查，任务保持暂停。", file=output)
+    _inspect_mission(settings, mission_id, output)
+    actor = read("操作者（默认 owner）：").strip() or "owner"
+    note = read("恢复备注：").strip() or "terminal_manual_recover"
+    if read("已核对上述任务状态？输入 y 明确恢复任务，否则保持暂停：[y/N] ").strip().lower() != "y":
+        print("未执行恢复，任务保持暂停。", file=output)
         return
-    signature = ""
-    owners = _api(settings, "/api/owners")
-    if owners.get("enforced"):
-        # The human explicitly reviewed this checkpoint. Use an enrolled local identity;
-        # send only its bound signature, never its credential, to the server.
-        health = _api(settings, "/api/health")
-        if Path(health["workspace"]).resolve() != settings.workspace.root_path.resolve():
-            raise DaedalusError("后端与终端的工作区不同，拒绝签署恢复审查")
-        with EventStore(settings.workspace.database_path) as store:
-            signature = OwnerRegistry.for_store(store).sign(reviewer, view["review_statement_digest"])
-    _api(
-        settings,
-        f"/api/runs/{encoded}/recovery-review",
-        {
-            "reviewed_by": reviewer,
-            "checkpoint_digest": view["checkpoint_digest"],
-            "note": note,
-            "signature": signature,
-        },
-    )
-    print(f"审查已保存，任务没有执行。明确继续请运行 /resume {run_id}", file=output)
+    encoded = urllib.parse.quote(mission_id, safe="")
+    _api(settings, f"/api/dots/missions/{encoded}/recover", {"actor": actor, "reason": note})
+    print(f"已恢复任务 {mission_id}；请使用 /open 打开工作台或发起下一轮对话继续。", file=output)
 
 
 def run_console(*, config_path="", open_browser=False, restart=False, read=None, output=None) -> int:
@@ -155,18 +144,27 @@ def run_console(*, config_path="", open_browser=False, restart=False, read=None,
             elif action == "reminders":
                 _reminders(settings, output)
             elif action == "tasks":
-                for run in _api(settings, "/api/runs").get("runs", []):
-                    print(f"  {run['run_id']} · {run['status']}", file=output)
-            elif action in {"review", "resume"}:
+                missions = _api(settings, "/api/dots/missions").get("missions", [])
+                if not missions:
+                    print("当前没有任务。", file=output)
+                for mission in missions:
+                    title = f" · {mission['title']}" if mission.get("title") else ""
+                    print(f"  {mission['mission_id']} · {mission.get('status', '')}{title}", file=output)
+            elif action == "approvals":
+                approvals = _api(settings, "/api/dots/approvals").get("approvals", [])
+                if not approvals:
+                    print("当前没有待审批动作。", file=output)
+                for item in approvals:
+                    print(f"  {item.get('outbox_id', '')} · {item.get('tool_name', '')} · {item.get('status', '')}", file=output)
+            elif action == "review":
+                if len(arguments) != 1:
+                    raise DaedalusError("用法：/review 任务ID")
+                _inspect_mission(settings, arguments[0], output)
+                print(f"审查仅查看状态，任务未执行。明确恢复请运行 /recover {arguments[0]}", file=output)
+            elif action in {"recover", "resume"}:
                 if len(arguments) != 1:
                     raise DaedalusError(f"用法：/{action} 任务ID")
-                if action == "review":
-                    _review(settings, arguments[0], read, output)
-                else:
-                    _require_managed_backend(settings)
-                    run_id = urllib.parse.quote(arguments[0], safe="")
-                    _api(settings, f"/api/runs/{run_id}/resume", {})
-                    print("已明确请求继续；原有审查、门禁与预算仍生效。", file=output)
+                _recover(settings, arguments[0], read, output)
             else:
                 print("输入 /help 查看可用操作。", file=output)
         except (EOFError, KeyboardInterrupt):

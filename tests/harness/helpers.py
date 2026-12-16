@@ -86,7 +86,7 @@ class ScriptedModel(ModelClient):
 
 
 class DictScriptedModel(ScriptedModel):
-    def __init__(self, responses: Sequence[Any] = (), *, exhaust_fail: bool = False, **kw: Any) -> None:
+    def __init__(self, responses: Sequence[Any] = (), *, exhaust_fail: bool = True, **kw: Any) -> None:
         super().__init__(list(responses), dict_calls=True, exhaust_fail=exhaust_fail, **kw)
 
 

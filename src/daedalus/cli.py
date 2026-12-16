@@ -31,7 +31,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=False)
 
     init = sub.add_parser("init", help="write a documented daedalus.toml")
-    init.add_argument("path", nargs="?", default="daedalus.toml")
+    init.add_argument("path", nargs="?", default="")
+    init.add_argument("--path", dest="opt_path", default="", help="destination config file path")
+    init.add_argument("--workspace", default="", help="initial workspace root written into [workspace].root")
     init.add_argument("--force", action="store_true")
 
     cfg = sub.add_parser("config", help="show effective configuration and where it came from")
@@ -106,7 +108,8 @@ def _open_store(workspace: str) -> EventStore:
 def cmd_init(args: argparse.Namespace) -> int:
     from daedalus.config import write_example_config
 
-    path = write_example_config(args.path, force=args.force)
+    target = args.opt_path or args.path or "daedalus.toml"
+    path = write_example_config(target, force=args.force, workspace_root=args.workspace)
     print(f"wrote {path}")
     return 0
 

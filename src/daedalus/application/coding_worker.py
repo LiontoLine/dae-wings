@@ -12,7 +12,7 @@ from daedalus.application.worker import WorkerContext, WorkerResult
 from daedalus.domain.pathglob import normalize_path
 from daedalus.errors import BoundaryViolation, ModelError
 from daedalus.infrastructure.git_sandbox import GitSandbox
-from daedalus.model.base import Message, TokenBudget, budgeted_completion, token_usage_details
+from daedalus.model.base import Message, TokenBudget, budgeted_completion
 from daedalus.security.boundary import BoundaryGuard
 from daedalus.security.outbound import assert_outbound_clean
 
@@ -227,10 +227,10 @@ class ModelWorker:
             },
             ensure_ascii=False,
         )
-        assert_outbound_clean(prompt, label="coding_worker_prompt")
+        assert_outbound_clean(prompt, where="coding_worker_prompt")
         messages = [Message(role="system", content=_CODER_SYSTEM), Message(role="user", content=prompt)]
         try:
-            response = budgeted_completion(self.client, self.budget, messages, max_tokens=4096)
+            response = budgeted_completion(self.client, messages, budget=self.budget, max_tokens=4096)
         except ModelError as error:
             return WorkerResult(ok=False, summary="model call failed", error=str(error), worker_id=self.worker_id)
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(response.text or "").strip())
@@ -245,7 +245,10 @@ class ModelWorker:
                 worker_id=self.worker_id,
                 error="invalid_worker_payload",
             )
-        tokens = int(getattr(response, "tokens_used", 0) or token_usage_details(getattr(response, "usage", None)).get("total_tokens", 0) or 0)
+        tokens = int(
+            getattr(response, "total_tokens", 0)
+            or (int(getattr(response, "prompt_tokens", 0) or 0) + int(getattr(response, "completion_tokens", 0) or 0))
+        )
         return _apply_checked_ops(
             sandbox,
             context,
