@@ -103,9 +103,10 @@ def _resolve_safe_rel_path(
         raise exc_cls(f"收藏素材不在受保护 {require_prefix}/ 目录内：{rel_path!r}")
     strict_symlink = bool(require_prefix) or not allow_internal_symlinks or parts[0] == "sources"
     cur = root
-    for part in parts:
+    for idx, part in enumerate(parts):
         cur = cur / part
-        if strict_symlink and cur.is_symlink():
+        is_leaf = idx == len(parts) - 1
+        if (strict_symlink or is_leaf) and cur.is_symlink():
             raise exc_cls(f"拒绝通过符号链接读取/挂载（symlink read refused）：{rel_path!r}")
     resolved = cur.resolve()
     root_resolved = root.resolve()

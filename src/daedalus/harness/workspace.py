@@ -84,7 +84,10 @@ class LocalDirWorkspace:
         if matches_any(ALWAYS_DENIED_PATHS, normalized):
             raise BoundaryViolation(f"path denied by platform policy: {normalized}")
 
-        candidate = (self.root / normalized).resolve()
+        raw_target = self.root / normalized
+        if for_write and raw_target.is_symlink():
+            raise BoundaryViolation(f"refusing to write through a leaf symlink: {relative_path!r}")
+        candidate = raw_target.resolve()
         try:
             rel_resolved = candidate.relative_to(self.root).as_posix()
         except ValueError:

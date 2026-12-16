@@ -329,11 +329,65 @@ def create_app(settings: Settings | None = None, *, config_path: str = "") -> Fa
 
     @app.get("/api/backups")
     def backups() -> dict[str, Any]:
-        return {"backups": [item.describe() for item in list_backups(state.settings.workspace)]}
+        return {"backups": list_backups(state.settings.workspace)}
 
     @app.get("/api/owners")
     def owners(include_revoked: bool = False) -> dict[str, Any]:
         return {**state.identity.describe(), "owners": [owner.to_payload() for owner in state.identity.list(include_revoked=include_revoked)]}
+
+    @app.get("/api/metrics")
+    def metrics() -> dict[str, Any]:
+        return state.store.metric_summary()
+
+    @app.get("/api/alerts")
+    def alerts() -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        pending_approvals = state.dots.list_approvals()
+        if pending_approvals:
+            items.append({"code": "pending_approvals", "severity": "warning", "count": len(pending_approvals)})
+        reminders = state.lifecycle.describe(state.dispatcher.busy_runs()).get("reminders", [])
+        if reminders:
+            items.append({"code": "unfinished_missions", "severity": "info", "count": len(reminders)})
+        try:
+            att = state.store.connection.execute(
+                "SELECT COUNT(*) FROM commitments WHERE reminder_status IN ('attention', 'unknown')"
+            ).fetchone()
+            att_count = int(att[0] or 0) if att else 0
+            if att_count:
+                items.append({"code": "reminder_delivery_attention", "severity": "warning", "count": att_count})
+        except Exception:  # noqa: BLE001
+            pass
+        return {"status": "attention" if items else "ok", "alert_count": len(items), "alerts": items}
+
+    @app.get("/api/dots/coding-receipts")
+    def coding_receipts(limit: int = 20) -> dict[str, Any]:
+        import json as _json
+
+        cap = max(1, min(int(limit), 100))
+        rows = state.store.connection.execute(
+            """
+            SELECT event_id, aggregate_id, execution_id, event_type, timestamp, payload
+            FROM events
+            WHERE aggregate_id LIKE 'coding_repo:%'
+            ORDER BY rowid DESC
+            LIMIT ?
+            """,
+            (cap,),
+        ).fetchall()
+        receipts = []
+        for row in rows:
+            payload = _json.loads(row["payload"]) if row["payload"] else {}
+            receipts.append(
+                {
+                    "event_id": str(row["event_id"]),
+                    "aggregate_id": str(row["aggregate_id"]),
+                    "execution_id": str(row["execution_id"]),
+                    "event_type": str(row["event_type"]),
+                    "timestamp": str(row["timestamp"]),
+                    **payload,
+                }
+            )
+        return {"receipts": receipts}
 
     @app.post("/api/backup")
     def backup(label: str = "") -> dict[str, Any]:

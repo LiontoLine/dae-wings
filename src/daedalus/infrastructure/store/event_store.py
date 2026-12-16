@@ -484,3 +484,26 @@ class EventStore:
                 utc_now(),
             ),
         )
+
+    def metric_summary(self) -> dict[str, Any]:
+        """Aggregate persisted runtime, provider, mission, and historical run metrics."""
+
+        def _scalar(sql: str, *params: object) -> float:
+            try:
+                row = self._connection.execute(sql, params).fetchone()
+                return float((row[0] if row is not None else 0) or 0)
+            except sqlite3.OperationalError:
+                return 0.0
+
+        return {
+            "provider_attempts": int(_scalar("SELECT COUNT(*) FROM metrics WHERE name = 'provider_attempts'")),
+            "provider_reported_tokens": int(_scalar("SELECT COALESCE(SUM(value),0) FROM metrics WHERE name = 'provider_reported_tokens'")),
+            "provider_latency_ms": round(_scalar("SELECT COALESCE(SUM(value),0) FROM metrics WHERE name = 'provider_latency_ms'"), 2),
+            "llm_tokens": int(_scalar("SELECT COALESCE(SUM(value),0) FROM metrics WHERE name = 'llm_tokens'")),
+            "llm_calls": int(_scalar("SELECT COUNT(*) FROM metrics WHERE name = 'llm_calls'")),
+            "total_missions": int(_scalar("SELECT COUNT(*) FROM missions")),
+            "completed_missions": int(_scalar("SELECT COUNT(*) FROM missions WHERE status = 'COMPLETED'")),
+            "paused_missions": int(_scalar("SELECT COUNT(*) FROM missions WHERE status = 'PAUSED'")),
+            "total_runs": int(_scalar("SELECT COUNT(*) FROM runs")),
+            "completed_runs": int(_scalar("SELECT COUNT(*) FROM runs WHERE status = 'COMPLETED'")),
+        }

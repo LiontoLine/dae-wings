@@ -149,6 +149,7 @@ def register_coding_repo_tool(
         promoted_commit = ""
         status = "FAILED"
         actual_driver = driver_choice.report.driver
+        final_changed: tuple[str, ...] = ()
         try:
             sandbox = GitSandbox.create(repo_path=repo, run_root=ephemeral_wt_root, name=run_id)
             worker = worker_provider(repo, goal)
@@ -193,11 +194,13 @@ def register_coding_repo_tool(
                         elif not post_decision.allowed:
                             notes.append("post-test boundary violation: " + "; ".join(post_decision.violations))
                         else:
+                            final_changed = post_changed
                             commit_sha = sandbox.commit(goal)
                             promoted_commit = sandbox.integrate(branch, goal)
                             commits.append(commit_sha)
                             status = "COMPLETED"
                 else:
+                    final_changed = changed
                     commit_sha = sandbox.commit(goal)
                     promoted_commit = sandbox.integrate(branch, goal)
                     commits.append(commit_sha)
@@ -210,6 +213,7 @@ def register_coding_repo_tool(
                 "status": status,
                 "promoted_commit": promoted_commit,
                 "commits": commits,
+                "changed_files": list(final_changed),
                 "escalated_steps": [],
                 "steps": [
                     {
@@ -230,10 +234,15 @@ def register_coding_repo_tool(
                 actor="coding_repo",
                 payload={
                     "run_id": run_id,
+                    "goal": goal[:240],
+                    "target_paths": list(target_paths),
+                    "changed_files": list(final_changed),
                     "spec_digest": spec_digest,
+                    "receipt_blob_sha256": ref.sha256,
                     "status": status,
                     "promoted_commit": promoted_commit,
                     "isolation": actual_driver,
+                    "tokens_used": int(outcome.tokens_used),
                     "notes": notes[:10],
                 },
             )
