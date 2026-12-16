@@ -367,7 +367,13 @@ def test_stage1_rapid_mobile_shares_queue_dedup_radar_and_merged_drain(tmp_path:
 
     with TestClient(app) as client:
         rt: DotsRuntime = app.state.daedalus.dots
-        model = _ScriptedModel([], delay_event=gate)
+        model = _ScriptedModel(
+            [
+                {"action": "final", "thought": "ok", "answer": "已整理成都美食攻略核心预算。"},
+                {"action": "final", "thought": "ok", "answer": "已合并整理成都住宿攻略与成都交通攻略要点。"},
+            ],
+            delay_event=gate,
+        )
         rt.set_model_factory(lambda: model)
 
         # Share #1 starts processing and pauses at `gate`
@@ -536,17 +542,17 @@ def test_stage2_opportunities_cross_day_shares_commitments_cooldown_restart_and_
 
             # Before due -> nothing fires
             before_decs = rt2.triggers.tick(now_iso=(ref_now + timedelta(hours=19)).strftime("%Y-%m-%dT%H:%M:%SZ"))
-            assert [d for d in before_decs if d.reason == "commitment_reminder_fired"] == []
+            assert [d for d in before_decs if d.reason == "commitment_reminder_delivered"] == []
 
-            # At due -> fires ONCE
+            # At due -> delivers ONCE via MemoryChannel
             at_due_decs = rt2.triggers.tick(now_iso=(ref_now + timedelta(hours=20, minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
-            fired = [d for d in at_due_decs if d.reason == "commitment_reminder_fired"]
+            fired = [d for d in at_due_decs if d.reason == "commitment_reminder_delivered"]
             assert len(fired) == 1 and fired[0].fired is True
             assert any("事项提醒" in m.title for m in mem_ch.messages)
 
             # Second tick -> never refires
             repeat_decs = rt2.triggers.tick(now_iso=(ref_now + timedelta(hours=21)).strftime("%Y-%m-%dT%H:%M:%SZ"))
-            assert [d for d in repeat_decs if d.reason == "commitment_reminder_fired"] == []
-            assert rt2.proactive.get_commitment(cid).reminder_status == "fired"  # type: ignore[union-attr]
+            assert [d for d in repeat_decs if d.reason == "commitment_reminder_delivered"] == []
+            assert rt2.proactive.get_commitment(cid).reminder_status == "delivered"  # type: ignore[union-attr]
         finally:
             rt2.close()

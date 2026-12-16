@@ -4746,3 +4746,74 @@ pre,
     transition: none !important;
   }
 }
+
+/* ---------------------------------------------------------------- Proactive Chatbox Micro-Cards */
+.wings-proactive-card {
+  border: 1px solid rgba(76, 102, 255, 0.24);
+  background: linear-gradient(180deg, var(--w-surface) 0%, rgba(76, 102, 255, 0.04) 100%);
+  border-radius: 14px;
+  padding: 12px 14px;
+  margin: 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wings-proactive-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wings-proactive-summary {
+  font-size: 0.88rem;
+  color: var(--w-ink);
+  line-height: 1.45;
+}
+
+.wings-proactive-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.85rem;
+  color: var(--w-ink);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wings-proactive-time-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--w-ink-dim);
+  flex-wrap: wrap;
+}
+
+.wings-proactive-time {
+  border: 1px solid var(--w-border);
+  background: var(--w-surface);
+  color: var(--w-ink);
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 0.82rem;
+}
+
+.wings-proactive-source {
+  font-size: 0.76rem;
+  color: var(--w-ink-faint);
+}
+
+.wings-proactive-actions,
+.wings-proactive-result {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wings-proactive-dismiss {
+  color: var(--w-ink-faint);
+}

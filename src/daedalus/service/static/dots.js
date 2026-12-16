@@ -535,6 +535,139 @@
       );
     }
 
+    if (type === "proactive_opportunities") {
+      var ops = Array.isArray(payload.opportunities) ? payload.opportunities : [];
+      if (!ops.length) return "";
+      var firstOp = ops[0] || {};
+      var firstPayload = firstOp.payload || {};
+      var checklistItems = Array.isArray(firstPayload.checklist) ? firstPayload.checklist : [];
+      var remAction = ops.find(function (op) {
+        return op && op.action_type === "create_reminder";
+      });
+      var remIso = remAction && remAction.payload ? String(remAction.payload.reminder_at || "") : "";
+      var remLocalVal = "";
+      if (remIso) {
+        var parsedRem = new Date(remIso);
+        if (!isNaN(parsedRem.getTime())) {
+          var pad2 = function (n) {
+            return n < 10 ? "0" + n : String(n);
+          };
+          remLocalVal =
+            parsedRem.getFullYear() +
+            "-" +
+            pad2(parsedRem.getMonth() + 1) +
+            "-" +
+            pad2(parsedRem.getDate()) +
+            "T" +
+            pad2(parsedRem.getHours()) +
+            ":" +
+            pad2(parsedRem.getMinutes());
+        }
+      }
+      var listHtml = checklistItems.length
+        ? '<ul class="wings-proactive-list">' +
+          checklistItems
+            .slice(0, 6)
+            .map(function (item) {
+              return "<li>" + esc(item) + "</li>";
+            })
+            .join("") +
+          "</ul>"
+        : "";
+      var timeEditHtml = remAction
+        ? '<label class="wings-proactive-time-row"><span>提醒时间：</span><input type="datetime-local" class="wings-proactive-time" data-proactive-time value="' +
+          esc(remLocalVal) +
+          '" /></label>'
+        : "";
+      var actionsHtml = ops
+        .map(function (op, idx) {
+          var btnCls = idx === 0 ? "wings-btn primary small" : "wings-btn ghost small";
+          return (
+            '<button type="button" class="' +
+            btnCls +
+            '" data-proactive-accept="' +
+            esc(op.action_key || "") +
+            '" data-proactive-type="' +
+            esc(op.action_type || "") +
+            '" data-proactive-json="' +
+            esc(JSON.stringify(op.payload || {})) +
+            '">' +
+            esc(op.label || "确认执行") +
+            "</button>"
+          );
+        })
+        .join("");
+      var dismissHtml =
+        '<button type="button" class="wings-btn ghost small wings-proactive-dismiss" data-proactive-dismiss="' +
+        esc(firstOp.action_key || "") +
+        '" data-proactive-type="' +
+        esc(firstOp.action_type || "") +
+        '">不用了</button>';
+      return (
+        '<article class="wings-proactive-card" data-proactive-card data-seq="' +
+        esc(evt.seq || "") +
+        '">' +
+        '<div class="wings-proactive-head"><strong>💡 ' +
+        esc(firstOp.title || "顺手帮你记下并安排") +
+        '</strong><span class="dots-pill neutral">待你确认</span></div>' +
+        '<div class="wings-proactive-summary">' +
+        esc(firstOp.summary || "") +
+        "</div>" +
+        listHtml +
+        timeEditHtml +
+        '<div class="wings-proactive-source">来自刚才的对话 · 截止与提醒时间可修改</div>' +
+        '<div class="wings-proactive-actions">' +
+        actionsHtml +
+        dismissHtml +
+        '</div><div class="wings-proactive-result" data-proactive-result hidden></div></article>'
+      );
+    }
+
+    if (
+      type === "commitment_reminder_delivered" ||
+      type === "commitment_reminder_unavailable" ||
+      type === "commitment_reminder_failed"
+    ) {
+      var cmtId = String(payload.commitment_id || "");
+      var cmtTitle = String(payload.title || "事项提醒");
+      var remBadge =
+        type === "commitment_reminder_delivered"
+          ? { cls: "ok", text: "已送达提醒" }
+          : type === "commitment_reminder_unavailable"
+            ? { cls: "warn", text: "无可用外部通知渠道" }
+            : { cls: "bad", text: "通知重试中" };
+      var icsHref = String(payload.ics_url || (cmtId ? "/api/dots/commitments/" + encodeURIComponent(cmtId) + "/ics" : ""));
+      var cmtList = Array.isArray(payload.checklist) ? payload.checklist : [];
+      var cmtListTxt = cmtList.length ? " ｜ 清单：" + cmtList.join("、") : "";
+      return (
+        '<article class="wings-proactive-card" data-commitment-card="' +
+        esc(cmtId) +
+        '" data-seq="' +
+        esc(evt.seq || "") +
+        '"><div class="wings-proactive-head"><strong>🔔 ' +
+        esc(cmtTitle) +
+        '</strong><span class="dots-pill ' +
+        remBadge.cls +
+        '">' +
+        esc(remBadge.text) +
+        '</span></div><div class="wings-proactive-summary">截止：' +
+        esc(payload.due_at || payload.reminder_at || "待定") +
+        esc(cmtListTxt) +
+        '</div><div class="wings-proactive-actions">' +
+        (icsHref
+          ? '<a class="wings-btn ghost small" href="' + esc(icsHref) + '" download>导出日历 .ics</a>'
+          : "") +
+        (cmtId
+          ? '<button type="button" class="wings-btn primary small" data-commitment-status="completed" data-commitment-id="' +
+            esc(cmtId) +
+            '">✓ 标记完成（停止打扰）</button><button type="button" class="wings-btn ghost small" data-commitment-status="dismissed" data-commitment-id="' +
+            esc(cmtId) +
+            '">取消提醒</button>'
+          : "") +
+        "</div></article>"
+      );
+    }
+
     if (type === "delivery_verified") {
       var grade = String(payload.grade || "REPLIED");
       var gradeLabel = String(payload.grade_label || grade);
@@ -2687,9 +2820,33 @@
     var approvals = Array.isArray(data.approvals) ? data.approvals : [];
     var triggers = Array.isArray(data.triggers) ? data.triggers : [];
     var radarItems = Array.isArray(data.radarItems) ? data.radarItems : [];
+    var commitments = Array.isArray(data.commitments) ? data.commitments : [];
     var hour = typeof data.hour === "number" ? data.hour : new Date().getHours();
 
     var personal = [];
+
+    // 0. Open Commitments needing user follow-through
+    var openCommitments = commitments.filter(function (c) {
+      return c && c.status === "pending";
+    });
+    if (openCommitments.length > 0) {
+      var topCmt = openCommitments[0];
+      personal.push({
+        id: "rem-commitment-" + (topCmt.commitment_id || openCommitments.length),
+        category: "reminder",
+        priority: 96,
+        badge: "📝 待办事项",
+        speech:
+          "小提醒：你还有 " +
+          openCommitments.length +
+          " 件已记下的待办（如「" +
+          shortenMascotSnippet(topCmt.title || "待办事项", 20) +
+          "」），办完后标记完成我就不再打扰～",
+        ctaLabel: "💬 接着聊聊这项待办",
+        action: "prefill-input",
+        prefill: "关于我的待办「" + shortenMascotSnippet(topCmt.title || "", 24) + "」，我想：",
+      });
+    }
 
     // 1. Live Pending Approvals (highest-priority reminder)
     var pendingApprovals = approvals.filter(function (a) {
@@ -3139,6 +3296,7 @@
       missions: [],
       approvals: [],
       triggers: [],
+      commitments: [],
       radarItems: [],
       radarSummary: null,
       autoFollow: true,
@@ -4337,6 +4495,10 @@
         "approved_tool_executed",
         "memory_auto_updated",
         "delivery_verified",
+        "proactive_opportunities",
+        "commitment_reminder_delivered",
+        "commitment_reminder_unavailable",
+        "commitment_reminder_failed",
         "session_finished",
         "session_failed",
         "mission_paused",
@@ -4395,8 +4557,15 @@
               refreshMissions();
               refreshApprovals();
               refreshMemories();
+              refreshCommitments();
               loadMissionDetail(missionId, true);
               refreshWorkspaceFiles(missionId);
+            } else if (
+              evName === "commitment_reminder_delivered" ||
+              evName === "commitment_reminder_unavailable" ||
+              evName === "commitment_reminder_failed"
+            ) {
+              refreshCommitments();
             }
           } catch (_err) {
             /* ignore heartbeat */
@@ -4502,9 +4671,13 @@
       var attnRadar = (state.radarItems || []).filter(function (it) {
         return it && (it.status === "attention" || it.status === "running");
       }).length;
+      var cmtCount = (state.commitments || []).filter(function (c) {
+        return c && c.status === "pending";
+      }).length;
 
-      if (pendingCount > 0) {
-        hintEl.textContent = "点一下小鸮聊聊 · 有 " + pendingCount + " 条待确认提醒想告诉你";
+      if (pendingCount > 0 || cmtCount > 0) {
+        hintEl.textContent =
+          "点一下小鸮聊聊 · 有 " + (pendingCount + cmtCount) + " 项待确认/待办想提醒你";
         hintEl.classList.add("has-notice");
       } else if (runningMissions > 0 || attnRadar > 0) {
         hintEl.textContent = "点一下小鸮聊聊 · 刚留意到手头有新动态，点我汇报";
@@ -4619,6 +4792,7 @@
           approvals: state.approvals,
           triggers: state.triggers,
           radarItems: state.radarItems,
+          commitments: state.commitments,
           hour: new Date().getHours(),
         },
       });
@@ -4903,6 +5077,17 @@
           setDrawerOpen(true, "approvals");
         }
       });
+    }
+
+    function refreshCommitments() {
+      return api("/api/dots/commitments?status=pending")
+        .then(function (data) {
+          state.commitments = (data && data.commitments) || [];
+          refreshMascotHintNotice();
+        })
+        .catch(function () {
+          /* ignore offline */
+        });
     }
 
     function renderFilteredMemories() {
@@ -5362,6 +5547,143 @@
           .catch(function (err) {
             streamMemDelete.disabled = false;
             elComposerStatus.textContent = "撤销记忆失败：" + err.message;
+          });
+        return;
+      }
+      var proactiveAcceptBtn = ev.target.closest("[data-proactive-accept]");
+      if (proactiveAcceptBtn) {
+        var proCard = proactiveAcceptBtn.closest("[data-proactive-card]");
+        var actionKey = proactiveAcceptBtn.dataset.proactiveAccept || "";
+        var actionType = proactiveAcceptBtn.dataset.proactiveType || "";
+        var payloadObj = {};
+        try {
+          payloadObj = JSON.parse(proactiveAcceptBtn.dataset.proactiveJson || "{}");
+        } catch (_err) {
+          payloadObj = {};
+        }
+        if (actionType === "create_reminder" && proCard) {
+          var timeInput = proCard.querySelector("[data-proactive-time]");
+          if (timeInput && timeInput.value) {
+            var editedDt = new Date(timeInput.value);
+            if (!isNaN(editedDt.getTime())) {
+              payloadObj.reminder_at = editedDt.toISOString();
+            }
+          }
+        }
+        proactiveAcceptBtn.disabled = true;
+        api("/api/dots/proactive/actions/accept", {
+          method: "POST",
+          body: JSON.stringify({
+            action_type: actionType,
+            action_key: actionKey,
+            payload: payloadObj,
+            actor: "owner",
+          }),
+        })
+          .then(function (res) {
+            var resEl = proCard ? proCard.querySelector("[data-proactive-result]") : null;
+            if (res && res.commitment) {
+              var cmt = res.commitment;
+              var icsUrl = "/api/dots/commitments/" + encodeURIComponent(cmt.commitment_id) + "/ics";
+              var stTxt = cmt.reminder_status === "scheduled" ? "已设提醒，到点通知你" : "已保存为待办清单";
+              if (resEl) {
+                resEl.hidden = false;
+                resEl.innerHTML =
+                  '<span class="dots-pill ok">' +
+                  esc(stTxt) +
+                  '</span> <a class="wings-btn ghost small" href="' +
+                  esc(icsUrl) +
+                  '" download>导出日历 .ics</a> ' +
+                  '<button type="button" class="wings-btn ghost small" data-commitment-status="completed" data-commitment-id="' +
+                  esc(cmt.commitment_id) +
+                  '">✓ 标记完成</button> ' +
+                  '<button type="button" class="wings-btn ghost small" data-commitment-status="dismissed" data-commitment-id="' +
+                  esc(cmt.commitment_id) +
+                  '">↩ 撤销</button>';
+              }
+              refreshCommitments();
+            } else if (res && Array.isArray(res.shares)) {
+              var titles = res.shares
+                .map(function (s) {
+                  return "「" + (s.title || s.topic || s.rel_path) + "」";
+                })
+                .join("、");
+              if (elInput && res.shares.length) {
+                elInput.value =
+                  "请结合我之前保存的 " +
+                  titles +
+                  " 继续帮我整理：" +
+                  res.shares
+                    .slice(0, 3)
+                    .map(function (s) {
+                      return s.rel_path;
+                    })
+                    .join(" ");
+                elInput.focus();
+              }
+              if (resEl) {
+                resEl.hidden = false;
+                resEl.innerHTML = '<span class="dots-pill ok">已关联历史收藏：' + esc(titles || "无") + "</span>";
+              }
+            } else if (res && res.memory) {
+              if (resEl) {
+                resEl.hidden = false;
+                resEl.innerHTML = '<span class="dots-pill ok">已确认记住偏好</span>';
+              }
+              refreshMemories();
+            }
+          })
+          .catch(function (err) {
+            proactiveAcceptBtn.disabled = false;
+            if (elComposerStatus) elComposerStatus.textContent = "执行建议失败：" + err.message;
+          });
+        return;
+      }
+      var proactiveDismissBtn = ev.target.closest("[data-proactive-dismiss]");
+      if (proactiveDismissBtn) {
+        var dismissCard = proactiveDismissBtn.closest("[data-proactive-card]");
+        proactiveDismissBtn.disabled = true;
+        api("/api/dots/proactive/actions/dismiss", {
+          method: "POST",
+          body: JSON.stringify({
+            action_key: proactiveDismissBtn.dataset.proactiveDismiss || "",
+            action_type: proactiveDismissBtn.dataset.proactiveType || "",
+          }),
+        })
+          .then(function () {
+            if (dismissCard) {
+              var actWrap = dismissCard.querySelector(".wings-proactive-actions");
+              if (actWrap) actWrap.innerHTML = '<span class="dots-pill neutral">已跳过，近期不再重复打扰</span>';
+            }
+          })
+          .catch(function (err) {
+            proactiveDismissBtn.disabled = false;
+            if (elComposerStatus) elComposerStatus.textContent = "忽略失败：" + err.message;
+          });
+        return;
+      }
+      var cmtStatusBtn = ev.target.closest("[data-commitment-status]");
+      if (cmtStatusBtn) {
+        var targetCid = cmtStatusBtn.dataset.commitmentId || "";
+        var nextCmtSt = cmtStatusBtn.dataset.commitmentStatus || "completed";
+        if (!targetCid) return;
+        cmtStatusBtn.disabled = true;
+        api("/api/dots/commitments/" + encodeURIComponent(targetCid), {
+          method: "PATCH",
+          body: JSON.stringify({ status: nextCmtSt }),
+        })
+          .then(function () {
+            var parentCard = cmtStatusBtn.closest(".wings-proactive-card");
+            var labelDone = nextCmtSt === "completed" ? "✓ 已完成，停止提醒" : "已取消该待办";
+            if (parentCard) {
+              var resBox = parentCard.querySelector("[data-proactive-result]") || parentCard.querySelector(".wings-proactive-actions");
+              if (resBox) resBox.innerHTML = '<span class="dots-pill neutral">' + esc(labelDone) + "</span>";
+            }
+            refreshCommitments();
+          })
+          .catch(function (err) {
+            cmtStatusBtn.disabled = false;
+            if (elComposerStatus) elComposerStatus.textContent = "更新事项失败：" + err.message;
           });
         return;
       }
@@ -6822,6 +7144,7 @@
     });
     refreshApprovals();
     refreshMemories();
+    refreshCommitments();
     refreshTriggers();
     refreshChannels();
     refreshConnectors();

@@ -21,7 +21,9 @@ from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import DaedalusError
 from daedalus.infrastructure.store.event_store import EventStore
 
-SHARE_STATUSES = frozenset({"saved", "queued", "processing", "processed", "failed"})
+SHARE_STATUSES = frozenset(
+    {"saved", "queued", "processing", "processed", "failed", "needs_review"}
+)
 
 _ASCII_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
@@ -42,7 +44,6 @@ _STOP_WORDS = frozenset(
         "that",
         "from",
         "about",
-        "python",
         "区别",
         "什么",
         "怎么",
@@ -207,6 +208,7 @@ class ShareInboxStore:
         conn: sqlite3.Connection,
         content_hash: str,
         client_share_id: str = "",
+        mission_id: str = "",
     ) -> ShareItem | None:
         clean_cid = str(client_share_id or "").strip()
         if clean_cid:
@@ -217,20 +219,34 @@ class ShareInboxStore:
             if row is not None:
                 return ShareItem.from_row(row)
         clean_hash = str(content_hash or "").strip()
+        clean_mid = str(mission_id or "").strip()
         if clean_hash:
-            row = conn.execute(
-                "SELECT * FROM share_items WHERE content_hash = ? ORDER BY received_at DESC LIMIT 1",
-                (clean_hash,),
-            ).fetchone()
+            if clean_mid:
+                row = conn.execute(
+                    "SELECT * FROM share_items WHERE content_hash = ? AND mission_id = ? ORDER BY received_at DESC LIMIT 1",
+                    (clean_hash, clean_mid),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM share_items WHERE content_hash = ? ORDER BY received_at DESC LIMIT 1",
+                    (clean_hash,),
+                ).fetchone()
             if row is not None:
                 return ShareItem.from_row(row)
         return None
 
-    def find_duplicate(self, content_hash: str, client_share_id: str = "") -> ShareItem | None:
+    def find_duplicate(
+        self,
+        content_hash: str,
+        client_share_id: str = "",
+        *,
+        mission_id: str = "",
+    ) -> ShareItem | None:
         return self._find_duplicate_in_tx(
             self.store.connection,
             content_hash,
             client_share_id=client_share_id,
+            mission_id=mission_id,
         )
 
     def record_share(
@@ -247,7 +263,7 @@ class ShareInboxStore:
         topic: str = "",
         processing_status: str = "saved",
     ) -> tuple[ShareItem, bool]:
-        """Persist a new `ShareItem` idempotently. Returns `(item, created)`."""
+        """Persist a new `ShareItem` idempotently within target mission scope. Returns `(item, created)`."""
         st = str(processing_status or "saved").strip().lower()
         if st not in SHARE_STATUSES:
             raise ShareInboxError(f"unsupported share status: {processing_status!r}")
@@ -256,9 +272,15 @@ class ShareInboxStore:
         clean_preview = str(text_preview or "").strip()[:600]
         eff_topic = _derive_topic(clean_title, clean_preview, explicit_topic=topic)
         clean_cid = str(client_share_id or "").strip()[:120]
+        clean_mid = str(mission_id).strip()
 
         with self.store.transaction() as conn:
-            dup = self._find_duplicate_in_tx(conn, content_hash, client_share_id=clean_cid)
+            dup = self._find_duplicate_in_tx(
+                conn,
+                content_hash,
+                client_share_id=clean_cid,
+                mission_id=clean_mid,
+            )
             if dup is not None:
                 return dup, False
             sid = new_id("shr")
@@ -375,6 +397,57 @@ class ShareInboxStore:
                 ids,
             ).fetchall()
         return [ShareItem.from_row(r) for r in claimed_rows]
+
+    def count_queued_for_mission(self, mission_id: str) -> int:
+        row = self.store.connection.execute(
+            "SELECT COUNT(*) FROM share_items WHERE mission_id = ? AND processing_status = 'queued'",
+            (str(mission_id).strip(),),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def missions_with_queued_shares(self) -> list[str]:
+        rows = self.store.connection.execute(
+            "SELECT DISTINCT mission_id FROM share_items WHERE processing_status = 'queued'"
+        ).fetchall()
+        return [str(r["mission_id"]) for r in rows if str(r["mission_id"]).strip()]
+
+    def recover_orphaned_processing(self) -> list[str]:
+        """Recover crash-orphaned `processing` shares back to `queued` on startup/takeover."""
+        with self.store.transaction() as conn:
+            rows = conn.execute(
+                "SELECT share_id FROM share_items WHERE processing_status = 'processing'"
+            ).fetchall()
+            if not rows:
+                return []
+            ids = [str(r["share_id"]) for r in rows]
+            conn.execute(
+                "UPDATE share_items SET processing_status = 'queued' WHERE processing_status = 'processing'"
+            )
+            return ids
+
+    def upgrade_saved_to_queued(self, share_id: str) -> ShareItem | None:
+        """Promote a previously saved share to `queued` when the user re-submits with auto_chat=True."""
+        with self.store.transaction() as conn:
+            conn.execute(
+                "UPDATE share_items SET processing_status = 'queued' WHERE share_id = ? AND processing_status = 'saved'",
+                (share_id,),
+            )
+            row = conn.execute(
+                "SELECT * FROM share_items WHERE share_id = ?",
+                (share_id,),
+            ).fetchone()
+            return ShareItem.from_row(row) if row is not None else None
+
+    def get_shares_by_ids(self, share_ids: Sequence[str]) -> list[ShareItem]:
+        ids = [str(s).strip() for s in share_ids if str(s).strip()]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        rows = self.store.connection.execute(
+            f"SELECT * FROM share_items WHERE share_id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        return [ShareItem.from_row(r) for r in rows]
 
     def mark_status(self, share_ids: Sequence[str], status: str) -> int:
         st = str(status or "").strip().lower()

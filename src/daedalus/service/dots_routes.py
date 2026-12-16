@@ -1212,9 +1212,7 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/proactive/actions/accept")
     def accept_proactive_action(body: ProactiveActionAcceptRequest) -> dict[str, Any]:
         try:
-            rt = _dots()
-            return rt.proactive.accept_action(
-                rt,
+            return _dots().accept_proactive_action(
                 action_type=body.action_type,
                 action_key=body.action_key,
                 payload=body.payload,
@@ -1252,29 +1250,31 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/commitments", status_code=201)
     def create_commitment(body: CommitmentCreateRequest) -> dict[str, Any]:
         try:
-            rec = _dots().proactive.create_commitment(
-                title=body.title,
-                due_at=body.due_at,
-                checklist=body.checklist,
-                reminder_at=body.reminder_at,
-                source_ref=body.source_ref,
-                source_excerpt=body.source_excerpt,
-                mission_id=body.mission_id,
-            )
-            return {"commitment": rec.to_dict()}
+            return {
+                "commitment": _dots().create_commitment(
+                    title=body.title,
+                    due_at=body.due_at,
+                    checklist=body.checklist,
+                    reminder_at=body.reminder_at,
+                    source_ref=body.source_ref,
+                    source_excerpt=body.source_excerpt,
+                    mission_id=body.mission_id,
+                )
+            }
         except Exception as error:
             _raise_http(error)
 
     @router.patch("/commitments/{commitment_id}")
     def update_commitment(commitment_id: str, body: CommitmentUpdateRequest) -> dict[str, Any]:
         try:
-            rec = _dots().proactive.update_commitment(
-                commitment_id,
-                status=body.status,
-                checklist=body.checklist,
-                reminder_at=body.reminder_at,
-            )
-            return {"commitment": rec.to_dict()}
+            return {
+                "commitment": _dots().update_commitment(
+                    commitment_id,
+                    status=body.status,
+                    checklist=body.checklist,
+                    reminder_at=body.reminder_at,
+                )
+            }
         except Exception as error:
             _raise_http(error)
 

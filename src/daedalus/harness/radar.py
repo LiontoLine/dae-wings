@@ -923,6 +923,34 @@ class ActivityRadar:
             ).fetchone()
         return self._row_to_item(row) if row is not None else None
 
+    def update_item_status_by_ref(
+        self,
+        ref_id: str,
+        *,
+        status: str,
+        outcome: str = "",
+    ) -> bool:
+        """Synchronize an ingested radar card status with its authoritative backend item state."""
+        clean_ref = str(ref_id or "").strip()
+        if not clean_ref:
+            return False
+        if status not in _ITEM_STATUSES:
+            raise RadarError(f"unsupported status: {status!r}")
+        item_id = f"ingest:{clean_ref}"
+        now = utc_now()
+        with self._lock, self._conn:
+            if outcome.strip():
+                cur = self._conn.execute(
+                    "UPDATE radar_items SET status = ?, outcome = ?, updated_at = ? WHERE item_id = ?",
+                    (status, self._scrub_clean(outcome, 160), now, item_id),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE radar_items SET status = ?, updated_at = ? WHERE item_id = ?",
+                    (status, now, item_id),
+                )
+            return int(cur.rowcount or 0) > 0
+
     def list_items(
         self,
         *,

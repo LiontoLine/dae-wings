@@ -696,7 +696,10 @@ class DotsRuntime:
             env_triggers in {"1", "true", "yes"}
             or (
                 env_triggers not in {"0", "false", "no"}
-                and any(t.enabled for t in self.triggers.list_triggers())
+                and (
+                    any(t.enabled for t in self.triggers.list_triggers())
+                    or self.proactive.has_active_reminders()
+                )
             )
         ):
             self.triggers.start()
@@ -710,7 +713,7 @@ class DotsRuntime:
             return active
 
     def _reconcile_workspace_on_ownership(self, *, start_triggers: bool = False) -> dict[str, Any]:
-        """Atomically reconcile orphaned outbox, trigger receipts, and RUNNING missions once ownership is held."""
+        """Atomically reconcile orphaned outbox, triggers, reminders, shares, and RUNNING missions."""
         with self._lock:
             if not self.has_workspace_writer_lock or self._reconciled_on_ownership:
                 return {"reconciled": False}
@@ -726,13 +729,32 @@ class DotsRuntime:
             actor=actor,
             exclude_mission_ids=exclude_mids,
         )
-        if start_triggers and any(t.enabled for t in self.triggers.list_triggers()):
+        rem_rec = self.proactive.reconcile_orphaned_dispatching_reminders()
+        share_rec = self.shares.recover_orphaned_processing()
+        for sid in share_rec:
+            self.radar.update_item_status_by_ref(
+                sid,
+                status="pending_sync",
+                outcome="重启恢复排队中，稍后继续整理",
+            )
+        queued_share_mids = self.shares.missions_with_queued_shares()
+        for q_mid in queued_share_mids:
+            try:
+                self._drain_share_inbox_queue(q_mid, actor="recovery")
+            except Exception:  # noqa: BLE001
+                pass
+        if start_triggers and (
+            any(t.enabled for t in self.triggers.list_triggers())
+            or self.proactive.has_active_reminders()
+        ):
             self._ensure_triggers_daemon_started()
         return {
             "reconciled": True,
             "outbox": outbox_rec,
             "triggers": trigger_rec,
             "missions": mission_rec,
+            "dispatching_reminders_recovered": rem_rec,
+            "processing_shares_recovered": share_rec,
         }
 
     def _ensure_workspace_writer_ownership(self) -> None:
@@ -764,36 +786,71 @@ class DotsRuntime:
         return True
 
     def _tick_due_commitments(self, now_dt: datetime) -> list[FireDecision]:
-        """Fire persisted one-shot commitment reminders atomically at or after due time."""
+        """Dispatch due commitment reminders and settle real channel delivery receipts."""
         due_items = self.proactive.claim_due_reminders(now_dt)
         decisions: list[FireDecision] = []
         for cmt in due_items:
-            if cmt.mission_id:
-                try:
-                    self.events.publish(
-                        cmt.mission_id,
-                        "commitment_reminder_fired",
-                        cmt.to_dict(),
-                        actor="commitment_scheduler",
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
             chk_note = f"｜清单：{'、'.join(cmt.checklist[:4])}" if cmt.checklist else ""
-            self.channels.notify(
+            ics_url = f"/api/dots/commitments/{cmt.commitment_id}/ics"
+            receipts = self.channels.notify(
                 NotificationMessage(
                     severity=NotificationSeverity.INFO,
                     title=f"事项提醒 · {cmt.title}",
                     summary=f"预计截止：{cmt.due_at or cmt.reminder_at}{chk_note}",
                     mission_id=cmt.mission_id or None,
+                    action_url=ics_url,
                 )
             )
+            delivered = [r for r in receipts if r.ok and not r.skipped]
+            failed = [r for r in receipts if not r.ok and not r.skipped]
+            if delivered and not failed:
+                updated = self.proactive.record_reminder_outcome(
+                    cmt.commitment_id,
+                    outcome="delivered",
+                    now_dt=now_dt,
+                )
+                eff_outcome = "delivered"
+                ev_type = "commitment_reminder_delivered"
+            elif failed:
+                err_msg = "; ".join(f"{r.channel_name}:{r.detail}" for r in failed[:2])
+                updated = self.proactive.record_reminder_outcome(
+                    cmt.commitment_id,
+                    outcome="retryable",
+                    error=err_msg,
+                    now_dt=now_dt,
+                )
+                eff_outcome = updated.reminder_status if updated is not None else "retryable"
+                ev_type = "commitment_reminder_failed"
+            else:
+                updated = self.proactive.record_reminder_outcome(
+                    cmt.commitment_id,
+                    outcome="unavailable",
+                    error="no_enabled_channel",
+                    now_dt=now_dt,
+                )
+                eff_outcome = "unavailable"
+                ev_type = "commitment_reminder_unavailable"
+
+            payload = (updated or cmt).to_dict()
+            payload["ics_url"] = ics_url
+            payload["delivery_outcome"] = eff_outcome
+            if cmt.mission_id:
+                try:
+                    self.events.publish(
+                        cmt.mission_id,
+                        ev_type,
+                        payload,
+                        actor="commitment_scheduler",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             decisions.append(
                 FireDecision(
                     trigger_id=f"commitment:{cmt.commitment_id}",
                     mission_id=cmt.mission_id or "commitment",
-                    fired=True,
-                    reason="commitment_reminder_fired",
-                    dedup_key=f"cmt:{cmt.commitment_id}:{cmt.reminder_at}",
+                    fired=(eff_outcome == "delivered"),
+                    reason=f"commitment_reminder_{eff_outcome}",
+                    dedup_key=f"cmt:{cmt.commitment_id}:{cmt.reminder_at}:a{cmt.reminder_attempt_count}",
                     fires_today=1,
                     run_id=cmt.commitment_id,
                 )
@@ -807,6 +864,75 @@ class DotsRuntime:
             return
         if self.has_workspace_writer_lock:
             self.triggers.start()
+
+    # ------------------------------------------------------------ Proactive Actions & Commitments
+    def create_commitment(
+        self,
+        *,
+        title: str,
+        due_at: str = "",
+        checklist: Sequence[str] = (),
+        reminder_at: str = "",
+        source_ref: str = "",
+        source_excerpt: str = "",
+        mission_id: str = "",
+    ) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
+        rec = self.proactive.create_commitment(
+            title=title,
+            due_at=due_at,
+            checklist=checklist,
+            reminder_at=reminder_at,
+            source_ref=source_ref,
+            source_excerpt=source_excerpt,
+            mission_id=mission_id,
+        )
+        if rec.reminder_status in {"scheduled", "retryable"}:
+            self._ensure_triggers_daemon_started()
+        return rec.to_dict()
+
+    def update_commitment(
+        self,
+        commitment_id: str,
+        *,
+        status: str | None = None,
+        checklist: Sequence[str] | None = None,
+        reminder_at: str | None = None,
+    ) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
+        rec = self.proactive.update_commitment(
+            commitment_id,
+            status=status,
+            checklist=checklist,
+            reminder_at=reminder_at,
+        )
+        if rec.reminder_status in {"scheduled", "retryable"}:
+            self._ensure_triggers_daemon_started()
+        return rec.to_dict()
+
+    def accept_proactive_action(
+        self,
+        *,
+        action_type: str,
+        action_key: str = "",
+        payload: dict[str, Any] | None = None,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
+        out = self.proactive.accept_action(
+            self,
+            action_type=action_type,
+            action_key=action_key,
+            payload=payload,
+            actor=actor,
+        )
+        cmt = out.get("commitment") if isinstance(out, dict) else None
+        if isinstance(cmt, dict) and str(cmt.get("reminder_status") or "") in {
+            "scheduled",
+            "retryable",
+        }:
+            self._ensure_triggers_daemon_started()
+        return out
 
     def create_trigger(
         self,
@@ -1689,6 +1815,7 @@ class DotsRuntime:
             owned_session_id = [""]
 
             latest_assessment_holder: list[DeliveryAssessment | None] = [None]
+            latest_opportunities_holder: list[list[dict[str, Any]]] = [[]]
 
             def _execute() -> LoopResult:
                 latest = self.missions.get_mission(mission_id) or mission
@@ -1853,6 +1980,30 @@ class DotsRuntime:
                             {"reason": redact_text(str(mem_error))[:240]},
                             actor="auto_memory",
                         )
+
+                if not is_scheduled_run and not share_batch_ids and result.status is RunState.COMPLETED:
+                    try:
+                        ops = self.proactive.evaluate_opportunities(
+                            self,
+                            mission_id=mission_id,
+                            message=memory_input_text,
+                            answer=result.answer,
+                            limit=2,
+                        )
+                        if ops:
+                            latest_opportunities_holder[0] = ops
+                            self.events.publish(
+                                mission_id,
+                                "proactive_opportunities",
+                                {
+                                    "mission_id": mission_id,
+                                    "session_id": result.session_id,
+                                    "opportunities": ops,
+                                },
+                                actor="proactive_engine",
+                            )
+                    except Exception:  # noqa: BLE001 - opportunities are non-critical
+                        pass
                 return result
 
             def _handle_failure(error: Exception) -> None:
@@ -1949,14 +2100,10 @@ class DotsRuntime:
                 except Exception as error:
                     _handle_failure(error)
                     if share_batch_ids:
-                        self.shares.mark_status(share_batch_ids, "failed")
+                        self._finalize_share_batch(share_batch_ids, result=None, error=error)
                     raise
                 if share_batch_ids:
-                    share_ok = result.status not in {RunState.FAILED, RunState.CANCELLED}
-                    self.shares.mark_status(
-                        share_batch_ids,
-                        "processed" if share_ok else "failed",
-                    )
+                    self._finalize_share_batch(share_batch_ids, result=result)
                 out: dict[str, Any] = {
                     "accepted": True,
                     "completed": True,
@@ -1966,44 +2113,49 @@ class DotsRuntime:
                     out["delivery"] = latest_assessment_holder[0].to_dict()
                 if saved_preference is not None:
                     out["saved_preference"] = saved_preference
+                if latest_opportunities_holder[0]:
+                    out["opportunities"] = latest_opportunities_holder[0]
                 return out
 
             def _execute_bg() -> LoopResult | None:
-                share_ok = False
+                bg_result: LoopResult | None = None
+                bg_err: Exception | None = None
                 try:
-                    res = _execute()
-                    share_ok = res.status not in {RunState.FAILED, RunState.CANCELLED}
-                    return res
+                    bg_result = _execute()
+                    return bg_result
                 except Exception as error:  # noqa: BLE001 - surface error over SSE instead of silent drop
+                    bg_err = error
                     _handle_failure(error)
                     return None
                 finally:
                     if share_batch_ids:
                         try:
-                            self.shares.mark_status(
+                            self._finalize_share_batch(
                                 share_batch_ids,
-                                "processed" if share_ok else "failed",
+                                result=bg_result,
+                                error=bg_err,
                             )
                         except Exception:  # noqa: BLE001
                             pass
                     with self._lock:
                         self._reserved_missions.discard(mission_id)
 
-            bg_actor = actor
             future = self._pool.submit(_execute_bg)
             with self._lock:
                 self._active_futures[mission_id] = future
-            if share_batch_ids:
-                def _on_share_batch_done(_f: Any) -> None:
-                    with self._lock:
-                        is_closed = self._closed
-                    if not is_closed:
-                        try:
-                            self._drain_share_inbox_queue(mission_id, actor=bg_actor)
-                        except Exception:  # noqa: BLE001
-                            pass
 
-                future.add_done_callback(_on_share_batch_done)
+            def _on_bg_session_done(_f: Any) -> None:
+                with self._lock:
+                    is_closed = self._closed
+                if not is_closed and (
+                    share_batch_ids or self.shares.count_queued_for_mission(mission_id) > 0
+                ):
+                    try:
+                        self._drain_share_inbox_queue(mission_id, actor="mobile")
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            future.add_done_callback(_on_bg_session_done)
             submitted_bg = True
             bg_out: dict[str, Any] = {
                 "accepted": True,
@@ -3379,6 +3531,64 @@ class DotsRuntime:
         return report
 
     # ------------------------------------------------- Android Companion & Cross-App Bridge
+    def _finalize_share_batch(
+        self,
+        share_batch_ids: tuple[str, ...],
+        *,
+        result: LoopResult | None,
+        error: Exception | None = None,
+    ) -> str:
+        """Bind final ShareItem & radar states to real execution status + source read/coverage."""
+        if not share_batch_ids:
+            return ""
+        if error is not None or result is None or result.status in {RunState.FAILED, RunState.CANCELLED}:
+            share_st, radar_st, radar_out = "failed", "attention", "整理执行失败，待重试"
+        elif result.status in {RunState.PAUSED, RunState.WAITING_EVENT}:
+            share_st, radar_st, radar_out = "queued", "pending_sync", "会话暂停，等待继续整理"
+        elif result.status is RunState.AWAITING_APPROVAL:
+            share_st, radar_st, radar_out = "processing", "attention", "待人工签批后继续整理"
+        elif result.status is RunState.COMPLETED:
+            read_tools = {"fs_read", "source_read", "source_list", "fs_list"}
+            read_tool_ok = any(
+                bool(tres.get("ok")) and str(tres.get("tool_name") or "") in read_tools
+                for trace in result.traces
+                for tres in trace.tool_results
+            )
+            items = self.shares.get_shares_by_ids(share_batch_ids)
+            ans_low = str(result.answer or "").lower()
+
+            def _item_covered(it: Any) -> bool:
+                fname = Path(it.rel_path).name.lower()
+                if fname and fname in ans_low:
+                    return True
+                cand_strs = [s for s in (it.title, it.topic) if s]
+                for raw in cand_strs:
+                    clean = raw.strip().lower()
+                    if len(clean) >= 2 and clean in ans_low:
+                        return True
+                    for piece in clean.split("·"):
+                        p = piece.strip()
+                        if len(p) >= 2 and p in ans_low:
+                            return True
+                return False
+
+            covered_all = bool(items) and all(_item_covered(it) for it in items)
+            if read_tool_ok or covered_all:
+                share_st, radar_st, radar_out = "processed", "completed", "已提炼重点并同步结果"
+            else:
+                share_st, radar_st, radar_out = (
+                    "needs_review",
+                    "attention",
+                    "未读取或完整覆盖分享素材，请人工确认",
+                )
+        else:
+            share_st, radar_st, radar_out = "needs_review", "attention", "处理状态待确认"
+
+        self.shares.mark_status(share_batch_ids, share_st)
+        for sid in share_batch_ids:
+            self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
+        return share_st
+
     def _drain_share_inbox_queue(
         self,
         mission_id: str,
@@ -3478,22 +3688,6 @@ class DotsRuntime:
         if not doc_content:
             raise DotsRuntimeError("分享内容不能为空")
 
-        content_hash = sha256_text(doc_content)
-        dup = self.shares.find_duplicate(content_hash, client_share_id=client_share_id)
-        if dup is not None:
-            return {
-                "saved": True,
-                "deduplicated": True,
-                "share_id": dup.share_id,
-                "mission_id": dup.mission_id,
-                "mission_url": f"/wings?mission={dup.mission_id}",
-                "saved_file": {"path": dup.rel_path},
-                "processing_status": dup.processing_status,
-                "dispatched": False,
-                "message": "已收下过相同内容，无需重复发送",
-                "share": dup.to_dict(),
-            }
-
         target_mid = mission_id.strip()
         if not target_mid:
             inbox_missions = [
@@ -3508,6 +3702,43 @@ class DotsRuntime:
                     actor=actor,
                 )
                 target_mid = created.mission_id
+
+        content_hash = sha256_text(doc_content)
+        dup = self.shares.find_duplicate(
+            content_hash,
+            client_share_id=client_share_id,
+            mission_id=target_mid,
+        )
+        if dup is not None:
+            if auto_chat and dup.processing_status == "saved":
+                upgraded = self.shares.upgrade_saved_to_queued(dup.share_id) or dup
+                drain_res = self._drain_share_inbox_queue(upgraded.mission_id, actor=actor)
+                dispatched = bool(drain_res.get("dispatched"))
+                live_dup = self.shares.get_shares_by_ids([upgraded.share_id])[0]
+                return {
+                    "saved": True,
+                    "deduplicated": True,
+                    "share_id": live_dup.share_id,
+                    "mission_id": live_dup.mission_id,
+                    "mission_url": f"/wings?mission={live_dup.mission_id}",
+                    "saved_file": {"path": live_dup.rel_path},
+                    "processing_status": live_dup.processing_status,
+                    "dispatched": dispatched,
+                    "message": "已在收件箱找到相同内容，已加入整理" if dispatched else "已收下，稍后一起整理",
+                    "share": live_dup.to_dict(),
+                }
+            return {
+                "saved": True,
+                "deduplicated": True,
+                "share_id": dup.share_id,
+                "mission_id": dup.mission_id,
+                "mission_url": f"/wings?mission={dup.mission_id}",
+                "saved_file": {"path": dup.rel_path},
+                "processing_status": dup.processing_status,
+                "dispatched": False,
+                "message": "已收下过相同内容，无需重复发送",
+                "share": dup.to_dict(),
+            }
 
         app_slug = (
             "".join(ch for ch in (source_app or "android").lower() if ch.isalnum() or ch in "-_")[:14]
@@ -3571,7 +3802,14 @@ class DotsRuntime:
             dispatched = bool(drain_res.get("dispatched"))
             message = "已收下并开始整理" if dispatched else "已收下，稍后一起整理"
 
-        live_share = self.shares.find_duplicate(content_hash, client_share_id=client_share_id) or share_item
+        live_share = (
+            self.shares.find_duplicate(
+                content_hash,
+                client_share_id=client_share_id,
+                mission_id=target_mid,
+            )
+            or share_item
+        )
         return {
             "saved": True,
             "deduplicated": False,
@@ -3618,11 +3856,12 @@ class DotsRuntime:
             + pending_approvals
             + len(pending_actions)
             + len(reconcile_actions)
+            + pending_commitments_count
         )
         if running_n > 0:
             headline = f"正在推进 {running_n} 项任务"
         elif attn_n > 0:
-            headline = f"有 {attn_n} 项动态等你留意"
+            headline = f"有 {attn_n} 项动态与待办等你留意"
         else:
             headline = f"共记录 {total_n} 项成果"
         return {
