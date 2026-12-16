@@ -40,7 +40,7 @@ from daedalus.harness.channels import (
     NotificationMessage,
     NotificationSeverity,
 )
-from daedalus.harness.contracts import TriggerKind
+from daedalus.harness.contracts import TriggerKind, json_loads_safe, parse_iso_utc, record_to_dict
 from daedalus.harness.handoff import MissionManager
 from daedalus.infrastructure.knowledge import atomic_json
 from daedalus.infrastructure.store.event_store import EventStore
@@ -123,28 +123,12 @@ class TriggerPlan:
     updated_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "trigger_id": self.trigger_id,
-            "template_id": self.template_id,
-            "name": self.name,
-            "timezone": self.timezone,
-            "task_goal": self.task_goal,
-            "data_sources": list(self.data_sources),
-            "output_path": self.output_path,
-            "completion_criteria": self.completion_criteria,
-            "notify_mode": self.notify_mode,
-            "token_budget": self.token_budget,
-            "updated_at": self.updated_at,
-        }
+        return record_to_dict(self)
 
     @staticmethod
     def from_row(row: Any) -> TriggerPlan:
         data = dict(row)
-        try:
-            raw_sources = json.loads(str(data.get("data_sources_json") or "[]"))
-            sources = tuple(str(x) for x in raw_sources if str(x).strip()) if isinstance(raw_sources, list) else ()
-        except json.JSONDecodeError:
-            sources = ()
+        sources = tuple(str(x) for x in json_loads_safe(data.get("data_sources_json"), []) if str(x).strip())
         return TriggerPlan(
             trigger_id=str(data["trigger_id"]),
             template_id=str(data.get("template_id") or "custom"),
@@ -180,31 +164,12 @@ class TriggerRunReceipt:
     execution_status: str = "RUNNING"  # RUNNING | COMPLETED | FAILED | INTERRUPTED | SKIPPED
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "run_id": self.run_id,
-            "trigger_id": self.trigger_id,
-            "dedup_key": self.dedup_key,
-            "mission_id": self.mission_id,
-            "session_id": self.session_id,
-            "status": self.status,
-            "dispatch_status": self.dispatch_status,
-            "execution_status": self.execution_status,
-            "delivery_grade": self.delivery_grade,
-            "output_paths": list(self.output_paths),
-            "summary": self.summary,
-            "error": self.error,
-            "started_at": self.started_at,
-            "finished_at": self.finished_at,
-        }
+        return record_to_dict(self)
 
     @staticmethod
     def from_row(row: Any) -> TriggerRunReceipt:
         data = dict(row)
-        try:
-            raw_paths = json.loads(str(data.get("output_paths_json") or "[]"))
-            paths = tuple(str(x) for x in raw_paths if str(x).strip()) if isinstance(raw_paths, list) else ()
-        except json.JSONDecodeError:
-            paths = ()
+        paths = tuple(str(x) for x in json_loads_safe(data.get("output_paths_json"), []) if str(x).strip())
         status = str(data.get("status") or "DISPATCHED")
         session_id = str(data.get("session_id") or "")
         dispatch_status = str(data.get("dispatch_status") or "").strip() or (
@@ -331,16 +296,7 @@ def render_trigger_task_prompt(
     return "\n".join(lines), resolved_out
 
 
-def _parse_iso(ts: str) -> datetime | None:
-    raw = str(ts or "").strip()
-    if not raw:
-        return None
-    fixed = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-    try:
-        dt = datetime.fromisoformat(fixed)
-    except ValueError:
-        return None
-    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+_parse_iso = parse_iso_utc
 
 
 def parse_interval_seconds(spec: str) -> int:
@@ -392,9 +348,7 @@ def _parse_cron_field(token: str, minimum: int, maximum: int) -> frozenset[int]:
             raise TriggerError(f"invalid cron token {piece!r}")
 
         if start < minimum or end > maximum or start > end:
-            raise TriggerError(
-                f"cron value {piece!r} out of bounds [{minimum}, {maximum}]"
-            )
+            raise TriggerError(f"cron value {piece!r} out of bounds [{minimum}, {maximum}]")
         values.update(range(start, end + 1, step))
     return frozenset(values)
 
@@ -474,21 +428,7 @@ class TriggerRecord:
     updated_at: str
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "trigger_id": self.trigger_id,
-            "mission_id": self.mission_id,
-            "kind": self.kind.value,
-            "schedule_or_pattern": self.schedule_or_pattern,
-            "enabled": self.enabled,
-            "min_interval_sec": self.min_interval_sec,
-            "max_fires_per_day": self.max_fires_per_day,
-            "fires_today": self.fires_today,
-            "budget_day": self.budget_day,
-            "last_fired_at": self.last_fired_at,
-            "last_dedup_key": self.last_dedup_key,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-        }
+        return record_to_dict(self)
 
     @staticmethod
     def from_row(row: Any) -> TriggerRecord:
@@ -521,15 +461,7 @@ class FireDecision:
     run_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "trigger_id": self.trigger_id,
-            "mission_id": self.mission_id,
-            "fired": self.fired,
-            "reason": self.reason,
-            "dedup_key": self.dedup_key,
-            "fires_today": self.fires_today,
-            "run_id": self.run_id,
-        }
+        return record_to_dict(self)
 
 
 class TriggerDaemon:
@@ -619,25 +551,22 @@ class TriggerDaemon:
                 )
                 """
             )
-            existing_cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(trigger_runs)").fetchall()
-            }
+            existing_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(trigger_runs)").fetchall()}
             added_legacy_cols = False
             if "dispatch_status" not in existing_cols:
-                conn.execute(
-                    "ALTER TABLE trigger_runs ADD COLUMN dispatch_status TEXT NOT NULL DEFAULT 'DISPATCHED'"
-                )
+                conn.execute("ALTER TABLE trigger_runs ADD COLUMN dispatch_status TEXT NOT NULL DEFAULT 'DISPATCHED'")
                 added_legacy_cols = True
             if "execution_status" not in existing_cols:
-                conn.execute(
-                    "ALTER TABLE trigger_runs ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'RUNNING'"
-                )
+                conn.execute("ALTER TABLE trigger_runs ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'RUNNING'")
                 added_legacy_cols = True
             # Backfill legacy rows so upgraded historical receipts never display execution_status='RUNNING'
-            if added_legacy_cols or conn.execute(
-                "SELECT 1 FROM trigger_runs WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING' LIMIT 1"
-            ).fetchone() is not None:
+            if (
+                added_legacy_cols
+                or conn.execute(
+                    "SELECT 1 FROM trigger_runs WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING' LIMIT 1"
+                ).fetchone()
+                is not None
+            ):
                 conn.execute(
                     """
                     UPDATE trigger_runs
@@ -658,8 +587,7 @@ class TriggerDaemon:
                     """
                 )
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS trigger_runs_trg_started_idx "
-                "ON trigger_runs (trigger_id, started_at DESC)"
+                "CREATE INDEX IF NOT EXISTS trigger_runs_trg_started_idx ON trigger_runs (trigger_id, started_at DESC)"
             )
 
     def _hydrate_failure_backoff_from_runs(self) -> None:
@@ -1001,12 +929,8 @@ class TriggerDaemon:
             if str(s).strip()
         )
         eff_out = str(output_path if output_path else (tpl["output_path"] if tpl is not None else "")).strip()[:240]
-        eff_criteria = str(
-            completion_criteria or (tpl["completion_criteria"] if tpl is not None else "")
-        ).strip()[:400]
-        eff_notify = str(
-            notify_mode or (tpl["notify_mode"] if tpl is not None else "attention_only")
-        ).strip().lower()
+        eff_criteria = str(completion_criteria or (tpl["completion_criteria"] if tpl is not None else "")).strip()[:400]
+        eff_notify = str(notify_mode or (tpl["notify_mode"] if tpl is not None else "attention_only")).strip().lower()
         if eff_notify not in {"always", "attention_only", "silent"}:
             eff_notify = "attention_only"
         eff_budget = max(0, int(token_budget or (tpl["token_budget"] if tpl is not None else 0)))
@@ -1015,9 +939,7 @@ class TriggerDaemon:
         trig_tz = resolve_tzinfo(eff_tz_name, fallback=self._tz)
         today = datetime.now(UTC).astimezone(trig_tz).strftime("%Y-%m-%d")
         trigger_id = new_id("trg")
-        initial_dedup = (
-            compute_file_watch_digest(spec) if eff_kind is TriggerKind.FILE_WATCH else ""
-        )
+        initial_dedup = compute_file_watch_digest(spec) if eff_kind is TriggerKind.FILE_WATCH else ""
         with self.store.transaction() as conn:
             conn.execute(
                 """
@@ -1100,9 +1022,7 @@ class TriggerDaemon:
                 (mission_id,),
             ).fetchall()
         else:
-            rows = self.store.connection.execute(
-                "SELECT * FROM triggers ORDER BY created_at ASC"
-            ).fetchall()
+            rows = self.store.connection.execute("SELECT * FROM triggers ORDER BY created_at ASC").fetchall()
         return [TriggerRecord.from_row(r) for r in rows]
 
     def set_enabled(self, trigger_id: str, enabled: bool) -> TriggerRecord:
@@ -1153,10 +1073,7 @@ class TriggerDaemon:
             key = (trigger.trigger_id, reason)
             with self._lock:
                 prev = self._blocked_cooldown.get(key)
-                if (
-                    prev is not None
-                    and (effective_now - prev).total_seconds() < self._blocked_cooldown_sec
-                ):
+                if prev is not None and (effective_now - prev).total_seconds() < self._blocked_cooldown_sec:
                     in_cooldown = True
                 else:
                     self._blocked_cooldown[key] = effective_now
@@ -1248,9 +1165,7 @@ class TriggerDaemon:
                 )
 
             mission = self.missions.get_mission(trigger.mission_id)
-            if mission is None or (
-                mission.status in RUN_TERMINAL and mission.status is not RunState.COMPLETED
-            ):
+            if mission is None or (mission.status in RUN_TERMINAL and mission.status is not RunState.COMPLETED):
                 return self._record_blocked(
                     trigger,
                     reason="mission_terminal_or_missing",
@@ -1321,10 +1236,7 @@ class TriggerDaemon:
             # Minimum interval rate limiting.
             if trigger.last_fired_at and trigger.min_interval_sec > 0:
                 last_dt = _parse_iso(trigger.last_fired_at)
-                if (
-                    last_dt is not None
-                    and (now_dt - last_dt).total_seconds() < trigger.min_interval_sec
-                ):
+                if last_dt is not None and (now_dt - last_dt).total_seconds() < trigger.min_interval_sec:
                     return self._record_blocked(
                         trigger,
                         reason="rate_limited_min_interval",

@@ -75,17 +75,13 @@ class IsolationReport:
             "driver": self.driver,
             "available": self.available,
             "strength": STRENGTH.get(self.driver, -1),
-            "capabilities": {
-                name: capability.to_dict() for name, capability in self.capabilities.items()
-            },
+            "capabilities": {name: capability.to_dict() for name, capability in self.capabilities.items()},
             "detail": self.detail,
             "missing_prerequisites": list(self.missing_prerequisites),
         }
 
     def summary_line(self) -> str:
-        marks = "".join(
-            ("+" if cap.enforced else "-") for cap in self.capabilities.values()
-        )
+        marks = "".join(("+" if cap.enforced else "-") for cap in self.capabilities.values())
         return f"{self.driver:<14} {'available' if self.available else 'unavailable':<12} {marks}"
 
 

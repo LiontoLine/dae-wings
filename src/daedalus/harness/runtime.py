@@ -16,7 +16,7 @@ import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,7 @@ from daedalus.application.worker import CodingWorker
 from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.domain.spec import BoundarySpec, NetworkPolicy, RiskLevel
-from daedalus.errors import BoundaryViolation, DaedalusError, ModelResponseIncomplete
+from daedalus.errors import DaedalusError, ModelResponseIncomplete
 from daedalus.harness.channels import (
     ChannelDispatcher,
     MacOSNotifyChannel,
@@ -47,22 +47,7 @@ from daedalus.harness.contracts import (
     TriggerKind,
     WorkspaceKind,
 )
-from daedalus.harness.evidence import (
-    MAX_SOURCE_UPLOAD_BYTES,
-    MAX_SOURCES_PER_BATCH,
-    SourceEvidenceError,
-    audit_draft_evidence,
-    build_obsidian_uri,
-    extract_source_snippet,
-    find_obsidian_vault,
-    index_workspace_sources,
-    parse_markdown_document,
-    read_utf8_exact,
-    sanitize_source_filename,
-    sha256_text,
-    short_hash,
-    validate_source_content,
-)
+from daedalus.harness.evidence import sha256_text, short_hash
 from daedalus.harness.handoff import (
     MissionAutoResumeBlockedError,
     MissionManager,
@@ -83,15 +68,16 @@ from daedalus.harness.policy import ActionPolicyEngine
 from daedalus.harness.mobile_bridge import MobileBridge, MobileBridgeError, MobileNotFoundError
 from daedalus.harness.proactive_actions import ProactiveActionEngine, ProactiveActionError
 from daedalus.harness.proactive_sources import harvest_proactive_evidence
-from daedalus.harness.radar import (
-    ActivityRadar,
-    RadarError,
-    RadarNotFoundError,
-    _to_local_day_and_utc_iso,
-    local_day_iso,
-    resolve_report_day,
-)
+from daedalus.harness.radar import ActivityRadar, RadarError
 from daedalus.harness.share_inbox import ShareInboxStore
+from daedalus.harness import share_service as _share_service
+from daedalus.harness import workspace_io as _ws_io
+from daedalus.harness.workspace_io import (
+    DotsApprovalNotFound,
+    DotsFileNotFound,
+    DotsMissionNotFound,
+    DotsRuntimeError,
+)
 from daedalus.harness.tools.blobs import register_blob_read_tool
 from daedalus.harness.tools.browser import BrowserBackend, register_browser_tools
 from daedalus.harness.tools.coding_repo import register_coding_repo_tool
@@ -121,7 +107,6 @@ from daedalus.infrastructure.knowledge import atomic_json
 from daedalus.infrastructure.redact import redact, redact_text
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import ModelClient
-from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
 from daedalus.security.connectors import ConnectorVault
 
 ModelFactory = Callable[[], ModelClient]
@@ -134,22 +119,6 @@ _RISK_MAP: dict[str, RiskLevel] = {
     ActionRiskLevel.EXTERNAL_MUTATING.value: RiskLevel.HIGH,
     ActionRiskLevel.PRIVILEGED_IRREVERSIBLE.value: RiskLevel.CRITICAL,
 }
-
-
-class DotsRuntimeError(DaedalusError):
-    code = "dots_runtime_error"
-
-
-class DotsMissionNotFound(DotsRuntimeError):
-    code = "dots_mission_not_found"
-
-
-class DotsApprovalNotFound(DotsRuntimeError):
-    code = "dots_approval_not_found"
-
-
-class DotsFileNotFound(DotsRuntimeError):
-    code = "dots_file_not_found"
 
 
 _CAPABILITY_TOOL_MAP: dict[str, tuple[str, ...]] = {
@@ -208,36 +177,6 @@ def resolve_capability_tools(
         allowed = set(fallback)
         selected = [t for t in selected if t in allowed]
     return tuple(selected)
-
-
-_IGNORED_WORKSPACE_DIRS = frozenset(
-    {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"}
-)
-_PREVIEWABLE_SUFFIXES = frozenset(
-    {
-        ".md",
-        ".markdown",
-        ".txt",
-        ".json",
-        ".toml",
-        ".yaml",
-        ".yml",
-        ".csv",
-        ".tsv",
-        ".py",
-        ".js",
-        ".ts",
-        ".html",
-        ".css",
-        ".sql",
-        ".log",
-        ".rst",
-        ".xml",
-        ".sh",
-        ".ini",
-        ".cfg",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,11 +303,7 @@ class MissionEventBus:
         with self._lock:
             self._ensure_loaded_locked(mission_id)
             buf = self._buffers.get(mission_id, ())
-            if (
-                self._store is not None
-                and buf
-                and after_seq < buf[0].seq - 1
-            ):
+            if self._store is not None and buf and after_seq < buf[0].seq - 1:
                 rows = self._store.events_for(
                     self._aggregate_id(mission_id),
                     after_sequence=after_seq,
@@ -410,10 +345,7 @@ class MissionEventBus:
             nonlocal pending_tools
             parts: list[str] = []
             if pending_tools:
-                parts.append(
-                    "[上一轮已执行工具与结果摘要，无需重复调用]\n"
-                    + "\n".join(pending_tools[-10:])
-                )
+                parts.append("[上一轮已执行工具与结果摘要，无需重复调用]\n" + "\n".join(pending_tools[-10:]))
             if note:
                 parts.append(note)
             if parts:
@@ -437,17 +369,13 @@ class MissionEventBus:
                 preview = " ".join(preview.split())[:320]
                 status = "ok" if ok else "failed"
                 blob_part = f" [blob:{blob_sha}]" if len(blob_sha) == 64 else ""
-                pending_tools.append(
-                    f"- {tname} ({status}){blob_part}" + (f": {preview}" if preview else "")
-                )
+                pending_tools.append(f"- {tname} ({status}){blob_part}" + (f": {preview}" if preview else ""))
             elif etype == "session_finished":
                 ans = str(p.get("answer") or "").strip()
                 written = p.get("artifacts_written") or []
                 chunks: list[str] = []
                 if pending_tools:
-                    chunks.append(
-                        "[本轮已执行工具摘要]\n" + "\n".join(pending_tools[-10:])
-                    )
+                    chunks.append("[本轮已执行工具摘要]\n" + "\n".join(pending_tools[-10:]))
                     pending_tools = []
                 if isinstance(written, list) and written:
                     chunks.append("[已写入产物: " + ", ".join(str(x) for x in written) + "]")
@@ -458,9 +386,7 @@ class MissionEventBus:
             elif etype == "session_failed":
                 err = str(p.get("error") or "").strip()[:220]
                 _flush_pending_tools(
-                    f"[上一轮在最后一步因异常中断：{err}；请承接以上已有工具结果继续完成]"
-                    if err
-                    else ""
+                    f"[上一轮在最后一步因异常中断：{err}；请承接以上已有工具结果继续完成]" if err else ""
                 )
         if pending_tools:
             _flush_pending_tools()
@@ -579,9 +505,7 @@ def _build_default_channels() -> ChannelDispatcher:
     webhook_url = os.environ.get("DAEDALUS_DOTS_WEBHOOK_URL", "").strip()
     webhook_secret_env = os.environ.get("DAEDALUS_DOTS_WEBHOOK_SECRET_ENV", "").strip()
     webhook_domains = tuple(
-        d.strip()
-        for d in os.environ.get("DAEDALUS_DOTS_WEBHOOK_DOMAINS", "").split(",")
-        if d.strip()
+        d.strip() for d in os.environ.get("DAEDALUS_DOTS_WEBHOOK_DOMAINS", "").split(",") if d.strip()
     )
     loopback_env = os.environ.get("DAEDALUS_DOTS_WEBHOOK_ALLOW_LOOPBACK", "").strip().lower()
     webhook_loopback = loopback_env in {
@@ -698,10 +622,7 @@ class DotsRuntime:
             env_triggers in {"1", "true", "yes"}
             or (
                 env_triggers not in {"0", "false", "no"}
-                and (
-                    any(t.enabled for t in self.triggers.list_triggers())
-                    or self.proactive.has_active_reminders()
-                )
+                and (any(t.enabled for t in self.triggers.list_triggers()) or self.proactive.has_active_reminders())
             )
         ):
             self.triggers.start()
@@ -732,9 +653,7 @@ class DotsRuntime:
             exclude_mission_ids=exclude_mids,
         )
         rem_rec = self.proactive.reconcile_orphaned_dispatching_reminders()
-        inprog_rec = self.proactive.reconcile_orphaned_in_progress_actions(
-            active_instance_id=self.instance_id
-        )
+        inprog_rec = self.proactive.reconcile_orphaned_in_progress_actions(active_instance_id=self.instance_id)
         share_rec = self.shares.recover_orphaned_processing()
         for sid in share_rec:
             self.radar.update_item_status_by_ref(
@@ -749,8 +668,7 @@ class DotsRuntime:
             except Exception:  # noqa: BLE001
                 pass
         if start_triggers and (
-            any(t.enabled for t in self.triggers.list_triggers())
-            or self.proactive.has_active_reminders()
+            any(t.enabled for t in self.triggers.list_triggers()) or self.proactive.has_active_reminders()
         ):
             self._ensure_triggers_daemon_started()
         return {
@@ -892,6 +810,10 @@ class DotsRuntime:
         if self.has_workspace_writer_lock:
             self.triggers.start()
 
+    def _maybe_start_reminder_daemon(self, reminder_status: str) -> None:
+        if reminder_status in {"scheduled", "retryable"}:
+            self._ensure_triggers_daemon_started()
+
     # ------------------------------------------------------------ Proactive Actions & Commitments
     def create_commitment(
         self,
@@ -914,8 +836,7 @@ class DotsRuntime:
             source_excerpt=source_excerpt,
             mission_id=mission_id,
         )
-        if rec.reminder_status in {"scheduled", "retryable"}:
-            self._ensure_triggers_daemon_started()
+        self._maybe_start_reminder_daemon(rec.reminder_status)
         return rec.to_dict()
 
     def update_commitment(
@@ -935,8 +856,7 @@ class DotsRuntime:
             due_at=due_at,
             reminder_at=reminder_at,
         )
-        if rec.reminder_status in {"scheduled", "retryable"}:
-            self._ensure_triggers_daemon_started()
+        self._maybe_start_reminder_daemon(rec.reminder_status)
         return rec.to_dict()
 
     def accept_proactive_action(
@@ -956,11 +876,8 @@ class DotsRuntime:
             actor=actor,
         )
         cmt = out.get("commitment") if isinstance(out, dict) else None
-        if isinstance(cmt, dict) and str(cmt.get("reminder_status") or "") in {
-            "scheduled",
-            "retryable",
-        }:
-            self._ensure_triggers_daemon_started()
+        if isinstance(cmt, dict):
+            self._maybe_start_reminder_daemon(str(cmt.get("reminder_status") or ""))
         return out
 
     def create_trigger(
@@ -1212,13 +1129,10 @@ class DotsRuntime:
         owner = self.identity.get(owner_id) if owner_id else None
         if owner is None:
             raise OwnerNotRegistered(
-                f"action {action!r} requires a registered owner when identity enforcement is active; "
-                f"got {owner_id!r}"
+                f"action {action!r} requires a registered owner when identity enforcement is active; got {owner_id!r}"
             )
         if owner.revoked:
-            raise OwnerRevoked(
-                f"owner {owner_id!r} was revoked at {owner.revoked_at} and may not perform {action!r}"
-            )
+            raise OwnerRevoked(f"owner {owner_id!r} was revoked at {owner.revoked_at} and may not perform {action!r}")
 
     # ------------------------------------------------------------------ mission CRUD & read
     def list_missions(
@@ -1297,24 +1211,18 @@ class DotsRuntime:
         for prefix in system_denied:
             blocked = Path(prefix)
             if resolved == blocked or resolved.is_relative_to(blocked):
-                raise DotsRuntimeError(
-                    f"workspace_root points to protected system directory: {resolved}"
-                )
+                raise DotsRuntimeError(f"workspace_root points to protected system directory: {resolved}")
         home = Path.home().resolve()
         for cred_rel in (".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud"):
             blocked = (home / cred_rel).resolve()
             if resolved == blocked or resolved.is_relative_to(blocked):
-                raise DotsRuntimeError(
-                    f"workspace_root points to protected credential directory: {resolved}"
-                )
+                raise DotsRuntimeError(f"workspace_root points to protected credential directory: {resolved}")
         daedalus_root = self.workspace_root.resolve()
         missions_root = self._missions_ws_root.resolve()
         if (resolved == daedalus_root or resolved.is_relative_to(daedalus_root)) and not (
             resolved == missions_root or resolved.is_relative_to(missions_root)
         ):
-            raise DotsRuntimeError(
-                "workspace_root cannot point inside Daedalus internal state directory"
-            )
+            raise DotsRuntimeError("workspace_root cannot point inside Daedalus internal state directory")
         return resolved
 
     def create_mission(
@@ -1463,16 +1371,10 @@ class DotsRuntime:
         on_session_started: Callable[[str], None] | None = None,
     ) -> AgentLoop:
         ws_path = (
-            Path(mission.workspace_root)
-            if mission.workspace_root
-            else (self._missions_ws_root / mission.mission_id)
+            Path(mission.workspace_root) if mission.workspace_root else (self._missions_ws_root / mission.mission_id)
         )
         ws_path.mkdir(parents=True, exist_ok=True)
-        writable_globs = (
-            tuple(mission.constraints.writable_paths)
-            if mission.constraints.writable_paths
-            else ("**",)
-        )
+        writable_globs = tuple(mission.constraints.writable_paths) if mission.constraints.writable_paths else ("**",)
         workspace = LocalDirWorkspace(
             ws_path,
             blob_store=self.blob_store,
@@ -1607,9 +1509,7 @@ class DotsRuntime:
         return loop
 
     def _record_coding_runs_from_events(self, mission_id: str) -> None:
-        rows = self.store.connection.execute(
-            "SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 5"
-        ).fetchall()
+        rows = self.store.connection.execute("SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 5").fetchall()
         with self._lock:
             linked = self._linked_runs.setdefault(mission_id, [])
             for row in rows:
@@ -1693,18 +1593,12 @@ class DotsRuntime:
                 raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
             if mission.status in {RunState.COMPLETED, RunState.FAILED}:
                 is_trigger_actor = str(actor).startswith("trigger:")
-                can_reopen = allow_reopen and (
-                    mission.status is RunState.COMPLETED or not is_trigger_actor
-                )
+                can_reopen = allow_reopen and (mission.status is RunState.COMPLETED or not is_trigger_actor)
                 if can_reopen:
                     reopen_reason = (
                         "trigger_scheduled_run"
                         if is_trigger_actor
-                        else (
-                            "user_retry_after_failure"
-                            if mission.status is RunState.FAILED
-                            else "user_followup"
-                        )
+                        else ("user_retry_after_failure" if mission.status is RunState.FAILED else "user_followup")
                     )
                     mission = self.missions.reopen_mission(
                         mission_id,
@@ -1722,13 +1616,9 @@ class DotsRuntime:
                         actor=actor,
                     )
                 else:
-                    raise DotsRuntimeError(
-                        f"mission {mission_id!r} is terminal ({mission.status.value})"
-                    )
+                    raise DotsRuntimeError(f"mission {mission_id!r} is terminal ({mission.status.value})")
             elif mission.status in RUN_TERMINAL:
-                raise DotsRuntimeError(
-                    f"mission {mission_id!r} is terminal ({mission.status.value})"
-                )
+                raise DotsRuntimeError(f"mission {mission_id!r} is terminal ({mission.status.value})")
 
             eff_config = config or build_effort_loop_config(
                 thinking_effort=thinking_effort,
@@ -1737,9 +1627,7 @@ class DotsRuntime:
             auto_recall = eff_config.auto_recall_memory
             auto_record = eff_config.auto_record_episodic
             if enabled_capabilities is not None:
-                normalized_caps = [
-                    str(c).strip().lower() for c in enabled_capabilities if str(c).strip()
-                ]
+                normalized_caps = [str(c).strip().lower() for c in enabled_capabilities if str(c).strip()]
                 if "memory" not in normalized_caps:
                     auto_recall = False
                     auto_record = False
@@ -1747,10 +1635,7 @@ class DotsRuntime:
                 normalized_caps = None
             if record_memory is not None:
                 auto_record = bool(record_memory)
-            if (
-                auto_recall != eff_config.auto_recall_memory
-                or auto_record != eff_config.auto_record_episodic
-            ):
+            if auto_recall != eff_config.auto_recall_memory or auto_record != eff_config.auto_record_episodic:
                 eff_config = LoopConfig(
                     max_turns=eff_config.max_turns,
                     max_tokens=eff_config.max_tokens,
@@ -1773,9 +1658,7 @@ class DotsRuntime:
                 )
 
             is_scheduled_run = (
-                bool(is_scheduled)
-                or bool(trigger_run_id)
-                or str(actor or "").strip().lower().startswith("trigger:")
+                bool(is_scheduled) or bool(trigger_run_id) or str(actor or "").strip().lower().startswith("trigger:")
             )
             resumed_paused_ids: tuple[str, ...] = ()
             if (
@@ -1978,9 +1861,7 @@ class DotsRuntime:
                         or assessment.grade in {DeliveryGrade.PARTIAL, DeliveryGrade.NEEDS_CONFIRMATION}
                         or bool(result.pending_outbox_ids)
                     )
-                    if trigger_notify_mode == "always" or (
-                        trigger_notify_mode == "attention_only" and needs_attn
-                    ):
+                    if trigger_notify_mode == "always" or (trigger_notify_mode == "attention_only" and needs_attn):
                         sev = NotificationSeverity.ALERT if needs_attn else NotificationSeverity.INFO
                         file_note = f"｜产物：{'、'.join(out_files[:3])}" if out_files else ""
                         self.channels.notify(
@@ -2048,7 +1929,7 @@ class DotsRuntime:
             def _handle_failure(error: Exception) -> None:
                 # Release any approved outbox intents that NEVER entered tool execution so async
                 # pre-run failures (e.g. model quota/auth errors) never wedge approvals in PENDING.
-                for pending_oid, _pending_call in (approved_calls or ()):
+                for pending_oid, _pending_call in approved_calls or ():
                     try:
                         rec_after = self.outbox.release_to_awaiting(
                             pending_oid,
@@ -2086,11 +1967,7 @@ class DotsRuntime:
                 sid = owned_session_id[0]
                 if sid:
                     current = self.missions.get_mission(mission_id)
-                    if (
-                        current is not None
-                        and current.status is RunState.RUNNING
-                        and current.active_session_id == sid
-                    ):
+                    if current is not None and current.status is RunState.RUNNING and current.active_session_id == sid:
                         try:
                             self.missions.recover_crashed_session(
                                 mission_id,
@@ -2250,8 +2127,7 @@ class DotsRuntime:
             if current is not None:
                 cur_c = current.constraints
                 loosens_auto = (
-                    not cur_c.auto_approve_external_writes
-                    and updated_constraints.auto_approve_external_writes
+                    not cur_c.auto_approve_external_writes and updated_constraints.auto_approve_external_writes
                 )
                 loosens_domains = not set(updated_constraints.allowed_egress_domains).issubset(
                     set(cur_c.allowed_egress_domains)
@@ -2259,14 +2135,9 @@ class DotsRuntime:
                 loosens_methods = not set(updated_constraints.allowed_egress_methods).issubset(
                     set(cur_c.allowed_egress_methods)
                 )
-                loosens_tools = (
-                    bool(cur_c.allowed_tools)
-                    and (
-                        not updated_constraints.allowed_tools
-                        or not set(updated_constraints.allowed_tools).issubset(
-                            set(cur_c.allowed_tools)
-                        )
-                    )
+                loosens_tools = bool(cur_c.allowed_tools) and (
+                    not updated_constraints.allowed_tools
+                    or not set(updated_constraints.allowed_tools).issubset(set(cur_c.allowed_tools))
                 )
                 if loosens_auto or loosens_domains or loosens_methods or loosens_tools:
                     self._require_enrolled_owner(actor, action="steer_mission_loosen_constraints")
@@ -2279,23 +2150,22 @@ class DotsRuntime:
         self.events.publish(mission_id, "mission_steered", directive.to_dict())
         return {"mission": mission.to_dict(), "directive": directive.to_dict()}
 
-    def pause_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
-        mission = self.missions.pause_mission(mission_id, actor=actor, reason=reason)
-        self.events.publish(
-            mission_id,
-            "mission_paused",
-            {"actor": actor, "reason": reason, "status": mission.status.value},
-        )
+    def _lifecycle_transition(
+        self, fn: Any, event_name: str, mission_id: str, *, actor: str, reason: str
+    ) -> dict[str, Any]:
+        mission = fn(mission_id, actor=actor, reason=reason)
+        self.events.publish(mission_id, event_name, {"actor": actor, "reason": reason, "status": mission.status.value})
         return mission.to_dict()
 
-    def cancel_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
-        mission = self.missions.cancel_mission(mission_id, actor=actor, reason=reason)
-        self.events.publish(
-            mission_id,
-            "mission_cancelled",
-            {"actor": actor, "reason": reason, "status": mission.status.value},
+    def pause_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        return self._lifecycle_transition(
+            self.missions.pause_mission, "mission_paused", mission_id, actor=actor, reason=reason
         )
-        return mission.to_dict()
+
+    def cancel_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        return self._lifecycle_transition(
+            self.missions.cancel_mission, "mission_cancelled", mission_id, actor=actor, reason=reason
+        )
 
     def recover_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
         session, mission = self.missions.recover_crashed_session(
@@ -2312,14 +2182,10 @@ class DotsRuntime:
 
     def clear_taint(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
         if self.is_mission_busy(mission_id):
-            raise DotsRuntimeError(
-                f"cannot clear taint while mission {mission_id!r} has a running session"
-            )
+            raise DotsRuntimeError(f"cannot clear taint while mission {mission_id!r} has a running session")
         current = self.missions.get_mission(mission_id)
         if current is not None and current.status is RunState.RUNNING:
-            raise DotsRuntimeError(
-                f"cannot clear taint while mission {mission_id!r} is RUNNING; pause or wait first"
-            )
+            raise DotsRuntimeError(f"cannot clear taint while mission {mission_id!r} is RUNNING; pause or wait first")
         self._require_enrolled_owner(actor, action="clear_taint")
         mission = self.missions.clear_taint(mission_id, actor=actor, reason=reason)
         self.events.publish(
@@ -2416,24 +2282,16 @@ class DotsRuntime:
         if record is None:
             raise DotsApprovalNotFound(f"unknown outbox approval {outbox_id!r}")
         if record.status is not OutboxStatus.AWAITING_APPROVAL:
-            raise OutboxError(
-                f"outbox {outbox_id!r} is {record.status.value}, not AWAITING_APPROVAL"
-            )
+            raise OutboxError(f"outbox {outbox_id!r} is {record.status.value}, not AWAITING_APPROVAL")
         if expected_args_digest and expected_args_digest.strip() != record.args_digest:
-            raise OutboxError(
-                f"args_digest mismatch for {outbox_id!r}; refusing tampered approval"
-            )
+            raise OutboxError(f"args_digest mismatch for {outbox_id!r}; refusing tampered approval")
 
         if auto_resume and record.mission_id and self.is_mission_busy(record.mission_id):
-            raise DotsRuntimeError(
-                f"mission {record.mission_id!r} already has a running session"
-            )
+            raise DotsRuntimeError(f"mission {record.mission_id!r} already has a running session")
 
         frozen_call, auth_snapshot = self._load_pending_envelope(outbox_id)
         if auto_resume and record.mission_id and frozen_call is None:
-            raise DotsRuntimeError(
-                f"pending call payload missing for outbox {outbox_id!r}; cannot auto-resume safely"
-            )
+            raise DotsRuntimeError(f"pending call payload missing for outbox {outbox_id!r}; cannot auto-resume safely")
 
         risk = _RISK_MAP.get(record.risk_level, RiskLevel.CRITICAL)
         subject = approval_sign_subject(outbox_id, record.args_digest)
@@ -2463,46 +2321,29 @@ class DotsRuntime:
                     "verified": outcome.verified,
                     "approval_id": approval_id,
                     "inherited_capabilities": (
-                        auth_snapshot.get("enabled_capabilities")
-                        if isinstance(auth_snapshot, dict)
-                        else None
+                        auth_snapshot.get("enabled_capabilities") if isinstance(auth_snapshot, dict) else None
                     ),
                 },
             )
 
         resume_payload: dict[str, Any] | None = None
         if auto_resume and claimed.mission_id and frozen_call is not None:
-            snap_caps = (
-                auth_snapshot.get("enabled_capabilities")
-                if isinstance(auth_snapshot, dict)
-                else None
-            )
+            snap_caps = auth_snapshot.get("enabled_capabilities") if isinstance(auth_snapshot, dict) else None
             snap_effort = (
-                str(auth_snapshot.get("thinking_effort") or "medium")
-                if isinstance(auth_snapshot, dict)
-                else "medium"
+                str(auth_snapshot.get("thinking_effort") or "medium") if isinstance(auth_snapshot, dict) else "medium"
             )
             snap_role = (
-                str(auth_snapshot.get("role_preset") or "general")
-                if isinstance(auth_snapshot, dict)
-                else "general"
+                str(auth_snapshot.get("role_preset") or "general") if isinstance(auth_snapshot, dict) else "general"
             )
             snap_record = (
                 auth_snapshot.get("record_memory")
-                if isinstance(auth_snapshot, dict)
-                and "record_memory" in auth_snapshot
+                if isinstance(auth_snapshot, dict) and "record_memory" in auth_snapshot
                 else None
             )
             snap_scheduled = (
-                bool(auth_snapshot.get("is_scheduled", False))
-                if isinstance(auth_snapshot, dict)
-                else False
+                bool(auth_snapshot.get("is_scheduled", False)) if isinstance(auth_snapshot, dict) else False
             )
-            raw_batch_ids = (
-                auth_snapshot.get("share_batch_ids")
-                if isinstance(auth_snapshot, dict)
-                else None
-            )
+            raw_batch_ids = auth_snapshot.get("share_batch_ids") if isinstance(auth_snapshot, dict) else None
             snap_share_batch_ids = (
                 tuple(str(sid).strip() for sid in raw_batch_ids if str(sid).strip())
                 if isinstance(raw_batch_ids, (list, tuple))
@@ -2549,9 +2390,7 @@ class DotsRuntime:
         if self.identity.enforced:
             owner = self.identity.get(rejected_by.strip())
             if owner is None or owner.revoked:
-                raise DotsRuntimeError(
-                    f"owner {rejected_by!r} is not an active registered principal"
-                )
+                raise DotsRuntimeError(f"owner {rejected_by!r} is not an active registered principal")
         rejected = self.outbox.reject(
             outbox_id,
             reason=reason,
@@ -2620,816 +2459,52 @@ class DotsRuntime:
     def clear_demo_nebula(self, *, actor: str = "owner") -> dict[str, Any]:
         return clear_demo_nebula(self.memory, actor=actor)
 
-    # -------------------------------------------------------- read-only workspace artifacts
+    # -------------------------------------------------------- delegated workspace / share / radar I/O
     def _mission_workspace_dir(self, mission_id: str) -> Path:
-        mission = self.missions.get_mission(mission_id)
-        if mission is None:
-            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
-        if mission.workspace_root:
-            return Path(mission.workspace_root).expanduser().resolve()
-        return (self._missions_ws_root / mission.mission_id).resolve()
+        return _ws_io.mission_workspace_dir(self, mission_id)
 
-    def list_workspace_files(
-        self,
-        mission_id: str,
-        *,
-        max_files: int = 120,
-    ) -> dict[str, Any]:
-        root = self._mission_workspace_dir(mission_id)
-        if not root.is_dir():
-            return {"mission_id": mission_id, "workspace_root": str(root), "files": []}
-        cap = max(1, min(int(max_files), 500))
-        entries: list[tuple[float, dict[str, Any]]] = []
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dirnames[:] = sorted(
-                d for d in dirnames if d not in _IGNORED_WORKSPACE_DIRS and not d.startswith(".")
-            )
-            cur = Path(dirpath)
-            for fname in sorted(filenames):
-                if fname.startswith("."):
-                    continue
-                candidate = cur / fname
-                try:
-                    if candidate.is_symlink():
-                        continue
-                    resolved = candidate.resolve()
-                    if not resolved.is_relative_to(root) or not resolved.is_file():
-                        continue
-                    st = resolved.stat()
-                    rel = resolved.relative_to(root).as_posix()
-                    if matches_any(ALWAYS_DENIED_PATHS, normalize_path(rel)):
-                        continue
-                except OSError:
-                    continue
-                suffix = resolved.suffix.lower()
-                entries.append(
-                    (
-                        st.st_mtime,
-                        {
-                            "path": rel,
-                            "name": fname,
-                            "size_bytes": int(st.st_size),
-                            "modified_at": datetime.fromtimestamp(
-                                st.st_mtime, tz=UTC
-                            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            "is_markdown": suffix in {".md", ".markdown"},
-                            "previewable": suffix in _PREVIEWABLE_SUFFIXES or suffix == "",
-                        },
-                    )
-                )
-        entries.sort(key=lambda item: (-item[0], item[1]["path"]))
-        return {
-            "mission_id": mission_id,
-            "workspace_root": str(root),
-            "files": [item[1] for item in entries[:cap]],
-            "truncated": len(entries) > cap,
-        }
+    def list_workspace_files(self, mission_id: str, *, max_files: int = 120) -> dict[str, Any]:
+        return _ws_io.list_workspace_files(self, mission_id, max_files=max_files)
 
-    def read_workspace_file(
-        self,
-        mission_id: str,
-        rel_path: str,
-        *,
-        max_bytes: int = 200_000,
-    ) -> dict[str, Any]:
-        root = self._mission_workspace_dir(mission_id)
-        clean = rel_path.strip().replace("\\", "/")
-        if not clean or "\x00" in clean or clean.startswith("/"):
-            raise DotsRuntimeError(f"invalid workspace file path: {rel_path!r}")
-        parts = [p for p in clean.split("/") if p]
-        if not parts or any(p in {".", ".."} for p in parts):
-            raise DotsRuntimeError(f"workspace path traversal refused: {rel_path!r}")
-        candidate = root.joinpath(*parts)
-        if candidate.is_symlink():
-            raise DotsRuntimeError(f"symlink read refused: {rel_path!r}")
-        resolved = candidate.resolve()
-        if not resolved.is_relative_to(root):
-            raise DotsRuntimeError(f"workspace path escape refused: {rel_path!r}")
-        rel_posix = resolved.relative_to(root).as_posix()
-        if matches_any(ALWAYS_DENIED_PATHS, normalize_path(rel_posix)):
-            raise DotsRuntimeError(f"workspace path denied by security policy: {rel_posix!r}")
-        if not resolved.exists() or not resolved.is_file():
-            raise DotsFileNotFound(f"workspace file not found: {clean!r}")
-        st = resolved.stat()
-        cap = max(1024, min(int(max_bytes), 500_000))
-        with resolved.open("rb") as fh:
-            raw = fh.read(cap + 1)
-        truncated = len(raw) > cap
-        if truncated:
-            raw = raw[:cap]
-        is_binary = b"\x00" in raw
-        text = "" if is_binary else redact_text(raw.decode("utf-8", errors="replace"))
-        suffix = resolved.suffix.lower()
-        return {
-            "mission_id": mission_id,
-            "path": resolved.relative_to(root).as_posix(),
-            "size_bytes": int(st.st_size),
-            "truncated": truncated,
-            "binary": is_binary,
-            "is_markdown": suffix in {".md", ".markdown"},
-            "content": text,
-            "obsidian_uri": build_obsidian_uri(root, resolved.relative_to(root).as_posix()),
-        }
+    def read_workspace_file(self, mission_id: str, rel_path: str, *, max_bytes: int = 200_000) -> dict[str, Any]:
+        return _ws_io.read_workspace_file(self, mission_id, rel_path, max_bytes=max_bytes)
 
-    # ---------------------------------------------- read-only source ingestion & provenance
-    def ingest_sources(
-        self,
-        mission_id: str,
-        files: list[dict[str, str]],
-        *,
-        actor: str = "user",
-    ) -> dict[str, Any]:
-        """Safely upload user files into the agent-immutable `sources/` folder."""
-        if not files:
-            raise SourceEvidenceError("请至少提供一个素材文件")
-        if len(files) > MAX_SOURCES_PER_BATCH:
-            raise SourceEvidenceError(f"单次最多上传 {MAX_SOURCES_PER_BATCH} 个素材文件")
-        root = self._mission_workspace_dir(mission_id)
-        ws = LocalDirWorkspace(root, blob_store=self.blob_store)
-        ingested: list[dict[str, Any]] = []
-        for item in files:
-            safe_name = sanitize_source_filename(str(item.get("name") or ""))
-            clean_content = validate_source_content(safe_name, str(item.get("content") or ""))
-            existing_target = root / "sources" / safe_name
-            previous_sha = ""
-            if existing_target.is_symlink():
-                raise SourceEvidenceError(f"拒绝通过符号链接读取或覆盖素材：{safe_name!r}")
-            if existing_target.is_file():
-                try:
-                    prev_bytes = existing_target.read_bytes()
-                    previous_sha = self.blob_store.put_bytes(
-                        prev_bytes,
-                        media_type="text/plain; charset=utf-8",
-                    ).sha256
-                except OSError:
-                    previous_sha = ""
-            rel, target = ws.ingest_source(safe_name, clean_content)
-            full_sha = sha256_text(clean_content)
-            parsed = parse_markdown_document(clean_content)
-            ingested.append(
-                {
-                    "path": rel,
-                    "name": safe_name,
-                    "size_bytes": len(clean_content.encode("utf-8")),
-                    "sha256": full_sha,
-                    "short_hash": short_hash(full_sha),
-                    "previous_sha256": previous_sha,
-                    "readonly_protected": True,
-                    "headings": parsed["headings"][:20],
-                    "tags": parsed["tags"][:15],
-                    "open_tasks_count": len(parsed["open_tasks"]),
-                    "obsidian_uri": build_obsidian_uri(root, rel),
-                }
-            )
-        self.events.publish(
-            mission_id,
-            "sources_ingested",
-            {
-                "actor": actor,
-                "count": len(ingested),
-                "sources": [
-                    {
-                        "path": s["path"],
-                        "sha256": s["sha256"],
-                        "previous_sha256": s["previous_sha256"],
-                        "short_hash": s["short_hash"],
-                        "size_bytes": s["size_bytes"],
-                        "headings": [h["text"] for h in s["headings"][:6]],
-                    }
-                    for s in ingested
-                ],
-            },
-            actor=actor,
-        )
-        vault_info = find_obsidian_vault(root)
-        return {
-            "mission_id": mission_id,
-            "obsidian_vault": vault_info[1] if vault_info else "",
-            "sources": ingested,
-        }
+    def ingest_sources(self, mission_id: str, files: list[dict[str, str]], *, actor: str = "user") -> dict[str, Any]:
+        return _ws_io.ingest_sources(self, mission_id, files, actor=actor)
 
     def list_sources(self, mission_id: str, *, max_files: int = 120) -> dict[str, Any]:
-        root = self._mission_workspace_dir(mission_id)
-        report = index_workspace_sources(root, include_drafts=False, max_files=max_files)
-        return {"mission_id": mission_id, **report}
-
-    def mount_shared_sources_to_mission(
-        self,
-        target_mission_id: str,
-        share_ids: Sequence[str],
-        *,
-        actor: str = "owner",
-    ) -> list[dict[str, Any]]:
-        """Safely mount authorized ShareItems read-only into `target_mission_id/sources/`."""
-        clean_target = str(target_mission_id or "").strip()
-        if not clean_target:
-            raise ProactiveActionError("target mission_id must be non-empty")
-        self._mission_workspace_dir(clean_target)
-        requested_ids = list(dict.fromkeys(str(s).strip() for s in share_ids if str(s).strip()))
-        if not requested_ids:
-            raise ProactiveActionError("未指定可挂载的收藏记录")
-        found = self.shares.get_shares_by_ids(requested_ids)
-        by_id = {it.share_id: it for it in found}
-        missing = [sid for sid in requested_ids if sid not in by_id]
-        if missing:
-            raise ProactiveActionError(f"收藏记录不存在：{missing[0]}")
-
-        results: list[dict[str, Any]] = []
-        for sid in requested_ids:
-            item = by_id[sid]
-            rel_clean = str(item.rel_path or "").strip().replace("\\", "/").lstrip("./")
-            if not rel_clean or "\x00" in rel_clean or rel_clean.startswith("/"):
-                raise ProactiveActionError(f"收藏素材路径无效：{item.rel_path!r}")
-            parts = [p for p in rel_clean.split("/") if p]
-            if len(parts) < 2 or parts[0] != "sources" or any(p in {".", ".."} for p in parts):
-                raise ProactiveActionError(f"收藏素材不在受保护 sources/ 目录内：{item.rel_path!r}")
-            if matches_any(ALWAYS_DENIED_PATHS, normalize_path(rel_clean)):
-                raise ProactiveActionError(f"安全策略禁止读取该路径：{rel_clean!r}")
-
-            src_root = self._mission_workspace_dir(item.mission_id)
-            src_sources = src_root / "sources"
-            if src_sources.is_symlink():
-                raise ProactiveActionError(f"拒绝通过符号链接读取源目录：{item.mission_id}")
-            cur = src_root
-            for part in parts:
-                cur = cur / part
-                if cur.is_symlink():
-                    raise ProactiveActionError(f"拒绝通过符号链接挂载素材：{rel_clean!r}")
-            resolved = cur.resolve()
-            if not resolved.is_relative_to(src_sources.resolve()) or not resolved.is_file():
-                raise ProactiveActionError(f"源分享文件不存在或不可读取：{rel_clean!r}")
-            st = resolved.stat()
-            if st.st_size > MAX_SOURCE_UPLOAD_BYTES:
-                raise ProactiveActionError(
-                    f"源分享文件过大（{st.st_size} bytes），超出只读挂载上限"
-                )
-            raw_text = read_utf8_exact(resolved)
-            canonical_disk = redact_text(raw_text)
-            disk_sha = sha256_text(canonical_disk)
-            expected_sha = str(item.blob_sha256 or "").strip()
-            version_drifted = bool(expected_sha and disk_sha != expected_sha)
-
-            if item.mission_id == clean_target and not version_drifted:
-                results.append(
-                    {
-                        **item.to_dict(),
-                        "mounted_rel_path": rel_clean,
-                        "mounted": True,
-                        "already_in_mission": True,
-                        "source_mission_id": item.mission_id,
-                        "mounted_sha256": disk_sha,
-                    }
-                )
-                continue
-
-            mount_text = raw_text
-            if version_drifted:
-                try:
-                    mount_text = self.blob_store.get_text(expected_sha)
-                except (FileNotFoundError, ValueError) as blob_err:
-                    raise ProactiveActionError(
-                        f"源分享不可变版本缺失或已损坏（{expected_sha[:8]}）：{blob_err}"
-                    ) from blob_err
-            source_sha = expected_sha or disk_sha
-            disp_name = Path(item.original_filename or rel_clean).name
-            mounted_name = sanitize_source_filename(f"recalled_{item.share_id}_{disp_name}")
-            header = (
-                "<!-- Daedalus Authorized Cross-Mission Share Mount\n"
-                f"share_id: {item.share_id}\n"
-                f"source_mission_id: {item.mission_id}\n"
-                f"source_rel_path: {rel_clean}\n"
-                f"source_sha256: {source_sha}\n"
-                f"source_app: {item.source_app}\n"
-                "-->\n\n"
-            )
-            mounted_content = header + mount_text
-            if len(mounted_content.encode("utf-8")) > MAX_SOURCE_UPLOAD_BYTES:
-                mounted_content = mount_text
-            ing_report = self.ingest_sources(
-                clean_target,
-                [{"name": mounted_name, "content": mounted_content}],
-                actor=actor,
-            )
-            ing_items = ing_report.get("sources") or []
-            mounted_info = ing_items[0] if ing_items else {}
-            mounted_rel = str(mounted_info.get("path") or f"sources/{mounted_name}")
-            results.append(
-                {
-                    **item.to_dict(),
-                    "mounted_rel_path": mounted_rel,
-                    "mounted": True,
-                    "already_in_mission": False,
-                    "source_mission_id": item.mission_id,
-                    "mounted_sha256": str(mounted_info.get("sha256") or sha256_text(mounted_content)),
-                }
-            )
-        return results
-
-    def _resolve_historical_source_text(
-        self,
-        mission_id: str,
-        rel_path: str,
-        expected_hash: str,
-    ) -> str:
-        prefix = expected_hash.strip().lower()
-        if len(prefix) < 6 or any(c not in "0123456789abcdef" for c in prefix):
-            return ""
-        norm_rel = rel_path.strip().replace("\\", "/").lstrip("/")
-        preferred: list[str] = []
-        fallback: list[str] = []
-        for evt in self.events.events_after(mission_id, 0):
-            if evt.event_type != "sources_ingested":
-                continue
-            for src in evt.payload.get("sources") or ():
-                if not isinstance(src, dict):
-                    continue
-                src_path = str(src.get("path") or "").strip().replace("\\", "/").lstrip("/")
-                for key in ("sha256", "previous_sha256"):
-                    cand = str(src.get(key) or "").strip().lower()
-                    if len(cand) == 64 and cand.startswith(prefix):
-                        if src_path == norm_rel:
-                            preferred.append(cand)
-                        else:
-                            fallback.append(cand)
-        for full_sha in (*preferred, *fallback):
-            try:
-                return self.blob_store.get_text(full_sha)
-            except (FileNotFoundError, ValueError, OSError):
-                continue
-        return ""
-
-    def get_source_snippet(
-        self,
-        mission_id: str,
-        rel_path: str,
-        *,
-        heading: str = "",
-        expected_hash: str = "",
-    ) -> dict[str, Any]:
-        root = self._mission_workspace_dir(mission_id)
-        historical_text = (
-            self._resolve_historical_source_text(mission_id, rel_path, expected_hash)
-            if expected_hash.strip()
-            else ""
-        )
-        try:
-            snip = extract_source_snippet(
-                root,
-                rel_path,
-                heading=heading,
-                expected_hash=expected_hash,
-                historical_text=historical_text,
-            )
-        except FileNotFoundError as error:
-            raise DotsFileNotFound(str(error)) from error
-        except BoundaryViolation as error:
-            raise DotsRuntimeError(str(error)) from error
-        return {"mission_id": mission_id, **snip}
-
-    def read_authorized_blob(
-        self,
-        mission_id: str,
-        digest: str,
-        *,
-        offset: int = 0,
-        limit: int = 128_000,
-    ) -> dict[str, Any]:
-        """Read a mission-authorized blob (e.g. full >32K answer or archived tool payload)."""
-        mission = self.missions.get_mission(mission_id)
-        if mission is None:
-            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
-        raw = digest.strip().lower()
-        if not (8 <= len(raw) <= 64) or any(c not in "0123456789abcdef" for c in raw):
-            raise DotsRuntimeError("invalid blob digest")
-        authorized = self._mission_authorized_blobs(mission_id)
-        matches = [full for full in authorized if full.startswith(raw)]
-        if not matches:
-            raise DotsFileNotFound(f"blob {raw!r} is not authorized for mission {mission_id!r}")
-        if len(matches) > 1:
-            raise DotsRuntimeError(f"ambiguous blob prefix {raw!r}")
-        full_sha = matches[0]
-        try:
-            text = self.blob_store.get_text(full_sha)
-        except (FileNotFoundError, ValueError, OSError) as error:
-            raise DotsFileNotFound(f"blob not found: {full_sha}") from error
-        start = max(0, int(offset))
-        cap = max(256, min(int(limit), 256_000))
-        chunk = redact_text(text[start : start + cap])
+        root = _ws_io.mission_workspace_dir(self, mission_id)
         return {
             "mission_id": mission_id,
-            "sha256": full_sha,
-            "tainted": bool(authorized[full_sha]),
-            "offset": start,
-            "total_chars": len(text),
-            "truncated": (start + len(chunk)) < len(text),
-            "content": chunk,
+            **_ws_io.index_workspace_sources(root, include_drafts=False, max_files=max_files),
         }
 
-    # ------------------------------------------------- business-oriented daily work brief
+    def mount_shared_sources_to_mission(
+        self, target_mission_id: str, share_ids: Sequence[str], *, actor: str = "owner"
+    ) -> list[dict[str, Any]]:
+        return _ws_io.mount_shared_sources_to_mission(self, target_mission_id, share_ids, actor=actor)
+
+    def _resolve_historical_source_text(self, mission_id: str, rel_path: str, expected_hash: str) -> str:
+        return _ws_io.resolve_historical_source_text(self, mission_id, rel_path, expected_hash)
+
+    def get_source_snippet(
+        self, mission_id: str, rel_path: str, *, heading: str = "", expected_hash: str = ""
+    ) -> dict[str, Any]:
+        return _ws_io.get_source_snippet(self, mission_id, rel_path, heading=heading, expected_hash=expected_hash)
+
+    def read_authorized_blob(
+        self, mission_id: str, digest: str, *, offset: int = 0, limit: int = 128_000
+    ) -> dict[str, Any]:
+        return _ws_io.read_authorized_blob(self, mission_id, digest, offset=offset, limit=limit)
+
     def build_work_brief(self, *, day_iso: str = "") -> dict[str, Any]:
-        """Produce a user-centric work brief (changes, decisions, drafts, evidence gaps) + diagnostics."""
-        target_day = (day_iso.strip() or utc_now()[:10])[:10]
-        missions = self.list_missions(limit=25)
-        approvals = self.list_approvals(status=OutboxStatus.AWAITING_APPROVAL.value, limit=30)
-
-        changed_sources: list[dict[str, Any]] = []
-        recent_drafts: list[dict[str, Any]] = []
-        pending_decisions: list[dict[str, Any]] = []
-        evidence_gaps: list[dict[str, Any]] = []
-
-        for appr in approvals:
-            pending_decisions.append(
-                {
-                    "kind": "approval",
-                    "mission_id": appr["mission_id"],
-                    "outbox_id": appr["outbox_id"],
-                    "title": f"待签批外部/敏感动作：{appr['tool_name']}",
-                    "detail": f"风险级别 {appr['risk_level']} · {'含外部内容隔离' if appr['tainted_context'] else '本地发起'}",
-                    "created_at": appr["created_at"],
-                }
-            )
-
-        seen_source_keys: set[tuple[str, str]] = set()
-        seen_draft_keys: set[tuple[str, str]] = set()
-
-        for m in missions:
-            mid = str(m["mission_id"])
-            m_title = str(m.get("title") or mid)
-            try:
-                ws_root = self._mission_workspace_dir(mid)
-            except DotsMissionNotFound:
-                continue
-            if not ws_root.is_dir():
-                continue
-
-            # 1. Indexed sources
-            src_idx = index_workspace_sources(ws_root, include_drafts=False, max_files=30)
-            for src in src_idx["sources"]:
-                key = (str(ws_root), src["path"])
-                if key in seen_source_keys:
-                    continue
-                seen_source_keys.add(key)
-                changed_sources.append(
-                    {
-                        "mission_id": mid,
-                        "mission_title": m_title,
-                        "path": src["path"],
-                        "name": src["name"],
-                        "role": src["role"],
-                        "short_hash": src["short_hash"],
-                        "modified_at": src["modified_at"],
-                        "open_tasks_count": src["open_tasks_count"],
-                        "obsidian_uri": src["obsidian_uri"],
-                        "changed_today": str(src["modified_at"]).startswith(target_day),
-                    }
-                )
-
-            # 2. Recent drafts under drafts/ or reports/
-            draft_idx = index_workspace_sources(ws_root, include_drafts=True, max_files=60)
-            for item in draft_idx["sources"]:
-                if item["role"] != "draft":
-                    continue
-                dkey = (str(ws_root), item["path"])
-                if dkey in seen_draft_keys:
-                    continue
-                seen_draft_keys.add(dkey)
-                try:
-                    full_text = (ws_root / item["path"]).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                audit = audit_draft_evidence(ws_root, item["path"], full_text)
-                recent_drafts.append(
-                    {
-                        "mission_id": mid,
-                        "mission_title": m_title,
-                        "path": item["path"],
-                        "name": item["name"],
-                        "modified_at": item["modified_at"],
-                        "short_hash": item["short_hash"],
-                        "obsidian_uri": item["obsidian_uri"],
-                        "citations_count": audit["citations_count"],
-                        "cited_claims": audit["cited_claims"],
-                        "uncited_claims_count": audit["uncited_claims_count"],
-                        "coverage_ratio": audit["coverage_ratio"],
-                        "evaluated": audit["evaluated"],
-                        "version_verified_count": audit["version_verified_count"],
-                        "heading_verified_count": audit["heading_verified_count"],
-                        "human_verified": audit["human_verified"],
-                        "conflicts_count": len(audit["conflicts"]),
-                        "unresolved_count": len(audit["unresolved_items"]),
-                        "broken_citations_count": len(audit["broken_citations"]),
-                        "stale_citations_count": len(audit["stale_citations"]),
-                        "missing_heading_citations_count": len(audit["missing_heading_citations"]),
-                    }
-                )
-                for conflict in audit["conflicts"]:
-                    pending_decisions.append(
-                        {
-                            "kind": "conflict",
-                            "mission_id": mid,
-                            "mission_title": m_title,
-                            "draft_path": item["path"],
-                            "title": f"草稿存在信息冲突：{item['name']}",
-                            "detail": conflict["text"],
-                            "line": conflict["line"],
-                        }
-                    )
-                for gap in audit["uncited_claims"]:
-                    evidence_gaps.append(
-                        {
-                            "kind": "uncited_claim",
-                            "mission_id": mid,
-                            "mission_title": m_title,
-                            "draft_path": item["path"],
-                            "heading": gap["heading"],
-                            "line": gap["line"],
-                            "text": gap["text"],
-                            "reason": "缺少 [来源: ...] 出处标注（或引用已过期/小节未命中）",
-                        }
-                    )
-                for stale in audit["stale_citations"]:
-                    evidence_gaps.append(
-                        {
-                            "kind": "stale_citation",
-                            "mission_id": mid,
-                            "mission_title": m_title,
-                            "draft_path": item["path"],
-                            "heading": stale.get("heading", ""),
-                            "line": stale["line"],
-                            "text": stale["raw"],
-                            "reason": f"源文档已更新（引用 @{stale['short_hash']} → 当前 @{stale['current_hash']}）",
-                        }
-                    )
-                for missing_h in audit["missing_heading_citations"]:
-                    evidence_gaps.append(
-                        {
-                            "kind": "missing_heading",
-                            "mission_id": mid,
-                            "mission_title": m_title,
-                            "draft_path": item["path"],
-                            "heading": missing_h.get("heading", ""),
-                            "line": missing_h["line"],
-                            "text": missing_h["raw"],
-                            "reason": f"源文档中未找到引用小节「{missing_h.get('heading', '')}」",
-                        }
-                    )
-                for broken in audit["broken_citations"]:
-                    evidence_gaps.append(
-                        {
-                            "kind": "broken_citation",
-                            "mission_id": mid,
-                            "mission_title": m_title,
-                            "draft_path": item["path"],
-                            "heading": broken.get("heading", ""),
-                            "line": broken["line"],
-                            "text": broken["raw"],
-                            "reason": f"引用的源文件不存在：{broken['path']}",
-                        }
-                    )
-                for unres in audit["unresolved_items"]:
-                    evidence_gaps.append(
-                        {
-                            "kind": "unresolved_item",
-                            "mission_id": mid,
-                            "mission_title": m_title,
-                            "draft_path": item["path"],
-                            "heading": unres["heading"],
-                            "line": unres["line"],
-                            "text": unres["text"],
-                            "reason": "待确认或未明确负责人/日期",
-                        }
-                    )
-
-            # 3. Open blockers from latest verified ProgressArtifact
-            sessions = self.missions.list_sessions(mid)
-            for sess in reversed(sessions):
-                prog = self.missions.load_progress(sess)
-                if prog is not None:
-                    for blocker in prog.open_blockers:
-                        if not blocker.startswith("awaiting_approval:"):
-                            pending_decisions.append(
-                                {
-                                    "kind": "blocker",
-                                    "mission_id": mid,
-                                    "mission_title": m_title,
-                                    "title": f"任务阻塞：{m_title}",
-                                    "detail": blocker,
-                                }
-                            )
-                    break
-
-        changed_sources.sort(key=lambda r: (not r["changed_today"], r["modified_at"]), reverse=False)
-        changed_sources.sort(key=lambda r: r["modified_at"], reverse=True)
-        recent_drafts.sort(key=lambda r: r["modified_at"], reverse=True)
-
-        diagnostics = self.verifier.generate_daily_digest(
-            day_iso=target_day,
-            record_event=False,
-        ).to_dict()
-
-        md_lines = [
-            f"# Dae-Wings 工作简报 · {target_day}",
-            "",
-            f"- 近期草稿：{len(recent_drafts)} 份",
-            f"- 待决策/审批/冲突：{len(pending_decisions)} 项",
-            f"- 证据缺口（缺出处/版本过期/小节失配/待确认）：{len(evidence_gaps)} 项",
-            f"- 关联素材：{len(changed_sources)} 份",
-            "",
-            "> 注：机器核验仅覆盖「源文件版本一致」与「引用小节精确命中」，事实正确性仍需人工核对。",
-        ]
-        if recent_drafts:
-            md_lines.extend(["", "## 近期草稿与出处核验"])
-            for d in recent_drafts[:12]:
-                cov = (
-                    f"{round(float(d['coverage_ratio']) * 100)}%"
-                    if d.get("evaluated") and d.get("coverage_ratio") is not None
-                    else "未评估"
-                )
-                md_lines.append(
-                    f"- `{d['path']}`（出处定位覆盖：{cov} · 有效 {d['cited_claims']} / 缺口 {d['uncited_claims_count']}"
-                    + (
-                        f" · 过期 {d['stale_citations_count']}"
-                        if d.get("stale_citations_count")
-                        else ""
-                    )
-                    + (
-                        f" · 小节未命中 {d['missing_heading_citations_count']}"
-                        if d.get("missing_heading_citations_count")
-                        else ""
-                    )
-                    + " · 待人核对）"
-                )
-        if pending_decisions:
-            md_lines.extend(["", "## 待决策与审批事项"])
-            for p in pending_decisions[:12]:
-                md_lines.append(f"- {p['title']}：{p.get('detail', '')}")
-        if evidence_gaps:
-            md_lines.extend(["", "## 证据缺口与版本漂移"])
-            for g in evidence_gaps[:15]:
-                md_lines.append(
-                    f"- `{g.get('draft_path', '')}` L{g.get('line', '?')} · {g['reason']}：{g.get('text', '')[:120]}"
-                )
-        if changed_sources:
-            md_lines.extend(["", "## 关联素材动态"])
-            for s in changed_sources[:12]:
-                tag = "今日更新" if s.get("changed_today") else "历史素材"
-                md_lines.append(
-                    f"- [{tag}] `{s['path']}` @{s['short_hash']}（待办 {s.get('open_tasks_count', 0)}）"
-                )
-        rendered_markdown = "\n".join(md_lines)
-
-        return {
-            "day": target_day,
-            "summary": {
-                "changed_sources_count": len(changed_sources),
-                "recent_drafts_count": len(recent_drafts),
-                "pending_decisions_count": len(pending_decisions),
-                "evidence_gaps_count": len(evidence_gaps),
-            },
-            "changed_sources": changed_sources[:20],
-            "recent_drafts": recent_drafts[:20],
-            "pending_decisions": pending_decisions[:20],
-            "evidence_gaps": evidence_gaps[:30],
-            "rendered_markdown": rendered_markdown,
-            "diagnostics": diagnostics,
-        }
+        return _share_service.build_work_brief(self, day_iso=day_iso)
 
     def push_work_brief(self, *, day_iso: str = "") -> dict[str, Any]:
-        """Build the business work brief and push its business summary via enabled channels."""
-        brief = self.build_work_brief(day_iso=day_iso)
-        s = brief["summary"]
-        headline = (
-            f"草稿 {s['recent_drafts_count']} 份 · 待决策 {s['pending_decisions_count']} 项 · "
-            f"证据缺口 {s['evidence_gaps_count']} 项 · 素材 {s['changed_sources_count']} 份"
-        )
-        top_drafts = [d["name"] for d in brief["recent_drafts"][:3]]
-        if top_drafts:
-            headline += "｜近期草稿：" + "、".join(top_drafts)
-        receipts = self.channels.notify(
-            NotificationMessage(
-                severity=NotificationSeverity.INFO,
-                title=f"Dae-Wings 工作简报 · {brief['day']}",
-                summary=headline,
-                action_url=(
-                    f"{self.console_base_url}/wings"
-                    if self.console_base_url
-                    else "/wings"
-                ),
-            )
-        )
-        delivered = [r for r in receipts if r.ok and not r.skipped]
-        failed = [r for r in receipts if not r.ok and not r.skipped]
-        push_ok = len(delivered) > 0 and len(failed) == 0
-        push_status = "sent" if push_ok else ("failed" if failed else "no_enabled_channel")
-        return {
-            **brief,
-            "push_ok": push_ok,
-            "push_status": push_status,
-            "push_receipts": [r.to_dict() for r in receipts],
-        }
+        return _share_service.push_work_brief(self, day_iso=day_iso)
 
-    # ------------------------------------------------- local/remote Git + Agent Activity Radar
     def _live_mission_radar_items(self, *, day_iso: str = "") -> list[dict[str, Any]]:
-        """Project recent Dae-Wings missions as concise outcome-oriented radar items."""
-        results: list[dict[str, Any]] = []
-        missions = self.list_missions(limit=20)
-        for m in missions:
-            mid = str(m["mission_id"])
-            updated = str(m.get("updated_at") or m.get("created_at") or "")
-            local_day, utc_obs = _to_local_day_and_utc_iso(updated)
-            if day_iso and local_day != day_iso:
-                continue
-            status_raw = str(m.get("status") or "PENDING")
-            delivery_info = self._latest_delivery_for_mission(mid)
-            running = bool(m.get("running_in_background")) or status_raw == "RUNNING"
-            if status_raw == "AWAITING_APPROVAL":
-                radar_status = "attention"
-            elif running and (
-                bool(m.get("running_in_background")) or int(m.get("session_count") or 0) > 0
-            ):
-                radar_status = "running"
-            elif status_raw in {"FAILED", "PAUSED", "CANCELLED", "WAITING_EVENT"}:
-                # Never map paused/cancelled/waiting/failed missions into "completed"!
-                radar_status = "attention"
-            elif status_raw == "COMPLETED":
-                d_grade = str((delivery_info or {}).get("grade") or "")
-                radar_status = "attention" if d_grade in {"PARTIAL", "NEEDS_CONFIRMATION"} else "completed"
-            else:
-                radar_status = "attention"
-
-            # Skip brand-new empty missions that have never run a session
-            if int(m.get("session_count") or 0) == 0 and not m.get("running_in_background"):
-                continue
-
-            deliverables: list[str] = []
-            try:
-                ws_root = self._mission_workspace_dir(mid)
-                if ws_root.is_dir():
-                    idx = index_workspace_sources(ws_root, include_drafts=True, max_files=30)
-                    deliverables = [
-                        Path(it["path"]).name
-                        for it in idx["sources"]
-                        if it.get("role") == "draft"
-                    ][:6]
-            except DotsMissionNotFound:
-                pass
-
-            latest_summary = ""
-            sessions = self.missions.list_sessions(mid)
-            for sess in reversed(sessions):
-                prog = self.missions.load_progress(sess)
-                if prog is not None:
-                    parts = [
-                        *(f"已完成：{x}" for x in prog.completed_items[:2]),
-                        *(f"待办：{x}" for x in prog.pending_items[:2]),
-                    ]
-                    if parts:
-                        latest_summary = " · ".join(parts)[:160]
-                        break
-
-            if radar_status == "attention":
-                if status_raw == "AWAITING_APPROVAL":
-                    outcome = f"待签批 {int(m.get('pending_approvals') or 0)} 项"
-                elif status_raw == "PAUSED":
-                    outcome = "任务已暂停，可随时继续"
-                elif status_raw == "CANCELLED":
-                    outcome = "任务已取消"
-                elif status_raw == "WAITING_EVENT":
-                    outcome = "等待外部事件触发"
-                elif status_raw == "COMPLETED" and delivery_info:
-                    outcome = f"{delivery_info.get('grade_label') or '待确认'} · 需核对产物"
-                else:
-                    outcome = "任务失败待处理"
-            elif radar_status == "running":
-                outcome = "正在后台执行中"
-            elif deliverables:
-                g_lbl = (delivery_info or {}).get("grade_label") or "已生成"
-                outcome = f"{g_lbl} {len(deliverables)} 份草稿（{'、'.join(deliverables[:3])}）"
-            else:
-                g_lbl = (delivery_info or {}).get("grade_label") or "已回复"
-                outcome = f"{g_lbl} · 对话交付"
-
-            results.append(
-                {
-                    "item_id": f"mission:{mid}",
-                    "source_id": "dae_wings",
-                    "source_kind": "dots_mission",
-                    "source_label": "Dae-Wings 对话",
-                    "status": radar_status,
-                    "title": str(m.get("title") or m.get("objective") or mid)[:80],
-                    "summary": latest_summary or str(m.get("objective") or "")[:140],
-                    "outcome": outcome,
-                    "deliverables": deliverables,
-                    "ref_id": mid,
-                    "workspace_path": str(m.get("workspace_root") or ""),
-                    "day_iso": local_day,
-                    "observed_at": utc_obs,
-                    "dismissed": False,
-                    "promoted_mission_id": mid,
-                    "updated_at": updated,
-                }
-            )
-        return results
+        return _share_service.live_mission_radar_items(self, day_iso=day_iso)
 
     def get_radar_snapshot(
         self,
@@ -3441,130 +2516,18 @@ class DotsRuntime:
         status: str = "",
         include_dismissed: bool = False,
     ) -> dict[str, Any]:
-        scan_result: dict[str, Any] | None = None
-        if scan:
-            scan_result = self.radar.scan(include_remote=include_remote)
-
-        resolved_day = resolve_report_day(day_iso) if day_iso.strip() else ""
-        all_captured = self.radar.list_items(
-            day_iso=resolved_day,
-            include_dismissed=False,
-            limit=250,
-        )
-        live_missions = self._live_mission_radar_items(day_iso=resolved_day)
-        if include_dismissed:
-            captured = self.radar.list_items(
-                day_iso=resolved_day,
-                source_kind="" if source_kind == "dots_mission" else source_kind,
-                status=status,
-                include_dismissed=True,
-                limit=120,
-            )
-        else:
-            captured = [
-                it
-                for it in all_captured
-                if (
-                    not source_kind
-                    or (source_kind != "dots_mission" and it.get("source_kind") == source_kind)
-                )
-                and (not status or it.get("status") == status)
-            ][:120]
-        if source_kind == "dots_mission":
-            captured = []
-        mission_items = (
-            []
-            if source_kind and source_kind != "dots_mission"
-            else (
-                [it for it in live_missions if it.get("status") == status]
-                if status
-                else list(live_missions)
-            )
+        return _share_service.get_radar_snapshot(
+            self,
+            scan=scan,
+            include_remote=include_remote,
+            day_iso=day_iso,
+            source_kind=source_kind,
+            status=status,
+            include_dismissed=include_dismissed,
         )
 
-        rank = {"running": 0, "attention": 1, "pending_sync": 2, "completed": 3}
-        merged = [*captured, *mission_items]
-        merged.sort(
-            key=lambda it: (
-                rank.get(str(it.get("status") or ""), 9),
-                -datetime.fromisoformat(
-                    str(it.get("observed_at") or utc_now()).replace("Z", "+00:00")
-                ).timestamp(),
-            )
-        )
-
-        # Compute summary counts across ALL non-dismissed items using the single scan above.
-        all_items = [*all_captured, *live_missions]
-        sources = self.radar.list_sources()
-        summary = {
-            "total": len(all_items),
-            "running": sum(1 for it in all_items if it["status"] == "running"),
-            "completed": sum(1 for it in all_items if it["status"] == "completed"),
-            "pending_sync": sum(1 for it in all_items if it["status"] == "pending_sync"),
-            "attention": sum(1 for it in all_items if it["status"] == "attention"),
-            "local_git": sum(1 for it in all_items if it["source_kind"] == "local_git"),
-            "remote_git": sum(1 for it in all_items if it["source_kind"] == "remote_git"),
-            "local_agent": sum(1 for it in all_items if it["source_kind"] == "local_agent"),
-            "dots_mission": sum(1 for it in all_items if it["source_kind"] == "dots_mission"),
-            "sources_count": len(sources),
-            "enabled_sources_count": sum(1 for s in sources if s["enabled"]),
-        }
-        return {
-            "summary": summary,
-            "items": merged[:80],
-            "sources": sources,
-            "scan_result": scan_result,
-            "yesterday_day": local_day_iso(-1),
-            "today_day": local_day_iso(0),
-        }
-
-    def promote_radar_item_to_mission(
-        self,
-        item_id: str,
-        *,
-        actor: str = "user",
-    ) -> dict[str, Any]:
-        item = self.radar.get_item(item_id)
-        if item is None:
-            raise RadarNotFoundError(f"未找到雷达条目：{item_id!r}")
-        if item.get("promoted_mission_id"):
-            existing = self.missions.get_mission(item["promoted_mission_id"])
-            if existing is not None:
-                return {"item": item, "mission": existing.to_dict(), "already_promoted": True}
-
-        ws_candidate = str(item.get("workspace_path") or "").strip()
-        ws_root = ""
-        ws_kind = WorkspaceKind.LOCAL_DIR
-        if ws_candidate and Path(ws_candidate).is_dir() and item["source_kind"] in {"local_git", "remote_git"}:
-            try:
-                resolved = self._validate_mission_workspace_root(ws_candidate)
-                if (resolved / ".git").exists():
-                    ws_root = str(resolved)
-                    ws_kind = WorkspaceKind.GIT_REPO
-            except DotsRuntimeError:
-                ws_root = ""
-
-        deliv_txt = "、".join(item.get("deliverables") or [])
-        objective_lines = [
-            f"跟进来源（{item['source_label']} · {item['source_kind']}）：{item['title']}",
-        ]
-        if item.get("summary"):
-            objective_lines.append(f"摘要：{item['summary']}")
-        if item.get("outcome"):
-            objective_lines.append(f"当前结果：{item['outcome']}")
-        if deliv_txt:
-            objective_lines.append(f"关联产物/文件：{deliv_txt}")
-        objective_lines.append("请先梳理现状与未完成事项，给出清晰可执行的跟进建议或直接完成后续整理。")
-
-        mission = self.create_mission(
-            title=f"跟进：{item['title'][:58]}",
-            objective="\n".join(objective_lines),
-            workspace_root=ws_root,
-            workspace_kind=ws_kind,
-            actor=actor,
-        )
-        updated = self.radar.mark_promoted(item_id, mission.mission_id)
-        return {"item": updated, "mission": mission.to_dict(), "already_promoted": False}
+    def promote_radar_item_to_mission(self, item_id: str, *, actor: str = "user") -> dict[str, Any]:
+        return _share_service.promote_radar_item_to_mission(self, item_id, actor=actor)
 
     def build_daily_report(
         self,
@@ -3574,152 +2537,14 @@ class DotsRuntime:
         include_remote: bool = False,
         push: bool = False,
     ) -> dict[str, Any]:
-        """Generate a consolidated previous-day (or target-day) work report across Git, Local Agents & Dae-Wings."""
-        target_day = resolve_report_day(day_iso)
-        yesterday_iso = local_day_iso(-1)
-        is_yesterday = target_day == yesterday_iso
+        return _share_service.build_daily_report(
+            self,
+            day_iso=day_iso,
+            scan=scan,
+            include_remote=include_remote,
+            push=push,
+        )
 
-        if scan:
-            self.radar.scan(include_remote=include_remote)
-
-        work_brief = self.build_work_brief(day_iso=target_day)
-        day_items = self.radar.list_items(day_iso=target_day, include_dismissed=False, limit=120)
-        mission_items = self._live_mission_radar_items(day_iso=target_day)
-
-        local_git = [it for it in day_items if it["source_kind"] == "local_git"]
-        remote_git = [it for it in day_items if it["source_kind"] == "remote_git"]
-        local_agents = [it for it in day_items if it["source_kind"] == "local_agent"]
-
-        # Always include active attention/pending_sync alerts (unpulled remote / unpushed commits)
-        active_alerts = [
-            it
-            for it in self.radar.list_items(include_dismissed=False, limit=60)
-            if it["status"] in {"running", "attention", "pending_sync"}
-        ]
-        open_followups: list[dict[str, Any]] = []
-        seen_followup_ids: set[str] = set()
-        for it in [*day_items, *mission_items, *active_alerts]:
-            if it["status"] in {"running", "attention", "pending_sync"} and it["item_id"] not in seen_followup_ids:
-                seen_followup_ids.add(it["item_id"])
-                open_followups.append(
-                    {
-                        "kind": "radar_item",
-                        "item_id": it["item_id"],
-                        "source_kind": it["source_kind"],
-                        "status": it["status"],
-                        "title": it["title"],
-                        "detail": it["outcome"] or it["summary"],
-                        "workspace_path": it.get("workspace_path", ""),
-                    }
-                )
-        for pd in work_brief.get("pending_decisions") or []:
-            open_followups.append(
-                {
-                    "kind": pd.get("kind", "decision"),
-                    "mission_id": pd.get("mission_id", ""),
-                    "title": pd.get("title", ""),
-                    "detail": pd.get("detail", ""),
-                }
-            )
-
-        highlights: list[str] = []
-        for it in [*local_git, *remote_git, *local_agents, *mission_items][:8]:
-            tail = it["outcome"] or it["summary"]
-            highlights.append(f"[{it['source_label']}] {it['title']}" + (f" — {tail}" if tail else ""))
-
-        title_prefix = "昨日全域工作复盘" if is_yesterday else "全域工作复盘"
-        summary = {
-            "day": target_day,
-            "is_yesterday": is_yesterday,
-            "local_git_count": len(local_git),
-            "remote_git_count": len(remote_git),
-            "local_agent_count": len(local_agents),
-            "dots_mission_count": len(mission_items),
-            "recent_drafts_count": work_brief["summary"]["recent_drafts_count"],
-            "open_followups_count": len(open_followups),
-            "total_activities": len(local_git) + len(remote_git) + len(local_agents) + len(mission_items),
-        }
-
-        md_lines = [
-            f"# Dae-Wings {title_prefix} · {target_day}",
-            "",
-            f"- 本地 Git 改动/提交：{len(local_git)} 项",
-            f"- 线上 Git 动态：{len(remote_git)} 项",
-            f"- 本机 Agent 任务摘要：{len(local_agents)} 项",
-            f"- Dae-Wings 对话协作：{len(mission_items)} 项（草稿 {summary['recent_drafts_count']} 份）",
-            f"- 待跟进事项：{len(open_followups)} 项",
-        ]
-
-        def _append_group(heading: str, items_group: list[dict[str, Any]]) -> None:
-            if not items_group:
-                return
-            md_lines.extend(["", f"## {heading}"])
-            for it in items_group[:15]:
-                delivs = "、".join(it.get("deliverables") or [])
-                line = f"- **{it['title']}**（{it['source_label']}）"
-                if it.get("outcome"):
-                    line += f"：{it['outcome']}"
-                elif it.get("summary"):
-                    line += f"：{it['summary']}"
-                if delivs:
-                    line += f" 〔文件: {delivs}〕"
-                md_lines.append(line)
-
-        _append_group("本地 Git 改动与提交", local_git)
-        _append_group("线上 Git 动态", remote_git)
-        _append_group("本机 Agent 任务成果", local_agents)
-        _append_group("Dae-Wings 对话推进", mission_items)
-
-        if open_followups:
-            md_lines.extend(["", "## 待跟进与待确认"])
-            for f in open_followups[:15]:
-                md_lines.append(f"- {f['title']}：{f.get('detail', '')}")
-
-        md_lines.extend(["", "---", "", work_brief.get("rendered_markdown", "")])
-        rendered_markdown = "\n".join(md_lines)
-
-        report: dict[str, Any] = {
-            "day": target_day,
-            "is_yesterday": is_yesterday,
-            "summary": summary,
-            "highlights": highlights,
-            "local_git": local_git[:25],
-            "remote_git": remote_git[:25],
-            "local_agents": local_agents[:25],
-            "dots_missions": mission_items[:20],
-            "open_followups": open_followups[:25],
-            "work_brief": work_brief,
-            "rendered_markdown": rendered_markdown,
-        }
-        if push:
-            headline = (
-                f"Git 本地 {len(local_git)} / 线上 {len(remote_git)} · "
-                f"本机 Agent {len(local_agents)} · 待跟进 {len(open_followups)}"
-            )
-            receipts = self.channels.notify(
-                NotificationMessage(
-                    severity=NotificationSeverity.INFO,
-                    title=f"Dae-Wings {title_prefix} · {target_day}",
-                    summary=headline,
-                    action_url=(
-                        f"{self.console_base_url}/wings"
-                        if self.console_base_url
-                        else "/wings"
-                    ),
-                )
-            )
-            delivered = [r for r in receipts if r.ok and not r.skipped]
-            failed = [r for r in receipts if not r.ok and not r.skipped]
-            report["push_ok"] = len(delivered) > 0 and len(failed) == 0
-            report["push_status"] = (
-                "sent"
-                if report["push_ok"]
-                else ("failed" if failed else "no_enabled_channel")
-            )
-            report["push_receipts"] = [r.to_dict() for r in receipts]
-        return report
-
-    # ------------------------------------------------- Android Companion & Cross-App Bridge
     def _finalize_share_batch(
         self,
         share_batch_ids: tuple[str, ...],
@@ -3728,467 +2553,19 @@ class DotsRuntime:
         result: LoopResult | None,
         error: Exception | None = None,
     ) -> str:
-        """Bind each `ShareItem` & radar entry to real execution status + content-version read evidence."""
-        if not share_batch_ids and not resumed_paused_ids:
-            return ""
-        if isinstance(error, MissionAutoResumeBlockedError):
-            if share_batch_ids:
-                self.shares.mark_status(share_batch_ids, "paused")
-                for sid in share_batch_ids:
-                    self.radar.update_item_status_by_ref(
-                        sid,
-                        status="attention",
-                        outcome="任务已被人工暂停，等待恢复",
-                    )
-            return "paused"
-        if error is not None or result is None or result.status in {RunState.FAILED, RunState.CANCELLED}:
-            if share_batch_ids:
-                self.shares.mark_status(share_batch_ids, "failed")
-                for sid in share_batch_ids:
-                    self.radar.update_item_status_by_ref(
-                        sid,
-                        status="attention",
-                        outcome="整理执行失败，待重试",
-                    )
-            return "failed"
-        if result.status in {RunState.PAUSED, RunState.WAITING_EVENT}:
-            if share_batch_ids:
-                self.shares.mark_status(share_batch_ids, "paused")
-                for sid in share_batch_ids:
-                    self.radar.update_item_status_by_ref(
-                        sid,
-                        status="attention",
-                        outcome="会话已暂停，等待人工恢复整理",
-                    )
-            return "paused"
-        if result.status is RunState.AWAITING_APPROVAL:
-            if share_batch_ids:
-                self.shares.mark_status(share_batch_ids, "awaiting_approval")
-                for sid in share_batch_ids:
-                    self.radar.update_item_status_by_ref(
-                        sid,
-                        status="attention",
-                        outcome="待人工签批后继续整理",
-                    )
-            return "awaiting_approval"
-        if result.status is RunState.COMPLETED:
-            content_read_tools = {"fs_read", "source_read"}
-            observed_reads: list[tuple[str, str]] = []
-            for trace in result.traces:
-                call_paths_by_id: dict[str, tuple[str, str]] = {}
-                for tc in trace.tool_calls:
-                    cid = str(tc.get("call_id") or "").strip()
-                    tname = str(tc.get("tool_name") or "").strip()
-                    tpath = str(tc.get("path") or "").strip()
-                    if cid:
-                        call_paths_by_id[cid] = (tname, tpath)
-                for idx, tres in enumerate(trace.tool_results):
-                    if not bool(tres.get("ok")):
-                        continue
-                    tname = str(tres.get("tool_name") or "").strip()
-                    if tname not in content_read_tools:
-                        continue
-                    cid = str(tres.get("call_id") or "").strip()
-                    raw_path = str(tres.get("path") or "").strip()
-                    if not raw_path and cid and cid in call_paths_by_id:
-                        _, raw_path = call_paths_by_id[cid]
-                    if (
-                        not raw_path
-                        and not cid
-                        and idx < len(trace.tool_calls)
-                        and str(trace.tool_calls[idx].get("tool_name") or "").strip() == tname
-                    ):
-                        raw_path = str(trace.tool_calls[idx].get("path") or "").strip()
-                    norm = raw_path.replace("\\", "/").strip().lstrip("./").lstrip("/")
-                    if not norm:
-                        continue
-                    obs_sha = str(tres.get("blob_sha256") or "").strip()
-                    if not obs_sha and not bool(tres.get("truncated")):
-                        out_txt = str(tres.get("output") or "")
-                        if out_txt:
-                            obs_sha = sha256_text(out_txt)
-                    observed_reads.append((norm, obs_sha))
-
-            def _item_read_with_version(it: Any) -> bool:
-                rel_norm = str(it.rel_path or "").replace("\\", "/").strip().lstrip("./").lstrip("/")
-                if not rel_norm:
-                    return False
-                fname = Path(rel_norm).name
-                expected_sha = str(getattr(it, "blob_sha256", "") or "").strip()
-                for norm, obs_sha in observed_reads:
-                    path_ok = norm == rel_norm or (
-                        bool(fname)
-                        and norm == f"sources/{fname}"
-                        and (rel_norm == f"sources/{fname}" or rel_norm.endswith(f"/{fname}"))
-                    )
-                    if not path_ok:
-                        continue
-                    if expected_sha and obs_sha and obs_sha != expected_sha:
-                        continue
-                    if expected_sha and not obs_sha:
-                        continue
-                    return True
-                return False
-
-            items = self.shares.get_shares_by_ids(share_batch_ids) if share_batch_ids else []
-            all_read = bool(items)
-            for it in items:
-                if _item_read_with_version(it):
-                    self.shares.mark_status((it.share_id,), "processed")
-                    self.radar.update_item_status_by_ref(
-                        it.share_id,
-                        status="completed",
-                        outcome="已读取对应版本原文并提炼重点",
-                    )
-                else:
-                    all_read = False
-                    self.shares.mark_status((it.share_id,), "needs_review")
-                    self.radar.update_item_status_by_ref(
-                        it.share_id,
-                        status="attention",
-                        outcome="未读取该版本分享原文，请人工核对",
-                    )
-
-            if resumed_paused_ids:
-                paused_items = self.shares.get_shares_by_ids(resumed_paused_ids)
-                for p_it in paused_items:
-                    if p_it.processing_status != "paused":
-                        continue
-                    if _item_read_with_version(p_it):
-                        self.shares.mark_status((p_it.share_id,), "processed")
-                        self.radar.update_item_status_by_ref(
-                            p_it.share_id,
-                            status="completed",
-                            outcome="人工恢复并读取原文完成整理",
-                        )
-            return ("processed" if all_read else "needs_review") if items else "resumed"
-
-        if share_batch_ids:
-            share_st, radar_st, radar_out = "needs_review", "attention", "处理状态待确认"
-            self.shares.mark_status(share_batch_ids, share_st)
-            for sid in share_batch_ids:
-                self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
-            return share_st
-        return ""
-
-    def _drain_share_inbox_queue(
-        self,
-        mission_id: str,
-        *,
-        actor: str = "mobile",
-    ) -> dict[str, Any]:
-        """Claim queued inbound shares and dispatch them as one merged session when inbox is idle."""
-        with self._share_drain_lock:
-            with self._lock:
-                if self._closed:
-                    return {"dispatched": False, "reason": "runtime_closed", "batch_ids": []}
-            if self.is_mission_busy(mission_id):
-                return {"dispatched": False, "reason": "mission_busy", "batch_ids": []}
-            mission = self.missions.get_mission(mission_id)
-            if mission is not None and mission.status in {
-                RunState.AWAITING_APPROVAL,
-                RunState.WAITING_EVENT,
-                RunState.CANCELLED,
-            }:
-                return {
-                    "dispatched": False,
-                    "reason": f"mission_{mission.status.value.lower()}",
-                    "batch_ids": [],
-                }
-            pause_reason = self.missions.pause_block_reason(mission_id)
-            if pause_reason:
-                return {"dispatched": False, "reason": pause_reason, "batch_ids": []}
-            batch = self.shares.claim_queued(mission_id, limit=12)
-            if not batch:
-                return {"dispatched": False, "reason": "queue_empty", "batch_ids": []}
-            batch_ids = tuple(item.share_id for item in batch)
-            if len(batch) == 1:
-                only = batch[0]
-                fname = Path(only.rel_path).name or only.share_id
-                prompt = (
-                    f"我刚从手机（{only.source_app}）分享了一份内容，已存入只读素材 `{fname}`。"
-                    "请帮我快速提炼核心重点、行动建议或待确认事项（标注出处）。"
-                )
-            else:
-                listing = "\n".join(
-                    f"- [{it.source_app}] `{Path(it.rel_path).name}`（{it.title or it.topic or it.share_id}）"
-                    for it in batch
-                )
-                prompt = (
-                    f"我连续从手机分享了 {len(batch)} 份新素材，已全部存入只读 `sources/` 目录：\n"
-                    f"{listing}\n"
-                    "请按主题合并梳理核心重点、行动清单或待确认事项（每条标注对应出处）。"
-                )
-            try:
-                self.run_chat(
-                    mission_id,
-                    message=prompt,
-                    wait=False,
-                    actor=actor,
-                    share_batch_ids=batch_ids,
-                )
-                return {
-                    "dispatched": True,
-                    "reason": "dispatched",
-                    "batch_ids": list(batch_ids),
-                }
-            except (DotsRuntimeError, RuntimeError):
-                self.shares.mark_status(batch_ids, "queued")
-                return {
-                    "dispatched": False,
-                    "reason": "queued_while_busy",
-                    "batch_ids": list(batch_ids),
-                }
-
-    def handle_mobile_share(
-        self,
-        *,
-        title: str = "",
-        text: str = "",
-        url: str = "",
-        filename: str = "",
-        content_base64: str = "",
-        source_app: str = "Android",
-        auto_chat: bool = True,
-        mission_id: str = "",
-        actor: str = "mobile",
-        client_share_id: str = "",
-    ) -> dict[str, Any]:
-        """Receive Android Share Sheet payload -> store durably in ShareInbox + sources/ + radar (+ queued batch)."""
-        import base64 as _b64
-
-        decoded_body = ""
-        if content_base64.strip():
-            try:
-                raw_bytes = _b64.b64decode(content_base64.strip(), validate=True)
-                decoded_body = raw_bytes[:524_288].decode("utf-8", errors="replace")
-            except (ValueError, UnicodeDecodeError) as error:
-                raise DotsRuntimeError(f"分享文件内容解码失败：{error}") from error
-
-        parts = []
-        clean_title = self.connectors.scrub_text(title.strip())[:120]
-        clean_url = self.connectors.scrub_text(url.strip())[:500]
-        clean_text = self.connectors.scrub_text(text.strip())
-        if clean_title:
-            parts.append(f"# {clean_title}\n")
-        clean_app = self.connectors.scrub_text(source_app.strip() or "Android")[:60]
-        parts.append(f"- 来源设备/应用：{clean_app}")
-        if clean_url:
-            parts.append(f"- 来源链接：{clean_url}")
-        parts.append("")
-        if clean_text:
-            parts.append(clean_text)
-        if decoded_body:
-            parts.append("\n" + decoded_body)
-        doc_content = "\n".join(parts).strip()
-        if not doc_content:
-            raise DotsRuntimeError("分享内容不能为空")
-
-        target_mid = mission_id.strip()
-        if not target_mid:
-            inbox_missions = [
-                m for m in self.list_missions(limit=30) if m.get("title") == "📱 手机分享收件箱"
-            ]
-            if inbox_missions:
-                target_mid = str(inbox_missions[0]["mission_id"])
-            else:
-                created = self.create_mission(
-                    title="📱 手机分享收件箱",
-                    objective="接收并整理从手机各 App 分享过来的网页、文本与文件，提炼重点与待办事项。",
-                    actor=actor,
-                )
-                target_mid = created.mission_id
-
-        content_hash = sha256_text(doc_content)
-        dup = self.shares.find_duplicate(
-            content_hash,
-            client_share_id=client_share_id,
-            mission_id=target_mid,
-        )
-        if dup is not None:
-            if auto_chat and dup.processing_status == "saved":
-                upgraded = self.shares.upgrade_saved_to_queued(dup.share_id) or dup
-                drain_res = self._drain_share_inbox_queue(upgraded.mission_id, actor=actor)
-                dispatched = bool(drain_res.get("dispatched"))
-                live_dup = self.shares.get_shares_by_ids([upgraded.share_id])[0]
-                return {
-                    "saved": True,
-                    "deduplicated": True,
-                    "share_id": live_dup.share_id,
-                    "mission_id": live_dup.mission_id,
-                    "mission_url": f"/wings?mission={live_dup.mission_id}",
-                    "saved_file": {"path": live_dup.rel_path},
-                    "processing_status": live_dup.processing_status,
-                    "dispatched": dispatched,
-                    "message": "已在收件箱找到相同内容，已加入整理" if dispatched else "已收下，稍后一起整理",
-                    "share": live_dup.to_dict(),
-                }
-            return {
-                "saved": True,
-                "deduplicated": True,
-                "share_id": dup.share_id,
-                "mission_id": dup.mission_id,
-                "mission_url": f"/wings?mission={dup.mission_id}",
-                "saved_file": {"path": dup.rel_path},
-                "processing_status": dup.processing_status,
-                "dispatched": False,
-                "message": "已收下过相同内容，无需重复发送",
-                "share": dup.to_dict(),
-            }
-
-        app_slug = (
-            "".join(ch for ch in (source_app or "android").lower() if ch.isalnum() or ch in "-_")[:14]
-            or "android"
-        )
-        raw_name = filename.strip() or f"share-{app_slug}-{new_id('f')[-6:]}.md"
-        if not Path(raw_name).suffix:
-            raw_name += ".md"
-        orig_safe_name = sanitize_source_filename(raw_name)
-        canonical_text = redact_text(doc_content)
-        blob_sha = self.blob_store.put_text(canonical_text, redact_secrets=False).sha256
-        target_name = orig_safe_name
-        ws_root = self._mission_workspace_dir(target_mid)
-        existing_source = ws_root / "sources" / orig_safe_name
-        if existing_source.is_file() and not existing_source.is_symlink():
-            try:
-                existing_canonical = redact_text(read_utf8_exact(existing_source))
-                if sha256_text(existing_canonical) != blob_sha:
-                    stem = Path(orig_safe_name).stem[:96]
-                    suffix = Path(orig_safe_name).suffix or ".md"
-                    target_name = sanitize_source_filename(f"{stem}__{blob_sha[:8]}{suffix}")
-            except Exception:  # noqa: BLE001
-                pass
-        ingested_report = self.ingest_sources(
-            target_mid,
-            [{"name": target_name, "content": doc_content}],
-            actor=actor,
-        )
-        ingested_list = ingested_report.get("sources") or []
-        saved_file = ingested_list[0] if ingested_list else {"path": f"sources/{target_name}"}
-        saved_rel = str(saved_file.get("path") or f"sources/{target_name}")
-        saved_name = Path(saved_rel).name
-
-        share_item, created = self.shares.record_share(
-            source_app=clean_app,
-            title=clean_title or (clean_text.splitlines()[0][:60] if clean_text else orig_safe_name),
-            url=clean_url,
-            text_preview=(clean_text or decoded_body or clean_url)[:600],
-            content_hash=content_hash,
-            client_share_id=client_share_id,
-            rel_path=saved_rel,
-            mission_id=target_mid,
-            processing_status="queued" if auto_chat else "saved",
-            original_filename=orig_safe_name,
-            blob_sha256=blob_sha,
-        )
-        if not created:
-            return {
-                "saved": True,
-                "deduplicated": True,
-                "share_id": share_item.share_id,
-                "mission_id": share_item.mission_id,
-                "mission_url": f"/wings?mission={share_item.mission_id}",
-                "saved_file": {"path": share_item.rel_path},
-                "processing_status": share_item.processing_status,
-                "dispatched": False,
-                "message": "已收下过相同内容，无需重复发送",
-                "share": share_item.to_dict(),
-            }
-
-        headline = clean_title or (clean_text.splitlines()[0][:60] if clean_text else saved_name)
-        radar_item = self.radar.ingest_item(
-            title=f"[手机分享] {headline}"[:120],
-            summary=clean_text[:160] or clean_url[:160] or f"来自 {source_app}",
-            status="running" if auto_chat else "completed",
-            outcome=f"已存入只读素材 sources/{saved_name}",
-            deliverables=[saved_name],
-            source_kind="local_agent",
-            source_label=f"📱 {source_app[:24]}",
-            ref_id=share_item.share_id,
-            day_iso=local_day_iso(0),
+        return _share_service.finalize_share_batch(
+            self,
+            share_batch_ids,
+            resumed_paused_ids=resumed_paused_ids,
+            result=result,
+            error=error,
         )
 
-        dispatched = False
-        message = "已收下只读素材"
-        if auto_chat:
-            drain_res = self._drain_share_inbox_queue(target_mid, actor=actor)
-            dispatched = bool(drain_res.get("dispatched"))
-            message = "已收下并开始整理" if dispatched else "已收下，稍后一起整理"
+    def _drain_share_inbox_queue(self, mission_id: str, *, actor: str = "mobile") -> dict[str, Any]:
+        return _share_service.drain_share_inbox_queue(self, mission_id, actor=actor)
 
-        live_share = (
-            self.shares.find_duplicate(
-                content_hash,
-                client_share_id=client_share_id,
-                mission_id=target_mid,
-            )
-            or share_item
-        )
-        return {
-            "saved": True,
-            "deduplicated": False,
-            "share_id": live_share.share_id,
-            "mission_id": target_mid,
-            "mission_url": f"/wings?mission={target_mid}",
-            "saved_file": saved_file,
-            "radar_item": radar_item,
-            "processing_status": live_share.processing_status,
-            "dispatched": dispatched,
-            "message": message,
-            "share": live_share.to_dict(),
-        }
+    def handle_mobile_share(self, **kwargs: Any) -> dict[str, Any]:
+        return _share_service.handle_mobile_share(self, **kwargs)
 
     def get_mobile_status(self) -> dict[str, Any]:
-        """Compact live status projection for Android edge bubble 🫧 without double radar aggregation."""
-        captured = self.radar.list_items(include_dismissed=False, limit=250)
-        live_missions = self._live_mission_radar_items()
-        all_items = [*captured, *live_missions]
-        rank = {"running": 0, "attention": 1, "pending_sync": 2, "completed": 3}
-        all_items.sort(
-            key=lambda it: (
-                rank.get(str(it.get("status") or ""), 9),
-                -datetime.fromisoformat(
-                    str(it.get("observed_at") or utc_now()).replace("Z", "+00:00")
-                ).timestamp(),
-            )
-        )
-        pending_approvals = len(
-            self.list_approvals(status=OutboxStatus.AWAITING_APPROVAL.value, limit=30)
-        )
-        pending_actions = self.mobile.list_actions(status="AWAITING_APPROVAL", limit=20)
-        approved_actions = self.mobile.list_actions(status="APPROVED", limit=20)
-        reconcile_actions = self.mobile.list_actions(status="RECONCILE_REQUIRED", limit=20)
-        queued_shares_count = self.shares.count_by_status("queued")
-        pending_commitments_count = len(self.proactive.list_commitments(status="pending", limit=200))
-        running_n = sum(1 for it in all_items if it.get("status") == "running")
-        radar_attn = sum(1 for it in all_items if it.get("status") == "attention")
-        pending_sync_n = sum(1 for it in all_items if it.get("status") == "pending_sync")
-        total_n = len(all_items)
-        attn_n = (
-            radar_attn
-            + pending_sync_n
-            + pending_approvals
-            + len(pending_actions)
-            + len(reconcile_actions)
-            + pending_commitments_count
-        )
-        if running_n > 0:
-            headline = f"正在推进 {running_n} 项任务"
-        elif attn_n > 0:
-            headline = f"有 {attn_n} 项动态与待办等你留意"
-        else:
-            headline = f"共记录 {total_n} 项成果"
-        return {
-            "running_count": running_n,
-            "attention_count": attn_n,
-            "total_count": total_n,
-            "pending_approvals": pending_approvals,
-            "pending_actions_count": len(pending_actions),
-            "approved_actions_count": len(approved_actions),
-            "reconcile_actions_count": len(reconcile_actions),
-            "queued_shares_count": queued_shares_count,
-            "pending_commitments_count": pending_commitments_count,
-            "headline": headline,
-            "top_items": all_items[:8],
-            "yesterday_day": local_day_iso(-1),
-            "today_day": local_day_iso(0),
-        }
+        return _share_service.get_mobile_status(self)

@@ -96,12 +96,8 @@ class SeatbeltDriver:
                 driver=self.name,
                 available=False,
                 code_isolation=Capability("worktree", True, "Git worktree per step"),
-                process_isolation=Capability(
-                    "seatbelt", True, "sandbox-exec applied a profile successfully"
-                ),
-                filesystem=Capability(
-                    "write-only", True, "writes limited to the worktree; reads unrestricted"
-                ),
+                process_isolation=Capability("seatbelt", True, "sandbox-exec applied a profile successfully"),
+                filesystem=Capability("write-only", True, "writes limited to the worktree; reads unrestricted"),
                 network=Capability(
                     "allow/deny only",
                     False,
@@ -111,24 +107,18 @@ class SeatbeltDriver:
                 resource_limits=Capability(
                     "rlimit + timeout", False, "partial rlimits; no task-wide memory or total disk quota"
                 ),
-                identity=Capability(
-                    "service user", False, "Seatbelt does not change the uid"
-                ),
+                identity=Capability("service user", False, "Seatbelt does not change the uid"),
                 detail=(
                     "seatbelt works, but the requested allowlist network policy cannot be "
                     "expressed. Refusing rather than silently denying all network."
                 ),
-                missing_prerequisites=(
-                    "a container runtime, for a network allowlist",
-                ),
+                missing_prerequisites=("a container runtime, for a network allowlist",),
             )
         return IsolationReport(
             driver=self.name,
             available=True,
             code_isolation=Capability("worktree", True, "Git worktree per step"),
-            process_isolation=Capability(
-                "seatbelt", True, "sandbox-exec applied a profile successfully"
-            ),
+            process_isolation=Capability("seatbelt", True, "sandbox-exec applied a profile successfully"),
             filesystem=Capability(
                 "write-only",
                 True,
@@ -207,9 +197,7 @@ class SeatbeltDriver:
         root = Path(worktree).resolve()
         return root.parent / ".daedalus-scratch" / root.name
 
-    def build_profile(
-        self, *, worktree: Path, boundary: BoundarySpec, scratch: Path | None = None
-    ) -> str:
+    def build_profile(self, *, worktree: Path, boundary: BoundarySpec, scratch: Path | None = None) -> str:
         """Generate the Seatbelt profile for one worktree and one boundary.
 
         The shape below is the result of measurement, not preference. Three candidate shapes
@@ -268,9 +256,7 @@ class SeatbeltDriver:
         else:
             # `probe_for_network` refuses an allowlist boundary, so reaching here means the
             # caller overrode the driver choice. Deny rather than hand out open network.
-            lines.append(
-                ";; FAIL-CLOSED: an allowlist was requested but Seatbelt cannot express it."
-            )
+            lines.append(";; FAIL-CLOSED: an allowlist was requested but Seatbelt cannot express it.")
         lines.append("(deny network*)")
         return "\n".join(lines) + "\n"
 
@@ -311,7 +297,9 @@ class SeatbeltDriver:
                     cwd=str(worktree),
                     env=env,
                     timeout=min(timeout_sec, boundary.max_runtime_sec),
-                    preexec_fn=resource_preexec(timeout_sec=timeout_sec, boundary=boundary) if os.name == "posix" else None,
+                    preexec_fn=resource_preexec(timeout_sec=timeout_sec, boundary=boundary)
+                    if os.name == "posix"
+                    else None,
                 )
                 duration = int((time.monotonic() - started) * 1000)
                 return CommandOutcome(

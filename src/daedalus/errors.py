@@ -184,4 +184,3 @@ class ModelUnavailable(RetryableInfrastructureError):
 
 class ModelBudgetExceeded(QuotaExceeded):
     code = "model_budget_exceeded"
-

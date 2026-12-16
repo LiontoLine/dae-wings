@@ -17,9 +17,7 @@ from urllib.parse import urlparse
 ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 
 #: Hostnames always treated as loopback/internal unless explicitly opted in.
-_LOCAL_HOSTNAMES: frozenset[str] = frozenset(
-    {"localhost", "localhost.localdomain", "ip6-localhost"}
-)
+_LOCAL_HOSTNAMES: frozenset[str] = frozenset({"localhost", "localhost.localdomain", "ip6-localhost"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,10 +191,7 @@ def check_egress(
             if resolved_violation is not None:
                 return EgressDecision(
                     allowed=False,
-                    reason=(
-                        f"DNS resolution for {host!r} pointed to forbidden address:"
-                        f" {resolved_violation}"
-                    ),
+                    reason=(f"DNS resolution for {host!r} pointed to forbidden address: {resolved_violation}"),
                     host=host,
                     method=clean_method,
                     scheme=scheme,

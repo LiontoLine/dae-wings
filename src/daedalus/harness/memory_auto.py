@@ -86,6 +86,8 @@ def _is_question_clause(clause: str) -> bool:
     if _INTERROGATIVE_RE.search(stripped):
         return True
     return bool(_HYPOTHETICAL_OR_NEGATED_RE.search(stripped))
+
+
 _PROCEDURAL_CUES = re.compile(
     r"(?:以后|今后|每次|以后每次|一律|请记住|记住|不要把|绝不要|绝不把|"
     r"习惯上|我喜欢|我偏好|我的习惯是|汇报时请|周报请|纪要请|"
@@ -288,11 +290,7 @@ def run_auto_memory_maintenance(
     evolved: list[dict[str, Any]] = []
     proposed: list[dict[str, Any]] = []
 
-    if (
-        not session_tainted
-        and user_message.strip()
-        and not is_scheduled_or_system_prompt(user_message, actor=actor)
-    ):
+    if not session_tainted and user_message.strip() and not is_scheduled_or_system_prompt(user_message, actor=actor):
         candidates = classify_and_extract_candidates(user_message)
         existing_global_semantic = memory.list_memories(
             scopes=("global",),

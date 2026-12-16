@@ -45,13 +45,9 @@ def reported_usage(payload, api_format="openai_chat"):
     }[api_format]
     if any(type(usage.get(key)) is not int or usage[key] < 0 for key in keys):
         return None
-    extra = (
-        ("cache_creation_input_tokens", "cache_read_input_tokens")
-        if api_format == "anthropic" else ()
-    )
+    extra = ("cache_creation_input_tokens", "cache_read_input_tokens") if api_format == "anthropic" else ()
     output_extra = ("thoughtsTokenCount",) if api_format == "gemini" else ()
-    if any(type(usage.get(key, 0)) is not int or usage.get(key, 0) < 0
-           for key in (*extra, *output_extra)):
+    if any(type(usage.get(key, 0)) is not int or usage.get(key, 0) < 0 for key in (*extra, *output_extra)):
         return None
     return {
         **token_usage_details(usage),

@@ -92,8 +92,7 @@ def apply_file_ops(
         decision = guard.check_paths([op.path for op in ops])
         if not decision.allowed:
             raise BoundaryViolation(
-                "worker attempted operations outside the SPEC-03 boundary: "
-                + "; ".join(decision.violations),
+                "worker attempted operations outside the SPEC-03 boundary: " + "; ".join(decision.violations),
                 violations=list(decision.violations),
             )
     prepared: dict[str, str | None] = {}
@@ -112,9 +111,7 @@ def apply_file_ops(
                 raise ValueError("replace requires nonempty old_text and string new_text")
             if path not in prepared:
                 prepared[path] = (
-                    original[path]
-                    if reject_no_change
-                    else sandbox.read_file(path) if resolved.is_file() else None
+                    original[path] if reject_no_change else sandbox.read_file(path) if resolved.is_file() else None
                 )
             before = prepared[path]
             if before is None or before.count(op.old_text) != 1:

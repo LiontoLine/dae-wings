@@ -7,8 +7,10 @@ deterministic and auditable.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from enum import StrEnum
+import json
+from dataclasses import dataclass, field, fields
+from datetime import UTC, datetime
+from enum import Enum, StrEnum
 from typing import Any
 
 from daedalus.domain.canonical import digest_of
@@ -275,9 +277,7 @@ class MissionConstraints:
         return cls(
             allowed_tools=tuple(str(x) for x in data.get("allowed_tools", ())),
             allowed_egress_domains=tuple(str(x) for x in data.get("allowed_egress_domains", ())),
-            allowed_egress_methods=tuple(
-                str(x) for x in data.get("allowed_egress_methods", ("GET",))
-            ),
+            allowed_egress_methods=tuple(str(x) for x in data.get("allowed_egress_methods", ("GET",))),
             writable_paths=tuple(str(x) for x in data.get("writable_paths", ())),
             auto_approve_external_writes=bool(data.get("auto_approve_external_writes", False)),
             max_turns_per_session=max(1, int(data.get("max_turns_per_session", 24))),
@@ -326,3 +326,43 @@ class ProgressArtifact:
             constraints_digest=str(data.get("constraints_digest", "")),
             created_at=str(data.get("created_at") or utc_now()),
         )
+
+
+def json_loads_safe(raw: Any, default: Any) -> Any:
+    """Parse JSON safely, returning a shallow copy of `default` on invalid/empty input."""
+    if isinstance(raw, (dict, list)):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if type(default) in (dict, list) and not isinstance(parsed, type(default)):
+                return default.copy()
+            return parsed
+        except ValueError:
+            pass
+    return default.copy() if isinstance(default, (dict, list)) else default
+
+
+def parse_iso_utc(raw: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp into UTC-aware `datetime` (None if invalid)."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except ValueError:
+        return None
+
+
+def record_to_dict(obj: Any) -> dict[str, Any]:
+    """Serialize a dataclass contract row uniformly (`Enum -> .value`, `tuple -> list`)."""
+    out: dict[str, Any] = {}
+    for f in fields(obj):
+        v = getattr(obj, f.name)
+        if isinstance(v, Enum):
+            v = v.value
+        elif isinstance(v, tuple):
+            v = [x.value if isinstance(x, Enum) else x for x in v]
+        out[f.name] = v
+    return out

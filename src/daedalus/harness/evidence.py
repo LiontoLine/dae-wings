@@ -37,12 +37,8 @@ _IGNORED_DIRS = frozenset(
         ".mypy_cache",
     }
 )
-_SOURCE_SUFFIXES = frozenset(
-    {".md", ".markdown", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml", ".log", ".rst"}
-)
-_DISALLOWED_SOURCE_SUFFIXES = frozenset(
-    {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".env"}
-)
+_SOURCE_SUFFIXES = frozenset({".md", ".markdown", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml", ".log", ".rst"})
+_DISALLOWED_SOURCE_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".env"})
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _TAG_RE = re.compile(r"(?:^|[\s,(（])#([A-Za-z0-9_\-\u4e00-\u9fff/]{1,40})")
@@ -110,9 +106,7 @@ def sanitize_source_filename(raw_name: str) -> str:
     if suffix in _DISALLOWED_SOURCE_SUFFIXES or clean.lower().endswith(".env"):
         raise SourceEvidenceError(f"为保护凭据安全，拒绝上传密钥/环境文件：{clean!r}")
     if suffix and suffix not in _SOURCE_SUFFIXES:
-        raise SourceEvidenceError(
-            f"当前只支持纯文本/Markdown/CSV/JSON/YAML 素材，暂不支持 {suffix!r}"
-        )
+        raise SourceEvidenceError(f"当前只支持纯文本/Markdown/CSV/JSON/YAML 素材，暂不支持 {suffix!r}")
     return clean
 
 
@@ -124,15 +118,11 @@ def validate_source_content(filename: str, content: str) -> str:
         raise SourceEvidenceError(f"检测到二进制内容，暂不支持直接作为文本素材：{filename!r}")
     encoded = content.encode("utf-8")
     if len(encoded) > MAX_SOURCE_UPLOAD_BYTES:
-        raise SourceEvidenceError(
-            f"{filename} 超过单文件上限（{MAX_SOURCE_UPLOAD_BYTES // 1024} KB）"
-        )
+        raise SourceEvidenceError(f"{filename} 超过单文件上限（{MAX_SOURCE_UPLOAD_BYTES // 1024} KB）")
     findings = scan_text(content)
     if findings:
         kinds = ", ".join(f.kind for f in findings)
-        raise SecretInPayload(
-            f"素材 {filename} 疑似包含明文凭据（{kinds}），已拒绝入库；请脱敏后再上传。"
-        )
+        raise SecretInPayload(f"素材 {filename} 疑似包含明文凭据（{kinds}），已拒绝入库；请脱敏后再上传。")
     return content
 
 
@@ -297,9 +287,7 @@ def index_workspace_sources(
     # so large Obsidian vaults never read/hash thousands of files just to display `cap` items.
     raw_candidates: list[tuple[int, float, str, Path, int, bool, bool, str]] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith(".")
-        )
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith("."))
         cur = Path(dirpath)
         for fname in sorted(filenames):
             if fname.startswith("."):
@@ -353,9 +341,7 @@ def index_workspace_sources(
                 "size_bytes": size_bytes,
                 "sha256": full_sha,
                 "short_hash": short_hash(full_sha),
-                "modified_at": datetime.fromtimestamp(-neg_mtime, tz=UTC).strftime(
-                    "%Y-%m-%dT%H:%M:%SZ"
-                ),
+                "modified_at": datetime.fromtimestamp(-neg_mtime, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "headings": parsed["headings"][:20],
                 "tags": parsed["tags"][:15],
                 "open_tasks_count": len(parsed["open_tasks"]),
@@ -460,9 +446,7 @@ def extract_source_snippet(
         raise FileNotFoundError(f"source file not found: {clean!r}")
     max_preview_bytes = MAX_SOURCE_UPLOAD_BYTES * 2
     if resolved.stat().st_size > max_preview_bytes:
-        raise SourceEvidenceError(
-            f"source file exceeds preview limit ({max_preview_bytes // 1024} KB): {clean!r}"
-        )
+        raise SourceEvidenceError(f"source file exceeds preview limit ({max_preview_bytes // 1024} KB): {clean!r}")
 
     raw = resolved.read_bytes()
     if b"\x00" in raw:
@@ -655,14 +639,10 @@ def audit_draft_evidence(
 
         task_match = _TASK_RE.match(line)
         if (task_match and task_match.group(1) == " ") or "未明确" in stripped:
-            unresolved_items.append(
-                {"line": line_no, "heading": current_heading, "text": stripped[:220]}
-            )
+            unresolved_items.append({"line": line_no, "heading": current_heading, "text": stripped[:220]})
 
         is_fact_section = any(
-            hint in h_title.lower()
-            for _lvl, h_title in heading_stack
-            for hint in _FACT_HEADING_HINTS
+            hint in h_title.lower() for _lvl, h_title in heading_stack for hint in _FACT_HEADING_HINTS
         )
 
         bullet_match = _BULLET_RE.match(line)
@@ -671,13 +651,9 @@ def audit_draft_evidence(
             if line_valid_cites > 0:
                 cited_claim_count += 1
             elif is_fact_section and len(claim_text) >= 6:
-                uncited_claims.append(
-                    {"line": line_no, "heading": current_heading, "text": claim_text[:200]}
-                )
+                uncited_claims.append({"line": line_no, "heading": current_heading, "text": claim_text[:200]})
             elif line_cites and line_valid_cites == 0 and len(claim_text) >= 6:
-                uncited_claims.append(
-                    {"line": line_no, "heading": current_heading, "text": claim_text[:200]}
-                )
+                uncited_claims.append({"line": line_no, "heading": current_heading, "text": claim_text[:200]})
         elif is_table_row:
             cells = [c.strip() for c in stripped.strip("|").split("|") if c.strip()]
             substantive = " ".join(cells)
@@ -685,20 +661,12 @@ def audit_draft_evidence(
                 if line_valid_cites > 0:
                     cited_claim_count += 1
                 else:
-                    uncited_claims.append(
-                        {"line": line_no, "heading": current_heading, "text": substantive[:200]}
-                    )
-        elif (
-            is_fact_section
-            and not stripped.startswith((">", "|", "#"))
-            and len(stripped) >= 24
-        ):
+                    uncited_claims.append({"line": line_no, "heading": current_heading, "text": substantive[:200]})
+        elif is_fact_section and not stripped.startswith((">", "|", "#")) and len(stripped) >= 24:
             if line_valid_cites > 0:
                 cited_claim_count += 1
             else:
-                uncited_claims.append(
-                    {"line": line_no, "heading": current_heading, "text": stripped[:200]}
-                )
+                uncited_claims.append({"line": line_no, "heading": current_heading, "text": stripped[:200]})
 
     total_checked = cited_claim_count + len(uncited_claims)
     evaluated = total_checked > 0

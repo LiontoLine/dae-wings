@@ -55,6 +55,7 @@ class CommandResult:
     @property
     def failure_code(self) -> str:
         from daedalus.infrastructure.process import command_failure_code
+
         return self.error_code or command_failure_code(self.exit_code, self.stderr)
 
     @property
@@ -134,13 +135,9 @@ class GitSandbox:
             shutil.rmtree(worktree, ignore_errors=True)
         _git(repo, ["worktree", "prune"], check=False)
         _git(repo, ["branch", "-D", branch], check=False)
-        added = _git(
-            repo, ["worktree", "add", "--detach", str(worktree), base_commit], check=False
-        )
+        added = _git(repo, ["worktree", "add", "--detach", str(worktree), base_commit], check=False)
         if not added.ok:
-            raise GitError(
-                f"cannot create a worktree at {base_commit[:12]}: {added.stderr.strip()[:300]}"
-            )
+            raise GitError(f"cannot create a worktree at {base_commit[:12]}: {added.stderr.strip()[:300]}")
         # A detached worktree keeps the run branch out of the way; the step's own branch
         # is created lazily on first commit, so a step that never commits leaves no ref.
         return GitSandbox(
@@ -154,15 +151,7 @@ class GitSandbox:
 
     # ------------------------------------------------------------------ branches
     def branch_exists(self, branch: str) -> bool:
-        return _git(
-            self.repo_path, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], check=False
-        ).ok
-
-    def ensure_branch(self, branch: str, commit: str) -> str:
-        """Create `branch` at `commit` if absent; return its current head."""
-        if not self.branch_exists(branch):
-            _git(self.repo_path, ["branch", branch, commit], check=True)
-        return self.main_head(branch)
+        return _git(self.repo_path, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], check=False).ok
 
     def contains(self, branch: str, commit: str) -> bool:
         """True when `commit` is already an ancestor of `branch`."""
@@ -170,9 +159,6 @@ class GitSandbox:
         if not existing:
             return False
         return _is_ancestor_of(self.repo_path, commit, existing)
-
-    def delete_branch(self, branch: str) -> None:
-        _git(self.repo_path, ["branch", "-D", branch], check=False)
 
     @staticmethod
     def reopen(
@@ -192,8 +178,7 @@ class GitSandbox:
         worktree = Path(worktree_path).resolve()
         if not worktree.is_dir():
             raise GitError(
-                f"cannot resume: worktree {worktree} no longer exists. Re-run the step "
-                "instead of resuming it."
+                f"cannot resume: worktree {worktree} no longer exists. Re-run the step instead of resuming it."
             )
         if not (worktree / ".git").exists():
             raise GitError(f"cannot resume: {worktree} is not a Git worktree")
@@ -213,15 +198,8 @@ class GitSandbox:
     def head(self) -> str:
         return _git(self.worktree_path, ["rev-parse", "HEAD"], check=True).stdout.strip()
 
-    def current_branch(self) -> str:
-        return _git(self.worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"], check=True).stdout.strip()
-
     def main_head(self, ref: str = "HEAD") -> str:
         return _git(self.repo_path, ["rev-parse", ref], check=True).stdout.strip()
-
-    def status_porcelain(self) -> list[str]:
-        out = _git(self.worktree_path, ["status", "--porcelain"], check=True).stdout
-        return [line for line in out.splitlines() if line.strip()]
 
     def changed_files(self) -> tuple[str, ...]:
         """Every path this worktree has touched, tracked or not, relative to base."""
@@ -286,20 +264,6 @@ class GitSandbox:
             deletions=deletions,
         )
 
-    @staticmethod
-    def read_file_at(repo_path: str | Path, commit: str, relative_path: str) -> str:
-        """Read a blob at a commit without checking anything out.
-
-        Needed to compute a dependency digest for a step that may turn out to be a cache
-        hit: paying for a full checkout just to decide *not* to run would defeat the point.
-        """
-        result = _git(
-            Path(repo_path),
-            ["show", f"{commit}:{normalize_path(relative_path)}"],
-            check=False,
-        )
-        return result.stdout if result.ok else ""
-
     def read_file(self, relative_path: str) -> str:
         path = self.worktree_path / normalize_path(relative_path)
         if not path.is_file():
@@ -308,14 +272,6 @@ class GitSandbox:
 
     def exists(self, relative_path: str) -> bool:
         return (self.worktree_path / normalize_path(relative_path)).exists()
-
-    def list_files(self) -> tuple[str, ...]:
-        out = _git(
-            self.worktree_path,
-            ["ls-files", "--cached", "--others", "--exclude-standard"],
-            check=True,
-        ).stdout
-        return tuple(sorted(normalize_path(line) for line in out.splitlines() if line.strip()))
 
     # ------------------------------------------------------------------- writes
     def resolve_inside(self, relative_path: str) -> Path:
@@ -358,16 +314,6 @@ class GitSandbox:
         _git(self.worktree_path, ["reset", "--hard", self.base_commit], check=True)
         _git(self.worktree_path, ["clean", "-fdx"], check=True)
 
-    def tree_digest(self) -> str:
-        """Digest of the staged index — the identity of the *content* being committed.
-
-        Captured at gate time so a crashed run can recognise work it had already
-        validated, without the control plane fabricating commit timestamps to force a
-        reproducible SHA (real commit dates are audit evidence and are preserved).
-        """
-        self.stage_all()
-        return _git(self.worktree_path, ["write-tree"], check=True).stdout.strip()
-
     def commit(self, message: str) -> str:
         self.stage_all()
         if not self.diff().patch.strip():
@@ -375,65 +321,7 @@ class GitSandbox:
         _git(self.worktree_path, ["commit", "-m", message, "--no-verify"], check=True)
         return self.head()
 
-    def commit_once(self, message: str, *, expected_tree: str = "") -> str:
-        """Commit, or return the existing commit when this exact content is already in.
-
-        Recovery contract: if HEAD is not the base and its tree matches the tree that was
-        gated, the commit already exists and must be reused rather than recreated. This
-        closes the window between `git commit` and the control-plane transaction.
-        """
-        head = self.head()
-        if head != self.base_commit and expected_tree:
-            head_tree = _git(
-                self.worktree_path, ["rev-parse", f"{head}^{{tree}}"], check=True
-            ).stdout.strip()
-            if head_tree == expected_tree:
-                return head
-        return self.commit(message)
-
-    def rebase_onto(self, upstream: str) -> tuple[bool, str]:
-        """Rebase this worktree's commit onto `upstream`.
-
-        Returns `(ok, detail)`. A conflict is aborted rather than left half-applied, so
-        the worktree stays usable for the REVISE that must follow.
-        """
-        result = _git(
-            self.worktree_path,
-            ["-c", "rebase.autostash=false", "rebase", upstream],
-            check=False,
-        )
-        if result.ok:
-            return True, self.head()
-        conflicts = _git(
-            self.worktree_path, ["diff", "--name-only", "--diff-filter=U"], check=False
-        ).stdout
-        _git(self.worktree_path, ["rebase", "--abort"], check=False)
-        detail = conflicts.strip() or result.stderr.strip()[:400]
-        return False, detail
-
     # ------------------------------------------------------------- integration
-    def assert_base_matches_main(self, ref: str = "HEAD") -> None:
-        """Spec §11.2: never force-push over authoritative history."""
-        current = self.main_head(ref)
-        if current != self.base_commit:
-            raise CommitConflict(
-                f"main {ref} moved from {self.base_commit[:12]} to {current[:12]}; "
-                "the run must rebase and re-gate instead of overwriting history",
-                base_commit=self.base_commit,
-                main_commit=current,
-            )
-
-    def integrate_into(self, target_branch: str) -> str:
-        """Fast-forward `target_branch` onto this worktree's HEAD.
-
-        Used for per-step integration into the *run* branch. Compare-and-swap on the
-        branch's current value, so a concurrent advance fails loudly instead of being
-        silently overwritten.
-        """
-        return fast_forward_branch(
-            self.repo_path, target_branch, self.head(), allow_create=True
-        )
-
     def integrate(self, target_branch: str, message: str) -> str:
         """Fast-forward the target branch onto this worktree's HEAD.
 
@@ -488,8 +376,16 @@ class GitSandbox:
             return CommandResult(
                 command=" ".join(command),
                 exit_code=124,
-                stdout=redact_text((expired.stdout or b"").decode("utf-8", "replace") if isinstance(expired.stdout, bytes) else (expired.stdout or "")),
-                stderr=redact_text((expired.stderr or b"").decode("utf-8", "replace") if isinstance(expired.stderr, bytes) else (expired.stderr or "")),
+                stdout=redact_text(
+                    (expired.stdout or b"").decode("utf-8", "replace")
+                    if isinstance(expired.stdout, bytes)
+                    else (expired.stdout or "")
+                ),
+                stderr=redact_text(
+                    (expired.stderr or b"").decode("utf-8", "replace")
+                    if isinstance(expired.stderr, bytes)
+                    else (expired.stderr or "")
+                ),
                 duration_ms=duration,
                 timed_out=True,
             )
@@ -534,33 +430,29 @@ def fast_forward_branch(
     symbolic = git(["symbolic-ref", "--quiet", ref], check=False)
     if symbolic.ok:
         ref = symbolic.stdout.strip()
-    if not ref.startswith("refs/heads/") or not git(
-        ["check-ref-format", ref], check=False
-    ).ok:
+    if not ref.startswith("refs/heads/") or not git(["check-ref-format", ref], check=False).ok:
         raise GitError(f"handoff requires a branch ref: {target_branch}")
-    commit = git(
-        ["rev-parse", "--verify", "--end-of-options", f"{new_commit}^{{commit}}"]
-    ).stdout.strip()
+    commit = git(["rev-parse", "--verify", "--end-of-options", f"{new_commit}^{{commit}}"]).stdout.strip()
     resolved = git(["rev-parse", "--verify", "--quiet", ref], check=False)
     current = resolved.stdout.strip() if resolved.ok else ""
     if expected_old is not None and current not in {expected_old, commit}:
         raise CommitConflict(
             f"target {target_branch} moved before handoff; promotion refused",
-            expected_old=expected_old, target_commit=current,
+            expected_old=expected_old,
+            target_commit=current,
         )
     if not current and not allow_create:
         raise GitError(f"handoff target {target_branch} does not exist")
     if current and not _is_ancestor_of(repo, current, commit):
         raise CommitConflict(
-            f"target {target_branch} diverged from {commit[:12]}; "
-            "a rebase and re-gate is required",
-            target=target_branch, branch_commit=current, worktree_commit=commit,
+            f"target {target_branch} diverged from {commit[:12]}; a rebase and re-gate is required",
+            target=target_branch,
+            branch_commit=current,
+            worktree_commit=commit,
         )
 
     bare = git(["rev-parse", "--is-bare-repository"]).stdout.strip() == "true"
-    own_root = None if bare else Path(
-        git(["rev-parse", "--show-toplevel"]).stdout.strip()
-    ).resolve()
+    own_root = None if bare else Path(git(["rev-parse", "--show-toplevel"]).stdout.strip()).resolve()
     checked_out_here = False
     for record in git(["worktree", "list", "--porcelain", "-z"]).stdout.split("\0\0"):
         fields = record.split("\0")
@@ -573,9 +465,9 @@ def fast_forward_branch(
             continue
         if own_root is None or Path(worktree).resolve() != own_root:
             raise CommitConflict(
-                f"target {target_branch} is checked out in another worktree; "
-                "handoff refused",
-                target=target_branch, worktree=worktree,
+                f"target {target_branch} is checked out in another worktree; handoff refused",
+                target=target_branch,
+                worktree=worktree,
             )
         checked_out_here = True
 
@@ -590,57 +482,67 @@ def fast_forward_branch(
     if actual != commit:
         raise CommitConflict(
             f"target {target_branch} changed during handoff; delivery not confirmed",
-            expected_commit=commit, target_commit=actual,
+            expected_commit=commit,
+            target_commit=actual,
         )
     return commit
 
 
 def _checkout_fast_forward(
-    repo: Path, options: list[str], ref: str, old: str, new: str,
+    repo: Path,
+    options: list[str],
+    ref: str,
+    old: str,
+    new: str,
 ) -> None:
     """Lock the CAS before touching files; never reset or discard local data."""
     env = dict(os.environ)
     env.update(DEFAULT_GIT_ENV)
     transaction = subprocess.Popen(
         ["git", *options, "update-ref", "--stdin"],
-        cwd=str(repo), env=env, stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=str(repo),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
     committed = False
     try:
         assert transaction.stdin is not None and transaction.stdout is not None
         transaction.stdin.write(f"start\nupdate {ref} {new} {old}\nprepare\n")
         transaction.stdin.flush()
-        if (
-            transaction.stdout.readline() != "start: ok\n"
-            or transaction.stdout.readline() != "prepare: ok\n"
-        ):
+        if transaction.stdout.readline() != "start: ok\n" or transaction.stdout.readline() != "prepare: ok\n":
             raise CommitConflict("target moved or is locked; handoff refused")
         branch = _git(repo, [*options, "symbolic-ref", "--quiet", "HEAD"], check=False)
         if not branch.ok or branch.stdout.strip() != ref:
             raise CommitConflict("checked-out branch changed during handoff; refused")
         dirty = _git(
             repo,
-            [*options, "status", "--porcelain", "--untracked-files=no",
-             "--ignore-submodules=none"],
+            [*options, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"],
             check=True,
         )
         if dirty.stdout.strip():
-            raise CommitConflict(
-                "target checkout has pending tracked changes; handoff refused"
-            )
-        changed = set(_git(
-            repo,
-            [*options, "diff", "--name-only", "--no-ext-diff", "--no-renames",
-             "--diff-filter=ACMRT", "-z", old, new, "--"],
-            check=True,
-        ).stdout.split("\0")) - {""}
-        parents = {
-            path[:offset]
-            for path in changed
-            for offset, character in enumerate(path)
-            if character == "/"
-        }
+            raise CommitConflict("target checkout has pending tracked changes; handoff refused")
+        changed = set(
+            _git(
+                repo,
+                [
+                    *options,
+                    "diff",
+                    "--name-only",
+                    "--no-ext-diff",
+                    "--no-renames",
+                    "--diff-filter=ACMRT",
+                    "-z",
+                    old,
+                    new,
+                    "--",
+                ],
+                check=True,
+            ).stdout.split("\0")
+        ) - {""}
+        parents = {path[:offset] for path in changed for offset, character in enumerate(path) if character == "/"}
         # No exclude rules: ls-files must include ignored files as well. Check
         # file/directory prefix collisions, not just equal pathname strings.
         untracked = _git(repo, [*options, "ls-files", "--others", "-z"], check=True)
@@ -648,21 +550,14 @@ def _checkout_fast_forward(
             if not path:
                 continue
             if (
-                path in changed or path in parents
-                or any(
-                    path[:offset] in changed
-                    for offset, character in enumerate(path) if character == "/"
-                )
+                path in changed
+                or path in parents
+                or any(path[:offset] in changed for offset, character in enumerate(path) if character == "/")
             ):
-                raise CommitConflict(
-                    "target checkout has conflicting untracked or ignored data; "
-                    "handoff refused"
-                )
+                raise CommitConflict("target checkout has conflicting untracked or ignored data; handoff refused")
         # Even old == new must pass cleanliness checks; a ref-only prior handoff
         # can leave a stale/dirty checkout and is not proof of usable delivery.
-        _git(
-            repo, [*options, "read-tree", "-m", "-u", old, new], check=True
-        )
+        _git(repo, [*options, "read-tree", "-m", "-u", old, new], check=True)
         transaction.stdin.write("commit\n")
         transaction.stdin.flush()
         if transaction.stdout.readline() != "commit: ok\n":
@@ -698,9 +593,7 @@ def _git(cwd: Path, args: list[str], *, check: bool) -> CommandResult:
         duration_ms=0,
     )
     if check and not result.ok:
-        raise GitError(
-            f"git {' '.join(args)} failed ({result.exit_code}): {result.stderr.strip()[:400]}"
-        )
+        raise GitError(f"git {' '.join(args)} failed ({result.exit_code}): {result.stderr.strip()[:400]}")
     return result
 
 

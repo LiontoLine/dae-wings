@@ -141,9 +141,7 @@ class ContentAddressedBlobStore:
         redact_secrets: bool = True,
     ) -> BlobRef:
         clean = redact(payload) if redact_secrets else payload
-        encoded = json.dumps(
-            clean, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
+        encoded = json.dumps(clean, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return self.put_bytes(encoded, media_type="application/json")
 
     def get_bytes(self, digest: str) -> bytes:

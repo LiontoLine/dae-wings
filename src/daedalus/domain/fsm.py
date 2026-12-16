@@ -88,14 +88,12 @@ NEUTRAL_STATES: frozenset[str] = frozenset(
 
 #: The states in which a step legitimately holds a lease. Every other state must have both
 #: lease columns empty: a lease is a claim that someone is working on this step right now.
-LEASE_HOLDING_STATES: frozenset[str] = frozenset(
-    {StepState.LEASED.value, StepState.RUNNING.value}
-)
+LEASE_HOLDING_STATES: frozenset[str] = frozenset({StepState.LEASED.value, StepState.RUNNING.value})
 
 #: A step still able to progress. The complement of the two above plus COMMITTED.
-UNSETTLED_STATES: frozenset[str] = frozenset(
-    state.value for state in StepState
-) - FAILED_STATES - NEUTRAL_STATES - {StepState.COMMITTED.value}
+UNSETTLED_STATES: frozenset[str] = (
+    frozenset(state.value for state in StepState) - FAILED_STATES - NEUTRAL_STATES - {StepState.COMMITTED.value}
+)
 
 
 def execution_counters(states) -> dict[str, int]:
@@ -290,9 +288,7 @@ RUN_TRANSITIONS: dict[tuple[RunState, str], RunState] = {
     (RunState.PARTIAL_FAILURE, "RunCompleted"): RunState.COMPLETED,
 }
 
-RUN_TERMINAL = frozenset(
-    {RunState.COMPLETED, RunState.PARTIAL_FAILURE, RunState.FAILED, RunState.CANCELLED}
-)
+RUN_TERMINAL = frozenset({RunState.COMPLETED, RunState.PARTIAL_FAILURE, RunState.FAILED, RunState.CANCELLED})
 
 #: A parked run is not terminal: it is waiting for human action, resume, or an event.
 RUN_PARKED = frozenset({RunState.AWAITING_APPROVAL, RunState.PAUSED, RunState.WAITING_EVENT})
@@ -385,8 +381,7 @@ def resolve_transition(
         return ALLOWED_TRANSITIONS[(current, event_type)]
     except KeyError:
         raise IllegalTransition(
-            f"Refusing illegal transition {current.value} -[{event_type}]-> : "
-            "no such transition is declared",
+            f"Refusing illegal transition {current.value} -[{event_type}]-> : no such transition is declared",
             aggregate_id="",
             from_state=current.value,
             event_type=event_type,
@@ -397,8 +392,7 @@ def _outcome_state(event_type: str, outcome: str | None, current: StepState) -> 
     table = OUTCOME_EVENTS.get(event_type, {})
     if outcome is None or outcome not in table:
         raise IllegalTransition(
-            f"Event {event_type} from {current.value} requires one of "
-            f"{sorted(table)} but got outcome={outcome!r}",
+            f"Event {event_type} from {current.value} requires one of {sorted(table)} but got outcome={outcome!r}",
             aggregate_id="",
             from_state=current.value,
             event_type=event_type,

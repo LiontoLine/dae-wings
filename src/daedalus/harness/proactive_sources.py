@@ -213,9 +213,7 @@ def _scan_scoped_subdir(
                 continue
             h = short_hash(sha256_text(raw_txt))
             key_lines = [
-                ln.strip()
-                for ln in raw_txt[:4000].splitlines()
-                if ln.strip() and not ln.strip().startswith("```")
+                ln.strip() for ln in raw_txt[:4000].splitlines() if ln.strip() and not ln.strip().startswith("```")
             ][:5]
             excerpt = ("｜摘要：" + " / ".join(key_lines)[:240]) if key_lines else ""
             found.append((rel, h, excerpt))
@@ -613,8 +611,7 @@ def harvest_proactive_evidence(
             for ap in outbox_failed:
                 if ap.get("execution_phase") == "OUTCOME_UNKNOWN":
                     line = (
-                        f"结果未知外部动作 `{ap.get('tool_name', '')}`"
-                        f"（outbox={ap.get('outbox_id', '')}，需人工核实）"
+                        f"结果未知外部动作 `{ap.get('tool_name', '')}`（outbox={ap.get('outbox_id', '')}，需人工核实）"
                     )
                     appr_lines.append(f"- ⚠️ {line}")
                     anomalies.append(line)
@@ -806,23 +803,19 @@ def harvest_proactive_evidence(
 
     # Aggregate authoritative status buckets using canonical source specs (details stay in source_results)
     checked = [
-        r.source
-        for r in results
-        if r.status in {SourceStatus.AVAILABLE, SourceStatus.EMPTY, SourceStatus.TRUNCATED}
+        r.source for r in results if r.status in {SourceStatus.AVAILABLE, SourceStatus.EMPTY, SourceStatus.TRUNCATED}
     ]
     failed = [r.source for r in results if r.status is SourceStatus.ERROR]
-    failed_details = [f"{r.source}:{r.detail}" if r.detail else r.source for r in results if r.status is SourceStatus.ERROR]
+    failed_details = [
+        f"{r.source}:{r.detail}" if r.detail else r.source for r in results if r.status is SourceStatus.ERROR
+    ]
     unavailable = [r.source for r in results if r.status is SourceStatus.UNAVAILABLE]
     truncated_list = [r.source for r in results if r.status is SourceStatus.TRUNCATED]
     unavailable_details = [
-        f"{r.source}:{r.detail}" if r.detail else r.source
-        for r in results
-        if r.status is SourceStatus.UNAVAILABLE
+        f"{r.source}:{r.detail}" if r.detail else r.source for r in results if r.status is SourceStatus.UNAVAILABLE
     ]
     missing_all = [
-        r.source
-        for r in results
-        if r.status in {SourceStatus.ERROR, SourceStatus.UNAVAILABLE, SourceStatus.EMPTY}
+        r.source for r in results if r.status in {SourceStatus.ERROR, SourceStatus.UNAVAILABLE, SourceStatus.EMPTY}
     ]
     required_missing: list[str] = []
     for r in results:
@@ -888,8 +881,7 @@ def harvest_proactive_evidence(
         f"查询失败数据源：{', '.join(failed_details) or '无'}",
         f"不可用/缺失必要数据源：{', '.join(required_missing) or '无'}",
         f"存在范围截断数据源：{', '.join(truncated_list) or '无'}",
-        f"系统检出异常项（{len(anomalies)} 项）："
-        + ("；".join(anomalies[:8]) if anomalies else "无异常"),
+        f"系统检出异常项（{len(anomalies)} 项）：" + ("；".join(anomalies[:8]) if anomalies else "无异常"),
     ]
     if snapshot_total_chars > snapshot_injected_chars:
         ctx_parts.append(

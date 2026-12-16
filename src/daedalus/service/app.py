@@ -117,8 +117,7 @@ class ServiceState:
         from daedalus.service.control import pending_note
 
         self.lifecycle.record["model_connections_need_reentry"] = any(
-            value is not None and not value.persisted
-            for value in (self.model_override, *self.model_overrides.values())
+            value is not None and not value.persisted for value in (self.model_override, *self.model_overrides.values())
         )
         self.lifecycle.stopping(pending_note(self.settings) or "服务退出，保留断点；下次启动等待人工审查")
         self.dispatcher.shutdown(wait=drain)
@@ -147,10 +146,14 @@ class ServiceState:
             self.store.record_metric(name="provider_attempts", value=1, unit="count", labels=labels)
             self.store.record_metric(name="provider_latency_ms", value=record["latency_ms"], unit="ms", labels=labels)
             if record["usage_known"]:
-                self.store.record_metric(name="provider_reported_tokens", value=record["tokens"], unit="tokens", labels=labels)
+                self.store.record_metric(
+                    name="provider_reported_tokens", value=record["tokens"], unit="tokens", labels=labels
+                )
                 for name in ("prompt_tokens", "completion_tokens"):
                     if record.get(name) is not None:
-                        self.store.record_metric(name="provider_" + name, value=record[name], unit="tokens", labels=labels)
+                        self.store.record_metric(
+                            name="provider_" + name, value=record[name], unit="tokens", labels=labels
+                        )
                 usage = record.get("usage_details", {})
                 cached = usage.get(
                     "prompt_cache_hit_tokens",
@@ -267,9 +270,13 @@ def create_app(settings: Settings | None = None, *, config_path: str = "") -> Fa
     @app.exception_handler(RequestValidationError)
     async def model_validation_error(request: Request, error: RequestValidationError):
         if request.url.path.startswith("/api/model"):
-            return JSONResponse(status_code=422, content={"detail": "模型配置字段无效，请检查字段类型与必填项；输入原文不会回显"})
+            return JSONResponse(
+                status_code=422, content={"detail": "模型配置字段无效，请检查字段类型与必填项；输入原文不会回显"}
+            )
         if request.url.path.startswith("/api/dots"):
-            return JSONResponse(status_code=422, content={"detail": "Dots 请求字段无效，请检查参数类型与必填项；输入原文不会回显"})
+            return JSONResponse(
+                status_code=422, content={"detail": "Dots 请求字段无效，请检查参数类型与必填项；输入原文不会回显"}
+            )
         from fastapi.exception_handlers import request_validation_exception_handler
 
         return await request_validation_exception_handler(request, error)
@@ -336,9 +343,7 @@ def create_app(settings: Settings | None = None, *, config_path: str = "") -> Fa
     @app.post("/api/restore")
     def restore(request: RestoreRequest) -> dict[str, Any]:
         try:
-            return restore_backup(
-                state.settings.workspace, source=request.source, force=request.force
-            ).describe()
+            return restore_backup(state.settings.workspace, source=request.source, force=request.force).describe()
         except BackupError as error:
             raise HTTPException(status_code=409, detail=error.message) from error
 
@@ -375,7 +380,9 @@ def main() -> None:  # pragma: no cover - exercised through the console
         f"  workspace: {settings.workspace.root_path}\n"
         f"  database : {settings.workspace.database_path}"
     )
-    uvicorn.run(app, host=settings.service.host, port=settings.service.port, log_level=args.log_level, proxy_headers=False)
+    uvicorn.run(
+        app, host=settings.service.host, port=settings.service.port, log_level=args.log_level, proxy_headers=False
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover

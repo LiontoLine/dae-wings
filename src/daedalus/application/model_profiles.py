@@ -84,18 +84,14 @@ def _parse(content: str, format="auto"):
                     if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name.strip()):
                         raise ValueError("invalid env") from None
                     parsed = shlex.split(value, comments=True)
-                    values[name.strip()] = (
-                        parsed[0] if len(parsed) == 1 else "" if not parsed else " ".join(parsed)
-                    )
+                    values[name.strip()] = parsed[0] if len(parsed) == 1 else "" if not parsed else " ".join(parsed)
                 raw = {"env": values}
         elif format in {"toml", "auto", "env"}:
             raw = tomllib.loads(content)
         else:
             raise ValueError("unsupported format")
     except (ValueError, TypeError, RecursionError):
-        raise ModelOverrideRejected(
-            "配置解析失败，请检查 JSON、TOML 或 .env 格式；原文不会写入错误信息"
-        ) from None
+        raise ModelOverrideRejected("配置解析失败，请检查 JSON、TOML 或 .env 格式；原文不会写入错误信息") from None
     if not isinstance(raw, dict):
         raise ModelOverrideRejected("配置顶层必须是一个对象")
     if "env" in raw:
@@ -161,9 +157,7 @@ def _parse(content: str, format="auto"):
         try:
             result[role] = build(**clean, role=role, acknowledged_remote=True)
         except (TypeError, ValueError, AttributeError):
-            raise ModelOverrideRejected(
-                "配置字段类型不正确，请检查模型名、地址、超时与密钥字段"
-            ) from None
+            raise ModelOverrideRejected("配置字段类型不正确，请检查模型名、地址、超时与密钥字段") from None
     return result
 
 
@@ -173,9 +167,7 @@ def export(settings, override, overrides):
     roles = {}
     for item in report(settings, override, overrides)["roles"]:
         role = item["role"]
-        current = overrides.get(role) or (
-            override if override and override.applies_to(role) else None
-        )
+        current = overrides.get(role) or (override if override and override.applies_to(role) else None)
         original = settings.providers.get(role)
         env = current.api_key_env if current else original.api_key_env
         if current and (current.api_key or current.credential_ref) and not env:
@@ -198,6 +190,4 @@ def parse(content: str, format="auto"):
     except ModelOverrideRejected:
         raise
     except Exception:  # noqa: BLE001 - the import boundary must never echo secret-bearing input
-        raise ModelOverrideRejected(
-            "模型配置字段无效，请检查格式、模型名与地址；输入原文不会回显"
-        ) from None
+        raise ModelOverrideRejected("模型配置字段无效，请检查格式、模型名与地址；输入原文不会回显") from None

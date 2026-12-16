@@ -175,19 +175,14 @@ class ActionPolicyEngine:
             if constraints.auto_approve_external_writes:
                 return PolicyDecision(
                     verdict=PolicyVerdict.ALLOW,
-                    reason=(
-                        "L2 external_mutating tool admitted under untainted context"
-                        " + explicit policy"
-                    ),
+                    reason=("L2 external_mutating tool admitted under untainted context + explicit policy"),
                     risk_level=risk,
                     tainted_context=False,
                     requires_outbox=True,
                 )
             return PolicyDecision(
                 verdict=PolicyVerdict.REQUIRE_APPROVAL,
-                reason=(
-                    f"L2 external_mutating tool {spec.name!r} requires human approval by default"
-                ),
+                reason=(f"L2 external_mutating tool {spec.name!r} requires human approval by default"),
                 risk_level=risk,
                 tainted_context=False,
                 requires_outbox=True,

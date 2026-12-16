@@ -95,15 +95,11 @@ class KnowledgeStore:
             directory = self.directory(repo) / "traces"
             atomic_json(directory / (trace["trace_id"] + ".json"), trace)
             # Bounded projection, never used to decide a gate or recover a task.
-            for path in sorted(
-                directory.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True
-            )[100:]:
+            for path in sorted(directory.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[100:]:
                 path.unlink(missing_ok=True)
 
     def traces(self, repo: str, limit: int = 10) -> list[dict]:
         with self._lock:
             directory = self.directory(repo) / "traces"
-            paths = sorted(directory.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[
-                :limit
-            ]
+            paths = sorted(directory.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
             return [json.loads(path.read_text()) for path in paths]

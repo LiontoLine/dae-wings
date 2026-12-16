@@ -52,7 +52,7 @@ from typing import Any
 from daedalus.domain.canonical import sha256_hex
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import DaedalusError
-from daedalus.harness.contracts import ActionRiskLevel, MemoryLayer, ToolResult, ToolSpec
+from daedalus.harness.contracts import ActionRiskLevel, MemoryLayer, ToolResult, ToolSpec, parse_iso_utc
 from daedalus.harness.policy import wrap_tainted_output
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.infrastructure.redact import redact_text
@@ -150,18 +150,7 @@ def _tokenize(text: str) -> set[str]:
     return tokens
 
 
-def _parse_iso(ts: str) -> datetime | None:
-    raw = str(ts or "").strip()
-    if not raw:
-        return None
-    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
+_parse_iso = parse_iso_utc
 
 
 def classify_temperature(temp: float) -> TemperatureBand:
@@ -205,11 +194,7 @@ def compute_memory_temperature(
     freq_heat = 1.0 - math.exp(-hits / 4.0)
 
     core_weight = max(0.0, min(1.0, 0.55 * imp + 0.45 * effective_base))
-    raw_temp = (
-        0.38 * core_weight * core_retention
-        + 0.42 * recency
-        + 0.20 * freq_heat * math.sqrt(recency)
-    )
+    raw_temp = 0.38 * core_weight * core_retention + 0.42 * recency + 0.20 * freq_heat * math.sqrt(recency)
 
     adjusted = raw_temp
     if superseded_by:
@@ -393,10 +378,7 @@ class PersonalMemoryStore:
 
     def _ensure_thermodynamic_columns(self) -> None:
         """Ensure pre-existing Phase 0 v8 databases seamlessly receive thermodynamic columns."""
-        existing = {
-            str(row[1])
-            for row in self.store.connection.execute("PRAGMA table_info(memories)").fetchall()
-        }
+        existing = {str(row[1]) for row in self.store.connection.execute("PRAGMA table_info(memories)").fetchall()}
         missing = [(col, ddl) for col, ddl in _THERMO_DDL_COLUMNS if col not in existing]
         if not missing:
             return
@@ -455,9 +437,7 @@ class PersonalMemoryStore:
         if not normalized:
             raise MemoryError("memory content must be non-empty")
         if len(normalized) > self.max_content_chars:
-            raise MemoryError(
-                f"memory content exceeds maximum length ({self.max_content_chars} chars)"
-            )
+            raise MemoryError(f"memory content exceeds maximum length ({self.max_content_chars} chars)")
 
         if layer is MemoryLayer.WORKING:
             normalized = redact_text(normalized)
@@ -714,9 +694,7 @@ class PersonalMemoryStore:
                 now,
             ),
         )
-        event_type = (
-            "MemoryConfirmationRequested" if requires_confirmation else "MemoryRecorded"
-        )
+        event_type = "MemoryConfirmationRequested" if requires_confirmation else "MemoryRecorded"
         self._audit(
             scope=clean_scope,
             event_type=event_type,
@@ -821,9 +799,7 @@ class PersonalMemoryStore:
         )
         for conflict in conflicts.values():
             if incoming_tainted and (conflict.verified or conflict.is_privileged or conflict.pinned):
-                raise MemoryPoisoningBlocked(
-                    "tainted source cannot supersede verified, privileged, or pinned memory"
-                )
+                raise MemoryPoisoningBlocked("tainted source cannot supersede verified, privileged, or pinned memory")
 
     def _supersede_conflicting_active_in_tx(
         self,
@@ -935,9 +911,7 @@ class PersonalMemoryStore:
                 ).fetchone()[0]
             )
         if count >= self.max_records_per_scope:
-            raise MemoryCapacityError(
-                f"memory scope {clean_scope!r} reached capacity ({self.max_records_per_scope})"
-            )
+            raise MemoryCapacityError(f"memory scope {clean_scope!r} reached capacity ({self.max_records_per_scope})")
 
     def propose_preference(
         self,
@@ -960,9 +934,7 @@ class PersonalMemoryStore:
         if not normalized:
             raise MemoryError("preference proposal content must be non-empty")
         if len(normalized) > self.max_content_chars:
-            raise MemoryError(
-                f"memory content exceeds maximum length ({self.max_content_chars} chars)"
-            )
+            raise MemoryError(f"memory content exceeds maximum length ({self.max_content_chars} chars)")
         assert_outbound_clean(normalized, where="personal preference proposal")
         digest = sha256_hex(normalized.encode("utf-8"))
         now = utc_now()
@@ -1079,9 +1051,7 @@ class PersonalMemoryStore:
             target_layer = promote_layer or record.layer
             default_imp, default_stab, _ = LAYER_THERMO_DEFAULTS[target_layer]
             next_imp = (
-                max(record.importance, default_imp)
-                if importance is None
-                else max(0.0, min(1.0, float(importance)))
+                max(record.importance, default_imp) if importance is None else max(0.0, min(1.0, float(importance)))
             )
             next_stab = max(record.stability_hours, default_stab)
             next_pinned = record.pinned if pin is None else bool(pin)
@@ -1170,9 +1140,7 @@ class PersonalMemoryStore:
                 raise MemoryError(f"unknown memory_id: {memory_id!r}")
             record = MemoryRecord.from_row(row)
             if record.tainted:
-                raise MemoryPoisoningBlocked(
-                    "cannot reinforce tainted memory before explicit human confirmation"
-                )
+                raise MemoryPoisoningBlocked("cannot reinforce tainted memory before explicit human confirmation")
             next_hits = record.access_count + 1
             next_imp = max(0.0, min(1.0, record.importance + float(importance_delta)))
             next_stab = min(
@@ -1240,9 +1208,7 @@ class PersonalMemoryStore:
         if not normalized:
             raise MemoryError("memory content must be non-empty")
         if len(normalized) > self.max_content_chars:
-            raise MemoryError(
-                f"memory content exceeds maximum length ({self.max_content_chars} chars)"
-            )
+            raise MemoryError(f"memory content exceeds maximum length ({self.max_content_chars} chars)")
         assert_outbound_clean(normalized, where="personal memory evolution")
         digest = sha256_hex(normalized.encode("utf-8"))
         now = now_iso or utc_now()
@@ -1257,9 +1223,7 @@ class PersonalMemoryStore:
                 raise MemoryError(f"unknown memory_id: {old_memory_id!r}")
             existing = MemoryRecord.from_row(old_row)
             if tainted and (existing.verified or existing.is_privileged or existing.pinned):
-                raise MemoryPoisoningBlocked(
-                    "tainted source cannot supersede verified, privileged, or pinned memory"
-                )
+                raise MemoryPoisoningBlocked("tainted source cannot supersede verified, privileged, or pinned memory")
             if (existing.is_privileged or existing.pinned) and not has_human_confirm:
                 raise MemoryPoisoningBlocked(
                     "evolving privileged or pinned memory requires explicit human confirmation"
@@ -1272,9 +1236,7 @@ class PersonalMemoryStore:
                     "tainted input cannot write privileged, procedural, or pinned memory "
                     "without explicit human confirmation"
                 )
-            eff_verified = bool(has_human_confirm and not tainted) or (
-                existing.verified and not tainted
-            )
+            eff_verified = bool(has_human_confirm and not tainted) or (existing.verified and not tainted)
             eff_tainted = bool(tainted and not has_human_confirm)
             req_confirm = is_priv and not eff_verified
 
@@ -1541,10 +1503,7 @@ class PersonalMemoryStore:
         if not include_superseded:
             clauses.append("superseded_by = ''")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = (
-            f"SELECT * FROM memories {where} "
-            "ORDER BY temperature DESC, updated_at DESC, memory_id DESC LIMIT ?"
-        )
+        sql = f"SELECT * FROM memories {where} ORDER BY temperature DESC, updated_at DESC, memory_id DESC LIMIT ?"
         params.append(max(1, int(limit)))
         rows = self.store.connection.execute(sql, params).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
@@ -1777,11 +1736,7 @@ class PersonalMemoryStore:
             if rec.pinned and not rec.tainted:
                 bonus += 0.04
             final_score = base * (0.75 + 0.25 * rec.confidence) + bonus
-            rendered = (
-                wrap_tainted_output(f"memory:{rec.memory_id}", rec.content)
-                if rec.tainted
-                else rec.content
-            )
+            rendered = wrap_tainted_output(f"memory:{rec.memory_id}", rec.content) if rec.tainted else rec.content
             scored.append(
                 MemoryRecallHit(
                     record=rec,
@@ -1839,9 +1794,7 @@ def register_memory_tools(
     """Register controlled memory tools onto a `ToolRegistry`."""
     eff_default_scope = _canonical_scope(default_scope)
     if allowed_write_scopes is not None:
-        allowed_scope_set: set[str] | None = {
-            _canonical_scope(s, eff_default_scope) for s in allowed_write_scopes
-        }
+        allowed_scope_set: set[str] | None = {_canonical_scope(s, eff_default_scope) for s in allowed_write_scopes}
     elif not allow_global_write and eff_default_scope.lower() != "global":
         allowed_scope_set = {eff_default_scope}
     else:
@@ -1853,10 +1806,7 @@ def register_memory_tools(
                 call_id="",
                 tool_name=tool_name,
                 ok=False,
-                error=(
-                    "scheduled_global_memory_write_denied: scheduled tasks may only write "
-                    "mission-scoped memory"
-                ),
+                error=("scheduled_global_memory_write_denied: scheduled tasks may only write mission-scoped memory"),
             )
         if allowed_scope_set is not None and scope not in allowed_scope_set:
             return ToolResult(
@@ -1872,12 +1822,8 @@ def register_memory_tools(
 
     def _recall(args: dict[str, Any]) -> ToolResult:
         query = str(args["query"])
-        scopes = (
-            tuple(
-                _canonical_scope(s, eff_default_scope)
-                for s in args.get("scopes", (eff_default_scope,))
-            )
-            or (eff_default_scope,)
+        scopes = tuple(_canonical_scope(s, eff_default_scope) for s in args.get("scopes", (eff_default_scope,))) or (
+            eff_default_scope,
         )
         raw_layers = args.get("layers") or ()
         layers = tuple(MemoryLayer(str(item)) for item in raw_layers)
@@ -1913,9 +1859,7 @@ def register_memory_tools(
             return denied
         content = str(args["content"])
         importance = args.get("importance")
-        tainted = bool(args.get("tainted", False)) or (
-            bool(taint_provider()) if taint_provider is not None else False
-        )
+        tainted = bool(args.get("tainted", False)) or (bool(taint_provider()) if taint_provider is not None else False)
         if is_privileged_memory(layer, key):
             return ToolResult(
                 call_id="",
@@ -2038,9 +1982,7 @@ def register_memory_tools(
     registry.register(
         ToolSpec(
             name="memory_propose_preference",
-            description=(
-                "Propose a standing procedural preference or rule requiring human approval."
-            ),
+            description=("Propose a standing procedural preference or rule requiring human approval."),
             risk_level=ActionRiskLevel.PRIVILEGED_IRREVERSIBLE,
             input_schema={
                 "type": "object",

@@ -31,9 +31,7 @@ def register_blob_read_tool(
 
     def _handle_blob_read(args: dict[str, Any]) -> ToolResult:
         raw_digest = str(args.get("blob_sha256") or "").strip().lower()
-        if not (8 <= len(raw_digest) <= 64) or any(
-            c not in "0123456789abcdef" for c in raw_digest
-        ):
+        if not (8 <= len(raw_digest) <= 64) or any(c not in "0123456789abcdef" for c in raw_digest):
             return ToolResult(
                 call_id="",
                 tool_name="blob_read",

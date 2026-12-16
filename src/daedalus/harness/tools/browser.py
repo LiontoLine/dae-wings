@@ -241,9 +241,7 @@ def register_browser_tools(
         if not connector_id:
             return {}
         if connectors is None:
-            raise BoundaryViolation(
-                f"connector {connector_id!r} requested but no ConnectorVault is configured"
-            )
+            raise BoundaryViolation(f"connector {connector_id!r} requested but no ConnectorVault is configured")
         return connectors.build_auth_headers(
             connector_id,
             tool_name=tool_name,
@@ -360,8 +358,7 @@ def register_browser_tools(
         ToolSpec(
             name="browser_browse",
             description=(
-                "Read-only isolated browser inspection of an allowlisted URL "
-                "(output is always marked tainted)."
+                "Read-only isolated browser inspection of an allowlisted URL (output is always marked tainted)."
             ),
             risk_level=ActionRiskLevel.READ_ONLY,
             requires_network=True,

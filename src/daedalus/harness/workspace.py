@@ -95,9 +95,7 @@ class LocalDirWorkspace:
         if matches_any(ALWAYS_DENIED_PATHS, rel_resolved):
             raise BoundaryViolation(f"resolved path denied by platform policy: {rel_resolved}")
         if for_write and self.readonly_globs and matches_any(self.readonly_globs, rel_resolved):
-            raise BoundaryViolation(
-                f"path is protected read-only source and cannot be modified: {rel_resolved}"
-            )
+            raise BoundaryViolation(f"path is protected read-only source and cannot be modified: {rel_resolved}")
         if for_write and self.writable_globs and not matches_any(self.writable_globs, rel_resolved):
             raise BoundaryViolation(f"path outside workspace writable scope: {rel_resolved}")
         return candidate

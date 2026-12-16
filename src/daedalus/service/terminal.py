@@ -25,6 +25,7 @@ HELP = """/start       开启后端       /stop        保存断点并关闭后�
 
 def _api(settings, path: str, body=None):
     from daedalus.service.access import owner_headers
+
     host = settings.service.host
     if host in {"0.0.0.0", "::"}:
         host = "127.0.0.1"
@@ -37,9 +38,7 @@ def _api(settings, path: str, body=None):
         method="POST" if body is not None else "GET",
     )
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
-            request, timeout=10
-        ) as response:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         try:
@@ -104,9 +103,7 @@ def _review(settings, run_id, read, output):
         if Path(health["workspace"]).resolve() != settings.workspace.root_path.resolve():
             raise DaedalusError("后端与终端的工作区不同，拒绝签署恢复审查")
         with EventStore(settings.workspace.database_path) as store:
-            signature = OwnerRegistry.for_store(store).sign(
-                reviewer, view["review_statement_digest"]
-            )
+            signature = OwnerRegistry.for_store(store).sign(reviewer, view["review_statement_digest"])
     _api(
         settings,
         f"/api/runs/{encoded}/recovery-review",
@@ -150,9 +147,7 @@ def run_console(*, config_path="", open_browser=False, restart=False, read=None,
                 print("已退出控制台，后端保持原状态。", file=output)
                 return 0
             if action in {"start", "stop", "restart", "status", "open"}:
-                result = command(
-                    "start" if action == "open" else action, config, open_browser=action == "open"
-                )
+                result = command("start" if action == "open" else action, config, open_browser=action == "open")
                 print(result.get("message", result["status"]), file=output)
                 if action in {"start", "restart"} and result["status"] == "running":
                     _reminders(settings, output)

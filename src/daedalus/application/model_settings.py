@@ -60,9 +60,7 @@ def _validate_model_host_safety(host: str) -> None:
         if sockaddr and isinstance(sockaddr[0], str):
             resolved_reason = _forbidden_model_ip_reason(sockaddr[0])
             if resolved_reason:
-                raise ModelOverrideRejected(
-                    f"主机 {host!r} 解析到了受禁地址：{resolved_reason}"
-                )
+                raise ModelOverrideRejected(f"主机 {host!r} 解析到了受禁地址：{resolved_reason}")
 
 
 def is_loopback_host(host: str) -> bool:
@@ -204,12 +202,7 @@ def build(
     if not parsed.hostname:
         raise ModelOverrideRejected("模型接口地址缺少有效主机名")
     _validate_model_host_safety(parsed.hostname.lower())
-    if (
-        parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
         raise ModelOverrideRejected("接口地址请填写 API 根地址；密钥需放在单独字段，不能写入 URL")
     try:
         _ = parsed.port
@@ -223,16 +216,13 @@ def build(
 
     if is_secret_key(cleaned_model) or cleaned_model.startswith("sk-"):
         raise ModelOverrideRejected(
-            "模型名看起来是一把密钥。密钥请填在单独的「API key」栏里，"
-            "否则它会被当成模型名发出去并写进记录。"
+            "模型名看起来是一把密钥。密钥请填在单独的「API key」栏里，否则它会被当成模型名发出去并写进记录。"
         )
     if len(cleaned_model) > 200:
         raise ModelOverrideRejected("模型名过长（超过 200 字符）")
 
     if not MIN_TIMEOUT_SEC <= timeout_sec <= MAX_TIMEOUT_SEC:
-        raise ModelOverrideRejected(
-            f"超时必须在 {MIN_TIMEOUT_SEC}–{MAX_TIMEOUT_SEC} 秒之间，收到 {timeout_sec}"
-        )
+        raise ModelOverrideRejected(f"超时必须在 {MIN_TIMEOUT_SEC}–{MAX_TIMEOUT_SEC} 秒之间，收到 {timeout_sec}")
     if api_key_env and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", api_key_env):
         raise ModelOverrideRejected("密钥环境变量名称无效，请仅填写变量名")
     if role and not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", role):
@@ -258,9 +248,7 @@ def build(
     return candidate
 
 
-def report(
-    settings, override: ModelOverride | None, overrides: dict | None = None
-) -> dict[str, object]:
+def report(settings, override: ModelOverride | None, overrides: dict | None = None) -> dict[str, object]:
     """What the console shows: the effective endpoint per role, and where each value came from.
 
     Reported rather than assumed, because "which model is answering?" has three possible answers
@@ -277,9 +265,7 @@ def report(
     if override is not None:
         names.update(("planner", "coder", "reviewer") if not override.role else (override.role,))
     for name in sorted(names):
-        effective = overrides.get(name) or (
-            override if override is not None and override.applies_to(name) else None
-        )
+        effective = overrides.get(name) or (override if override is not None and override.applies_to(name) else None)
         if effective is not None:
             roles.append(
                 {
@@ -308,9 +294,7 @@ def report(
             continue
         provider = settings.providers[name]
         configured_broker = (
-            SecretBroker()
-            if provider.api_format == "openai_chat" and provider.provider == "custom"
-            else broker
+            SecretBroker() if provider.api_format == "openai_chat" and provider.provider == "custom" else broker
         )
         has_env = bool(provider.api_key_env) and configured_broker.available(provider.api_key_env)
         roles.append(
@@ -320,9 +304,7 @@ def report(
                 "model": provider.model,
                 "timeout_sec": provider.timeout_sec,
                 "source": "配置文件",
-                "key": f"环境变量 {provider.api_key_env}"
-                if has_env
-                else f"环境变量 {provider.api_key_env} 未设置",
+                "key": f"环境变量 {provider.api_key_env}" if has_env else f"环境变量 {provider.api_key_env} 未设置",
                 "loopback": is_loopback_host((urlparse(provider.base_url).hostname or "").lower()),
                 "host": (urlparse(provider.base_url).hostname or "").lower(),
                 "api_format": provider.api_format,

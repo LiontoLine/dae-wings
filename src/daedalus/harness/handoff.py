@@ -31,6 +31,7 @@ from daedalus.harness.contracts import (
     ProgressArtifact,
     WorkspaceKind,
     classify_pause_block_reason,
+    record_to_dict,
 )
 from daedalus.harness.outbox import OutboxRecord, ToolOutbox
 from daedalus.infrastructure.blob_store import BlobRef, ContentAddressedBlobStore
@@ -145,9 +146,7 @@ def _decode_constraints_envelope(
         constraints = MissionConstraints.from_dict(parsed["constraints"])
         raw_steering = parsed.get("steering") or []
         steering = tuple(
-            SteeringDirective.from_dict(item, mission_id=mission_id)
-            for item in raw_steering
-            if isinstance(item, dict)
+            SteeringDirective.from_dict(item, mission_id=mission_id) for item in raw_steering if isinstance(item, dict)
         )
         taint_cleared = str(parsed.get("taint_cleared_at_session", ""))
         return version, constraints, steering, taint_cleared
@@ -237,20 +236,7 @@ class SessionRecord:
     updated_at: str
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "session_id": self.session_id,
-            "mission_id": self.mission_id,
-            "parent_session_id": self.parent_session_id,
-            "status": self.status.value,
-            "spec_digest": self.spec_digest,
-            "progress_blob_sha256": self.progress_blob_sha256,
-            "tainted": self.tainted,
-            "turn_count": self.turn_count,
-            "tokens_used": self.tokens_used,
-            "started_at": self.started_at,
-            "finished_at": self.finished_at,
-            "updated_at": self.updated_at,
-        }
+        return record_to_dict(self)
 
     @staticmethod
     def from_row(row: Any) -> SessionRecord:
@@ -316,18 +302,14 @@ def validate_progress_artifact(
     """Validate structural bounds, identity binding, and anti-drift monotonicity."""
     if artifact.mission_id != expected_mission_id:
         raise HandoffDriftError(
-            f"progress artifact mission_id mismatch: {artifact.mission_id!r} != "
-            f"{expected_mission_id!r}"
+            f"progress artifact mission_id mismatch: {artifact.mission_id!r} != {expected_mission_id!r}"
         )
     if artifact.session_id != expected_session_id:
         raise HandoffDriftError(
-            f"progress artifact session_id mismatch: {artifact.session_id!r} != "
-            f"{expected_session_id!r}"
+            f"progress artifact session_id mismatch: {artifact.session_id!r} != {expected_session_id!r}"
         )
     if expected_constraints_digest and artifact.constraints_digest != expected_constraints_digest:
-        raise HandoffDriftError(
-            "progress artifact constraints_digest drifted from active mission constraints"
-        )
+        raise HandoffDriftError("progress artifact constraints_digest drifted from active mission constraints")
 
     for label, values in (
         ("completed_items", artifact.completed_items),
@@ -339,29 +321,21 @@ def validate_progress_artifact(
             raise HandoffDriftError(f"{label} exceeds {MAX_ARTIFACT_ITEMS} items")
         for item in values:
             if len(str(item)) > MAX_ARTIFACT_ITEM_CHARS:
-                raise HandoffDriftError(
-                    f"{label} item exceeds {MAX_ARTIFACT_ITEM_CHARS} characters"
-                )
+                raise HandoffDriftError(f"{label} item exceeds {MAX_ARTIFACT_ITEM_CHARS} characters")
 
     encoded = json.dumps(artifact.to_dict(), ensure_ascii=False).encode("utf-8")
     if len(encoded) > MAX_ARTIFACT_JSON_BYTES:
-        raise HandoffDriftError(
-            f"progress artifact serialized size {len(encoded)} exceeds {MAX_ARTIFACT_JSON_BYTES}"
-        )
+        raise HandoffDriftError(f"progress artifact serialized size {len(encoded)} exceeds {MAX_ARTIFACT_JSON_BYTES}")
 
     completed_set = set(artifact.completed_items)
     overlap = completed_set & set(artifact.pending_items)
     if overlap:
-        raise HandoffDriftError(
-            f"completed items reappeared in pending_items: {sorted(overlap)[:3]}"
-        )
+        raise HandoffDriftError(f"completed items reappeared in pending_items: {sorted(overlap)[:3]}")
 
     if previous is not None and not allow_completed_reset:
         missing = [item for item in previous.completed_items if item not in completed_set]
         if missing:
-            raise HandoffDriftError(
-                f"previously verified completed items dropped silently: {missing[:3]}"
-            )
+            raise HandoffDriftError(f"previously verified completed items dropped silently: {missing[:3]}")
 
 
 def _artifact_json_size(artifact: ProgressArtifact) -> int:
@@ -540,11 +514,7 @@ def merge_progress_artifact(
     merged_completed = _normalize_items_lossless((*prior_completed, *completed_items))
     completed_set = set(merged_completed)
     filtered_pending = _normalize_items_lossless(
-        tuple(
-            item
-            for item in pending_items
-            if " ".join(str(item).strip().split()) not in completed_set
-        )
+        tuple(item for item in pending_items if " ".join(str(item).strip().split()) not in completed_set)
     )
     merged_facts = _normalize_items_lossless((*prior_facts, *verified_facts))
     cleaned_blockers = _normalize_items_lossless(open_blockers)
@@ -618,9 +588,7 @@ class ColdStartBundle:
         if m.steering_history:
             lines.append("HUMAN_STEERING_DIRECTIVES (AUTHORITATIVE):")
             for directive in m.steering_history[-8:]:
-                lines.append(
-                    f"  - [v{directive.version} by {directive.actor}] {directive.instruction}"
-                )
+                lines.append(f"  - [v{directive.version} by {directive.actor}] {directive.instruction}")
 
         if self.pending_outbox:
             lines.append("PENDING_APPROVAL_OUTBOX:")
@@ -683,9 +651,7 @@ class MissionManager:
             meta_row = conn.execute(
                 "SELECT value FROM harness_meta WHERE key = 'archive_index_backfilled_v1'"
             ).fetchone()
-            index_has_rows = conn.execute(
-                "SELECT 1 FROM mission_archive_index LIMIT 1"
-            ).fetchone() is not None
+            index_has_rows = conn.execute("SELECT 1 FROM mission_archive_index LIMIT 1").fetchone() is not None
             sessions_exist = conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is not None
             # Run backfill once on upgraded DBs (or if archive index was cleared while sessions exist);
             # skip scanning historical events on normal warm startups!
@@ -911,9 +877,7 @@ class MissionManager:
         mid = mission_id.strip() or new_id("mission")
         now = utc_now()
         today = now[:10]
-        effective_daily = (
-            cfg.max_daily_tokens if daily_token_limit is None else max(0, int(daily_token_limit))
-        )
+        effective_daily = cfg.max_daily_tokens if daily_token_limit is None else max(0, int(daily_token_limit))
         envelope = _encode_constraints_envelope(version=1, constraints=cfg, steering=())
 
         with self.store.transaction() as conn:
@@ -1009,9 +973,7 @@ class MissionManager:
         """Start or resume a bounded session with verified cold-start handoff context."""
         now = now_override or utc_now()
         today = now[:10]
-        is_auto_trigger = (not allow_resume_from_user_pause) or str(actor or "").strip().lower().startswith(
-            "trigger:"
-        )
+        is_auto_trigger = (not allow_resume_from_user_pause) or str(actor or "").strip().lower().startswith("trigger:")
 
         with self.store.transaction() as conn:
             m_row = conn.execute(
@@ -1023,8 +985,7 @@ class MissionManager:
             mission = MissionRecord.from_row(m_row)
             if mission.status in RUN_TERMINAL:
                 raise HandoffError(
-                    f"cannot start session on terminal mission {mission_id!r} "
-                    f"(status={mission.status.value})"
+                    f"cannot start session on terminal mission {mission_id!r} (status={mission.status.value})"
                 )
             if is_auto_trigger:
                 # Re-check pause / approval / event-wait authority INSIDE the write transaction
@@ -1042,10 +1003,7 @@ class MissionManager:
                     "SELECT * FROM sessions WHERE session_id = ?",
                     (mission.active_session_id,),
                 ).fetchone()
-                if (
-                    active_row is not None
-                    and SessionRecord.from_row(active_row).status is RunState.RUNNING
-                ):
+                if active_row is not None and SessionRecord.from_row(active_row).status is RunState.RUNNING:
                     raise HandoffError(
                         f"mission {mission_id!r} already has active RUNNING session "
                         f"{mission.active_session_id!r}; call recover_crashed_session() first"
@@ -1087,10 +1045,7 @@ class MissionManager:
                             prev_session,
                             expected_mission_id=mission_id,
                         )
-                    if (
-                        prev_session.tainted
-                        and mission.taint_cleared_at_session != prev_session.session_id
-                    ):
+                    if prev_session.tainted and mission.taint_cleared_at_session != prev_session.session_id:
                         inherited_taint = True
 
             session_id = new_id("sess")
@@ -1347,9 +1302,7 @@ class MissionManager:
             ).fetchone()
             mission = MissionRecord.from_row(m_row)
             if mission.active_session_id and mission.active_session_id != session.session_id:
-                raise HandoffDriftError(
-                    f"session {session_id!r} lost ownership of mission {mission.mission_id!r}"
-                )
+                raise HandoffDriftError(f"session {session_id!r} lost ownership of mission {mission.mission_id!r}")
             if mission.status is not RunState.RUNNING or session.status is not RunState.RUNNING:
                 raise HandoffDriftError(
                     f"session {session_id!r} cannot checkpoint while mission={mission.status.value}, "
@@ -1478,9 +1431,7 @@ class MissionManager:
             mission = MissionRecord.from_row(m_row)
 
             if mission.active_session_id and mission.active_session_id != session.session_id:
-                raise HandoffDriftError(
-                    f"session {session_id!r} lost ownership of mission {mission.mission_id!r}"
-                )
+                raise HandoffDriftError(f"session {session_id!r} lost ownership of mission {mission.mission_id!r}")
             if mission.status is not RunState.RUNNING or session.status is not RunState.RUNNING:
                 raise HandoffDriftError(
                     f"session {session_id!r} cannot record handoff while mission={mission.status.value}, "
@@ -1505,17 +1456,11 @@ class MissionManager:
             pre_completed = set(artifact.completed_items)
             pre_overlap = pre_completed & set(artifact.pending_items)
             if pre_overlap:
-                raise HandoffDriftError(
-                    f"completed items reappeared in pending_items: {sorted(pre_overlap)[:3]}"
-                )
+                raise HandoffDriftError(f"completed items reappeared in pending_items: {sorted(pre_overlap)[:3]}")
             if previous_progress is not None and not allow_completed_reset:
-                pre_missing = [
-                    item for item in previous_progress.completed_items if item not in pre_completed
-                ]
+                pre_missing = [item for item in previous_progress.completed_items if item not in pre_completed]
                 if pre_missing:
-                    raise HandoffDriftError(
-                        f"previously verified completed items dropped silently: {pre_missing[:3]}"
-                    )
+                    raise HandoffDriftError(f"previously verified completed items dropped silently: {pre_missing[:3]}")
 
             bounded_artifact, archive_ref, compacted_completed = compact_progress_artifact(
                 artifact,
@@ -1654,9 +1599,7 @@ class MissionManager:
                 raise HandoffError(f"unknown mission_id: {mission_id!r}")
             mission = MissionRecord.from_row(m_row)
             if mission.status is not RunState.RUNNING or not mission.active_session_id:
-                raise HandoffError(
-                    f"mission {mission_id!r} is not RUNNING (status={mission.status.value})"
-                )
+                raise HandoffError(f"mission {mission_id!r} is not RUNNING (status={mission.status.value})")
             if expected_session_id and mission.active_session_id != expected_session_id:
                 raise HandoffError(
                     f"mission {mission_id!r} active_session_id={mission.active_session_id!r} "
@@ -1885,31 +1828,27 @@ class MissionManager:
             payload={"status": next_state.value, "reason": reason[:240]},
         )
 
-    def pause_mission(
+    def _transition_mission(
         self,
         mission_id: str,
         *,
-        actor: str = "user",
-        reason: str = "paused_by_user",
+        transition_event: str,
+        event_type: str,
+        actor: str,
+        reason: str,
+        close_session: bool,
     ) -> MissionRecord:
         now = utc_now()
         with self.store.transaction() as conn:
-            m_row = conn.execute(
-                "SELECT * FROM missions WHERE mission_id = ?",
-                (mission_id,),
-            ).fetchone()
+            m_row = conn.execute("SELECT * FROM missions WHERE mission_id = ?", (mission_id,)).fetchone()
             if m_row is None:
                 raise HandoffError(f"unknown mission_id: {mission_id!r}")
             mission = MissionRecord.from_row(m_row)
-            next_state = resolve_run_transition(mission.status, "RunPaused")
-            self._close_active_running_session_locked(
-                conn,
-                mission,
-                next_state=next_state,
-                actor=actor,
-                reason=reason,
-                now=now,
-            )
+            next_state = resolve_run_transition(mission.status, transition_event)
+            if close_session:
+                self._close_active_running_session_locked(
+                    conn, mission, next_state=next_state, actor=actor, reason=reason, now=now
+                )
             conn.execute(
                 "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
                 (next_state.value, now, mission_id),
@@ -1917,95 +1856,46 @@ class MissionManager:
             self._append_mission_event(
                 mission_id=mission_id,
                 execution_id=mission.active_session_id or mission_id,
-                event_type="MissionPaused",
+                event_type=event_type,
                 actor=actor,
                 payload={"reason": reason[:240]},
             )
             return MissionRecord.from_row(
-                conn.execute(
-                    "SELECT * FROM missions WHERE mission_id = ?",
-                    (mission_id,),
-                ).fetchone()
+                conn.execute("SELECT * FROM missions WHERE mission_id = ?", (mission_id,)).fetchone()
             )
+
+    def pause_mission(self, mission_id: str, *, actor: str = "user", reason: str = "paused_by_user") -> MissionRecord:
+        return self._transition_mission(
+            mission_id,
+            transition_event="RunPaused",
+            event_type="MissionPaused",
+            actor=actor,
+            reason=reason,
+            close_session=True,
+        )
 
     def cancel_mission(
-        self,
-        mission_id: str,
-        *,
-        actor: str = "user",
-        reason: str = "cancelled_by_user",
+        self, mission_id: str, *, actor: str = "user", reason: str = "cancelled_by_user"
     ) -> MissionRecord:
-        now = utc_now()
-        with self.store.transaction() as conn:
-            m_row = conn.execute(
-                "SELECT * FROM missions WHERE mission_id = ?",
-                (mission_id,),
-            ).fetchone()
-            if m_row is None:
-                raise HandoffError(f"unknown mission_id: {mission_id!r}")
-            mission = MissionRecord.from_row(m_row)
-            next_state = resolve_run_transition(mission.status, "RunCancelled")
-            self._close_active_running_session_locked(
-                conn,
-                mission,
-                next_state=next_state,
-                actor=actor,
-                reason=reason,
-                now=now,
-            )
-            conn.execute(
-                "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
-                (next_state.value, now, mission_id),
-            )
-            self._append_mission_event(
-                mission_id=mission_id,
-                execution_id=mission.active_session_id or mission_id,
-                event_type="MissionCancelled",
-                actor=actor,
-                payload={"reason": reason[:240]},
-            )
-            return MissionRecord.from_row(
-                conn.execute(
-                    "SELECT * FROM missions WHERE mission_id = ?",
-                    (mission_id,),
-                ).fetchone()
-            )
+        return self._transition_mission(
+            mission_id,
+            transition_event="RunCancelled",
+            event_type="MissionCancelled",
+            actor=actor,
+            reason=reason,
+            close_session=True,
+        )
 
-    def reopen_mission(
-        self,
-        mission_id: str,
-        *,
-        actor: str = "user",
-        reason: str = "user_followup",
-    ) -> MissionRecord:
+    def reopen_mission(self, mission_id: str, *, actor: str = "user", reason: str = "user_followup") -> MissionRecord:
         """Reopen a COMPLETED or FAILED conversation thread into PAUSED for follow-up/retry."""
-        now = utc_now()
-        with self.store.transaction() as conn:
-            m_row = conn.execute(
-                "SELECT * FROM missions WHERE mission_id = ?",
-                (mission_id,),
-            ).fetchone()
-            if m_row is None:
-                raise HandoffError(f"unknown mission_id: {mission_id!r}")
-            mission = MissionRecord.from_row(m_row)
-            next_state = resolve_run_transition(mission.status, "MissionReopened")
-            conn.execute(
-                "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
-                (next_state.value, now, mission_id),
-            )
-            self._append_mission_event(
-                mission_id=mission_id,
-                execution_id=mission.active_session_id or mission_id,
-                event_type="MissionReopened",
-                actor=actor,
-                payload={"reason": reason[:240]},
-            )
-            return MissionRecord.from_row(
-                conn.execute(
-                    "SELECT * FROM missions WHERE mission_id = ?",
-                    (mission_id,),
-                ).fetchone()
-            )
+        return self._transition_mission(
+            mission_id,
+            transition_event="MissionReopened",
+            event_type="MissionReopened",
+            actor=actor,
+            reason=reason,
+            close_session=False,
+        )
 
     def steer_mission(
         self,
@@ -2033,9 +1923,7 @@ class MissionManager:
                 raise HandoffError(f"unknown mission_id: {mission_id!r}")
             mission = MissionRecord.from_row(m_row)
             if mission.status in RUN_TERMINAL:
-                raise HandoffError(
-                    f"cannot steer terminal mission {mission_id!r} (status={mission.status.value})"
-                )
+                raise HandoffError(f"cannot steer terminal mission {mission_id!r} (status={mission.status.value})")
 
             prev_digest = mission.constraints.digest()
             next_constraints = updated_constraints or mission.constraints

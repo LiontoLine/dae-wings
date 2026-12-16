@@ -30,9 +30,7 @@ def command(*args):
         # Keep diagnostic text bounded; never return an entire launchctl environment dump.
         from daedalus.infrastructure.redact import redact_text
 
-        raise DaedalusError(
-            "launchctl 操作失败: " + redact_text(result.stderr)[:700], exit_code=result.returncode
-        )
+        raise DaedalusError("launchctl 操作失败: " + redact_text(result.stderr)[:700], exit_code=result.returncode)
     return result.stdout
 
 

@@ -44,11 +44,7 @@ def token_usage_details(usage: Any) -> dict[str, Any]:
         "candidatesTokenCount",
         "thoughtsTokenCount",
     }
-    result = {
-        key: value
-        for key, value in usage.items()
-        if key in keys and type(value) is int and value >= 0
-    }
+    result = {key: value for key, value in usage.items() if key in keys and type(value) is int and value >= 0}
     for key in (
         "prompt_tokens_details",
         "completion_tokens_details",
@@ -60,9 +56,7 @@ def token_usage_details(usage: Any) -> dict[str, Any]:
             selected = {
                 name: value
                 for name, value in details.items()
-                if name in {"cached_tokens", "reasoning_tokens"}
-                and type(value) is int
-                and value >= 0
+                if name in {"cached_tokens", "reasoning_tokens"} and type(value) is int and value >= 0
             }
             if selected:
                 result[key] = selected
@@ -169,7 +163,10 @@ class TokenBudget:
         return total
 
     def _pool_delta_locked(
-        self, pool: str, headroom: int, scope: tuple[str, int] | None = None,
+        self,
+        pool: str,
+        headroom: int,
+        scope: tuple[str, int] | None = None,
     ) -> int:
         if not pool or headroom <= 0:
             return headroom
@@ -233,9 +230,7 @@ class TokenBudget:
         run_add = estimated + self._pool_delta_locked(pool, headroom, None)
         if step_used + step_reserved + step_add > step_limit:
             raise ModelBudgetExceeded(
-                f"per-step token budget would be exceeded: "
-                f"{step_used}+{step_reserved}+{step_add} > "
-                f"{step_limit}",
+                f"per-step token budget would be exceeded: {step_used}+{step_reserved}+{step_add} > {step_limit}",
                 used=step_used,
                 reserved=step_reserved,
                 limit=step_limit,
@@ -297,9 +292,7 @@ class TokenBudget:
                         del self._pool_reservations[ticket.pool]
             ticket.active = False
 
-    def record(
-        self, completion: Completion, *, reservation: _TokenReservation | None = None
-    ) -> None:
+    def record(self, completion: Completion, *, reservation: _TokenReservation | None = None) -> None:
         if any(
             type(n) is not int or n < 0
             for n in (
@@ -336,9 +329,7 @@ class TokenBudget:
             with suppress(Exception):  # observability must never break a run
                 self.on_record(completion)
 
-    def record_error(
-        self, error: Exception, *, reservation: _TokenReservation | None = None
-    ) -> None:
+    def record_error(self, error: Exception, *, reservation: _TokenReservation | None = None) -> None:
         """Charge reported usage from a failed response; never invent missing usage."""
         usage = getattr(error, "context", {}).get("usage")
         if isinstance(usage, dict):
@@ -423,9 +414,7 @@ def budgeted_completion(
     estimate = (
         estimated
         if estimated is not None
-        else (
-            sum(len(message.content) for message in messages) + options.get("max_tokens", 4096) + 64
-        )
+        else (sum(len(message.content) for message in messages) + options.get("max_tokens", 4096) + 64)
     )
     with budget.reservation(estimate, headroom=headroom, pool=headroom_pool) as ticket:
         try:

@@ -101,9 +101,7 @@ def register_source_tools(
                     continue
                 parsed = parse_markdown_document(text)
                 for task in parsed["open_tasks"]:
-                    cite_target = (
-                        f"{item['path']}#{task['heading']}" if task["heading"] else item["path"]
-                    )
+                    cite_target = f"{item['path']}#{task['heading']}" if task["heading"] else item["path"]
                     tasks.append(
                         {
                             "path": item["path"],

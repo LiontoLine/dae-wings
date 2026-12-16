@@ -52,18 +52,14 @@ class ServiceLifecycle:
             "note": "",
             "automatic_resume": False,
         }
-        self.startup_runs = [
-            str(r["run_id"]) for r in store.list_runs() if r["status"] not in TERMINAL_RUNS
-        ]
+        self.startup_runs = [str(r["run_id"]) for r in store.list_runs() if r["status"] not in TERMINAL_RUNS]
         atomic_json(self.path, self.record)
 
     def stopping(self, note: str = "用户关闭服务"):
         with self.lock:
             if self.record["status"] != "running":
                 return
-            self.record.update(
-                status="stopping", note=redact_text(note)[:2000], stop_requested_at=utc_now()
-            )
+            self.record.update(status="stopping", note=redact_text(note)[:2000], stop_requested_at=utc_now())
             atomic_json(self.path, self.record)
 
     def stopped(self):

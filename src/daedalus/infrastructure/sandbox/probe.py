@@ -58,8 +58,7 @@ class DriverChoice:
             "reason": self.reason,
             "isolation": self.report.describe(),
             "considered": [
-                {"driver": name, "available": available, "why": why}
-                for name, available, why in self.considered
+                {"driver": name, "available": available, "why": why} for name, available, why in self.considered
             ],
         }
 
@@ -86,9 +85,7 @@ class DriverRegistry:
         try:
             return self.drivers[name]
         except KeyError:
-            raise IsolationUnavailable(
-                f"unknown sandbox driver {name!r}; known: {sorted(self.drivers)}"
-            ) from None
+            raise IsolationUnavailable(f"unknown sandbox driver {name!r}; known: {sorted(self.drivers)}") from None
 
     def probe_all(self, boundary: BoundarySpec | None = None) -> list[IsolationReport]:
         reports: list[IsolationReport] = []
@@ -107,9 +104,7 @@ class DriverRegistry:
         """Pick a driver, or refuse. There is no silent downgrade."""
         wanted = (requested or boundary.isolation or "auto").strip().lower()
         if wanted not in ISOLATION_LEVELS:
-            raise IsolationUnavailable(
-                f"unknown isolation level {requested!r}; known: {list(ISOLATION_LEVELS)}"
-            )
+            raise IsolationUnavailable(f"unknown isolation level {requested!r}; known: {list(ISOLATION_LEVELS)}")
 
         considered: list[tuple[str, bool, str]] = []
         if wanted not in {"auto", "auto-strict"}:
@@ -120,11 +115,7 @@ class DriverRegistry:
                 raise IsolationUnavailable(
                     f"isolation level {wanted!r} was requested but is unavailable: "
                     f"{report.detail}"
-                    + (
-                        " Missing: " + "; ".join(report.missing_prerequisites)
-                        if report.missing_prerequisites
-                        else ""
-                    ),
+                    + (" Missing: " + "; ".join(report.missing_prerequisites) if report.missing_prerequisites else ""),
                     requested=wanted,
                     missing=list(report.missing_prerequisites),
                 )

@@ -20,9 +20,7 @@ def _allow_local_preview_framing(request: Request, enabled: bool) -> bool:
 
 def _apply_preview_frame_headers(response: HTMLResponse) -> None:
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
-    response.headers["Content-Security-Policy"] = (
-        "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
-    )
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
 
 
 def console_router(state: Any, templates: Any) -> APIRouter:

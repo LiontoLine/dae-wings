@@ -84,9 +84,7 @@ def request_control(settings, action: str, note: str = "") -> dict:
     if action not in {"stop", "restart"}:
         raise DaedalusError("只支持停止或重启服务")
     if not managed_control(settings)["managed"]:
-        raise DaedalusError(
-            "此进程由旧启动方式运行，尚未接入终端管理；请通过 daedalus 启动新版托管服务"
-        )
+        raise DaedalusError("此进程由旧启动方式运行，尚未接入终端管理；请通过 daedalus 启动新版托管服务")
     _, state_path, request_path = _paths(settings)
     state = _read(state_path)
     atomic_json(
@@ -124,8 +122,10 @@ def _health(settings, child_pid: int) -> dict:
     if host in {"0.0.0.0", "::"}:
         host = "127.0.0.1"
     from daedalus.service.access import owner_headers
-    request = urllib.request.Request(f"http://{host}:{settings.service.port}/api/health",
-                                     headers=owner_headers(settings))
+
+    request = urllib.request.Request(
+        f"http://{host}:{settings.service.port}/api/health", headers=owner_headers(settings)
+    )
     with opener.open(request, timeout=2) as response:
         payload = json.load(response)
     if payload.get("process_id") != child_pid or not payload.get("service_session_id"):
@@ -154,10 +154,13 @@ def supervise(config: Path, *, ready_timeout: float = 30, lock_timeout: float = 
         # Import/validate the replacement before its owner is asked to release the lock.
         from daedalus.service.access import AccessControl
         from daedalus.service.app import create_app  # noqa: F401 - dependency preflight only
+
         AccessControl(settings).validate_bind()
         standby = directory / f"standby-{os.getpid()}.json"
-        atomic_json(standby, {"pid": os.getpid(), "config": str(config.resolve()),
-                             "controller_version": 2, "automatic_resume": False})
+        atomic_json(
+            standby,
+            {"pid": os.getpid(), "config": str(config.resolve()), "controller_version": 2, "automatic_resume": False},
+        )
     else:
         standby = None
     stop = threading.Event()
@@ -230,17 +233,16 @@ def supervise(config: Path, *, ready_timeout: float = 30, lock_timeout: float = 
             # No forced kill: a running atomic step is allowed to settle and save its receipts.
             code = child.wait()
             session = _read(directory / "session.json")
-            saved = (
-                session.get("session_id") == state.get("session_id")
-                and session.get("checkpoint_saved") is True
-            )
+            saved = session.get("session_id") == state.get("session_id") and session.get("checkpoint_saved") is True
             raw_code = code
             # Uvicorn can restore SIGTERM after completing its graceful shutdown.
             # Accept that signal exit only with this session's checkpoint acknowledgement.
             if code == -signal.SIGTERM and saved:
                 code = 0
             state.update(
-                status="stopped", exit_code=code, raw_exit_code=raw_code,
+                status="stopped",
+                exit_code=code,
+                raw_exit_code=raw_code,
                 checkpoint_saved=saved,
             )
             atomic_json(state_path, state)
@@ -299,20 +301,13 @@ def command(action: str, config: Path, *, open_browser=False, wait_timeout=35) -
             if current.get("status") == "stopped" and (
                 current.get("checkpoint_saved") is False or current.get("exit_code", 0) != 0
             ):
-                raise DaedalusError(
-                    "服务已退出，但断点保存未获确认；不会自动重开。"
-                    "请检查工作区 .service/service.log"
-                )
+                raise DaedalusError("服务已退出，但断点保存未获确认；不会自动重开。请检查工作区 .service/service.log")
             if current.get("status") == "stopped" and action == "stop":
                 return {
                     "status": "stopped",
                     "message": "已关闭。中断任务已保留，重开后仅提醒，需人工审查。",
                 }
-            if (
-                action == "restart"
-                and current.get("status") == "running"
-                and current.get("backend_pid") != old_pid
-            ):
+            if action == "restart" and current.get("status") == "running" and current.get("backend_pid") != old_pid:
                 return {"status": "running", "message": "已重启，任务等待人工审查。"}
             time.sleep(0.2)
         return {
@@ -331,12 +326,8 @@ def command(action: str, config: Path, *, open_browser=False, wait_timeout=35) -
                 probe.bind((settings.service.host, settings.service.port))
         except OSError as error:
             if error.errno == errno.EADDRINUSE:
-                raise DaedalusError(
-                    "原端口已被占用；输入 /restart 正常关闭旧后端后在同一端口重开"
-                ) from error
-            raise DaedalusError(
-                "无法启动：监听端口被占用或当前终端无监听权限。现有服务未被停止。"
-            ) from error
+                raise DaedalusError("原端口已被占用；输入 /restart 正常关闭旧后端后在同一端口重开") from error
+            raise DaedalusError("无法启动：监听端口被占用或当前终端无监听权限。现有服务未被停止。") from error
         directory.mkdir(parents=True, exist_ok=True)
         supervisor = subprocess.Popen(
             [sys.executable, "-m", "daedalus", "service", "supervise", "--config", str(config)],
@@ -348,20 +339,13 @@ def command(action: str, config: Path, *, open_browser=False, wait_timeout=35) -
         deadline = time.monotonic() + wait_timeout
         while time.monotonic() < deadline:
             current = _read(state_path)
-            if (
-                current.get("supervisor_pid") == supervisor.pid
-                and current.get("status") == "running"
-            ):
+            if current.get("supervisor_pid") == supervisor.pid and current.get("status") == "running":
                 result = {"status": "running", "message": "已开启，启动提醒不会自动恢复任务"}
                 if legacy_stopped:
-                    result["message"] = (
-                        "旧服务已正常关闭，新后端已在原端口开启；中断任务等待人工审查。"
-                    )
+                    result["message"] = "旧服务已正常关闭，新后端已在原端口开启；中断任务等待人工审查。"
                 break
             if supervisor.poll() is not None:
-                raise DaedalusError(
-                    "后端启动失败，详情见工作区 .service/service.log；原有任务未自动运行"
-                )
+                raise DaedalusError("后端启动失败，详情见工作区 .service/service.log；原有任务未自动运行")
             time.sleep(0.2)
         else:
             raise DaedalusError("后端仍在启动，请查看工作区 .service/service.log")

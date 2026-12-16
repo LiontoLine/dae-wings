@@ -43,9 +43,7 @@ class SavedModelProfiles:
         workspace = workspace.resolve()
         self.directory = workspace / ".model-settings"
         self.path = self.directory / "connections.json"
-        service = (
-            "ai.daedalus.models.v1." + hashlib.sha256(str(workspace).encode()).hexdigest()[:32]
-        )
+        service = "ai.daedalus.models.v1." + hashlib.sha256(str(workspace).encode()).hexdigest()[:32]
         self.vault = vault if vault is not None else MacOSKeychain(service)
         self._lock = threading.RLock()
         self.restore_error = ""
@@ -112,9 +110,7 @@ class SavedModelProfiles:
         except SecureCredentialError:
             raise
         except (ValueError, TypeError, KeyError):
-            raise SecureCredentialError(
-                "已保存凭证与连接不匹配，已阻止调用；请重新保存连接"
-            ) from None
+            raise SecureCredentialError("已保存凭证与连接不匹配，已阻止调用；请重新保存连接") from None
 
     def save(self, candidates):
         if not self.vault.supported:
@@ -130,9 +126,7 @@ class SavedModelProfiles:
                     key = self.resolve(candidate) if candidate.credential_ref else candidate.api_key
                     settings = profile_settings(candidate)
                     if key and key in json.dumps(settings, ensure_ascii=False):
-                        raise SecureCredentialError(
-                            "密钥只能填写在 API Key 字段，不能包含在连接配置中"
-                        )
+                        raise SecureCredentialError("密钥只能填写在 API Key 字段，不能包含在连接配置中")
                     ref = uuid.uuid4().hex
                     self.vault.put(ref, json.dumps({"binding": binding(settings), "api_key": key}))
                     created.append(ref)
@@ -159,8 +153,7 @@ class SavedModelProfiles:
                 status = getattr(error, "context", {}).get("os_status")
                 suffix = f"（钥匙串状态 {status}）" if type(status) is int else ""
                 raise SecureCredentialError(
-                    "安全保存失败，请确认系统钥匙串已解锁并允许后端访问；"
-                    "原有模型配置保持有效，未写入明文密钥" + suffix
+                    "安全保存失败，请确认系统钥匙串已解锁并允许后端访问；原有模型配置保持有效，未写入明文密钥" + suffix
                 ) from None
             for ref in old_refs - new_refs:
                 with suppress(SecureCredentialError):
@@ -200,6 +193,4 @@ class SavedModelProfiles:
 
 
 def re_full_ref(value):
-    return (
-        isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)
-    )
+    return isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)

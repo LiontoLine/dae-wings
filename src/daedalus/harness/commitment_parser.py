@@ -54,9 +54,7 @@ _TIME_EXPR = (
 _DEADLINE_WEEKDAY_RE = re.compile(
     rf"(?P<prefix>本|这|下)?周(?P<wd>[一二三四五六日天])\s*{_TIME_EXPR}\s*(?:前|之前|截止)?"
 )
-_DEADLINE_REL_DAY_RE = re.compile(
-    rf"(?P<day>今天|今日|明日|明天|后天)\s*{_TIME_EXPR}\s*(?:前|之前|截止)?"
-)
+_DEADLINE_REL_DAY_RE = re.compile(rf"(?P<day>今天|今日|明日|明天|后天)\s*{_TIME_EXPR}\s*(?:前|之前|截止)?")
 _DEADLINE_MONTH_DAY_RE = re.compile(
     rf"(?:(?P<year>\d{{4}})年)?(?P<month>\d{{1,2}})月(?P<day>\d{{1,2}})[日号]\s*{_TIME_EXPR}\s*(?:前|之前|截止)?"
 )
@@ -171,18 +169,14 @@ def _extract_matches_in_clause(
         elif not prefix and target_date < local_now.date():
             target_date += timedelta(days=7)
         hr, mn, ambig = _resolve_hm(m_wd)
-        dt_utc = datetime(
-            target_date.year, target_date.month, target_date.day, hr, mn, 0, tzinfo=tz
-        ).astimezone(UTC)
+        dt_utc = datetime(target_date.year, target_date.month, target_date.day, hr, mn, 0, tzinfo=tz).astimezone(UTC)
         found.append((m_wd.start(), m_wd.end(), dt_utc, ambig))
 
     for m_rel in _DEADLINE_REL_DAY_RE.finditer(clause):
         delta = {"今天": 0, "今日": 0, "明天": 1, "明日": 1, "后天": 2}[m_rel.group("day")]
         target_date = local_now.date() + timedelta(days=delta)
         hr, mn, ambig = _resolve_hm(m_rel)
-        dt_utc = datetime(
-            target_date.year, target_date.month, target_date.day, hr, mn, 0, tzinfo=tz
-        ).astimezone(UTC)
+        dt_utc = datetime(target_date.year, target_date.month, target_date.day, hr, mn, 0, tzinfo=tz).astimezone(UTC)
         found.append((m_rel.start(), m_rel.end(), dt_utc, ambig))
 
     for m_md in _DEADLINE_MONTH_DAY_RE.finditer(clause):
@@ -287,9 +281,7 @@ def extract_commitment_candidates(
             for idx, (_s_pos, e_pos, _dt_utc, _ambig) in enumerate(future_matches):
                 next_s = future_matches[idx + 1][0] if idx + 1 < len(future_matches) else len(sent)
                 per_match_after.append(sent[e_pos:next_s].strip(" 、和与及，,"))
-            has_per_clause_text = any(
-                len(per_match_after[i]) >= 2 for i in range(len(future_matches) - 1)
-            )
+            has_per_clause_text = any(len(per_match_after[i]) >= 2 for i in range(len(future_matches) - 1))
             tail_context = per_match_after[-1]
             for idx, (s_pos, e_pos, dt_utc, ambig) in enumerate(future_matches):
                 local_label = dt_utc.astimezone(tz).strftime("%Y-%m-%d %H:%M")

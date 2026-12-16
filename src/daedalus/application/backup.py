@@ -117,9 +117,7 @@ def _verify(path: Path) -> _Verification:
         integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         events = int(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
-        last_row = connection.execute(
-            "SELECT event_id FROM events ORDER BY rowid DESC LIMIT 1"
-        ).fetchone()
+        last_row = connection.execute("SELECT event_id FROM events ORDER BY rowid DESC LIMIT 1").fetchone()
         last_event_id = str(last_row["event_id"]) if last_row else ""
         broken: list[str] = []
         for row in connection.execute(
@@ -151,9 +149,7 @@ def _source_state(path: Path) -> tuple[int, str, int]:
     try:
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         events = int(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
-        last_row = connection.execute(
-            "SELECT event_id FROM events ORDER BY rowid DESC LIMIT 1"
-        ).fetchone()
+        last_row = connection.execute("SELECT event_id FROM events ORDER BY rowid DESC LIMIT 1").fetchone()
         return events, (str(last_row["event_id"]) if last_row else ""), version
     finally:
         connection.close()
@@ -269,7 +265,8 @@ def create_backup(
             "backup schema version %s differs from the running version %s%s",
             verification.schema_version,
             SCHEMA_VERSION,
-            " (it will be migrated on open)" if verification.schema_version < SCHEMA_VERSION
+            " (it will be migrated on open)"
+            if verification.schema_version < SCHEMA_VERSION
             else " (this backup was written by a newer Daedalus)",
         )
     if not verification.verified:
@@ -342,8 +339,7 @@ def restore_backup(
     restored = _verify(target)
     if not restored.verified:
         raise BackupError(
-            "the restored database does not verify; the previous one is still at "
-            f"{moved or '<none>'}",
+            f"the restored database does not verify; the previous one is still at {moved or '<none>'}",
             path=str(target),
         )
     logger.info("restored %d events from %s", restored.events, candidate)

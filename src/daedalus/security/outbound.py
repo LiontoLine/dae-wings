@@ -62,9 +62,12 @@ def scan_text(text: str) -> tuple[SecretFinding, ...]:
     objects = list(json_objects(text))
     findings: dict[str, SecretFinding] = {}
     for name, pattern in _PATTERNS:
-        matches = [match for match in pattern.finditer(text)
-                   if not any(start <= match.start() < end for start, end, _ in objects)
-                   and (name != "key_value" or not is_symbolic_secret_reference(text, match))]
+        matches = [
+            match
+            for match in pattern.finditer(text)
+            if not any(start <= match.start() < end for start, end, _ in objects)
+            and (name != "key_value" or not is_symbolic_secret_reference(text, match))
+        ]
         if matches:
             line = text.count("\n", 0, matches[0].start()) + 1
             findings[name] = SecretFinding(kind=name, count=len(matches), sample_line=line)
@@ -82,7 +85,8 @@ def scan_text(text: str) -> tuple[SecretFinding, ...]:
                 for finding in scan_text(item):
                     previous = findings.get(finding.kind)
                     findings[finding.kind] = SecretFinding(
-                        kind=finding.kind, count=finding.count + (previous.count if previous else 0),
+                        kind=finding.kind,
+                        count=finding.count + (previous.count if previous else 0),
                         sample_line=min(line, previous.sample_line) if previous else line,
                     )
     return tuple(findings[name] for name, _ in _PATTERNS if name in findings)
@@ -94,9 +98,7 @@ def scan_added_lines(patch: str) -> tuple[SecretFinding, ...]:
     Deliberately only the added lines: a credential that already existed in the file should not
     block every attempt to edit that file, but introducing one must be caught.
     """
-    added = "\n".join(
-        line[1:] for line in patch.splitlines() if _ADDED_LINE.match(line)
-    )
+    added = "\n".join(line[1:] for line in patch.splitlines() if _ADDED_LINE.match(line))
     return scan_text(added)
 
 

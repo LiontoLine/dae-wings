@@ -43,19 +43,11 @@ class ValidationClaim:
         return digest_of(self.to_dict())
 
     @classmethod
-    def build(
-        cls, report: dict, *, decision: str, review_notes: str, assessments: list | None = None
-    ):
+    def build(cls, report: dict, *, decision: str, review_notes: str, assessments: list | None = None):
         if not isinstance(decision, str) or decision not in {"APPROVE", "REJECT"}:
             raise ValidationError("validation decision must be APPROVE or REJECT")
-        if (
-            not isinstance(review_notes, str)
-            or not review_notes.strip()
-            or len(review_notes) > 4000
-        ):
-            raise ValidationError(
-                "independent review requires concrete notes within 4000 characters"
-            )
+        if not isinstance(review_notes, str) or not review_notes.strip() or len(review_notes) > 4000:
+            raise ValidationError("independent review requires concrete notes within 4000 characters")
         rows = [] if assessments is None else assessments
         if not isinstance(rows, list) or any(
             not isinstance(r, dict)
@@ -70,9 +62,7 @@ class ValidationClaim:
         required = set(report.get("natural_language_criteria", []))
         keys = [r["criterion_id"] for r in rows]
         if set(keys) != required or len(keys) != len(required):
-            raise ValidationError(
-                "every non-executable criterion requires exactly one independent assessment"
-            )
+            raise ValidationError("every non-executable criterion requires exactly one independent assessment")
         if decision == "APPROVE" and any(r["status"] != "MET" for r in rows):
             raise ValidationError("unknown or unmet independent criteria cannot approve delivery")
         return cls(
@@ -97,12 +87,6 @@ def verify_validation_signature(secret: str, claim_digest: str, signature: str) 
     if not signature:
         raise SignatureRequired("independent validation requires a signature")
     if not isinstance(signature, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", signature.strip()):
-        raise SignatureMismatch(
-            "independent validation signature must be 64 hexadecimal characters"
-        )
-    if not hmac.compare_digest(
-        compute_validation_signature(secret, claim_digest), signature.strip().lower()
-    ):
-        raise SignatureMismatch(
-            "independent validation signature does not match this report and claim"
-        )
+        raise SignatureMismatch("independent validation signature must be 64 hexadecimal characters")
+    if not hmac.compare_digest(compute_validation_signature(secret, claim_digest), signature.strip().lower()):
+        raise SignatureMismatch("independent validation signature does not match this report and claim")

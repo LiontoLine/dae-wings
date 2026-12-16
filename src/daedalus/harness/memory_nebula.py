@@ -303,9 +303,7 @@ def build_memory_nebula(
         ).fetchall():
             d = dict(row)
             missions_by_id[str(d["mission_id"])] = d
-        for row in store.connection.execute(
-            "SELECT session_id, mission_id FROM sessions"
-        ).fetchall():
+        for row in store.connection.execute("SELECT session_id, mission_id FROM sessions").fetchall():
             session_to_mission[str(row["session_id"])] = str(row["mission_id"])
     except Exception:  # noqa: BLE001 - resilient if table absent in isolated store tests
         pass
@@ -336,10 +334,7 @@ def build_memory_nebula(
             cold_count += 1
         temp_sum += live_temp
 
-        is_demo = (
-            rec.scope == DEMO_MEMORY_SCOPE
-            or str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX)
-        )
+        is_demo = rec.scope == DEMO_MEMORY_SCOPE or str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX)
         if is_demo:
             demo_count += 1
 
@@ -381,7 +376,8 @@ def build_memory_nebula(
             "updated_at": rec.updated_at,
             "last_accessed_at": rec.last_accessed_at,
             "radius": round(
-                7.5 + min(10.0, rec.importance * 5.0 + math.log1p(rec.access_count) * 2.4 + (2.5 if rec.pinned else 0.0)),
+                7.5
+                + min(10.0, rec.importance * 5.0 + math.log1p(rec.access_count) * 2.4 + (2.5 if rec.pinned else 0.0)),
                 2,
             ),
         }
@@ -456,10 +452,7 @@ def build_memory_nebula(
         for tok in tokens_by_id[mid]:
             doc_freq[tok] += 1
     n_docs = max(1, len(mem_ids))
-    idf: dict[str, float] = {
-        tok: math.log((n_docs + 1.0) / (df + 1.0)) + 1.0
-        for tok, df in doc_freq.items()
-    }
+    idf: dict[str, float] = {tok: math.log((n_docs + 1.0) / (df + 1.0)) + 1.0 for tok, df in doc_freq.items()}
 
     pair_candidates: dict[str, list[tuple[float, str, list[str]]]] = {mid: [] for mid in mem_ids}
     for i in range(len(mem_ids)):

@@ -28,11 +28,7 @@ def _process_read(arguments):
 
 def listening_pid(port: int) -> int | None:
     result = _process_read(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"])
-    pids = {
-        int(line[1:])
-        for line in result.stdout.splitlines()
-        if line.startswith("p") and line[1:].isdigit()
-    }
+    pids = {int(line[1:]) for line in result.stdout.splitlines() if line.startswith("p") and line[1:].isdigit()}
     if len(pids) > 1:
         raise DaedalusError("此端口有多个监听进程，无法确认旧后端，未停止任何进程")
     return next(iter(pids)) if pids else None
@@ -61,13 +57,9 @@ def http_json(settings, path: str, *, post=False):
         host = "127.0.0.1"
     if ":" in host:
         host = "[" + host + "]"
-    request = urllib.request.Request(
-        f"http://{host}:{settings.service.port}{path}", method="POST" if post else "GET"
-    )
+    request = urllib.request.Request(f"http://{host}:{settings.service.port}{path}", method="POST" if post else "GET")
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
-            request, timeout=10
-        ) as response:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as response:
             raw = response.read(32 * 1024 * 1024 + 1)
     except urllib.error.HTTPError as error:
         raise DaedalusError(f"读取旧服务接口失败：HTTP {error.code}，未完成服务重启") from None
@@ -91,9 +83,7 @@ def assert_restart_permission(settings):
         with socket.socket(family) as probe:
             probe.bind((settings.service.host, 0))
     except OSError:
-        raise DaedalusError(
-            "当前执行环境没有本地监听权限，不能执行关闭后重开；现有服务未被停止"
-        ) from None
+        raise DaedalusError("当前执行环境没有本地监听权限，不能执行关闭后重开；现有服务未被停止") from None
 
 
 def stop_legacy(settings, *, wait_timeout=35) -> dict | None:
@@ -184,16 +174,11 @@ def _finish_stop(settings, pending: dict, *, wait_timeout):
         if process_identity(pid) != identity:
             break  # The original process is gone; a reused PID must never be signalled.
         if time.monotonic() >= deadline:
-            raise DaedalusError(
-                "旧服务正在正常关闭并保存任务，请稍候再执行 /restart；不会强制结束或更换端口"
-            )
+            raise DaedalusError("旧服务正在正常关闭并保存任务，请稍候再执行 /restart；不会强制结束或更换端口")
         time.sleep(0.2)
     note = "旧服务已正常关闭；启动只提醒，中断任务需人工审查。"
     if pending["backup"] is None:
-        note += (
-            "旧数据库无法生成完整备份，已留存可读任务和审计视图供核对，"
-            "不能将其当作可自动恢复的数据库。"
-        )
+        note += "旧数据库无法生成完整备份，已留存可读任务和审计视图供核对，不能将其当作可自动恢复的数据库。"
     if Path(pending["health"]["workspace"]).resolve() != settings.workspace.root_path.resolve():
         note += "旧实例与当前持久工作区不同，历史数据库未自动迁移。"
     atomic_json(

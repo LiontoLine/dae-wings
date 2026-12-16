@@ -149,9 +149,7 @@ class ToolOutbox:
         )
 
     def get(self, outbox_id: str) -> OutboxRecord | None:
-        row = self.store.connection.execute(
-            "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-        ).fetchone()
+        row = self.store.connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
         return OutboxRecord.from_row(row) if row else None
 
     def get_by_idempotency_key(self, idempotency_key: str) -> OutboxRecord | None:
@@ -183,9 +181,7 @@ class ToolOutbox:
             if existing_row is not None:
                 record = OutboxRecord.from_row(existing_row)
                 if record.tool_name != spec.name or record.args_digest != args_digest:
-                    raise OutboxError(
-                        f"idempotency key {idem_key!r} reused with different tool or arguments"
-                    )
+                    raise OutboxError(f"idempotency key {idem_key!r} reused with different tool or arguments")
                 if record.status is OutboxStatus.EXECUTED:
                     return PrepareOutcome(
                         record=record,
@@ -202,9 +198,7 @@ class ToolOutbox:
                 return PrepareOutcome(record=record, can_execute=False)
 
             outbox_id = new_id("outbox")
-            initial_status = (
-                OutboxStatus.AWAITING_APPROVAL if require_approval else OutboxStatus.PENDING
-            )
+            initial_status = OutboxStatus.AWAITING_APPROVAL if require_approval else OutboxStatus.PENDING
             connection.execute(
                 """
                 INSERT INTO tool_outbox (
@@ -231,11 +225,7 @@ class ToolOutbox:
                 connection,
                 outbox_id=outbox_id,
                 session_id=session_id,
-                event_type=(
-                    "ToolActionApprovalRequested"
-                    if require_approval
-                    else "ToolActionIntentRecorded"
-                ),
+                event_type=("ToolActionApprovalRequested" if require_approval else "ToolActionIntentRecorded"),
                 actor="harness.outbox",
                 payload={
                     "outbox_id": outbox_id,
@@ -249,9 +239,7 @@ class ToolOutbox:
                     "status": initial_status.value,
                 },
             )
-            inserted = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            inserted = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             record = OutboxRecord.from_row(inserted)
             return PrepareOutcome(record=record, can_execute=not require_approval)
 
@@ -269,20 +257,14 @@ class ToolOutbox:
             raise OutboxError("approval_id is required to approve an outbox intent")
         now = utc_now()
         with self.store.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             if row is None:
                 raise OutboxError(f"unknown outbox intent: {outbox_id}")
             record = OutboxRecord.from_row(row)
             if record.status is not OutboxStatus.AWAITING_APPROVAL:
-                raise OutboxError(
-                    f"outbox intent {outbox_id} is {record.status.value}, not AWAITING_APPROVAL"
-                )
+                raise OutboxError(f"outbox intent {outbox_id} is {record.status.value}, not AWAITING_APPROVAL")
             if expected_args_digest and record.args_digest != expected_args_digest:
-                raise OutboxError(
-                    f"outbox intent {outbox_id} args_digest mismatch; refusing tampered approval"
-                )
+                raise OutboxError(f"outbox intent {outbox_id} args_digest mismatch; refusing tampered approval")
             connection.execute(
                 """
                 UPDATE tool_outbox
@@ -305,9 +287,7 @@ class ToolOutbox:
                     "instance_id": str(instance_id or "")[:64],
                 },
             )
-            updated = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             return OutboxRecord.from_row(updated)
 
     def mark_execution_started(
@@ -320,9 +300,7 @@ class ToolOutbox:
         """Record right before tool side-effect dispatch so pre-run vs in-flight crashes stay distinct."""
         now = utc_now()
         with self.store.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             if row is None:
                 raise OutboxError(f"unknown outbox intent: {outbox_id}")
             record = OutboxRecord.from_row(row)
@@ -365,9 +343,7 @@ class ToolOutbox:
         return False
 
     def has_execution_started(self, outbox_id: str, *, approval_id: str = "") -> bool:
-        return self._has_execution_started_in_conn(
-            self.store.connection, outbox_id, approval_id=approval_id
-        )
+        return self._has_execution_started_in_conn(self.store.connection, outbox_id, approval_id=approval_id)
 
     def _has_execution_start_tracking(self, outbox_id: str, *, approval_id: str = "") -> bool:
         """Return True iff the matching ToolActionApproved event recorded v0.7+ start tracking.
@@ -395,9 +371,7 @@ class ToolOutbox:
         now = utc_now()
         unknown_err = f"outcome_unknown: {reason[:360]}"
         with self.store.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             if row is None:
                 raise OutboxError(f"unknown outbox intent: {outbox_id}")
             record = OutboxRecord.from_row(row)
@@ -424,9 +398,7 @@ class ToolOutbox:
                     "reason": reason[:360],
                 },
             )
-            updated = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             return OutboxRecord.from_row(updated)
 
     def execution_phase(self, record: OutboxRecord) -> str:
@@ -459,17 +431,13 @@ class ToolOutbox:
         """Revert an UNEXECUTED PENDING claim to AWAITING_APPROVAL; mark OUTCOME_UNKNOWN if already started."""
         now = utc_now()
         with self.store.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             if row is None:
                 raise OutboxError(f"unknown outbox intent: {outbox_id}")
             record = OutboxRecord.from_row(row)
             if record.status is not OutboxStatus.PENDING:
                 return record
-            if self._has_execution_started_in_conn(
-                connection, outbox_id, approval_id=record.approval_id
-            ):
+            if self._has_execution_started_in_conn(connection, outbox_id, approval_id=record.approval_id):
                 # Side effect already entered execution — NEVER silently re-open for duplicate execution!
                 unknown_err = f"outcome_unknown: {reason[:360]}"
                 connection.execute(
@@ -514,9 +482,7 @@ class ToolOutbox:
                         "reason": reason[:400],
                     },
                 )
-            updated = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             return OutboxRecord.from_row(updated)
 
     def reject(self, outbox_id: str, *, reason: str, actor: str = "owner") -> OutboxRecord:
@@ -524,16 +490,12 @@ class ToolOutbox:
         now = utc_now()
         safe_reason = redact_text(reason)[:500]
         with self.store.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             if row is None:
                 raise OutboxError(f"unknown outbox intent: {outbox_id}")
             record = OutboxRecord.from_row(row)
             if record.status is not OutboxStatus.AWAITING_APPROVAL:
-                raise OutboxError(
-                    f"outbox intent {outbox_id} is {record.status.value}, cannot reject"
-                )
+                raise OutboxError(f"outbox intent {outbox_id} is {record.status.value}, cannot reject")
             connection.execute(
                 """
                 UPDATE tool_outbox
@@ -550,9 +512,7 @@ class ToolOutbox:
                 actor=actor,
                 payload={"outbox_id": outbox_id, "reason": safe_reason},
             )
-            updated = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             return OutboxRecord.from_row(updated)
 
     def record_outcome(self, outbox_id: str, result: ToolResult) -> OutboxRecord:
@@ -562,16 +522,12 @@ class ToolOutbox:
         final_status = OutboxStatus.EXECUTED if result.ok else OutboxStatus.FAILED
         safe_error = redact_text(result.error)[:1000] if result.error else ""
         with self.store.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             if row is None:
                 raise OutboxError(f"unknown outbox intent: {outbox_id}")
             record = OutboxRecord.from_row(row)
             if record.status is not OutboxStatus.PENDING:
-                raise OutboxError(
-                    f"outbox intent {outbox_id} is {record.status.value}, cannot finalize"
-                )
+                raise OutboxError(f"outbox intent {outbox_id} is {record.status.value}, cannot finalize")
             self._record_blob_row(connection, blob_ref, now)
             connection.execute(
                 """
@@ -597,9 +553,7 @@ class ToolOutbox:
                     "error": safe_error,
                 },
             )
-            updated = connection.execute(
-                "SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
+            updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             return OutboxRecord.from_row(updated)
 
     def reconcile_orphaned_pending(

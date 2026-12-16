@@ -64,8 +64,7 @@ class ObservedClient:
             if isinstance(usage, dict):
                 record.update(
                     usage_known=True,
-                    tokens=int(usage.get("prompt_tokens", 0))
-                    + int(usage.get("completion_tokens", 0)),
+                    tokens=int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0)),
                     prompt_tokens=int(usage.get("prompt_tokens", 0)),
                     completion_tokens=int(usage.get("completion_tokens", 0)),
                     usage_details=token_usage_details(usage),

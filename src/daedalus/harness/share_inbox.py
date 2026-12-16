@@ -155,12 +155,8 @@ class ShareItem:
             received_at=str(row["received_at"]),
             last_used_at=str(row["last_used_at"]),
             used_count=int(row["used_count"] or 0),
-            original_filename=str(row["original_filename"] or "")
-            if "original_filename" in keys
-            else "",
-            blob_sha256=str(row["blob_sha256"] or "")
-            if "blob_sha256" in keys
-            else "",
+            original_filename=str(row["original_filename"] or "") if "original_filename" in keys else "",
+            blob_sha256=str(row["blob_sha256"] or "") if "blob_sha256" in keys else "",
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -215,22 +211,15 @@ class ShareInboxStore:
                 )
                 """
             )
-            cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(share_items)").fetchall()
-            }
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(share_items)").fetchall()}
             for col_name, col_ddl in (
                 ("original_filename", "TEXT NOT NULL DEFAULT ''"),
                 ("blob_sha256", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE share_items ADD COLUMN {col_name} {col_ddl}")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_share_items_hash ON share_items (content_hash)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_share_items_client ON share_items (client_share_id)"
-            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_share_items_hash ON share_items (content_hash)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_share_items_client ON share_items (client_share_id)")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_share_items_queue ON share_items (mission_id, processing_status, received_at)"
             )
@@ -470,15 +459,11 @@ class ShareInboxStore:
     def recover_orphaned_processing(self) -> list[str]:
         """Recover crash-orphaned `processing` shares back to `queued` on startup/takeover."""
         with self.store.transaction() as conn:
-            rows = conn.execute(
-                "SELECT share_id FROM share_items WHERE processing_status = 'processing'"
-            ).fetchall()
+            rows = conn.execute("SELECT share_id FROM share_items WHERE processing_status = 'processing'").fetchall()
             if not rows:
                 return []
             ids = [str(r["share_id"]) for r in rows]
-            conn.execute(
-                "UPDATE share_items SET processing_status = 'queued' WHERE processing_status = 'processing'"
-            )
+            conn.execute("UPDATE share_items SET processing_status = 'queued' WHERE processing_status = 'processing'")
             return ids
 
     def upgrade_saved_to_queued(self, share_id: str) -> ShareItem | None:
@@ -528,9 +513,7 @@ class ShareInboxStore:
         q_tokens = _extract_tokens(clean_q)
         if not q_tokens:
             return []
-        rows = self.store.connection.execute(
-            "SELECT * FROM share_items ORDER BY received_at DESC LIMIT 250"
-        ).fetchall()
+        rows = self.store.connection.execute("SELECT * FROM share_items ORDER BY received_at DESC LIMIT 250").fetchall()
         scored: list[tuple[float, str, ShareItem]] = []
         for r in rows:
             it = ShareItem.from_row(r)

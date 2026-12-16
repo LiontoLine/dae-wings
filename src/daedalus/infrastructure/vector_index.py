@@ -47,9 +47,7 @@ class FastEmbedEncoder:
         try:
             from fastembed import TextEmbedding
         except ImportError:
-            raise EmbeddingUnavailable(
-                "缺少本地 embedding 依赖，请先安装项目的 retrieval 可选依赖"
-            ) from None
+            raise EmbeddingUnavailable("缺少本地 embedding 依赖，请先安装项目的 retrieval 可选依赖") from None
         self.model_id = f"fastembed:{version('fastembed')}:{DEFAULT_EMBEDDING}"
         try:
             self.model = TextEmbedding(
@@ -120,17 +118,14 @@ class SQLiteVectorIndex:
             documents[row["id"]] = (digest_of(text), text)
         snapshot = digest_of(sorted((key, value[0]) for key, value in documents.items()))
         with self._lock, closing(self._connect()) as connection:
-            actual_epoch = connection.execute(
-                "SELECT generation FROM epochs WHERE scope=?", (scope,)
-            ).fetchone()
+            actual_epoch = connection.execute("SELECT generation FROM epochs WHERE scope=?", (scope,)).fetchone()
             actual_epoch = actual_epoch[0] if actual_epoch else 0
             if expected_epoch is None:
                 expected_epoch = actual_epoch
             cached = {
                 row[0]: (row[1], row[2])
                 for row in connection.execute(
-                    "SELECT content_digest,dimension,vector FROM embeddings "
-                    "WHERE scope=? AND model=?",
+                    "SELECT content_digest,dimension,vector FROM embeddings WHERE scope=? AND model=?",
                     (scope, encoder.model_id),
                 )
             }
@@ -154,27 +149,17 @@ class SQLiteVectorIndex:
             ).fetchone()[0]
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
-                generation = connection.execute(
-                    "SELECT generation FROM epochs WHERE scope=?", (scope,)
-                ).fetchone()
+                generation = connection.execute("SELECT generation FROM epochs WHERE scope=?", (scope,)).fetchone()
                 if (generation[0] if generation else 0) != expected_epoch:
                     raise EmbeddingUnavailable("项目资料已变化，请重新检索当前版本")
                 connection.executemany(
                     "INSERT OR IGNORE INTO embeddings VALUES (?,?,?,?,?)",
-                    [
-                        (scope, encoder.model_id, key, dims, vector)
-                        for key, (dims, vector) in fresh.items()
-                    ],
+                    [(scope, encoder.model_id, key, dims, vector) for key, (dims, vector) in fresh.items()],
                 )
-                connection.execute(
-                    "DELETE FROM entries WHERE scope=? AND model=?", (scope, encoder.model_id)
-                )
+                connection.execute("DELETE FROM entries WHERE scope=? AND model=?", (scope, encoder.model_id))
                 connection.executemany(
                     "INSERT INTO entries VALUES (?,?,?,?,?)",
-                    [
-                        (scope, encoder.model_id, key, content, snapshot)
-                        for key, (content, _) in documents.items()
-                    ],
+                    [(scope, encoder.model_id, key, content, snapshot) for key, (content, _) in documents.items()],
                 )
                 connection.execute(
                     """DELETE FROM embeddings WHERE scope=? AND model=?
@@ -226,9 +211,7 @@ class SQLiteVectorIndex:
             return 0
         scope = digest_of(str(Path(repo).resolve()))
         with self._lock, closing(self._connect()) as connection:
-            row = connection.execute(
-                "SELECT generation FROM epochs WHERE scope=?", (scope,)
-            ).fetchone()
+            row = connection.execute("SELECT generation FROM epochs WHERE scope=?", (scope,)).fetchone()
             return row[0] if row else 0
 
 

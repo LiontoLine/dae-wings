@@ -23,9 +23,7 @@ class MacOSKeychain:
         if sys.platform != "darwin":
             return
         try:
-            self.cf = ctypes.CDLL(
-                "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
-            )
+            self.cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
             self.sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
             signatures = {
                 "CFStringCreateWithCString": (
@@ -78,21 +76,15 @@ class MacOSKeychain:
             -25299: "系统钥匙串条目已存在，请重新保存连接",
             -128: "系统钥匙串操作已取消，模型设置未保存",
         }
-        raise SecureCredentialError(
-            messages.get(status, "系统钥匙串操作失败，请检查系统授权"), os_status=status
-        )
+        raise SecureCredentialError(messages.get(status, "系统钥匙串操作失败，请检查系统授权"), os_status=status)
 
     @contextmanager
     def _query(self, account: str):
         if not self.supported:
             raise SecureCredentialError("当前系统不支持此安全凭证存储，未使用明文文件替代")
         owned = []
-        key_callbacks = ctypes.addressof(
-            ctypes.c_byte.in_dll(self.cf, "kCFTypeDictionaryKeyCallBacks")
-        )
-        value_callbacks = ctypes.addressof(
-            ctypes.c_byte.in_dll(self.cf, "kCFTypeDictionaryValueCallBacks")
-        )
+        key_callbacks = ctypes.addressof(ctypes.c_byte.in_dll(self.cf, "kCFTypeDictionaryKeyCallBacks"))
+        value_callbacks = ctypes.addressof(ctypes.c_byte.in_dll(self.cf, "kCFTypeDictionaryValueCallBacks"))
         query = self.cf.CFDictionaryCreateMutable(None, 0, key_callbacks, value_callbacks)
         if not query:
             raise SecureCredentialError("无法创建系统钥匙串请求")

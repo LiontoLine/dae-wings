@@ -75,8 +75,7 @@ def connection_hint(error: DaedalusError, *, discovery=False) -> str:
         return "请修复服务使用的 CA 证书配置后重启，再测试连接。"
     if isinstance(error, ModelTLSVerificationError):
         return (
-            "证书验证发生在 HTTP 请求之前；手填模型 ID 不能解决此错误。"
-            "请使用可信 CA，或检查是否有 HTTPS 代理替换证书。"
+            "证书验证发生在 HTTP 请求之前；手填模型 ID 不能解决此错误。请使用可信 CA，或检查是否有 HTTPS 代理替换证书。"
         )
     status = error.context.get("status")
     if status in {401, 403}:

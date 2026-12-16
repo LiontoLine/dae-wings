@@ -43,13 +43,9 @@ def register_filesystem_tools(
     def _assert_meta_writable(relative_path: str) -> None:
         norm = normalize_path(relative_path)
         if meta_spec.is_protected(norm):
-            raise BoundaryViolation(
-                f"path is protected by Meta-Spec and cannot be modified: {norm}"
-            )
+            raise BoundaryViolation(f"path is protected by Meta-Spec and cannot be modified: {norm}")
         if not meta_spec.is_agent_writable(norm):
-            raise BoundaryViolation(
-                f"path is outside Meta-Spec agent-writable scope: {norm}"
-            )
+            raise BoundaryViolation(f"path is outside Meta-Spec agent-writable scope: {norm}")
 
     def _handle_read(args: dict[str, Any]) -> ToolResult:
         path = str(args["path"])
@@ -193,9 +189,7 @@ def register_filesystem_tools(
     registry.register(
         ToolSpec(
             name="fs_write",
-            description=(
-                "Write a UTF-8 file inside the active workspace after saving an undo snapshot."
-            ),
+            description=("Write a UTF-8 file inside the active workspace after saving an undo snapshot."),
             risk_level=ActionRiskLevel.REVERSIBLE_LOCAL,
             input_schema={
                 "type": "object",
@@ -228,9 +222,7 @@ def register_filesystem_tools(
     registry.register(
         ToolSpec(
             name="fs_rollback",
-            description=(
-                "Restore a file to its exact state before a previous fs_write or fs_delete."
-            ),
+            description=("Restore a file to its exact state before a previous fs_write or fs_delete."),
             risk_level=ActionRiskLevel.REVERSIBLE_LOCAL,
             input_schema={
                 "type": "object",

@@ -105,8 +105,7 @@ _ROLE_GUIDANCE: dict[str, str] = {
         "Cite source headings, flag conflicting notes explicitly, and write '未明确' for missing owners or dates."
     ),
     "coder": (
-        "Role preset: Supervised Engineering Specialist. Confirm target repo/scope and use "
-        "verified tools cleanly."
+        "Role preset: Supervised Engineering Specialist. Confirm target repo/scope and use verified tools cleanly."
     ),
 }
 
@@ -296,9 +295,7 @@ def parse_model_turn(raw_text: str, *, turn: int) -> ParsedTurn:
 
     action = str(data.get("action") or "").strip().lower()
     if action not in _VALID_ACTIONS:
-        raise LoopProtocolError(
-            f"invalid action {action!r}; expected one of {sorted(_VALID_ACTIONS)}"
-        )
+        raise LoopProtocolError(f"invalid action {action!r}; expected one of {sorted(_VALID_ACTIONS)}")
 
     thought = str(data.get("thought") or "")[:1000]
     progress_patch = _extract_progress_patch(data.get("progress") or data.get("progress_patch"))
@@ -567,8 +564,7 @@ class AgentLoop:
             sections.append(recalled_block)
 
         sections.append(
-            "=== REGISTERED TOOLS ===\n"
-            + json.dumps(tool_specs, ensure_ascii=False, separators=(",", ":"))
+            "=== REGISTERED TOOLS ===\n" + json.dumps(tool_specs, ensure_ascii=False, separators=(",", ":"))
         )
         return "\n\n".join(sections)
 
@@ -603,9 +599,7 @@ class AgentLoop:
     ) -> LoopResult:
         """Run one bounded session for `mission_id`, handling handoff, steering, and approvals."""
         actor_l = str(actor or "").strip().lower()
-        allow_resume_from_user_pause = not (
-            actor_l.startswith("trigger:") or actor_l in {"mobile", "recovery"}
-        )
+        allow_resume_from_user_pause = not (actor_l.startswith("trigger:") or actor_l in {"mobile", "recovery"})
         session, bundle = self.missions.start_session(
             mission_id,
             actor=actor,
@@ -661,16 +655,8 @@ class AgentLoop:
             mission_id=mission_id,
             session_id=session.session_id,
             constraints_digest=active_constraints.digest(),
-            pending_items=(
-                bundle.previous_progress.pending_items
-                if bundle.previous_progress is not None
-                else ()
-            ),
-            open_blockers=(
-                bundle.previous_progress.open_blockers
-                if bundle.previous_progress is not None
-                else ()
-            ),
+            pending_items=(bundle.previous_progress.pending_items if bundle.previous_progress is not None else ()),
+            open_blockers=(bundle.previous_progress.open_blockers if bundle.previous_progress is not None else ()),
         )
 
         system_prompt = self._build_system_prompt(
@@ -678,9 +664,7 @@ class AgentLoop:
             active_constraints,
             user_message=user_message,
         )
-        initial_parts = [
-            user_message.strip() or f"Continue mission objective: {bundle.mission.objective}"
-        ]
+        initial_parts = [user_message.strip() or f"Continue mission objective: {bundle.mission.objective}"]
 
         # Helper: check external PAUSED/CANCELLED or superseded session ownership at every critical boundary.
         def _check_external_stop() -> tuple[bool, RunState | None, str]:
@@ -740,9 +724,7 @@ class AgentLoop:
                 session_tainted = session_tainted or res.tainted
                 self._active_tainted = session_tainted
                 ledger.record_tool_observation(call, res, turn=0)
-                approved_obs.append(
-                    {"approved_outbox_id": outbox_id, **self._format_observation(res)}
-                )
+                approved_obs.append({"approved_outbox_id": outbox_id, **self._format_observation(res)})
                 self._emit(
                     "approved_tool_executed",
                     mission_id=mission_id,
@@ -758,9 +740,7 @@ class AgentLoop:
                 if rec_after is None or rec_after.status.value != "AWAITING_APPROVAL":
                     resolved_ids.add(oid)
             remaining_blockers = tuple(
-                b
-                for b in current_progress.open_blockers
-                if not any(oid in b for oid in resolved_ids)
+                b for b in current_progress.open_blockers if not any(oid in b for oid in resolved_ids)
             )
             current_progress = ProgressArtifact(
                 mission_id=current_progress.mission_id,
@@ -772,8 +752,7 @@ class AgentLoop:
                 constraints_digest=active_constraints.digest(),
             )
             initial_parts.append(
-                "APPROVED_OUTBOX_RESULTS:\n"
-                + json.dumps(approved_obs, ensure_ascii=False, separators=(",", ":"))
+                "APPROVED_OUTBOX_RESULTS:\n" + json.dumps(approved_obs, ensure_ascii=False, separators=(",", ":"))
             )
 
         current_task_content = "\n\n".join(initial_parts)
@@ -789,7 +768,9 @@ class AgentLoop:
         persisted_tokens = 0
         turns_executed = 0
         final_answer = ""
-        target_status = external_target_status if externally_stopped and external_target_status is not None else RunState.PAUSED
+        target_status = (
+            external_target_status if externally_stopped and external_target_status is not None else RunState.PAUSED
+        )
         stop_reason = external_stop_reason if externally_stopped else "max_turns_reached"
         started_mono = time.monotonic()
 
@@ -854,9 +835,7 @@ class AgentLoop:
                 if latest_mission is not None:
                     if latest_mission.constraints_version > seen_steering_version:
                         new_directives = [
-                            d
-                            for d in latest_mission.steering_history
-                            if d.version > seen_steering_version
+                            d for d in latest_mission.steering_history if d.version > seen_steering_version
                         ]
                         active_constraints = latest_mission.constraints
                         seen_steering_version = latest_mission.constraints_version
@@ -960,11 +939,11 @@ class AgentLoop:
                             stop_reason = ext_reason_after
                             externally_stopped = True
                             break
-                        if (
-                            not candidate_completion.text.strip()
-                            or candidate_completion.stopped_reason
-                            in {"length", "max_tokens", "MAX_TOKENS"}
-                        ):
+                        if not candidate_completion.text.strip() or candidate_completion.stopped_reason in {
+                            "length",
+                            "max_tokens",
+                            "MAX_TOKENS",
+                        }:
                             raise ModelResponseIncomplete(
                                 "模型输出未完成或没有可见文本，请增加输出预算后重试",
                                 model=candidate_completion.model,
@@ -1253,9 +1232,7 @@ class AgentLoop:
                             idempotency_key=call.idempotency_key,
                             args_digest=call.args_digest(),
                             call_arguments=dict(call.arguments),
-                            risk_level=str(
-                                (res.extra.get("policy") or {}).get("risk_level", "")
-                            ),
+                            risk_level=str((res.extra.get("policy") or {}).get("risk_level", "")),
                             tainted=session_tainted,
                         )
                         break
@@ -1319,10 +1296,7 @@ class AgentLoop:
                 else:
                     consecutive_error_turns += 1
 
-                if (
-                    stagnation_hit
-                    or consecutive_error_turns >= self.config.max_consecutive_error_turns
-                ):
+                if stagnation_hit or consecutive_error_turns >= self.config.max_consecutive_error_turns:
                     current_progress = merge_progress_artifact(
                         current_progress,
                         mission_id=mission_id,

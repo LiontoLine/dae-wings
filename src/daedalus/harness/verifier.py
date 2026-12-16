@@ -38,10 +38,10 @@ InvariantCheck = tuple[str, Callable[[], tuple[bool, str]]]
 
 _FILE_CLAIM_QUOTED_RE = re.compile(r'file:["\']([^"\'\n]+)["\']')
 _FILE_CLAIM_UNQUOTED_RE = re.compile(r"file:([^\s,，。；;：:)\]）】\"'`]+)")
-_WRITTEN_TAG_RE = re.compile(r"\[已写入\]\s*([^\s,，。；;：:)\]）】\"'`]+(?:\s+[^\s,，。；;：:)\]）】\"'`]+)*\.[A-Za-z0-9]{1,8})")
-_BACKTICK_PATH_RE = re.compile(
-    r"`((?:drafts|sources|reports|notes|docs|output)/[^`\n]+?\.[A-Za-z0-9]{1,8})`"
+_WRITTEN_TAG_RE = re.compile(
+    r"\[已写入\]\s*([^\s,，。；;：:)\]）】\"'`]+(?:\s+[^\s,，。；;：:)\]）】\"'`]+)*\.[A-Za-z0-9]{1,8})"
 )
+_BACKTICK_PATH_RE = re.compile(r"`((?:drafts|sources|reports|notes|docs|output)/[^`\n]+?\.[A-Za-z0-9]{1,8})`")
 _PLAIN_PATH_RE = re.compile(
     r"(?:^|[\s，,。；;：:(（\[【见在到为于])((?:drafts|sources|reports|notes|docs|output)/[^\s`'\"）)\]】。，,；;：:]+?\.[A-Za-z0-9]{1,8})"
 )
@@ -334,8 +334,7 @@ def classify_delivery_grade(
     if has_truth_drift:
         eff_status = VerificationStatus.DRIFT_DETECTED
     elif has_inconclusive or (
-        grade is DeliveryGrade.NEEDS_CONFIRMATION
-        and bool(clean_anomalies and template_id == "hourly_patrol")
+        grade is DeliveryGrade.NEEDS_CONFIRMATION and bool(clean_anomalies and template_id == "hourly_patrol")
     ):
         eff_status = VerificationStatus.INCONCLUSIVE
     else:
@@ -532,7 +531,11 @@ class PeriodicVerifier:
             return None
         try:
             env = json.loads(str(row["payload"] or "{}"))
-            data = env.get("data") if isinstance(env, dict) and env.get("stream_event_type") == "delivery_verified" else None
+            data = (
+                env.get("data")
+                if isinstance(env, dict) and env.get("stream_event_type") == "delivery_verified"
+                else None
+            )
             if isinstance(data, dict) and str(data.get("session_id") or "") == session_id:
                 return data
         except json.JSONDecodeError:
@@ -556,9 +559,7 @@ class PeriodicVerifier:
                 mission_id=mission_id,
                 session_id="",
                 status=VerificationStatus.INCONCLUSIVE,
-                checks=(
-                    VerificationCheck("mission_exists", False, f"unknown mission {mission_id}"),
-                ),
+                checks=(VerificationCheck("mission_exists", False, f"unknown mission {mission_id}"),),
                 drift_reasons=(f"unknown mission {mission_id}",),
             )
 
@@ -575,27 +576,19 @@ class PeriodicVerifier:
         if latest_session is not None and latest_session.progress_blob_sha256:
             try:
                 artifact = self.missions.load_progress(latest_session)
-                prev_artifact = (
-                    self.missions.load_progress(parent_session)
-                    if parent_session is not None
-                    else None
-                )
+                prev_artifact = self.missions.load_progress(parent_session) if parent_session is not None else None
                 if artifact is None:
                     raise HandoffDriftError("progress blob resolved to empty payload")
                 compaction_verified = False
                 if prev_artifact is not None:
                     missing_completed = [
-                        item
-                        for item in prev_artifact.completed_items
-                        if item not in set(artifact.completed_items)
+                        item for item in prev_artifact.completed_items if item not in set(artifact.completed_items)
                     ]
                     if missing_completed:
                         # Distinguish legitimate control-plane compaction from silent progress drop:
                         # items moved out of the 32KB working summary must exist in a trusted archive.
                         archived_completed: set[str] = set()
-                        for arch_sha in self.missions.session_archive_blobs(
-                            mission_id, latest_session.session_id
-                        ):
+                        for arch_sha in self.missions.session_archive_blobs(mission_id, latest_session.session_id):
                             try:
                                 arch_payload = self.missions.blob_store.get_json(arch_sha)
                                 if isinstance(arch_payload, dict):
@@ -617,8 +610,7 @@ class PeriodicVerifier:
                     VerificationCheck(
                         "progress_artifact_integrity",
                         True,
-                        f"verified digest {artifact.digest()[:12]} "
-                        f"({len(artifact.completed_items)} completed)",
+                        f"verified digest {artifact.digest()[:12]} ({len(artifact.completed_items)} completed)",
                     )
                 )
             except (HandoffDriftError, ValueError, OSError) as error:
@@ -630,9 +622,7 @@ class PeriodicVerifier:
             checks.append(VerificationCheck("progress_artifact_integrity", False, reason))
             drift_reasons.append(reason)
         else:
-            checks.append(
-                VerificationCheck("progress_artifact_integrity", True, "no artifact yet")
-            )
+            checks.append(VerificationCheck("progress_artifact_integrity", True, "no artifact yet"))
 
         # 2. Verify claimed workspace files & citations using the SAME single-read audit as automatic delivery.
         claimed_paths: list[str] = list(expected_files)
@@ -666,9 +656,7 @@ class PeriodicVerifier:
                     if p_str and p_str not in claimed_paths:
                         claimed_paths.append(p_str)
                 prior_stale_unwritten = [
-                    str(p).strip()
-                    for p in (prior_delivery.get("stale_unwritten_files") or ())
-                    if str(p).strip()
+                    str(p).strip() for p in (prior_delivery.get("stale_unwritten_files") or ()) if str(p).strip()
                 ]
                 if prior_stale_unwritten:
                     reason = (
@@ -678,29 +666,19 @@ class PeriodicVerifier:
                     checks.append(VerificationCheck("turn_write_binding", False, reason))
                     drift_reasons.append(reason)
                 prior_checked_src = [
-                    str(x).strip()
-                    for x in (prior_delivery.get("checked_sources") or ())
-                    if str(x).strip()
+                    str(x).strip() for x in (prior_delivery.get("checked_sources") or ()) if str(x).strip()
                 ]
                 prior_failed_src = [
-                    str(x).strip()
-                    for x in (prior_delivery.get("failed_sources") or ())
-                    if str(x).strip()
+                    str(x).strip() for x in (prior_delivery.get("failed_sources") or ()) if str(x).strip()
                 ]
                 prior_missing_src = [
-                    str(x).strip()
-                    for x in (prior_delivery.get("required_missing_sources") or ())
-                    if str(x).strip()
+                    str(x).strip() for x in (prior_delivery.get("required_missing_sources") or ()) if str(x).strip()
                 ]
                 prior_trunc_src = [
-                    str(x).strip()
-                    for x in (prior_delivery.get("truncated_sources") or ())
-                    if str(x).strip()
+                    str(x).strip() for x in (prior_delivery.get("truncated_sources") or ()) if str(x).strip()
                 ]
                 prior_anomalies = [
-                    str(x).strip()
-                    for x in (prior_delivery.get("detected_anomalies") or ())
-                    if str(x).strip()
+                    str(x).strip() for x in (prior_delivery.get("detected_anomalies") or ()) if str(x).strip()
                 ]
                 if prior_failed_src or prior_missing_src or prior_trunc_src:
                     has_confirmation_gaps = True
@@ -786,9 +764,7 @@ class PeriodicVerifier:
             (mission_id,),
         ).fetchall()
         pending_conflicts = [
-            f"{r['outbox_id']}({r['tool_name']})"
-            for r in outbox_rows
-            if str(r["status"]) == OutboxStatus.PENDING.value
+            f"{r['outbox_id']}({r['tool_name']})" for r in outbox_rows if str(r["status"]) == OutboxStatus.PENDING.value
         ]
         if pending_conflicts:
             reason = f"unresolved in-flight PENDING outbox intents: {', '.join(pending_conflicts)}"
@@ -822,11 +798,7 @@ class PeriodicVerifier:
         base_status = (
             VerificationStatus.DRIFT_DETECTED
             if drift_reasons
-            else (
-                VerificationStatus.INCONCLUSIVE
-                if has_confirmation_gaps
-                else VerificationStatus.VERIFIED
-            )
+            else (VerificationStatus.INCONCLUSIVE if has_confirmation_gaps else VerificationStatus.VERIFIED)
         )
         if _skip_file_checks:
             grade_enum = DeliveryGrade.REPLIED
@@ -944,8 +916,7 @@ class PeriodicVerifier:
             has_gen_intent = False
         elif template_id:
             has_gen_intent = bool(
-                expected_norm
-                or (mission is not None and _GENERATION_INTENT_RE.search(mission.objective or ""))
+                expected_norm or (mission is not None and _GENERATION_INTENT_RE.search(mission.objective or ""))
             )
         else:
             has_gen_intent = bool(
@@ -1103,9 +1074,7 @@ class PeriodicVerifier:
         day = (day_iso or utc_now())[:10]
         conn = self.store.connection
 
-        mission_rows = conn.execute(
-            "SELECT status, tokens_used_today, budget_day FROM missions"
-        ).fetchall()
+        mission_rows = conn.execute("SELECT status, tokens_used_today, budget_day FROM missions").fetchall()
         by_status: dict[str, int] = {}
         tokens_today = 0
         for row in mission_rows:
@@ -1140,15 +1109,13 @@ class PeriodicVerifier:
         )
         triggers_fired = int(
             conn.execute(
-                "SELECT COUNT(*) FROM events "
-                "WHERE event_type = 'TriggerFired' AND timestamp LIKE ?",
+                "SELECT COUNT(*) FROM events WHERE event_type = 'TriggerFired' AND timestamp LIKE ?",
                 (f"{day}%",),
             ).fetchone()[0]
         )
         triggers_blocked = int(
             conn.execute(
-                "SELECT COUNT(*) FROM events "
-                "WHERE event_type = 'TriggerBlocked' AND timestamp LIKE ?",
+                "SELECT COUNT(*) FROM events WHERE event_type = 'TriggerBlocked' AND timestamp LIKE ?",
                 (f"{day}%",),
             ).fetchone()[0]
         )

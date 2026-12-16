@@ -32,7 +32,7 @@ from daedalus.harness.commitment_parser import (
     format_utc,
     parse_iso_utc,
 )
-from daedalus.harness.contracts import MemoryLayer
+from daedalus.harness.contracts import MemoryLayer, record_to_dict
 from daedalus.harness.triggers import detect_local_timezone_name
 from daedalus.infrastructure.store.event_store import EventStore
 
@@ -51,9 +51,7 @@ REMINDER_STATUSES = frozenset(
     }
 )
 REMINDER_OUTCOMES = frozenset({"delivered", "retryable", "unavailable", "attention"})
-ACTION_TYPES = frozenset(
-    {"create_reminder", "create_checklist", "recall_shares", "confirm_preference"}
-)
+ACTION_TYPES = frozenset({"create_reminder", "create_checklist", "recall_shares", "confirm_preference"})
 
 _EXPLICIT_SHARE_RECALL_RE = re.compile(r"(收藏|分享|攻略|笔记|之前存|上次发|回捞)")
 _MAX_REMINDER_ATTEMPTS = 3
@@ -92,11 +90,7 @@ class CommitmentRecord:
             raw_list = json.loads(str(row["checklist_json"] or "[]"))
         except json.JSONDecodeError:
             raw_list = []
-        items = (
-            tuple(str(x).strip() for x in raw_list if str(x).strip())
-            if isinstance(raw_list, list)
-            else ()
-        )
+        items = tuple(str(x).strip() for x in raw_list if str(x).strip()) if isinstance(raw_list, list) else ()
         keys = set(row.keys())
         raw_ch: Any = []
         if "reminder_delivered_channels_json" in keys:
@@ -104,11 +98,7 @@ class CommitmentRecord:
                 raw_ch = json.loads(str(row["reminder_delivered_channels_json"] or "[]"))
             except json.JSONDecodeError:
                 raw_ch = []
-        deliv_channels = (
-            tuple(str(x).strip() for x in raw_ch if str(x).strip())
-            if isinstance(raw_ch, list)
-            else ()
-        )
+        deliv_channels = tuple(str(x).strip() for x in raw_ch if str(x).strip()) if isinstance(raw_ch, list) else ()
         return cls(
             commitment_id=str(row["commitment_id"]),
             title=str(row["title"]),
@@ -123,42 +113,15 @@ class CommitmentRecord:
             mission_id=str(row["mission_id"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
-            reminder_attempt_count=int(row["reminder_attempt_count"] or 0)
-            if "reminder_attempt_count" in keys
-            else 0,
-            reminder_last_error=str(row["reminder_last_error"] or "")
-            if "reminder_last_error" in keys
-            else "",
-            reminder_next_retry_at=str(row["reminder_next_retry_at"] or "")
-            if "reminder_next_retry_at" in keys
-            else "",
-            reminder_version=int(row["reminder_version"] or 1)
-            if "reminder_version" in keys
-            else 1,
+            reminder_attempt_count=int(row["reminder_attempt_count"] or 0) if "reminder_attempt_count" in keys else 0,
+            reminder_last_error=str(row["reminder_last_error"] or "") if "reminder_last_error" in keys else "",
+            reminder_next_retry_at=str(row["reminder_next_retry_at"] or "") if "reminder_next_retry_at" in keys else "",
+            reminder_version=int(row["reminder_version"] or 1) if "reminder_version" in keys else 1,
             reminder_delivered_channels=deliv_channels,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "commitment_id": self.commitment_id,
-            "title": self.title,
-            "due_at": self.due_at,
-            "checklist": list(self.checklist),
-            "status": self.status,
-            "reminder_at": self.reminder_at,
-            "reminder_status": self.reminder_status,
-            "reminder_fired_at": self.reminder_fired_at,
-            "reminder_attempt_count": self.reminder_attempt_count,
-            "reminder_last_error": self.reminder_last_error,
-            "reminder_next_retry_at": self.reminder_next_retry_at,
-            "reminder_version": self.reminder_version,
-            "reminder_delivered_channels": list(self.reminder_delivered_channels),
-            "source_ref": self.source_ref,
-            "source_excerpt": self.source_excerpt,
-            "mission_id": self.mission_id,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-        }
+        return record_to_dict(self)
 
 
 class ProactiveActionEngine:
@@ -195,10 +158,7 @@ class ProactiveActionEngine:
                 )
                 """
             )
-            cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(commitments)").fetchall()
-            }
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(commitments)").fetchall()}
             for col_name, col_ddl in (
                 ("reminder_attempt_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("reminder_last_error", "TEXT NOT NULL DEFAULT ''"),
@@ -208,9 +168,7 @@ class ProactiveActionEngine:
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE commitments ADD COLUMN {col_name} {col_ddl}")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_commitments_status ON commitments (status, due_at)"
-            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_commitments_status ON commitments (status, due_at)")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_commitments_reminder ON commitments (reminder_status, reminder_at)"
             )
@@ -227,10 +185,7 @@ class ProactiveActionEngine:
                 )
                 """
             )
-            fb_cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(action_feedback)").fetchall()
-            }
+            fb_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(action_feedback)").fetchall()}
             if "target_id" not in fb_cols:
                 conn.execute("ALTER TABLE action_feedback ADD COLUMN target_id TEXT NOT NULL DEFAULT ''")
             conn.execute(
@@ -245,14 +200,9 @@ class ProactiveActionEngine:
                 )
                 """
             )
-            exec_cols = {
-                str(r[1])
-                for r in conn.execute("PRAGMA table_info(action_executions)").fetchall()
-            }
+            exec_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(action_executions)").fetchall()}
             if "owner_instance_id" not in exec_cols:
-                conn.execute(
-                    "ALTER TABLE action_executions ADD COLUMN owner_instance_id TEXT NOT NULL DEFAULT ''"
-                )
+                conn.execute("ALTER TABLE action_executions ADD COLUMN owner_instance_id TEXT NOT NULL DEFAULT ''")
 
     # ------------------------------------------------------------ Commitments & Reminders
     def _create_commitment_in_tx(
@@ -455,9 +405,7 @@ class ProactiveActionEngine:
             else:
                 next_rem_at = ""
                 next_rem_status = (
-                    "cancelled"
-                    if existing.reminder_status in {"scheduled", "retryable", "dispatching"}
-                    else ""
+                    "cancelled" if existing.reminder_status in {"scheduled", "retryable", "dispatching"} else ""
                 )
                 next_retry = ""
 
@@ -704,13 +652,7 @@ class ProactiveActionEngine:
         stamp = parse_iso_utc(rec.created_at) or datetime.now(UTC)
 
         def _ics_escape(val: str) -> str:
-            return (
-                str(val or "")
-                .replace("\\", "\\\\")
-                .replace("\n", "\\n")
-                .replace(";", "\\;")
-                .replace(",", "\\,")
-            )
+            return str(val or "").replace("\\", "\\\\").replace("\n", "\\n").replace(";", "\\;").replace(",", "\\,")
 
         desc_parts: list[str] = []
         if rec.checklist:
@@ -992,10 +934,7 @@ class ProactiveActionEngine:
                     )
 
             if cand.get("checklist"):
-                already_cmt = any(
-                    c.title == cand["title"] and c.due_at == cand["due_at"]
-                    for c in pending_cmts
-                )
+                already_cmt = any(c.title == cand["title"] and c.due_at == cand["due_at"] for c in pending_cmts)
                 key_chk = f"create_checklist:{scope_prefix}{cand['title']}:{cand['due_at']}"
                 if not already_cmt and not self.is_in_cooldown(key_chk, now_dt=eff_now):
                     suggestions.append(
@@ -1020,9 +959,7 @@ class ProactiveActionEngine:
 
         # Pure knowledge/encyclopedia Q&A stays silent unless explicit share recall was asked.
         is_pure_qa = bool(
-            not cands
-            and PURE_QA_RE.search(msg_clean)
-            and not _EXPLICIT_SHARE_RECALL_RE.search(msg_clean)
+            not cands and PURE_QA_RE.search(msg_clean) and not _EXPLICIT_SHARE_RECALL_RE.search(msg_clean)
         )
         if not is_pure_qa:
             primary_title = cands[0]["title"] if cands else ""
@@ -1305,9 +1242,7 @@ class ProactiveActionEngine:
                             if not stale_foreign and time.monotonic() < deadline:
                                 wait_needed = True
                             elif not stale_foreign:
-                                raise ProactiveActionError(
-                                    f"action {raw_key!r} is still in progress"
-                                )
+                                raise ProactiveActionError(f"action {raw_key!r} is still in progress")
                         elif ex_digest == payload_digest:
                             try:
                                 cached = json.loads(ex_json)
@@ -1385,8 +1320,7 @@ class ProactiveActionEngine:
                     shares_store.mark_used(selected_ids)
                     refreshed_items = shares_store.get_shares_by_ids(selected_ids)
                     selected = [
-                        {**it.to_dict(), "mounted_rel_path": it.rel_path, "mounted": False}
-                        for it in refreshed_items
+                        {**it.to_dict(), "mounted_rel_path": it.rel_path, "mounted": False} for it in refreshed_items
                     ]
                 self.record_accept(eff_key, atype, target_id=",".join(selected_ids)[:160])
                 result = {"accepted": True, "action_type": atype, "shares": selected}

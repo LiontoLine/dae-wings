@@ -50,12 +50,7 @@ def estimate_tokens(text: str) -> int:
     other_count = 0
     for ch in text:
         code = ord(ch)
-        if (
-            0x4E00 <= code <= 0x9FFF
-            or 0x3400 <= code <= 0x4DBF
-            or 0x3000 <= code <= 0x303F
-            or 0xFF00 <= code <= 0xFFEF
-        ):
+        if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or 0x3000 <= code <= 0x303F or 0xFF00 <= code <= 0xFFEF:
             cjk_count += 1
         elif ch in _JSON_STRUCT_CHARS:
             json_struct_count += 1
@@ -481,13 +476,10 @@ class WorkingTurnRecord:
     def render_tool_results_message(self, *, distilled: bool = False) -> str:
         if self.protocol_error:
             return (
-                f"PROTOCOL_ERROR: {self.protocol_error}. "
-                "Reply with a single valid JSON object matching the protocol."
+                f"PROTOCOL_ERROR: {self.protocol_error}. Reply with a single valid JSON object matching the protocol."
             )
         if not distilled:
-            return "TOOL_RESULTS:\n" + json.dumps(
-                self.tool_observations, ensure_ascii=False, separators=(",", ":")
-            )
+            return "TOOL_RESULTS:\n" + json.dumps(self.tool_observations, ensure_ascii=False, separators=(",", ":"))
         compact_obs: list[dict[str, Any]] = []
         for obs in self.tool_observations:
             raw_out = str(obs.get("output") or "")
@@ -508,9 +500,7 @@ class WorkingTurnRecord:
             if item["blob_sha256"]:
                 item["hint"] = "use blob_read(blob_sha256) if full text is needed"
             compact_obs.append(item)
-        return "TOOL_RESULTS:\n" + json.dumps(
-            compact_obs, ensure_ascii=False, separators=(",", ":")
-        )
+        return "TOOL_RESULTS:\n" + json.dumps(compact_obs, ensure_ascii=False, separators=(",", ":"))
 
     def folded_one_line(self) -> str:
         if self.protocol_error:
@@ -523,9 +513,7 @@ class WorkingTurnRecord:
             sha_part = f" blob:{sha[:12]}" if sha else ""
             statuses.append(f"{name}({ok_str}{sha_part})")
         thought_snip = _compact_one_line(self.thought, 90)
-        return f"- Turn {self.turn}: {', '.join(statuses) or 'step'}" + (
-            f" — {thought_snip}" if thought_snip else ""
-        )
+        return f"- Turn {self.turn}: {', '.join(statuses) or 'step'}" + (f" — {thought_snip}" if thought_snip else "")
 
 
 @dataclass(frozen=True, slots=True)
@@ -584,8 +572,7 @@ def _build_working_state_anchor(
         lines.append("BLOCKERS: " + " | ".join(_compact_one_line(b, 100) for b in blockers))
     if steering_directives:
         lines.append(
-            "ACTIVE_HUMAN_STEERING: "
-            + " ; ".join(_compact_one_line(s, 140) for s in steering_directives[-4:])
+            "ACTIVE_HUMAN_STEERING: " + " ; ".join(_compact_one_line(s, 140) for s in steering_directives[-4:])
         )
 
     evidence_block = ledger.render_for_anchor(
@@ -738,9 +725,8 @@ class ContextAssembler:
                 task_sections.append(folded_turns_summary)
                 slot_turns += estimate_tokens(folded_turns_summary)
             if steering_directives and not turns_kept:
-                steer_body = (
-                    "HUMAN_LIVE_STEERING (AUTHORITATIVE CONSTRAINTS):\n"
-                    + "\n".join(f"- {d}" for d in steering_directives[-6:])
+                steer_body = "HUMAN_LIVE_STEERING (AUTHORITATIVE CONSTRAINTS):\n" + "\n".join(
+                    f"- {d}" for d in steering_directives[-6:]
                 )
                 task_sections.append(steer_body)
                 slot_steer += estimate_tokens(steer_body)
@@ -756,10 +742,7 @@ class ContextAssembler:
                 asst_text = rec.assistant_content
                 if distill_older_obs and not is_recent and len(asst_text) > 700:
                     asst_text = asst_text[:680] + "…[assistant turn trimmed]"
-                elif (
-                    emergency_clamp_assistant_chars is not None
-                    and len(asst_text) > emergency_clamp_assistant_chars
-                ):
+                elif emergency_clamp_assistant_chars is not None and len(asst_text) > emergency_clamp_assistant_chars:
                     keep_n = max(200, emergency_clamp_assistant_chars - 40)
                     asst_text = asst_text[:keep_n] + "…[assistant turn emergency-clamped]"
                 msgs.append(Message(role="assistant", content=asst_text))
@@ -791,17 +774,15 @@ class ContextAssembler:
                     tr_text = (
                         rec.render_tool_results_message(distilled=True)
                         if rec.protocol_error
-                        else "TOOL_RESULTS:\n"
-                        + json.dumps(clamped_obs, ensure_ascii=False, separators=(",", ":"))
+                        else "TOOL_RESULTS:\n" + json.dumps(clamped_obs, ensure_ascii=False, separators=(",", ":"))
                     )
 
                 is_last_turn = idx == len(turns_kept) - 1
                 if is_last_turn:
                     prefix_blocks: list[str] = []
                     if steering_directives:
-                        steer_body = (
-                            "HUMAN_LIVE_STEERING (AUTHORITATIVE CONSTRAINTS):\n"
-                            + "\n".join(f"- {d}" for d in steering_directives[-6:])
+                        steer_body = "HUMAN_LIVE_STEERING (AUTHORITATIVE CONSTRAINTS):\n" + "\n".join(
+                            f"- {d}" for d in steering_directives[-6:]
                         )
                         prefix_blocks.append(steer_body)
                         slot_steer += estimate_tokens(steer_body)
@@ -930,9 +911,8 @@ class ContextAssembler:
                 prior_summary = _fold_prior_history(clean_prior)[:1200]
                 prior_items = []
             if folded_turns:
-                folded_turns_summary = (
-                    "[CONTEXT_COMPACTED] Earlier turns folded:\n"
-                    + "\n".join(r.folded_one_line() for r in folded_turns[-4:])
+                folded_turns_summary = "[CONTEXT_COMPACTED] Earlier turns folded:\n" + "\n".join(
+                    r.folded_one_line() for r in folded_turns[-4:]
                 )
             sys_text = _trim_relevant_memories_section(sys_text)
             anchor_ev_tokens = min(anchor_ev_tokens, 420)

@@ -96,8 +96,7 @@ class OpenAICompatibleClient:
             with urllib.request.urlopen(request, **options) as response:
                 payload, recovered = read_json_response(response)
             if recovered and reported_usage(payload) is None:
-                raise ModelError("incomplete HTTP framing without complete provider usage",
-                                 transport_incomplete=True)
+                raise ModelError("incomplete HTTP framing without complete provider usage", transport_incomplete=True)
         except urllib.error.HTTPError as error:
             detail = redact_text(error.read().decode("utf-8", "replace"))[:800]
             if error.code in {408, 409, 429} or error.code >= 500:
@@ -110,9 +109,7 @@ class OpenAICompatibleClient:
                 status=error.code,
             ) from error
         except TimeoutError as error:
-            raise ModelTimeout(
-                f"model call exceeded {self.timeout_sec}s", model=self.model
-            ) from error
+            raise ModelTimeout(f"model call exceeded {self.timeout_sec}s", model=self.model) from error
         except urllib.error.URLError as error:
             if isinstance(error.reason, ssl.SSLCertVerificationError):
                 raise verification_failure() from None
@@ -134,9 +131,7 @@ class OpenAICompatibleClient:
             choice = payload["choices"][0]
             text = choice["message"]["content"] or ""
         except (KeyError, IndexError, TypeError) as error:
-            raise ModelError(
-                "unexpected model response shape", usage=known_usage
-            ) from error
+            raise ModelError("unexpected model response shape", usage=known_usage) from error
 
         usage = payload.get("usage") or {}
         if not text.strip() or choice.get("finish_reason") == "length":
@@ -153,6 +148,10 @@ class OpenAICompatibleClient:
             completion_tokens=known_usage["completion_tokens"] if known_usage is not None else 0,
             latency_ms=latency_ms,
             stopped_reason=str(choice.get("finish_reason", "")),
-            raw={"id": payload.get("id", ""), "finish_reason": choice.get("finish_reason"),
-                 "usage_reported": known_usage is not None, "usage": token_usage_details(usage)},
+            raw={
+                "id": payload.get("id", ""),
+                "finish_reason": choice.get("finish_reason"),
+                "usage_reported": known_usage is not None,
+                "usage": token_usage_details(usage),
+            },
         )

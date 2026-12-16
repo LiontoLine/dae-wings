@@ -25,9 +25,9 @@ def command_output_excerpt(text: str, limit: int) -> str:
     marker = "\n...[output omitted]...\n"
     if limit <= len(marker):
         return text[-limit:]
-    head = (limit-len(marker))//2
-    tail = limit-len(marker)-head
-    return text[:head]+marker+text[-tail:]
+    head = (limit - len(marker)) // 2
+    tail = limit - len(marker) - head
+    return text[:head] + marker + text[-tail:]
 
 
 def command_failure_code(exit_code: int, stderr: str) -> str:
@@ -46,9 +46,7 @@ def resource_preexec(*, timeout_sec: int, boundary: Any = None):
 
     runtime = min(timeout_sec, boundary.max_runtime_sec) if boundary else timeout_sec
     cpu = max(1, math.ceil(runtime * (boundary.cpu_limit if boundary else 1)))
-    file_bytes = (
-        min(boundary.disk_mb * 1024 * 1024, 256 * 1024 * 1024) if boundary else 256 * 1024 * 1024
-    )
+    file_bytes = min(boundary.disk_mb * 1024 * 1024, 256 * 1024 * 1024) if boundary else 256 * 1024 * 1024
 
     def apply() -> None:
         # Never raise a limit inherited from the service. An unenforceable limit
@@ -78,9 +76,7 @@ def resource_enforcement() -> dict[str, bool | str]:
         "single_file_size": os.name == "posix",
         "process_count_scope": "inherited per-user limit; task PID limit not enforced",
         "task_process_count": False,
-        "memory_scope": "per-process address space"
-        if sys.platform.startswith("linux")
-        else "not enforced",
+        "memory_scope": "per-process address space" if sys.platform.startswith("linux") else "not enforced",
         "total_disk": False,
         "task_memory": False,
         "cpu_rate": False,

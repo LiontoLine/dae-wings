@@ -54,9 +54,7 @@ class PreflightReport:
         }
 
 
-def run_preflight(
-    settings: Settings, *, requested: str = "", store: Any = None
-) -> PreflightReport:
+def run_preflight(settings: Settings, *, requested: str = "", store: Any = None) -> PreflightReport:
     """Probe every driver, then report what the current configuration would select.
 
     `store` is optional: isolation probing needs no database, but the §3.2 identity report
@@ -78,9 +76,7 @@ def run_preflight(
     notes: list[str] = []
     identity_state: dict[str, object] = {}
     if store is not None:
-        identity_state = OwnerRegistry(
-            store=store, required=settings.identity.required
-        ).describe()
+        identity_state = OwnerRegistry(store=store, required=settings.identity.required).describe()
     else:
         identity_state = {
             "examined": False,
@@ -95,10 +91,7 @@ def run_preflight(
             selected="none",
             selection_reason=str(getattr(error, "message", error)),
             requested=requested or "auto",
-            gaps=(
-                f"the requested isolation level is unavailable: "
-                f"{getattr(error, 'message', error)}",
-            ),
+            gaps=(f"the requested isolation level is unavailable: {getattr(error, 'message', error)}",),
             notes=("no task can run until an available level is chosen",),
             identity=identity_state,
         )
@@ -106,8 +99,7 @@ def run_preflight(
     report = choice.report
     if not report.process_isolation.enforced:
         gaps.append(
-            f"no process isolation: commands run as the service user with no namespace or "
-            f"seatbelt ({report.driver})"
+            f"no process isolation: commands run as the service user with no namespace or seatbelt ({report.driver})"
         )
     if not report.network.enforced:
         gaps.append(
@@ -115,14 +107,9 @@ def run_preflight(
             f"at runtime under {report.driver}"
         )
     if not report.filesystem.enforced:
-        gaps.append(
-            "filesystem limits are enforced before the write and by the gate, not by the "
-            "kernel"
-        )
+        gaps.append("filesystem limits are enforced before the write and by the gate, not by the kernel")
     if not report.identity.enforced:
-        gaps.append(
-            "the command runs as the service user; no privilege drop is applied by the driver"
-        )
+        gaps.append("the command runs as the service user; no privilege drop is applied by the driver")
 
     if not MetaSpec.default().protected_paths:
         gaps.append("the Meta-Spec protects no paths, which would allow self-modification")
@@ -139,10 +126,7 @@ def run_preflight(
             "`daedalus owners add`."
         )
     elif settings.identity.required and signers == 0:
-        gaps.append(
-            "[identity] required = true but no enrolled owner can sign, so high-risk specs "
-            "cannot be approved"
-        )
+        gaps.append("[identity] required = true but no enrolled owner can sign, so high-risk specs cannot be approved")
 
     notes.append(
         "the control plane's own guarantees (FSM, gate, event log, worktrees, redaction) do "

@@ -163,10 +163,7 @@ class ChannelDispatcher:
 
     def channels(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [
-                {"name": ch.name, "enabled": bool(getattr(ch, "enabled", True))}
-                for ch in self._channels
-            ]
+            return [{"name": ch.name, "enabled": bool(getattr(ch, "enabled", True))} for ch in self._channels]
 
     def recent_receipts(self, *, limit: int = 30) -> list[dict[str, Any]]:
         with self._lock:

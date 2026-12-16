@@ -141,10 +141,7 @@ class MultiProviderClient(OpenAICompatibleClient):
         }:
             return self
         extra = self.request_options.get("extra_body", {})
-        if any(
-            key in extra or key in self.request_options
-            for key in ("thinking", "reasoning_effort", "reasoning")
-        ):
+        if any(key in extra or key in self.request_options for key in ("thinking", "reasoning_effort", "reasoning")):
             return self
         try:
             return self.for_profile("bounded_json")
@@ -166,9 +163,7 @@ class MultiProviderClient(OpenAICompatibleClient):
             "thinking": {"type": "disabled"},
             "reasoning_effort": "none",
         }
-        return replace(
-            self, request_options=options, retrieval_profile="deepseek_bounded_json_nonthinking"
-        )
+        return replace(self, request_options=options, retrieval_profile="deepseek_bounded_json_nonthinking")
 
     @staticmethod
     def _open(request, *, timeout):
@@ -215,17 +210,12 @@ class MultiProviderClient(OpenAICompatibleClient):
             with self._open(request, timeout=self.timeout_sec) as response:
                 payload, recovered = read_json_response(response)
             if recovered and reported_usage(payload, self.api_format) is None:
-                raise ModelError("incomplete HTTP framing without complete provider usage",
-                                 transport_incomplete=True)
+                raise ModelError("incomplete HTTP framing without complete provider usage", transport_incomplete=True)
             self.requests_made += 1
             return payload, safe, recovered
         except urllib.error.HTTPError as error:
             detail = safe(error.read(2000).decode("utf-8", "replace"))[:700]
-            kind = (
-                ModelUnavailable
-                if error.code in {408, 409, 429} or error.code >= 500
-                else ModelError
-            )
+            kind = ModelUnavailable if error.code in {408, 409, 429} or error.code >= 500 else ModelError
             raise kind(f"模型接口 HTTP {error.code}: {detail}", status=error.code) from None
         except TimeoutError:
             raise ModelTimeout(f"模型调用超过 {self.timeout_sec} 秒") from None
@@ -278,9 +268,7 @@ class MultiProviderClient(OpenAICompatibleClient):
             body = {
                 "model": self.model,
                 "max_tokens": max_tokens,
-                "messages": [
-                    m.to_payload() for m in messages if m.role not in {"system", "developer"}
-                ],
+                "messages": [m.to_payload() for m in messages if m.role not in {"system", "developer"}],
                 **extra,
             }
             system = "\n\n".join(m.content for m in messages if m.role in {"system", "developer"})
@@ -315,11 +303,7 @@ class MultiProviderClient(OpenAICompatibleClient):
             system = "\n\n".join(m.content for m in messages if m.role in {"system", "developer"})
             if system:
                 body["systemInstruction"] = {"parts": [{"text": system}]}
-            path = (
-                "/models/"
-                + urllib.parse.quote(self.model.removeprefix("models/"), safe="-._")
-                + ":generateContent"
-            )
+            path = "/models/" + urllib.parse.quote(self.model.removeprefix("models/"), safe="-._") + ":generateContent"
         payload, safe, recovered = self._json(path, body)
         known_usage = reported_usage(payload, self.api_format)
         if self.api_format == "openai_chat" and payload.get("usage") and known_usage is None:
@@ -332,9 +316,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                     raise ValueError("unrequested tools")
                 text = choice["message"]["content"]
                 if isinstance(text, list):
-                    text = "".join(
-                        part.get("text", "") for part in text if part.get("type") == "text"
-                    )
+                    text = "".join(part.get("text", "") for part in text if part.get("type") == "text")
                 usage = payload.get("usage") or {}
                 prompt, output = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
                 stop = choice.get("finish_reason", "")
@@ -348,15 +330,11 @@ class MultiProviderClient(OpenAICompatibleClient):
                     output = usage.get("output_tokens", 0)
                     inc_details = payload.get("incomplete_details") or {}
                     inc_reason = (
-                        str(inc_details.get("reason") or "length")
-                        if isinstance(inc_details, dict)
-                        else "length"
+                        str(inc_details.get("reason") or "length") if isinstance(inc_details, dict) else "length"
                     )
                     raise ModelResponseIncomplete(
                         "模型输出未完成或达到长度上限，请增加输出预算后重试",
-                        finish_reason="length"
-                        if inc_reason in {"max_output_tokens", "length"}
-                        else inc_reason,
+                        finish_reason="length" if inc_reason in {"max_output_tokens", "length"} else inc_reason,
                         usage={
                             **token_usage_details(usage),
                             "prompt_tokens": int(prompt or 0),
@@ -383,9 +361,7 @@ class MultiProviderClient(OpenAICompatibleClient):
             elif self.api_format == "anthropic":
                 if any(part.get("type") == "tool_use" for part in payload["content"]):
                     raise ValueError("unrequested tools")
-                text = "".join(
-                    part["text"] for part in payload["content"] if part.get("type") == "text"
-                )
+                text = "".join(part["text"] for part in payload["content"] if part.get("type") == "text")
                 usage = payload.get("usage") or {}
                 prompt = sum(
                     int(usage.get(k, 0) or 0)
@@ -401,27 +377,17 @@ class MultiProviderClient(OpenAICompatibleClient):
                 parts = candidate["content"]["parts"]
                 if any("functionCall" in part for part in parts):
                     raise ValueError("unrequested tools")
-                text = "".join(
-                    part["text"] for part in parts if "text" in part and not part.get("thought")
-                )
+                text = "".join(part["text"] for part in parts if "text" in part and not part.get("thought"))
                 usage = payload.get("usageMetadata") or {}
                 prompt = usage.get("promptTokenCount", 0)
-                output = int(usage.get("candidatesTokenCount", 0) or 0) + int(
-                    usage.get("thoughtsTokenCount", 0) or 0
-                )
+                output = int(usage.get("candidatesTokenCount", 0) or 0) + int(usage.get("thoughtsTokenCount", 0) or 0)
                 stop = candidate.get("finishReason", "")
             if int(prompt or 0) < 0 or int(output or 0) < 0:
                 raise ValueError("invalid usage")
-            if (
-                not isinstance(text, str)
-                or not text.strip()
-                or str(stop) in {"length", "max_tokens", "MAX_TOKENS"}
-            ):
+            if not isinstance(text, str) or not text.strip() or str(stop) in {"length", "max_tokens", "MAX_TOKENS"}:
                 raise ModelResponseIncomplete(
                     "模型输出未完成或没有可见文本，请增加输出预算后重试",
-                    finish_reason="length"
-                    if str(stop) in {"length", "max_tokens", "MAX_TOKENS"}
-                    else "empty_text",
+                    finish_reason="length" if str(stop) in {"length", "max_tokens", "MAX_TOKENS"} else "empty_text",
                     usage={
                         **token_usage_details(usage),
                         "prompt_tokens": int(prompt or 0),
@@ -449,9 +415,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                 "usage": token_usage_details(usage),
                 "http_framing_recovered": recovered,
             },
-            stopped_reason="length"
-            if str(stop) in {"length", "max_tokens", "MAX_TOKENS"}
-            else safe(stop),
+            stopped_reason="length" if str(stop) in {"length", "max_tokens", "MAX_TOKENS"} else safe(stop),
         )
 
     def list_models(self):
@@ -483,9 +447,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                 continue
             if not isinstance(value, dict):
                 continue
-            if self.api_format == "gemini" and "generateContent" not in value.get(
-                "supportedGenerationMethods", []
-            ):
+            if self.api_format == "gemini" and "generateContent" not in value.get("supportedGenerationMethods", []):
                 continue
             identity = value.get("id", value.get("name", ""))
             if isinstance(identity, str) and identity:

@@ -23,9 +23,7 @@ def configure_access(settings, *, lan):
     if start is None:
         lines.append("\n[service]\n")
         start = len(lines) - 1
-    end = next(
-        (i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines)
-    )
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
     section = lines[start:end]
     for key, value in {
         "host": '"0.0.0.0"' if lan else '"127.0.0.1"',

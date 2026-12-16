@@ -134,17 +134,13 @@ def compute_signature(secret: str, spec_digest: str) -> str:
     """Hex HMAC-SHA256 over the domain-separated spec digest."""
     if not secret:
         raise SigningKeyUnavailable("cannot sign without a secret")
-    return hmac.new(
-        secret.encode(), approval_subject(spec_digest), hashlib.sha256
-    ).hexdigest()
+    return hmac.new(secret.encode(), approval_subject(spec_digest), hashlib.sha256).hexdigest()
 
 
 def verify_signature(secret: str, spec_digest: str, provided: str) -> None:
     """Raise unless `provided` is this owner's signature over this spec digest."""
     if not provided:
-        raise SignatureRequired(
-            f"spec {spec_digest[:12]} requires a signature from a registered owner"
-        )
+        raise SignatureRequired(f"spec {spec_digest[:12]} requires a signature from a registered owner")
     if not secret:
         raise SigningKeyUnavailable(
             "the owner's signing secret is not available to the verifier, so the signature "
@@ -178,9 +174,7 @@ def fingerprint(secret: str) -> str:
 _STEP_SUBJECT_PREFIX = "daedalus.step-approval.v1:"
 
 
-def step_approval_subject(
-    run_id: str, step_id: str, decision: str, artifact_digest: str, attempt: int = 0
-) -> bytes:
+def step_approval_subject(run_id: str, step_id: str, decision: str, artifact_digest: str, attempt: int = 0) -> bytes:
     """The exact bytes a step-level owner decision covers.
 
     Everything that makes the decision what it is goes in: which run, which step, what was
@@ -193,9 +187,7 @@ def step_approval_subject(
     """
     if not run_id or not step_id or not decision:
         raise SignatureRequired("a step approval signature needs a run, a step and a decision")
-    return (
-        f"{_STEP_SUBJECT_PREFIX}{run_id}:{step_id}:{decision}:{artifact_digest}:{int(attempt)}"
-    ).encode()
+    return (f"{_STEP_SUBJECT_PREFIX}{run_id}:{step_id}:{decision}:{artifact_digest}:{int(attempt)}").encode()
 
 
 def compute_step_signature(
@@ -225,17 +217,13 @@ def verify_step_signature(
     attempt: int = 0,
 ) -> None:
     if not provided:
-        raise SignatureRequired(
-            f"the {decision} decision on {step_id} requires a signature from a registered owner"
-        )
+        raise SignatureRequired(f"the {decision} decision on {step_id} requires a signature from a registered owner")
     if not secret:
         raise SigningKeyUnavailable(
             "the owner's signing secret is not available to the verifier, so the decision "
             "signature cannot be checked. An unverifiable signature is not a verified one."
         )
-    expected = compute_step_signature(
-        secret, run_id, step_id, decision, artifact_digest, attempt
-    )
+    expected = compute_step_signature(secret, run_id, step_id, decision, artifact_digest, attempt)
     if not hmac.compare_digest(expected, provided.strip().lower()):
         raise SignatureMismatch(
             "the signature does not match this decision. It covers the run, the step, the "

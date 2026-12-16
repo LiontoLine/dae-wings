@@ -84,8 +84,7 @@ def _record(settings):
             row = json.loads(source.read(65537))
         if (
             row.get("version") != 1
-            or row.get("workspace_digest")
-            != hashlib.sha256(str(settings.workspace.root_path).encode()).hexdigest()
+            or row.get("workspace_digest") != hashlib.sha256(str(settings.workspace.root_path).encode()).hexdigest()
             or row.get("rounds") != ROUNDS
             or any(
                 not isinstance(row.get(k), str) or not re.fullmatch(r"[0-9a-f]{64}", row[k])
@@ -104,9 +103,7 @@ def _record(settings):
 def _sign(record, scope, lifetime):
     now = int(time.time())
     body = f"1.{now}.{now + lifetime}.{scope}.{secrets.token_hex(16)}"
-    signature = hmac.new(
-        bytes.fromhex(record["session_key"]), body.encode(), hashlib.sha256
-    ).hexdigest()
+    signature = hmac.new(bytes.fromhex(record["session_key"]), body.encode(), hashlib.sha256).hexdigest()
     return body + "." + signature
 
 
@@ -152,19 +149,12 @@ class AccessControl:
             issued, expires = int(issued), int(expires)
             limit = {"web": TTL, "cli": 60}[scope]
             now = int(time.time())
-            if (
-                version != "1"
-                or not issued <= now + 5
-                or not now < expires
-                or not 0 < expires - issued <= limit
-            ):
+            if version != "1" or not issued <= now + 5 or not now < expires or not 0 < expires - issued <= limit:
                 return False
             if not re.fullmatch(r"[0-9a-f]{32}", nonce):
                 return False
             body = token.rsplit(".", 1)[0]
-            expected = hmac.new(
-                bytes.fromhex(record["session_key"]), body.encode(), hashlib.sha256
-            ).hexdigest()
+            expected = hmac.new(bytes.fromhex(record["session_key"]), body.encode(), hashlib.sha256).hexdigest()
             return hmac.compare_digest(signature, expected)
         except (ValueError, KeyError):
             return False
@@ -239,7 +229,11 @@ class AccessControl:
     ) -> dict:
         clean_name = (name or "").strip()[:60] or "Android 手机"
         clean_plat = (platform or "android").strip().lower()[:24]
-        caps = [str(c).strip() for c in (capabilities or ["share", "notifications", "bubble", "accessibility"]) if str(c).strip()][:12]
+        caps = [
+            str(c).strip()
+            for c in (capabilities or ["share", "notifications", "bubble", "accessibility"])
+            if str(c).strip()
+        ][:12]
         raw_token = "dwdev_" + secrets.token_hex(24)
         tok_sha = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         now = utc_now()
@@ -310,11 +304,7 @@ class AccessControl:
 
     @staticmethod
     def local(request):
-        return bool(
-            request.client
-            and loopback(request.client.host)
-            and loopback(request.url.hostname or "")
-        )
+        return bool(request.client and loopback(request.client.host) and loopback(request.url.hostname or ""))
 
     @staticmethod
     def same_origin(request):
@@ -330,14 +320,10 @@ class AccessControl:
         salt = secrets.token_hex(32)
         row = {
             "version": 1,
-            "workspace_digest": hashlib.sha256(
-                str(self.settings.workspace.root_path).encode()
-            ).hexdigest(),
+            "workspace_digest": hashlib.sha256(str(self.settings.workspace.root_path).encode()).hexdigest(),
             "rounds": ROUNDS,
             "salt": salt,
-            "password_hash": hashlib.pbkdf2_hmac(
-                "sha256", password.encode(), bytes.fromhex(salt), ROUNDS
-            ).hex(),
+            "password_hash": hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), ROUNDS).hex(),
             "session_key": secrets.token_hex(32),
         }
         path = self.settings.workspace.root_path / ".service" / "access.json"
@@ -353,9 +339,7 @@ class AccessControl:
             if len(entries) >= 5:
                 return "limited"
             if len(self._attempts) >= 1024 and peer not in self._attempts:
-                self._attempts = {
-                    k: v for k, v in self._attempts.items() if v and now - v[-1] < 300
-                }
+                self._attempts = {k: v for k, v in self._attempts.items() if v and now - v[-1] < 300}
                 if len(self._attempts) >= 1024:
                     return "limited"
             entries.append(now)
@@ -363,9 +347,7 @@ class AccessControl:
         record = _record(self.settings)
         valid = False
         if record and isinstance(password, str) and len(password) <= 256:
-            derived = hashlib.pbkdf2_hmac(
-                "sha256", password.encode(), bytes.fromhex(record["salt"]), ROUNDS
-            ).hex()
+            derived = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(record["salt"]), ROUNDS).hex()
             valid = hmac.compare_digest(derived, record["password_hash"])
         if valid:
             with self._lock:
@@ -445,11 +427,7 @@ def install_access(app, settings):
 
     def csrf():
         body = str(int(time.time()) // 600)
-        return (
-            body
-            + "."
-            + hmac.new(guard._bootstrap.encode(), body.encode(), hashlib.sha256).hexdigest()
-        )
+        return body + "." + hmac.new(guard._bootstrap.encode(), body.encode(), hashlib.sha256).hexdigest()
 
     async def form(request):
         try:
@@ -477,11 +455,7 @@ def install_access(app, settings):
             return RedirectResponse("/auth/login", status_code=303)
         from daedalus.service.autostart import status
 
-        startup = (
-            status(settings.source_path)
-            if settings.source_path
-            else {"installed": False, "loaded": False}
-        )
+        startup = status(settings.source_path) if settings.source_path else {"installed": False, "loaded": False}
         access_note = "已启用登录" if settings.service.auth_required else "当前仅本机免登录"
         operations = (
             f"<hr><h2>运行方式</h2><p>{access_note} · 监听 {html.escape(settings.service.host)} · "
@@ -521,9 +495,7 @@ def install_access(app, settings):
         try:
             await run_in_threadpool(guard.save_password, data.get("password"))
         except ValueError:
-            return _page(
-                "未保存", '<p>口令长度需为 12–256 字符。</p><a href="/auth/setup">重新填写</a>', 422
-            )
+            return _page("未保存", '<p>口令长度需为 12–256 字符。</p><a href="/auth/setup">重新填写</a>', 422)
         response = _page(
             "口令已安全保存",
             '<p>已保存加盐口令摘要。模型连接与任务保持原状态。</p><a href="/auth/setup">继续设置访问范围和登录自启</a>',

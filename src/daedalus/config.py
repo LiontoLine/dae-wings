@@ -26,7 +26,7 @@ from daedalus.infrastructure.redact import is_secret_key
 CONFIG_FILENAME = "daedalus.toml"
 ENV_PREFIX = "DAEDALUS_"
 
-EXAMPLE_CONFIG = '''# Daedalus configuration.
+EXAMPLE_CONFIG = """# Daedalus configuration.
 # Precedence: these values < DAEDALUS_* environment variables < explicit CLI arguments.
 # Credentials are NEVER written here. A provider names the environment variable that
 # holds its key; the key is resolved at call time through the SecretBroker.
@@ -100,7 +100,7 @@ base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 api_key_env = "DAEDALUS_MODEL_API_KEY"
 timeout_sec = 120
-'''
+"""
 
 
 class ConfigError(DaedalusError):
@@ -185,9 +185,7 @@ class ExecutionSettings:
         if self.execution_ttl_sec < 0:
             raise ConfigError("execution.execution_ttl_sec must not be negative")
         if self.retry_backoff_sec < 0 or self.retry_backoff_factor < 1:
-            raise ConfigError(
-                "execution.retry_backoff_sec must be >= 0 and retry_backoff_factor >= 1"
-            )
+            raise ConfigError("execution.retry_backoff_sec must be >= 0 and retry_backoff_factor >= 1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +253,7 @@ class ProviderSettings:
 
     def validate(self) -> None:
         from daedalus.model.multi_provider import validate_options
+
         try:
             validate_options(self.api_format, self.request_options)
         except DaedalusError as error:
@@ -306,10 +305,7 @@ class Settings:
     def provider(self, role: str = "") -> ProviderSettings:
         wanted = role or self.default_role
         if wanted not in self.providers:
-            raise ConfigError(
-                f"no model provider configured for role {wanted!r} "
-                f"(known: {sorted(self.providers)})"
-            )
+            raise ConfigError(f"no model provider configured for role {wanted!r} (known: {sorted(self.providers)})")
         return self.providers[wanted]
 
     def ensure_directories(self) -> None:
@@ -419,8 +415,7 @@ def load_settings(
         path = find_config_file()
         if path is None and require_config:
             raise ConfigError(
-                f"no {CONFIG_FILENAME} found in this directory or any parent; run "
-                "`daedalus init` to create one"
+                f"no {CONFIG_FILENAME} found in this directory or any parent; run `daedalus init` to create one"
             )
 
     raw: dict[str, Any] = tomllib.loads(path.read_text(encoding="utf-8")) if path else {}
@@ -495,9 +490,7 @@ def _apply_environment(settings: Settings, env: dict[str, str]) -> Settings:
             # Applied to every configured provider, so a deployment can point all roles at
             # one gateway without repeating itself.
             for role, provider in settings.providers.items():
-                patches.setdefault(f"__provider__{role}", {})[field_name] = _cast(
-                    key, env[key], caster
-                )
+                patches.setdefault(f"__provider__{role}", {})[field_name] = _cast(key, env[key], caster)
             continue
         patches.setdefault(section, {})[field_name] = _cast(key, env[key], caster)
 

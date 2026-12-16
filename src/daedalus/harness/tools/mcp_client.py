@@ -54,11 +54,7 @@ class StdioMcpTransport:
         self.timeout_sec = max(0.5, float(timeout_sec))
         self._next_id = 0
         # Pass only a minimal clean environment unless explicitly supplemented.
-        safe_env = {
-            k: os.environ[k]
-            for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
-            if k in os.environ
-        }
+        safe_env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
         if env:
             safe_env.update(env)
         self._rx_buf = bytearray()
@@ -307,9 +303,7 @@ def register_mcp_tools(
         schema = raw_tool.get("inputSchema")
         spec = ToolSpec(
             name=local_name,
-            description=str(
-                raw_tool.get("description") or f"MCP tool {remote_name} on {server_name}"
-            ),
+            description=str(raw_tool.get("description") or f"MCP tool {remote_name} on {server_name}"),
             risk_level=risk,
             input_schema=schema if isinstance(schema, dict) else {"type": "object"},
             produces_tainted_output=tainted_output,

@@ -126,17 +126,13 @@ class BoundaryGuard:
                 violations.append(f"path always denied by the platform policy: {path}")
                 continue
             if self.meta.is_protected(path):
-                violations.append(
-                    f"path is protected by Meta-Spec and may not be modified by a task: {path}"
-                )
+                violations.append(f"path is protected by Meta-Spec and may not be modified by a task: {path}")
                 continue
             if not self.meta.is_agent_writable(path):
                 violations.append(f"path is outside the Meta-Spec agent-writable set: {path}")
                 continue
             if not self.boundary.allows_path(path):
-                violations.append(
-                    f"path is outside the SPEC-03 fs_whitelist: {path}"
-                )
+                violations.append(f"path is outside the SPEC-03 fs_whitelist: {path}")
         return BoundaryDecision(
             allowed=not violations,
             violations=tuple(violations),
@@ -150,14 +146,10 @@ class BoundaryGuard:
         if self.boundary.network_policy.value == "deny" and patch:
             for hint in NETWORK_MODULE_HINTS:
                 if hint in patch:
-                    advisories.append(
-                        f"added network-capable import under network_policy=deny: {hint!r}"
-                    )
+                    advisories.append(f"added network-capable import under network_policy=deny: {hint!r}")
             for hint in NETWORK_COMMAND_HINTS:
                 if hint in patch:
-                    advisories.append(
-                        f"added network-capable command under network_policy=deny: {hint.strip()!r}"
-                    )
+                    advisories.append(f"added network-capable command under network_policy=deny: {hint.strip()!r}")
 
         return BoundaryDecision(
             allowed=decision.allowed,
@@ -206,9 +198,7 @@ class BoundaryGuard:
                 if any(net_cli_pattern.search(view) for view in scan_views) or any(
                     hint in lv for lv in lowered_views for hint in NETWORK_COMMAND_HINTS
                 ):
-                    violations.append(
-                        f"command performs network access while network_policy=deny: {command.strip()}"
-                    )
+                    violations.append(f"command performs network access while network_policy=deny: {command.strip()}")
             if not violations and any(
                 re.search(
                     r"(^|[\s;&|])(?:[^\s]*/)?python[0-9.]*(?:\s+-[a-zA-Z]+)*\s+-m\s*http\.server(\s|$)",
@@ -217,9 +207,7 @@ class BoundaryGuard:
                 )
                 for view in scan_views
             ):
-                violations.append(
-                    f"python http.server is forbidden while network_policy=deny: {command.strip()}"
-                )
+                violations.append(f"python http.server is forbidden while network_policy=deny: {command.strip()}")
             if not violations and any(
                 re.search(
                     r"(^|[\s;&|])(?:[^\s]*/)?python[0-9.]*(?:\s+-[a-zA-Z]+)*\s+-c(?:\s+|['\"])",
@@ -267,10 +255,7 @@ class BoundaryGuard:
         if tokens_used > self.boundary.max_tokens_per_step:
             return BoundaryDecision(
                 allowed=False,
-                violations=(
-                    f"token budget exhausted: {tokens_used} > "
-                    f"{self.boundary.max_tokens_per_step}",
-                ),
+                violations=(f"token budget exhausted: {tokens_used} > {self.boundary.max_tokens_per_step}",),
                 kind="quota",
             )
         return BoundaryDecision(allowed=True, kind="quota")
@@ -279,10 +264,7 @@ class BoundaryGuard:
         if elapsed_sec > self.boundary.max_runtime_sec:
             return BoundaryDecision(
                 allowed=False,
-                violations=(
-                    f"runtime budget exhausted: {elapsed_sec:.1f}s > "
-                    f"{self.boundary.max_runtime_sec}s",
-                ),
+                violations=(f"runtime budget exhausted: {elapsed_sec:.1f}s > {self.boundary.max_runtime_sec}s",),
                 kind="quota",
             )
         return BoundaryDecision(allowed=True, kind="quota")

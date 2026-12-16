@@ -15,11 +15,6 @@ from __future__ import annotations
 import re
 import sqlite3
 
-#: Task intakes: the front door. A row is written when a task is submitted, updated as the
-#: operator answers the model's questions, and closed when it freezes a spec or is abandoned.
-#: `questions` and `answers` are stored as the payloads the operator actually saw and clicked,
-#: not as a re-derivation, because "why is the spec like this?" has to be answerable from the
-#: record rather than from re-running a model that may answer differently today.
 _INTAKES_TABLE = """
     CREATE TABLE IF NOT EXISTS intakes (
         intake_id TEXT PRIMARY KEY,
@@ -40,10 +35,6 @@ _INTAKES_TABLE = """
 
 _INTAKES_INDEX = "CREATE INDEX IF NOT EXISTS intakes_created_idx ON intakes (created_at)"
 
-# --------------------------------------------------------------------------- v8 tables (Dots)
-# Purely additive tables powering the Personal Agent / Harness runtime:
-# content-addressed deduplicated blobs, standing missions, multi-session handoffs,
-# transactional side-effect outbox, 4-layer personal memory, and standing triggers.
 _V8_BLOBS_TABLE = """
     CREATE TABLE IF NOT EXISTS blobs (
         blob_sha256 TEXT PRIMARY KEY,
@@ -129,9 +120,7 @@ _V8_TOOL_OUTBOX_TABLE = """
     )
     """
 
-_V8_TOOL_OUTBOX_INDEX = (
-    "CREATE INDEX IF NOT EXISTS tool_outbox_session_idx ON tool_outbox (session_id, status)"
-)
+_V8_TOOL_OUTBOX_INDEX = "CREATE INDEX IF NOT EXISTS tool_outbox_session_idx ON tool_outbox (session_id, status)"
 
 _V8_MEMORIES_TABLE = """
     CREATE TABLE IF NOT EXISTS memories (
@@ -198,14 +187,6 @@ _V8_STATEMENTS: tuple[str, ...] = (
 
 SCHEMA_VERSION = 8
 
-# --------------------------------------------------------------------------- v4 tables
-# These live at module level and are referenced by *both* the initial schema and the
-# migration, so a freshly created database and a migrated one cannot drift apart. A
-# migration that rebuilds the event table would be data loss, but adding a new table or an
-# additive column is safe and must be spelled once.
-
-#: Owner registry (Spec §3.2). The signing secret is never here — only the name of the
-#: environment variable that holds it and a fingerprint identifying which key is enrolled.
 _OWNERS_TABLE = """
     CREATE TABLE IF NOT EXISTS owners (
         owner_id TEXT PRIMARY KEY,
@@ -219,8 +200,6 @@ _OWNERS_TABLE = """
     )
     """
 
-#: One row per bounded execution (Spec §19). An `execution_id` was previously only a column
-#: scattered across other tables, so "what was this execution?" had no single answer.
 _EXECUTIONS_TABLE = """
     CREATE TABLE IF NOT EXISTS executions (
         execution_id TEXT PRIMARY KEY,
@@ -243,12 +222,10 @@ _EXECUTIONS_TABLE = """
     )
     """
 
-
 _INITIAL_SCHEMA: tuple[str, ...] = (
     _INTAKES_TABLE,
     _INTAKES_INDEX,
     *_V8_STATEMENTS,
-    # ------------------------------------------------------------------ runs
     """
     CREATE TABLE runs (
         run_id TEXT PRIMARY KEY,
@@ -273,7 +250,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """
     CREATE INDEX runs_goal_idx ON runs (goal_id, created_at)
     """,
-    # ----------------------------------------------------------- spec registry
     """
     CREATE TABLE specs (
         spec_digest TEXT PRIMARY KEY,
@@ -301,7 +277,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """
     CREATE INDEX specs_goal_idx ON specs (goal_id, spec_version)
     """,
-    # ------------------------------------------------------------------ steps
     """
     CREATE TABLE steps (
         step_id TEXT PRIMARY KEY,
@@ -337,7 +312,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """
     CREATE INDEX steps_ready_idx ON steps (execution_id, state, step_id)
     """,
-    # ----------------------------------------------------------------- events
     """
     CREATE TABLE events (
         global_sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -365,7 +339,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """
     CREATE INDEX events_correlation_idx ON events (correlation_id)
     """,
-    # ----------------------------------------------------------------- leases
     """
     CREATE TABLE leases (
         lease_id TEXT PRIMARY KEY,
@@ -386,7 +359,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """
     CREATE INDEX leases_live_idx ON leases (execution_id, expire_at) WHERE released_at IS NULL
     """,
-    # -------------------------------------------------------------- artifacts
     """
     CREATE TABLE artifacts (
         artifact_digest TEXT PRIMARY KEY,
@@ -414,7 +386,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """
     CREATE INDEX artifacts_step_idx ON artifacts (step_id, created_at)
     """,
-    # ----------------------------------------------------------- gate results
     """
     CREATE TABLE gate_results (
         gate_result_id TEXT PRIMARY KEY,
@@ -435,7 +406,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """
     CREATE INDEX gate_results_step_idx ON gate_results (step_id, tier, created_at)
     """,
-    # ------------------------------------------------------------- idempotency
     """
     CREATE TABLE idempotency (
         idempotency_key TEXT PRIMARY KEY,
@@ -448,7 +418,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
         completed_at TEXT
     )
     """,
-    # --------------------------------------------------------------- approvals
     """
     CREATE TABLE approvals (
         approval_id TEXT PRIMARY KEY,
@@ -482,7 +451,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """
     CREATE INDEX approvals_step_idx ON approvals (step_id, created_at)
     """,
-    # ----------------------------------------------------------------- workers
     """
     CREATE TABLE workers (
         worker_id TEXT PRIMARY KEY,
@@ -495,7 +463,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
         notes TEXT NOT NULL DEFAULT ''
     )
     """,
-    # --------------------------------------------------------------- timeline
     """
     CREATE TABLE timeline (
         timeline_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -514,7 +481,6 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """
     CREATE INDEX timeline_run_idx ON timeline (run_id, timeline_id)
     """,
-    # ---------------------------------------------------------------- metrics
     """
     CREATE TABLE metrics (
         metric_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -527,12 +493,10 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
         recorded_at TEXT NOT NULL
     )
     """,
-    # ------------------------------------------------------- owner registry (v4)
     _OWNERS_TABLE,
     """
     CREATE INDEX owners_role_idx ON owners (role, revoked_at)
     """,
-    # ------------------------------------------------------- executions (v4)
     _EXECUTIONS_TABLE,
     """
     CREATE INDEX executions_run_idx ON executions (run_id, started_at)
@@ -545,25 +509,9 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """,
 )
 
-
-#: Ordered, additive migrations: `{from_version: (statements...)}` moves the database to
-#: `from_version + 1`. Only additive statements belong here — `ADD COLUMN` and `CREATE TABLE`.
-#: Anything that rewrites a table (a changed CHECK constraint, for example) is deliberately not
-#: expressible: SQLite would have to rebuild the table, and a migration that silently drops and
-#: recreates the event log is not a migration, it is data loss.
 MIGRATIONS: dict[int, tuple[str, ...]] = {
-    2: (
-        # v3 added a node-level subject digest so Spec §13.2's reuse key no longer carries the
-        # whole-bundle digest. Existing rows keep an empty value, which the cache treats as an
-        # incomplete key and therefore never reuses — conservative, and honest about the fact
-        # that their reuse identity was different.
-        "ALTER TABLE artifacts ADD COLUMN node_spec_digest TEXT NOT NULL DEFAULT ''",
-    ),
+    2: ("ALTER TABLE artifacts ADD COLUMN node_spec_digest TEXT NOT NULL DEFAULT ''",),
     3: (
-        # v4: owner identity (§3.2) and the two §19 projections that were declared but never
-        # written. All additive. Approvals recorded before v4 are explicitly marked
-        # unverified (`approval_verified = 0`) rather than assumed to have been verified —
-        # they were not, because the machinery did not exist.
         _OWNERS_TABLE,
         "CREATE INDEX IF NOT EXISTS owners_role_idx ON owners (role, revoked_at)",
         "ALTER TABLE specs ADD COLUMN approval_verified INTEGER NOT NULL DEFAULT 0",
@@ -572,55 +520,31 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
         "ALTER TABLE specs ADD COLUMN approval_fingerprint TEXT NOT NULL DEFAULT ''",
         _EXECUTIONS_TABLE,
         "CREATE INDEX IF NOT EXISTS executions_run_idx ON executions (run_id, started_at)",
-        # The `workers` table already shipped with the right shape; it was merely never
-        # written to. It only needs the index its heartbeat queries want.
         "CREATE INDEX IF NOT EXISTS workers_heartbeat_idx ON workers (last_heartbeat_at)",
     ),
     4: (
-        # v5: step-level owner decisions become verifiable, for the same reason spec
-        # sign-offs did — a name typed into a form is an approval record, not evidence that
-        # the named principal agreed to anything. Existing rows are marked unverified, which
-        # is what they were; they are not retroactively trusted.
         "ALTER TABLE approvals ADD COLUMN verified INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE approvals ADD COLUMN approval_scheme TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE approvals ADD COLUMN key_fingerprint TEXT NOT NULL DEFAULT ''",
     ),
-    5: (
-        # v6: the executions row gains the "neither committed nor failed" bucket, so its
-        # counters reconcile by construction instead of leaving cancelled/stale steps
-        # uncounted.
-        "ALTER TABLE executions ADD COLUMN step_neutral INTEGER NOT NULL DEFAULT 0",
-    ),
+    5: ("ALTER TABLE executions ADD COLUMN step_neutral INTEGER NOT NULL DEFAULT 0",),
     6: (
-        # v7: task intakes. A new table, so this migration is purely additive and an existing
-        # workspace simply gains an empty intake history.
         _INTAKES_TABLE,
         _INTAKES_INDEX,
     ),
     7: _V8_STATEMENTS,
 }
 
-#: Tables each migration step assumes exist. Declared rather than discovered, because the
-#: alternative is an `OperationalError: no such table` from three frames deep in a transaction,
-#: which tells an operator neither what is wrong nor what to do. These are the tables the
-#: shipped schema of that version had; a database missing one has been hand-modified, and
-#: saying so is more useful than half-applying a migration.
 MIGRATION_REQUIRES: dict[int, tuple[str, ...]] = {
     2: ("artifacts",),
     3: ("specs", "workers"),
     4: ("approvals",),
     5: ("executions",),
-    # No entry for 6: the v6 -> v7 step creates a brand new table and touches nothing that
-    # already existed, so it requires no prior shape. Declaring tables it does not read made
-    # the check refuse a legitimately minimal database.
 }
 
 
 def _missing_tables(connection: sqlite3.Connection, names: tuple[str, ...]) -> list[str]:
-    present = {
-        str(row[0])
-        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-    }
+    present = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     return [name for name in names if name not in present]
 
 
@@ -642,8 +566,6 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     if current == SCHEMA_VERSION:
         return
 
-    # Older: apply the registered migrations in order, each inside its own transaction so a
-    # failure leaves the version marker untouched and the next attempt resumes from there.
     version = current
     while version < SCHEMA_VERSION:
         statements = MIGRATIONS.get(version)
@@ -676,17 +598,10 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
         version += 1
 
 
-#: `ALTER TABLE <table> ADD COLUMN <column> ...` — SQLite has no `IF NOT EXISTS` for this,
-#: so it is recognised here and skipped when the column is already there.
 _ADD_COLUMN = re.compile(
     r"^\s*ALTER\s+TABLE\s+(?P<table>\w+)\s+ADD\s+COLUMN\s+(?P<column>\w+)",
     re.IGNORECASE,
 )
-#: Leading `--` and `/* */` comments, which must not defeat the recognition above: a
-#: migration written with a comment first would silently lose idempotency, and the failure
-#: would appear later as a duplicate-column error on a hand-fixed database.
-#: A line comment may end the string, not only a line: a migration written as
-#: `"-- note"` alone is still a statement with a leading comment.
 _LEADING_COMMENT = re.compile(r"^(?:\s*(?:--[^\n]*(?:\n|$)|/\*.*?\*/))+", re.DOTALL)
 
 
@@ -715,7 +630,5 @@ def _column_already_present(connection: sqlite3.Connection, statement: str) -> b
     match = _ADD_COLUMN.match(_without_leading_comments(statement))
     if match is None:
         return False
-    columns = {
-        str(row[1]) for row in connection.execute(f"PRAGMA table_info({match['table']})")
-    }
+    columns = {str(row[1]) for row in connection.execute(f"PRAGMA table_info({match['table']})")}
     return match["column"] in columns

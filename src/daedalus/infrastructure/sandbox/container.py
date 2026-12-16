@@ -104,8 +104,7 @@ class ContainerDriver:
             process_isolation=Capability(
                 "container",
                 True,
-                f"{runtime.kind} {runtime.version or 'unknown'} is running; pid/ipc/uts "
-                "namespaces isolate the command",
+                f"{runtime.kind} {runtime.version or 'unknown'} is running; pid/ipc/uts namespaces isolate the command",
             ),
             filesystem=Capability(
                 "bind mount + read-only base",
@@ -130,8 +129,7 @@ class ContainerDriver:
                 "all capabilities dropped and no-new-privileges",
             ),
             detail=(
-                f"container isolation through {runtime.binary} "
-                f"({'rootless' if runtime.rootless else 'rootful daemon'})"
+                f"container isolation through {runtime.binary} ({'rootless' if runtime.rootless else 'rootful daemon'})"
             ),
         )
 
@@ -197,9 +195,7 @@ class ContainerDriver:
             process_isolation=Capability("container", False, detail),
             filesystem=Capability("none", False, detail),
             network=Capability("none", False, detail),
-            resource_limits=Capability(
-                "rlimit + timeout", True, "available through the host-process path"
-            ),
+            resource_limits=Capability("rlimit + timeout", True, "available through the host-process path"),
             identity=Capability("service user", False, "no privilege change"),
             detail=detail,
             missing_prerequisites=(
@@ -236,7 +232,6 @@ class ContainerDriver:
         # worktrees world-readable or ever executing as container root.
         uid, gid = (os.getuid(), os.getgid()) if os.name == "posix" else (65534, 65534)
         user = f"{uid or 65534}:{gid or 65534}"
-
 
         argv: list[str] = [
             runtime.binary,
@@ -305,37 +300,68 @@ class ContainerDriver:
         cleanup = None
         try:
             try:
-                completed = subprocess.run(argv, capture_output=True, text=True,
-                    timeout=min(timeout_sec, boundary.max_runtime_sec), check=False, env=env)
-                outcome = CommandOutcome(command=" ".join(command), exit_code=completed.returncode,
-                    stdout=redact_text(completed.stdout or ""), stderr=redact_text(completed.stderr or ""),
-                    duration_ms=int((time.monotonic() - started) * 1000), driver=self.name,
-                    isolation={"runtime": runtime.kind, "network": "none",
-                               "user": argv[argv.index("--user") + 1],
-                               "container_name": name, "read_only_base": True,
-                               "total_disk_quota": False})
+                completed = subprocess.run(
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    timeout=min(timeout_sec, boundary.max_runtime_sec),
+                    check=False,
+                    env=env,
+                )
+                outcome = CommandOutcome(
+                    command=" ".join(command),
+                    exit_code=completed.returncode,
+                    stdout=redact_text(completed.stdout or ""),
+                    stderr=redact_text(completed.stderr or ""),
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    driver=self.name,
+                    isolation={
+                        "runtime": runtime.kind,
+                        "network": "none",
+                        "user": argv[argv.index("--user") + 1],
+                        "container_name": name,
+                        "read_only_base": True,
+                        "total_disk_quota": False,
+                    },
+                )
             except subprocess.TimeoutExpired as expired:
-                outcome = CommandOutcome(command=" ".join(command), exit_code=124,
+                outcome = CommandOutcome(
+                    command=" ".join(command),
+                    exit_code=124,
                     stdout=redact_text(_decode(expired.stdout)),
                     stderr=redact_text(_decode(expired.stderr) or "timed out inside the container"),
-                    duration_ms=int((time.monotonic() - started) * 1000), timed_out=True,
-                    driver=self.name, isolation={"runtime": runtime.kind, "network": "none", "container_name": name})
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    timed_out=True,
+                    driver=self.name,
+                    isolation={"runtime": runtime.kind, "network": "none", "container_name": name},
+                )
         finally:
             # --rm alone does not stop a container when the client times out. Use
             # our exact name even after errors or caller cancellation, never a broad kill.
             try:
-                cleanup = subprocess.run([runtime.binary, "rm", "--force", name],
-                    capture_output=True, text=True, timeout=10, check=False, env=env)
+                cleanup = subprocess.run(
+                    [runtime.binary, "rm", "--force", name],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                    env=env,
+                )
             except (subprocess.SubprocessError, OSError):
                 cleanup = None
         if outcome is None:
             raise ContainerUnavailable("container command did not produce an outcome")
-        removed = cleanup is not None and (cleanup.returncode == 0 or
-            "no such container" in ((cleanup.stderr or "") + (cleanup.stdout or "")).lower())
+        removed = cleanup is not None and (
+            cleanup.returncode == 0 or "no such container" in ((cleanup.stderr or "") + (cleanup.stdout or "")).lower()
+        )
         if not removed:
             from dataclasses import replace
-            outcome = replace(outcome, exit_code=125,
-                stderr=outcome.stderr + "\ncontainer cleanup unconfirmed; manual recovery required: " + name)
+
+            outcome = replace(
+                outcome,
+                exit_code=125,
+                stderr=outcome.stderr + "\ncontainer cleanup unconfirmed; manual recovery required: " + name,
+            )
         return outcome
 
     def describe(self) -> dict[str, object]:

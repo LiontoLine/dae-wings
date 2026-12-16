@@ -45,9 +45,7 @@ class HostProcessDriver:
         return IsolationReport(
             driver=self.name,
             available=True,
-            code_isolation=Capability(
-                "worktree", True, "each step owns a Git worktree; the diff is its boundary"
-            ),
+            code_isolation=Capability("worktree", True, "each step owns a Git worktree; the diff is its boundary"),
             process_isolation=Capability(
                 "none",
                 False,
@@ -77,9 +75,7 @@ class HostProcessDriver:
                 "the weakest driver: code isolation and resource limits only. Use it where no "
                 "stronger mechanism exists, and do not describe it as container isolation."
             ),
-            missing_prerequisites=(
-                "a container runtime for process/network isolation, or macOS sandbox-exec",
-            ),
+            missing_prerequisites=("a container runtime for process/network isolation, or macOS sandbox-exec",),
         )
 
     def run(
@@ -116,8 +112,11 @@ class HostProcessDriver:
             duration_ms=int((time.monotonic() - started) * 1000),
             timed_out=result.timed_out,
             driver=self.name,
-            isolation={"network": "not enforced at runtime", "resources": resource_enforcement(),
-                       "process_cleanup": "owned process group"},
+            isolation={
+                "network": "not enforced at runtime",
+                "resources": resource_enforcement(),
+                "process_cleanup": "owned process group",
+            },
         )
 
     def describe(self) -> dict[str, object]:

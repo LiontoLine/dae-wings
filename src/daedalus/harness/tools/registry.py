@@ -187,11 +187,7 @@ class ToolExecutor:
             return
         try:
             rec = self.outbox.get(approved_outbox_id)
-            if (
-                rec is None
-                or rec.tool_name != call.tool_name
-                or rec.args_digest != call.args_digest()
-            ):
+            if rec is None or rec.tool_name != call.tool_name or rec.args_digest != call.args_digest():
                 return
             self.outbox.release_to_awaiting(
                 approved_outbox_id,
@@ -277,9 +273,7 @@ class ToolExecutor:
                         call_id=call.call_id,
                         tool_name=spec.name,
                         ok=False,
-                        error=(
-                            "approval_mismatch: call arguments do not match approved outbox digest"
-                        ),
+                        error=("approval_mismatch: call arguments do not match approved outbox digest"),
                     )
                 if record.status is OutboxStatus.EXECUTED:
                     cached = self.outbox._load_cached_result(record)
@@ -333,9 +327,7 @@ class ToolExecutor:
                             "outbox_id": outcome.record.outbox_id,
                             "idempotency_key": outcome.record.idempotency_key,
                             "outbox_status": outcome.record.status.value,
-                            "approval_required": (
-                                outcome.record.status is OutboxStatus.AWAITING_APPROVAL
-                            ),
+                            "approval_required": (outcome.record.status is OutboxStatus.AWAITING_APPROVAL),
                             "policy": decision.to_dict(),
                         },
                     )

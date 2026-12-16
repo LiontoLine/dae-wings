@@ -76,9 +76,7 @@ class ScriptedModelClient:
         self.calls.append(prompt)
         if self.index >= len(self.responses):
             if not self.repeat_last or not self.responses:
-                raise ModelError(
-                    f"ScriptedModelClient exhausted after {self.index} response(s)"
-                )
+                raise ModelError(f"ScriptedModelClient exhausted after {self.index} response(s)")
             text = self.responses[-1]
         else:
             text = self.responses[self.index]

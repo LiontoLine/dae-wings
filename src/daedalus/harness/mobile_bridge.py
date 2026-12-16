@@ -27,7 +27,21 @@ _READ_ONLY_ACTIONS = frozenset({"read_screen_summary", "open_app"})
 _ACTION_STATUSES = frozenset(
     {"AWAITING_APPROVAL", "APPROVED", "CLAIMED", "EXECUTED", "REJECTED", "FAILED", "RECONCILE_REQUIRED"}
 )
-_ACTIONABLE_HINTS = ("待办", "审批", "确认", "请假", "报销", "会议", "deadline", "urgent", "urgent:", "todo", "提醒", "@你", "提到你")
+_ACTIONABLE_HINTS = (
+    "待办",
+    "审批",
+    "确认",
+    "请假",
+    "报销",
+    "会议",
+    "deadline",
+    "urgent",
+    "urgent:",
+    "todo",
+    "提醒",
+    "@你",
+    "提到你",
+)
 
 
 class MobileBridgeError(DaedalusError):
@@ -101,10 +115,7 @@ class MobileBridge:
             ).fetchone()
             ddl_sql = str(ddl_row["sql"] or "") if ddl_row is not None else ""
             if "RECONCILE_REQUIRED" not in ddl_sql or "claim_token" not in ddl_sql:
-                cols = {
-                    str(r["name"])
-                    for r in self._conn.execute("PRAGMA table_info(mobile_actions)").fetchall()
-                }
+                cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(mobile_actions)").fetchall()}
                 self._conn.execute(
                     """
                     CREATE TABLE mobile_actions_v2 (
@@ -152,14 +163,9 @@ class MobileBridge:
                 )
                 self._conn.execute("DROP TABLE mobile_actions")
                 self._conn.execute("ALTER TABLE mobile_actions_v2 RENAME TO mobile_actions")
-            post_cols = {
-                str(r["name"])
-                for r in self._conn.execute("PRAGMA table_info(mobile_actions)").fetchall()
-            }
+            post_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(mobile_actions)").fetchall()}
             if "attempt_no" not in post_cols:
-                self._conn.execute(
-                    "ALTER TABLE mobile_actions ADD COLUMN attempt_no INTEGER NOT NULL DEFAULT 1"
-                )
+                self._conn.execute("ALTER TABLE mobile_actions ADD COLUMN attempt_no INTEGER NOT NULL DEFAULT 1")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS mobile_actions_status_idx ON mobile_actions (status, updated_at)"
             )
@@ -563,9 +569,8 @@ class MobileBridge:
                 tok_matches = (clean_tok and clean_tok == existing["claim_token"]) or (
                     not clean_tok and not existing["claim_token"]
                 )
-                dev_matches = (
-                    not existing["claimed_by_device_id"]
-                    or (clean_dev and clean_dev == existing["claimed_by_device_id"])
+                dev_matches = not existing["claimed_by_device_id"] or (
+                    clean_dev and clean_dev == existing["claimed_by_device_id"]
                 )
                 if tok_matches and dev_matches:
                     return existing

@@ -23,9 +23,7 @@ def run_probe(settings):
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     config.write_text(
-        "[workspace]\nroot = "
-        + json.dumps(str(workspace))
-        + f'\n[service]\nhost = "127.0.0.1"\nport = {port}\n'
+        "[workspace]\nroot = " + json.dumps(str(workspace)) + f'\n[service]\nhost = "127.0.0.1"\nport = {port}\n'
     )
     config.chmod(0o600)
     label = autostart.label_for(config)

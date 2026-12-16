@@ -299,9 +299,7 @@ def _extract_tool_events_and_deliverables(
         has_tool = True
 
     name_cand = str(
-        entry.get("name")
-        or entry.get("tool_name")
-        or (entry.get("function") or {}).get("name", "")
+        entry.get("name") or entry.get("tool_name") or (entry.get("function") or {}).get("name", "")
         if isinstance(entry.get("function"), dict)
         else entry.get("name") or entry.get("tool_name") or ""
     ).lower()
@@ -367,12 +365,7 @@ def _parse_agent_jsonl_summary(path: Path, *, now_ts: float) -> dict[str, Any] |
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
         payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
         role = str(
-            obj.get("role")
-            or obj.get("author")
-            or msg.get("role")
-            or payload.get("role")
-            or obj.get("type")
-            or ""
+            obj.get("role") or obj.get("author") or msg.get("role") or payload.get("role") or obj.get("type") or ""
         ).lower()
         status_hint = str(obj.get("status") or payload.get("status") or "").lower()
         if status_hint:
@@ -414,13 +407,8 @@ def _parse_agent_jsonl_summary(path: Path, *, now_ts: float) -> dict[str, Any] |
             break
 
     age_sec = max(0.0, now_ts - stat.st_mtime)
-    is_running = (
-        age_sec <= 240.0
-        and (
-            last_status in {"running", "in_progress", "pending"}
-            or last_role in {"user", "tool"}
-            or last_has_tool
-        )
+    is_running = age_sec <= 240.0 and (
+        last_status in {"running", "in_progress", "pending"} or last_role in {"user", "tool"} or last_has_tool
     )
 
     dt_local = datetime.fromtimestamp(stat.st_mtime).astimezone()
@@ -431,11 +419,7 @@ def _parse_agent_jsonl_summary(path: Path, *, now_ts: float) -> dict[str, Any] |
     title = _clean_snippet(chosen_prompt or (short_delivs[0] if short_delivs else path.parent.name), 78)
     summary = _clean_snippet(last_reply, 180) if last_reply else _clean_snippet(chosen_prompt, 140)
     if is_running:
-        outcome = (
-            f"进行中 · 已产出 {'、'.join(short_delivs[:3])}"
-            if short_delivs
-            else "进行中 · 正在执行任务"
-        )
+        outcome = f"进行中 · 已产出 {'、'.join(short_delivs[:3])}" if short_delivs else "进行中 · 正在执行任务"
     elif short_delivs:
         outcome = f"已完成 · 产出/修改 {len(short_delivs)} 项（{'、'.join(short_delivs[:3])}）"
     elif last_reply:
@@ -581,9 +565,7 @@ class ActivityRadar:
 
     def list_sources(self) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM radar_sources ORDER BY created_at ASC"
-            ).fetchall()
+            rows = self._conn.execute("SELECT * FROM radar_sources ORDER BY created_at ASC").fetchall()
         return [self._row_to_source(r) for r in rows]
 
     def get_source(self, source_id: str) -> dict[str, Any] | None:
@@ -623,8 +605,7 @@ class ActivityRadar:
             resolved_path = str(target)
 
         clean_label = self._scrub_clean(
-            label.strip()
-            or (Path(resolved_path).name if resolved_path else "自定义源"),
+            label.strip() or (Path(resolved_path).name if resolved_path else "自定义源"),
             80,
         )
         now = utc_now()
@@ -697,11 +678,7 @@ class ActivityRadar:
             raise RadarNotFoundError(f"未找到监控源：{source_id!r}")
         next_enabled = existing["enabled"] if enabled is None else bool(enabled)
         next_remote = existing["fetch_remote"] if fetch_remote is None else bool(fetch_remote)
-        next_label = (
-            existing["label"]
-            if label is None
-            else (self._scrub_clean(label.strip(), 80) or existing["label"])
-        )
+        next_label = existing["label"] if label is None else (self._scrub_clean(label.strip(), 80) or existing["label"])
         now = utc_now()
         with self._lock, self._conn:
             self._conn.execute(
@@ -1217,7 +1194,15 @@ class ActivityRadar:
             # Unpulled remote commits (`HEAD..upstream_ref`)
             rc_beh, out_beh, _ = _run_git(
                 repo,
-                ["log", f"HEAD..{upstream_ref}", "--max-count=15", "--no-merges", "--date=iso-strict", log_fmt, "--numstat"],
+                [
+                    "log",
+                    f"HEAD..{upstream_ref}",
+                    "--max-count=15",
+                    "--no-merges",
+                    "--date=iso-strict",
+                    log_fmt,
+                    "--numstat",
+                ],
             )
             if rc_beh == 0 and out_beh.strip():
                 for rec in _parse_git_log_records(out_beh):
@@ -1270,7 +1255,18 @@ class ActivityRadar:
                     break
                 rc_rlog, out_rlog, _ = _run_git(
                     repo,
-                    ["log", rname, "--not", "HEAD", f"--since={since_arg}", "--max-count=8", "--no-merges", "--date=iso-strict", log_fmt, "--numstat"],
+                    [
+                        "log",
+                        rname,
+                        "--not",
+                        "HEAD",
+                        f"--since={since_arg}",
+                        "--max-count=8",
+                        "--no-merges",
+                        "--date=iso-strict",
+                        log_fmt,
+                        "--numstat",
+                    ],
                 )
                 if rc_rlog == 0 and out_rlog.strip():
                     for rec in _parse_git_log_records(out_rlog):

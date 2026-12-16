@@ -342,8 +342,7 @@ class OwnerRegistry:
         owner_id = approved_by.strip()
         if not owner_id:
             raise SignatureRequired(
-                "an owner decision must name who gave it (Spec §27: the audit has to answer "
-                "'who approved')"
+                "an owner decision must name who gave it (Spec §27: the audit has to answer 'who approved')"
             )
         if not self.enforced:
             return ApprovalOutcome(
@@ -405,9 +404,7 @@ class OwnerRegistry:
 
         secret = self._secret_for(owner, verifier=True)
         self._seen_secrets.add(secret)
-        verify_step_signature(
-            secret, run_id, step_id, decision, artifact_digest, signature, attempt
-        )
+        verify_step_signature(secret, run_id, step_id, decision, artifact_digest, signature, attempt)
         return ApprovalOutcome(
             owner_id=owner.owner_id,
             role=owner.role.value,
@@ -508,9 +505,5 @@ class OwnerRegistry:
     def known_secret_values(self) -> frozenset[str]:
         """Signing secrets seen this session, for the redactor to mask."""
         env = self._env()
-        present = {
-            env.get(owner.secret_env, "")
-            for owner in self.list(include_revoked=True)
-            if owner.secret_env
-        }
+        present = {env.get(owner.secret_env, "") for owner in self.list(include_revoked=True) if owner.secret_env}
         return frozenset(self._seen_secrets | (present - {""}))

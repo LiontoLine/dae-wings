@@ -89,9 +89,7 @@ def _verify_and_restore_sources(
                 target.write_bytes(raw)
             except OSError:
                 pass
-    raise BoundaryViolation(
-        "safe_shell attempted to modify read-only sources/ directory; modifications were reverted"
-    )
+    raise BoundaryViolation("safe_shell attempted to modify read-only sources/ directory; modifications were reverted")
 
 
 def register_shell_tool(

@@ -123,6 +123,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+
 def is_secret_key(name: str) -> bool:
     """True when an environment variable or payload key must be treated as secret.
 
@@ -162,13 +163,11 @@ def is_symbolic_secret_reference(text: str, match: re.Match[str]) -> bool:
     """
     start = text.rfind("\n", 0, match.start()) + 1
     end = text.find("\n", match.end())
-    line = text[start:end if end >= 0 else len(text)]
+    line = text[start : end if end >= 0 else len(text)]
     stripped = line.lstrip()
     if len(line) > 4096:
         return False
-    column = len(line[:match.start() - start].encode()) - len(
-        line[:len(line) - len(stripped)].encode()
-    )
+    column = len(line[: match.start() - start].encode()) - len(line[: len(line) - len(stripped)].encode())
 
     def reference(value):
         if isinstance(value, ast.Attribute):
@@ -188,9 +187,11 @@ def is_symbolic_secret_reference(text: str, match: re.Match[str]) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(isinstance(target, (ast.Name, ast.Attribute))
-                   and target.end_col_offset - len(match.group(1).encode()) == column
-                   for target in targets) and reference(node.value):
+            if any(
+                isinstance(target, (ast.Name, ast.Attribute))
+                and target.end_col_offset - len(match.group(1).encode()) == column
+                for target in targets
+            ) and reference(node.value):
                 return True
         elif isinstance(node, ast.keyword) and node.col_offset == column and reference(node.value):
             return True
@@ -206,8 +207,7 @@ def redact_text(text: str) -> str:
         for start, end, value in objects:
             parts.append(redact_text(text[offset:start]))
             scrubbed = redact(value)
-            parts.append(text[start:end] if scrubbed == value
-                         else json.dumps(scrubbed, ensure_ascii=False))
+            parts.append(text[start:end] if scrubbed == value else json.dumps(scrubbed, ensure_ascii=False))
             offset = end
         parts.append(redact_text(text[offset:]))
         return "".join(parts)
@@ -218,8 +218,10 @@ def redact_text(text: str) -> str:
             result = pattern.sub(f"Bearer {REDACTED}", result)
         elif name == "key_value":
             result = pattern.sub(
-                lambda m, source=result: m.group(0) if is_symbolic_secret_reference(source, m)
-                else f"{m.group(1)}={REDACTED}", result
+                lambda m, source=result: (
+                    m.group(0) if is_symbolic_secret_reference(source, m) else f"{m.group(1)}={REDACTED}"
+                ),
+                result,
             )
         else:
             result = pattern.sub(REDACTED, result)
@@ -234,9 +236,7 @@ def redact(value: Any, *, _key: str = "") -> Any:
     """
     if isinstance(value, dict):
         return {
-            str(key): (
-                REDACTED if is_secret_key(str(key)) and item not in (None, "") else redact(item, _key=str(key))
-            )
+            str(key): (REDACTED if is_secret_key(str(key)) and item not in (None, "") else redact(item, _key=str(key)))
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
@@ -248,10 +248,7 @@ def redact(value: Any, *, _key: str = "") -> Any:
 
 def redact_env(environ: dict[str, str]) -> dict[str, str]:
     """Project an environment mapping into something safe to persist."""
-    return {
-        key: (REDACTED if is_secret_key(key) else redact_text(str(value)))
-        for key, value in environ.items()
-    }
+    return {key: (REDACTED if is_secret_key(key) else redact_text(str(value))) for key, value in environ.items()}
 
 
 def assert_clean(payload: Any, *, where: str) -> None:

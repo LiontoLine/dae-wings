@@ -93,9 +93,7 @@ def model_router(state: Any) -> APIRouter:
 
     def model_report() -> dict[str, Any]:
         with state.model_config_lock:
-            result = model_settings.report(
-                state.settings, state.model_override, state.model_overrides
-            )
+            result = model_settings.report(state.settings, state.model_override, state.model_overrides)
             result["credential_store"] = state.saved_models.describe()
             result["task_inference_policy"] = (
                 "Short structured actions use bounded JSON on supported endpoints; "
@@ -112,12 +110,8 @@ def model_router(state: Any) -> APIRouter:
         except Exception:  # noqa: BLE001
             owner_envs = set()
         if clean_env in owner_envs:
-            raise model_settings.ModelOverrideRejected(
-                f"拒绝将系统审批凭据环境变量 {clean_env} 用作模型 API Key"
-            )
-        configured_envs = {
-            p.api_key_env for p in state.settings.providers.values() if p.api_key_env
-        }
+            raise model_settings.ModelOverrideRejected(f"拒绝将系统审批凭据环境变量 {clean_env} 用作模型 API Key")
+        configured_envs = {p.api_key_env for p in state.settings.providers.values() if p.api_key_env}
         with state.model_config_lock:
             if state.model_override and state.model_override.api_key_env:
                 configured_envs.add(state.model_override.api_key_env)
@@ -126,9 +120,7 @@ def model_router(state: Any) -> APIRouter:
                     configured_envs.add(ov.api_key_env)
         if clean_env in configured_envs:
             return
-        if _FORBIDDEN_MODEL_ENV_RE.search(clean_env) or not _SAFE_MODEL_KEY_ENV_RE.match(
-            clean_env
-        ):
+        if _FORBIDDEN_MODEL_ENV_RE.search(clean_env) or not _SAFE_MODEL_KEY_ENV_RE.match(clean_env):
             raise model_settings.ModelOverrideRejected(
                 f"为防止主机环境变量外泄，拒绝使用非模型专用密钥变量名 {clean_env!r}；"
                 "请使用标准模型变量名（如 OPENAI_API_KEY / DEEPSEEK_API_KEY）或直接填写 API Key。"
@@ -141,11 +133,7 @@ def model_router(state: Any) -> APIRouter:
         require_model: bool = True,
     ):
         _validate_api_key_env(request.api_key_env)
-        ack_remote = (
-            request.acknowledge_remote
-            if (not probe or bool(request.api_key_env.strip()))
-            else True
-        )
+        ack_remote = request.acknowledge_remote if (not probe or bool(request.api_key_env.strip())) else True
         candidate = model_settings.build(
             base_url=request.base_url,
             model=request.model or ("model-list" if not require_model else ""),
@@ -162,11 +150,7 @@ def model_router(state: Any) -> APIRouter:
             existing = (
                 state.model_overrides.get(request.role)
                 or state.model_override
-                or (
-                    state.model_overrides.get(state.settings.default_role)
-                    if not request.role
-                    else None
-                )
+                or (state.model_overrides.get(state.settings.default_role) if not request.role else None)
                 or (state.model_overrides.get("coder") if not request.role else None)
             )
             if (
@@ -181,17 +165,9 @@ def model_router(state: Any) -> APIRouter:
                     or (not request.role and existing.role == "coder")
                 )
             ):
-                key = (
-                    state.saved_models.resolve(existing)
-                    if existing.credential_ref
-                    else existing.api_key
-                )
+                key = state.saved_models.resolve(existing) if existing.credential_ref else existing.api_key
                 candidate = replace(candidate, api_key=key, api_key_env=existing.api_key_env)
-            elif (
-                request.reuse_existing_key
-                and not candidate.api_key
-                and not candidate.api_key_env
-            ):
+            elif request.reuse_existing_key and not candidate.api_key and not candidate.api_key_env:
                 base_cfg = state.settings.providers.get(
                     request.role or state.settings.default_role
                 ) or state.settings.providers.get("coder")
@@ -214,9 +190,7 @@ def model_router(state: Any) -> APIRouter:
             return broker.redeem(broker.request("model.api_key", scope=candidate.api_key_env))
 
         return state.observed_client(
-            build_client(
-                candidate.as_provider(), name="console-model-test", api_key_resolver=resolve
-            ),
+            build_client(candidate.as_provider(), name="console-model-test", api_key_resolver=resolve),
             "probe",
         )
 
@@ -226,17 +200,13 @@ def model_router(state: Any) -> APIRouter:
         with state.model_config_lock:
             known = {"planner", "coder", "reviewer", *state.settings.providers}
             if any(role and role not in known for role in candidates):
-                raise model_settings.ModelOverrideRejected(
-                    "角色需要是 planner、coder、reviewer 或配置中已存在的角色"
-                )
+                raise model_settings.ModelOverrideRejected("角色需要是 planner、coder、reviewer 或配置中已存在的角色")
             if persist:
                 candidates = state.saved_models.save(candidates)
             if "" in candidates:
                 state.model_override = candidates[""]
                 state.model_overrides.clear()
-            state.model_overrides.update(
-                {role: value for role, value in candidates.items() if role}
-            )
+            state.model_overrides.update({role: value for role, value in candidates.items() if role})
 
     @router.get("/api/service")
     def service_status() -> dict[str, Any]:
@@ -265,9 +235,7 @@ def model_router(state: Any) -> APIRouter:
             )
         if command.action not in {"stop", "restart"}:
             raise HTTPException(status_code=422, detail="只支持停止或重启")
-        state.lifecycle.stopping(
-            command.note or ("用户重启服务" if command.action == "restart" else "用户关闭服务")
-        )
+        state.lifecycle.stopping(command.note or ("用户重启服务" if command.action == "restart" else "用户关闭服务"))
         state.dispatcher.request_stop()
         return request_control(state.settings, command.action, command.note)
 
@@ -333,9 +301,7 @@ def model_router(state: Any) -> APIRouter:
             raise HTTPException(status_code=422, detail=error.message) from None
         return {
             "profiles": [value.describe() for value in candidates.values()],
-            "remote_hosts": sorted(
-                {value.host for value in candidates.values() if not value.is_loopback}
-            ),
+            "remote_hosts": sorted({value.host for value in candidates.values() if not value.is_loopback}),
             "persisted": False,
         }
 
@@ -345,13 +311,8 @@ def model_router(state: Any) -> APIRouter:
 
         try:
             candidates = parse(request.content, request.format)
-            if (
-                any(not value.is_loopback for value in candidates.values())
-                and not request.acknowledge_remote
-            ):
-                raise model_settings.ModelOverrideRejected(
-                    "导入包含非本机接口，请确认仓库内容会发送到这些接口后再应用"
-                )
+            if any(not value.is_loopback for value in candidates.values()) and not request.acknowledge_remote:
+                raise model_settings.ModelOverrideRejected("导入包含非本机接口，请确认仓库内容会发送到这些接口后再应用")
             apply_candidates(candidates, persist=request.persist)
         except model_settings.ModelOverrideRejected as error:
             raise HTTPException(status_code=422, detail=error.message) from None

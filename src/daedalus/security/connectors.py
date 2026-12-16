@@ -141,14 +141,10 @@ class ConnectorVault:
         if spec is None:
             raise ConnectorScopeDenied(f"unknown connector {connector_id!r}")
         if tool_name not in spec.allowed_tools:
-            raise ConnectorScopeDenied(
-                f"tool {tool_name!r} is not authorized to use connector {connector_id!r}"
-            )
+            raise ConnectorScopeDenied(f"tool {tool_name!r} is not authorized to use connector {connector_id!r}")
         if target_url:
             if not spec.allowed_domains:
-                raise ConnectorScopeDenied(
-                    f"connector {connector_id!r} has no allowed_domains for outbound target"
-                )
+                raise ConnectorScopeDenied(f"connector {connector_id!r} has no allowed_domains for outbound target")
             decision = check_egress(
                 target_url,
                 method=method,
@@ -158,15 +154,11 @@ class ConnectorVault:
                 resolver=self._dns_resolver,
             )
             if not decision.allowed:
-                raise ConnectorScopeDenied(
-                    f"connector {connector_id!r} refused target URL: {decision.reason}"
-                )
+                raise ConnectorScopeDenied(f"connector {connector_id!r} refused target URL: {decision.reason}")
 
         secret = self._read_secret_raw(spec)
         if not secret:
-            raise ConnectorCredentialUnavailable(
-                f"credential for connector {connector_id!r} is not configured"
-            )
+            raise ConnectorCredentialUnavailable(f"credential for connector {connector_id!r} is not configured")
         with self._lock:
             self._seen_secrets.add(secret)
         return secret
