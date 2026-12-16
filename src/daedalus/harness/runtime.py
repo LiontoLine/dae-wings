@@ -628,6 +628,10 @@ class DotsRuntime:
                     active.add(mid)
             return active
 
+    def active_mission_ids(self) -> list[str]:
+        """Public sorted snapshot of missions currently executing in this process."""
+        return sorted(self._in_process_active_mission_ids())
+
     def _reconcile_workspace_on_ownership(self, *, start_triggers: bool = False) -> dict[str, Any]:
         """Atomically reconcile orphaned outbox, triggers, reminders, shares, and RUNNING missions."""
         with self._lock:

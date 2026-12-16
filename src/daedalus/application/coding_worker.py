@@ -219,14 +219,15 @@ class ModelWorker:
                     snapshots[rel] = sandbox.read_file(rel)[:12000]
             except BoundaryViolation:
                 continue
-        prompt = json.dumps(
-            {
-                "objective": context.node.objective,
-                "writable_paths": list(context.writable_paths),
-                "current_files": snapshots,
-            },
-            ensure_ascii=False,
-        )
+        payload_in: dict[str, Any] = {
+            "objective": context.node.objective,
+            "attempt": context.attempt,
+            "writable_paths": list(context.writable_paths),
+            "current_files": snapshots,
+        }
+        if context.revision_feedback:
+            payload_in["previous_failure"] = context.revision_feedback[:2000]
+        prompt = json.dumps(payload_in, ensure_ascii=False)
         assert_outbound_clean(prompt, where="coding_worker_prompt")
         messages = [Message(role="system", content=_CODER_SYSTEM), Message(role="user", content=prompt)]
         try:
@@ -234,6 +235,14 @@ class ModelWorker:
         except ModelError as error:
             return WorkerResult(ok=False, summary="model call failed", error=str(error), worker_id=self.worker_id)
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(response.text or "").strip())
+        if not raw.startswith("{"):
+            match = re.search(r"\{.*\}", raw, re.DOTALL)
+            if match:
+                raw = match.group(0)
+        tokens = int(
+            getattr(response, "total_tokens", 0)
+            or (int(getattr(response, "prompt_tokens", 0) or 0) + int(getattr(response, "completion_tokens", 0) or 0))
+        )
         try:
             payload = json.loads(raw)
             ops = [FileOp.from_dict(item) for item in payload.get("ops", ())]
@@ -243,12 +252,9 @@ class ModelWorker:
                 summary="invalid worker JSON response",
                 execution_log=f"{type(error).__name__}: {error}",
                 worker_id=self.worker_id,
+                tokens_used=tokens,
                 error="invalid_worker_payload",
             )
-        tokens = int(
-            getattr(response, "total_tokens", 0)
-            or (int(getattr(response, "prompt_tokens", 0) or 0) + int(getattr(response, "completion_tokens", 0) or 0))
-        )
         return _apply_checked_ops(
             sandbox,
             context,

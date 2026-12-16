@@ -39,7 +39,7 @@ class ScriptedModel(ModelClient):
         default_response: dict[str, Any] | None = None,
         dict_calls: bool = False,
         gate: threading.Event | None = None,
-        exhaust_fail: bool = False,
+        exhaust_fail: bool | None = None,
     ) -> None:
         self._responses = list(responses)
         self.model = model
@@ -50,7 +50,7 @@ class ScriptedModel(ModelClient):
         self._default = default_response or {"action": "final", "thought": "done", "answer": "all done"}
         self._dict_calls = dict_calls
         self._gate = gate
-        self._exhaust_fail = exhaust_fail
+        self._exhaust_fail = (default_response is None and bool(responses)) if exhaust_fail is None else exhaust_fail
         self.calls: list[Any] = []
         self.max_tokens_seen: list[int] = []
 
@@ -71,7 +71,7 @@ class ScriptedModel(ModelClient):
         if self._gate is not None and idx == 0:
             self._gate.wait(timeout=5.0)
         if self._responses:
-            nxt = self._responses.pop(0) if self._dict_calls or self._exhaust_fail else self._responses[idx] if idx < len(self._responses) else self._default
+            nxt = self._responses.pop(0)
         else:
             assert not self._exhaust_fail, "scripted model ran out of responses"
             nxt = self._default
@@ -103,7 +103,11 @@ class CountingScriptedModel(ScriptedModel):
         self.calls = int(self.calls) + 1
         if self._gate is not None and self.calls == 1:
             self._gate.wait(timeout=5.0)
-        nxt = self._responses.pop(0) if self._responses else self._default
+        if self._responses:
+            nxt = self._responses.pop(0)
+        else:
+            assert not self._exhaust_fail, "scripted model ran out of responses"
+            nxt = self._default
         if isinstance(nxt, Exception):
             raise nxt
         if isinstance(nxt, Completion):

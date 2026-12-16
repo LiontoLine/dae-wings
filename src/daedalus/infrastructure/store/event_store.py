@@ -393,6 +393,38 @@ class EventStore:
         rows = self._connection.execute("SELECT * FROM runs ORDER BY created_at ASC").fetchall()
         return [dict(row) for row in rows]
 
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        row = self._connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_unfinished_missions(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        try:
+            rows = self._connection.execute(
+                """
+                SELECT mission_id, title, status, updated_at
+                FROM missions
+                WHERE status IN ('RUNNING', 'PAUSED', 'AWAITING_APPROVAL', 'WAITING_EVENT')
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(int(limit), 200)),),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(row) for row in rows]
+
+    def list_events_by_prefix(self, prefix: str, *, limit: int = 20) -> list[Event]:
+        rows = self._connection.execute(
+            """
+            SELECT * FROM events
+            WHERE aggregate_id LIKE ?
+            ORDER BY rowid DESC
+            LIMIT ?
+            """,
+            (f"{prefix}%", max(1, min(int(limit), 200))),
+        ).fetchall()
+        return [self._row_to_event(row) for row in rows]
+
     # --------------------------------------------------------- owner registry (v4)
     def upsert_owner(self, owner: Owner) -> None:
         self._connection.execute(

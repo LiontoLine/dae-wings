@@ -7,8 +7,9 @@ import shlex
 import shutil
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from daedalus.application.identity import OwnerRegistry
 from daedalus.application.worker import CodingWorker, WorkerContext
@@ -30,8 +31,28 @@ from daedalus.infrastructure.git_sandbox import GitSandbox, _git
 from daedalus.infrastructure.sandbox.probe import DriverRegistry
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.security.boundary import BoundaryGuard
+from daedalus.security.outbound import SecretInPayload, assert_outbound_clean
 
 WorkerProvider = Callable[[Path, str], CodingWorker]
+
+
+@dataclass(frozen=True, slots=True)
+class CodingExecutionRequest:
+    """Normalized request passed to any `CodingExecutionBackend` (local worktree or external Daedalus engine)."""
+
+    repo_path: Path
+    goal: str
+    target_paths: tuple[str, ...]
+    test_command: str = ""
+    plan_only: bool = False
+    max_attempts: int = 2
+    isolation: str = "auto"
+
+
+class CodingExecutionBackend(Protocol):
+    """Pluggable backend contract decoupling tool registration from local/external coding execution."""
+
+    def execute(self, request: CodingExecutionRequest) -> ToolResult: ...
 
 
 def _build_bundle(
@@ -80,52 +101,51 @@ def _build_bundle(
     )
 
 
-def register_coding_repo_tool(
-    registry: ToolRegistry,
-    *,
-    store: EventStore,
-    blob_store: ContentAddressedBlobStore,
-    worker_provider: WorkerProvider,
-    allowed_repo_roots: tuple[Path, ...] = (),
-    isolation: str = "auto",
-    identity: OwnerRegistry | None = None,
-) -> None:
-    """Register `coding_repo`, exposing isolated Git worktree coding + test gating."""
-    del identity
-    resolved_roots = tuple(Path(r).resolve() for r in allowed_repo_roots)
+class LocalWorktreeCodingBackend:
+    """Bounded local Git worktree backend with MetaSpec gating, diff secret scan, sandboxed tests, and retry."""
 
-    def _assert_repo_allowed(repo: Path) -> None:
+    def __init__(
+        self,
+        *,
+        store: EventStore,
+        blob_store: ContentAddressedBlobStore,
+        worker_provider: WorkerProvider,
+        allowed_repo_roots: tuple[Path, ...] = (),
+        isolation: str = "auto",
+    ) -> None:
+        self._store = store
+        self._blob_store = blob_store
+        self._worker_provider = worker_provider
+        self._resolved_roots = tuple(Path(r).resolve() for r in allowed_repo_roots)
+        self._isolation = isolation
+
+    def _assert_repo_allowed(self, repo: Path) -> None:
         if not (repo / ".git").exists():
             raise ValueError(f"target is not a Git repository: {repo}")
-        if resolved_roots and not any(_is_within(repo, allowed) for allowed in resolved_roots):
+        if self._resolved_roots and not any(_is_within(repo, allowed) for allowed in self._resolved_roots):
             raise ValueError(f"repository path is outside allowed_repo_roots: {repo}")
 
-    def _handle_coding_repo(args: dict[str, Any]) -> ToolResult:
-        repo = Path(str(args["repo_path"])).expanduser().resolve()
-        _assert_repo_allowed(repo)
-        goal = str(args["goal"]).strip()
-        target_paths = tuple(str(p).strip() for p in args["target_paths"] if str(p).strip())
-        test_command = str(args.get("test_command", "")).strip()
-        plan_only = bool(args.get("plan_only", False))
-
+    def execute(self, request: CodingExecutionRequest) -> ToolResult:
+        repo = request.repo_path.expanduser().resolve()
+        self._assert_repo_allowed(repo)
         goal_id = new_id("dots_code")
         bundle = _build_bundle(
             goal_id=goal_id,
-            goal=goal,
-            target_paths=target_paths,
-            test_command=test_command,
-            isolation=isolation,
+            goal=request.goal,
+            target_paths=request.target_paths,
+            test_command=request.test_command,
+            isolation=request.isolation or self._isolation,
         )
         bundle.validate()
         spec_digest = bundle.digest()
-        if plan_only:
+        if request.plan_only:
             plan_payload = {
                 "status": "PLANNED",
                 "spec_digest": spec_digest,
                 "nodes": [n.node_id for n in bundle.plan.nodes],
                 "writable_paths": list(bundle.boundary.fs_whitelist),
             }
-            ref = blob_store.put_json(plan_payload)
+            ref = self._blob_store.put_json(plan_payload)
             return ToolResult(
                 call_id="",
                 tool_name="coding_repo",
@@ -150,33 +170,59 @@ def register_coding_repo_tool(
         status = "FAILED"
         actual_driver = driver_choice.report.driver
         final_changed: tuple[str, ...] = ()
+        total_tokens = 0
+        max_attempts = max(1, min(int(request.max_attempts), 3))
+        attempts_used = 0
+        revision_feedback = ""
+        guard = BoundaryGuard(boundary=bundle.boundary, meta=bundle.meta)
         try:
             sandbox = GitSandbox.create(repo_path=repo, run_root=ephemeral_wt_root, name=run_id)
-            worker = worker_provider(repo, goal)
-            ctx = WorkerContext(
-                step_id=f"{run_id}:step-1",
-                execution_id=execution_id,
-                node=bundle.plan.nodes[0],
-                bundle=bundle,
-                base_commit=sandbox.base_commit,
-                attempt=1,
-            )
-            outcome = worker.implement(sandbox, ctx)
-            guard = BoundaryGuard(boundary=bundle.boundary, meta=bundle.meta)
-            if not outcome.ok:
-                notes.append(outcome.error or outcome.execution_log or "worker failed")
-            else:
+            worker = self._worker_provider(repo, request.goal)
+            for attempt in range(1, max_attempts + 1):
+                attempts_used = attempt
+                if attempt > 1:
+                    sandbox.reset_hard()
+                ctx = WorkerContext(
+                    step_id=f"{run_id}:step-1",
+                    execution_id=execution_id,
+                    node=bundle.plan.nodes[0],
+                    bundle=bundle,
+                    base_commit=sandbox.base_commit,
+                    attempt=attempt,
+                    revision_feedback=revision_feedback,
+                )
+                outcome = worker.implement(sandbox, ctx)
+                total_tokens += int(outcome.tokens_used)
+                if not outcome.ok:
+                    err = outcome.error or outcome.execution_log or "worker failed"
+                    notes.append(f"attempt {attempt}: {err}")
+                    revision_feedback = err
+                    continue
+
                 diff = sandbox.diff()
                 changed = tuple(sorted(set(diff.files) | set(diff.untracked)))
                 decision = guard.check_paths(changed)
                 if not changed:
-                    notes.append("worker produced no file changes")
-                elif not decision.allowed:
-                    notes.append("boundary violation: " + "; ".join(decision.violations))
-                elif test_command:
+                    msg = "worker produced no file changes"
+                    notes.append(f"attempt {attempt}: {msg}")
+                    revision_feedback = msg
+                    continue
+                if not decision.allowed:
+                    msg = "boundary violation: " + "; ".join(decision.violations)
+                    notes.append(f"attempt {attempt}: {msg}")
+                    revision_feedback = msg
+                    break  # Boundary/MetaSpec violation fails closed without retry.
+
+                try:
+                    assert_outbound_clean(diff.patch, where="coding_repo_diff")
+                except SecretInPayload as leak:
+                    notes.append(f"attempt {attempt}: diff secret scan blocked commit: {leak.message}")
+                    break  # Credential leak fails closed without retry.
+
+                if request.test_command:
                     cmd = driver_choice.driver.run(
                         worktree=sandbox.worktree_path,
-                        command=shlex.split(test_command),
+                        command=shlex.split(request.test_command),
                         timeout_sec=bundle.boundary.max_runtime_sec,
                         boundary=bundle.boundary,
                         environment={"PYTHONDONTWRITEBYTECODE": "1"},
@@ -184,27 +230,33 @@ def register_coding_repo_tool(
                     if cmd.driver:
                         actual_driver = cmd.driver
                     if not cmd.ok:
-                        notes.append(f"test_command failed ({cmd.exit_code}): {cmd.combined(800)}")
-                    else:
-                        post_diff = sandbox.diff()
-                        post_changed = tuple(sorted(set(post_diff.files) | set(post_diff.untracked)))
-                        post_decision = guard.check_paths(post_changed)
-                        if not post_changed:
-                            notes.append("test_command cleared all file changes")
-                        elif not post_decision.allowed:
-                            notes.append("post-test boundary violation: " + "; ".join(post_decision.violations))
-                        else:
-                            final_changed = post_changed
-                            commit_sha = sandbox.commit(goal)
-                            promoted_commit = sandbox.integrate(branch, goal)
-                            commits.append(commit_sha)
-                            status = "COMPLETED"
+                        msg = f"test_command failed ({cmd.exit_code}): {cmd.combined(800)}"
+                        notes.append(f"attempt {attempt}: {msg}")
+                        revision_feedback = msg
+                        continue
+                    post_diff = sandbox.diff()
+                    post_changed = tuple(sorted(set(post_diff.files) | set(post_diff.untracked)))
+                    post_decision = guard.check_paths(post_changed)
+                    if not post_changed:
+                        notes.append(f"attempt {attempt}: test_command cleared all file changes")
+                        break
+                    if not post_decision.allowed:
+                        notes.append(f"attempt {attempt}: post-test boundary violation: " + "; ".join(post_decision.violations))
+                        break
+                    try:
+                        assert_outbound_clean(post_diff.patch, where="coding_repo_post_test_diff")
+                    except SecretInPayload as leak:
+                        notes.append(f"attempt {attempt}: post-test diff secret scan blocked commit: {leak.message}")
+                        break
+                    final_changed = post_changed
                 else:
                     final_changed = changed
-                    commit_sha = sandbox.commit(goal)
-                    promoted_commit = sandbox.integrate(branch, goal)
-                    commits.append(commit_sha)
-                    status = "COMPLETED"
+
+                commit_sha = sandbox.commit(request.goal)
+                promoted_commit = sandbox.integrate(branch, request.goal)
+                commits.append(commit_sha)
+                status = "COMPLETED"
+                break
 
             receipt = {
                 "run_id": run_id,
@@ -217,32 +269,35 @@ def register_coding_repo_tool(
                 "escalated_steps": [],
                 "steps": [
                     {
-                        "step_id": ctx.step_id,
+                        "step_id": f"{run_id}:step-1",
                         "node_id": "step-1",
                         "state": "COMMITTED" if status == "COMPLETED" else "FAILED",
+                        "attempts": attempts_used,
                     }
                 ],
                 "notes": notes,
                 "isolation": actual_driver,
-                "tokens_used": int(outcome.tokens_used),
+                "tokens_used": total_tokens,
+                "attempts_used": attempts_used,
             }
-            ref = blob_store.put_json(receipt)
-            store.append(
+            ref = self._blob_store.put_json(receipt)
+            self._store.append(
                 aggregate_id=f"coding_repo:{run_id}",
                 execution_id=execution_id,
                 event_type="RunCompleted" if status == "COMPLETED" else "RunFailed",
                 actor="coding_repo",
                 payload={
                     "run_id": run_id,
-                    "goal": goal[:240],
-                    "target_paths": list(target_paths),
+                    "goal": request.goal[:240],
+                    "target_paths": list(request.target_paths),
                     "changed_files": list(final_changed),
                     "spec_digest": spec_digest,
                     "receipt_blob_sha256": ref.sha256,
                     "status": status,
                     "promoted_commit": promoted_commit,
                     "isolation": actual_driver,
-                    "tokens_used": int(outcome.tokens_used),
+                    "tokens_used": total_tokens,
+                    "attempts_used": attempts_used,
                     "notes": notes[:10],
                 },
             )
@@ -263,12 +318,47 @@ def register_coding_repo_tool(
                     pass
             shutil.rmtree(ephemeral_wt_root, ignore_errors=True)
 
+
+def register_coding_repo_tool(
+    registry: ToolRegistry,
+    *,
+    store: EventStore,
+    blob_store: ContentAddressedBlobStore,
+    worker_provider: WorkerProvider,
+    allowed_repo_roots: tuple[Path, ...] = (),
+    isolation: str = "auto",
+    identity: OwnerRegistry | None = None,
+    backend: CodingExecutionBackend | None = None,
+) -> None:
+    """Register `coding_repo`, routing to `LocalWorktreeCodingBackend` or a custom `CodingExecutionBackend`."""
+    del identity
+    executor = backend or LocalWorktreeCodingBackend(
+        store=store,
+        blob_store=blob_store,
+        worker_provider=worker_provider,
+        allowed_repo_roots=allowed_repo_roots,
+        isolation=isolation,
+    )
+
+    def _handle_coding_repo(args: dict[str, Any]) -> ToolResult:
+        req = CodingExecutionRequest(
+            repo_path=Path(str(args["repo_path"])),
+            goal=str(args["goal"]).strip(),
+            target_paths=tuple(str(p).strip() for p in args["target_paths"] if str(p).strip()),
+            test_command=str(args.get("test_command", "")).strip(),
+            plan_only=bool(args.get("plan_only", False)),
+            max_attempts=int(args.get("max_attempts", 2) or 2),
+            isolation=isolation,
+        )
+        return executor.execute(req)
+
     registry.register(
         ToolSpec(
             name="coding_repo",
             description=(
                 "Execute a verified code change inside a Git repository using isolated Git "
-                "worktrees, boundary validation, test-command gating, and fast-forward delivery."
+                "worktrees, MetaSpec boundary validation, diff secret scanning, sandboxed tests, "
+                "failure-evidence retry, and fast-forward delivery."
             ),
             risk_level=ActionRiskLevel.REVERSIBLE_LOCAL,
             input_schema={
@@ -284,6 +374,7 @@ def register_coding_repo_tool(
                     },
                     "test_command": {"type": "string"},
                     "plan_only": {"type": "boolean"},
+                    "max_attempts": {"type": "integer", "minimum": 1, "maximum": 3},
                 },
                 "additionalProperties": False,
             },

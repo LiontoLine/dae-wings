@@ -336,6 +336,13 @@ class ProactiveActionEngine:
         ).fetchone()
         return row is not None
 
+    def count_attention_reminders(self) -> int:
+        """Count commitments whose reminder delivery failed or ended in an unknown state."""
+        row = self.store.connection.execute(
+            "SELECT COUNT(*) FROM commitments WHERE reminder_status IN ('attention', 'unknown')"
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+
     def _update_commitment_in_tx(
         self,
         conn: sqlite3.Connection,

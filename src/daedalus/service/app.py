@@ -81,7 +81,7 @@ class _ServiceDispatcher:
     def busy_runs(self) -> list[str]:
         if self._dots is None:
             return []
-        return sorted(self._dots._in_process_active_mission_ids())
+        return self._dots.active_mission_ids()
 
     def active_runs(self) -> list[str]:
         return self.busy_runs()
@@ -348,46 +348,40 @@ def create_app(settings: Settings | None = None, *, config_path: str = "") -> Fa
         reminders = state.lifecycle.describe(state.dispatcher.busy_runs()).get("reminders", [])
         if reminders:
             items.append({"code": "unfinished_missions", "severity": "info", "count": len(reminders)})
-        try:
-            att = state.store.connection.execute(
-                "SELECT COUNT(*) FROM commitments WHERE reminder_status IN ('attention', 'unknown')"
-            ).fetchone()
-            att_count = int(att[0] or 0) if att else 0
-            if att_count:
-                items.append({"code": "reminder_delivery_attention", "severity": "warning", "count": att_count})
-        except Exception:  # noqa: BLE001
-            pass
+        att_count = state.dots.proactive.count_attention_reminders()
+        if att_count:
+            items.append({"code": "reminder_delivery_attention", "severity": "warning", "count": att_count})
         return {"status": "attention" if items else "ok", "alert_count": len(items), "alerts": items}
 
     @app.get("/api/dots/coding-receipts")
     def coding_receipts(limit: int = 20) -> dict[str, Any]:
-        import json as _json
-
-        cap = max(1, min(int(limit), 100))
-        rows = state.store.connection.execute(
-            """
-            SELECT event_id, aggregate_id, execution_id, event_type, timestamp, payload
-            FROM events
-            WHERE aggregate_id LIKE 'coding_repo:%'
-            ORDER BY rowid DESC
-            LIMIT ?
-            """,
-            (cap,),
-        ).fetchall()
-        receipts = []
-        for row in rows:
-            payload = _json.loads(row["payload"]) if row["payload"] else {}
-            receipts.append(
+        events = state.store.list_events_by_prefix("coding_repo:", limit=limit)
+        return {
+            "receipts": [
                 {
-                    "event_id": str(row["event_id"]),
-                    "aggregate_id": str(row["aggregate_id"]),
-                    "execution_id": str(row["execution_id"]),
-                    "event_type": str(row["event_type"]),
-                    "timestamp": str(row["timestamp"]),
-                    **payload,
+                    "event_id": ev.event_id,
+                    "aggregate_id": ev.aggregate_id,
+                    "execution_id": ev.execution_id,
+                    "event_type": ev.event_type,
+                    "timestamp": ev.timestamp,
+                    **dict(ev.payload),
                 }
-            )
-        return {"receipts": receipts}
+                for ev in events
+            ]
+        }
+
+    @app.get("/api/history/runs")
+    def historical_runs() -> dict[str, Any]:
+        """Read-only view of historical engineering `runs` retained in SQLite."""
+        return {"runs": state.store.list_runs()}
+
+    @app.get("/api/history/runs/{run_id}")
+    def historical_run_detail(run_id: str) -> dict[str, Any]:
+        run = state.store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"historical run not found: {run_id}")
+        events = [ev.to_dict() for ev in state.store.events_for(run_id)]
+        return {"run": run, "events": events}
 
     @app.post("/api/backup")
     def backup(label: str = "") -> dict[str, Any]:

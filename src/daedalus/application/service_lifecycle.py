@@ -63,20 +63,11 @@ class ServiceLifecycle:
             atomic_json(self.path, self.record)
 
     def _unfinished_missions(self, active: set[str] = frozenset()) -> list[dict]:  # type: ignore[assignment]
-        try:
-            rows = self.store.connection.execute(
-                """
-                SELECT mission_id, title, status, updated_at
-                FROM missions
-                WHERE status IN ('RUNNING', 'PAUSED', 'AWAITING_APPROVAL', 'WAITING_EVENT')
-                ORDER BY updated_at DESC
-                LIMIT 20
-                """
-            ).fetchall()
-        except (sqlite3.OperationalError, AttributeError):
+        finder = getattr(self.store, "list_unfinished_missions", None)
+        if not callable(finder):
             return []
         reminders: list[dict] = []
-        for row in rows:
+        for row in finder(limit=20):
             mid = str(row["mission_id"])
             if mid in active:
                 continue
@@ -84,9 +75,9 @@ class ServiceLifecycle:
                 {
                     "mission_id": mid,
                     "run_id": mid,
-                    "title": str(row["title"] or ""),
-                    "status": str(row["status"] or ""),
-                    "updated_at": str(row["updated_at"] or ""),
+                    "title": str(row.get("title") or ""),
+                    "status": str(row.get("status") or ""),
+                    "updated_at": str(row.get("updated_at") or ""),
                 }
             )
         return reminders
