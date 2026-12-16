@@ -84,16 +84,3 @@ def failing_tests_pass() -> bool:
         return False
     return completed.returncode == 0
 
-
-@pytest.fixture(autouse=True)
-def _no_real_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make retry backoff instant for the whole suite.
-
-    The mechanism is real and is tested explicitly with a recording sleeper; what the suite must
-    not do is spend 1s per retry, because several tests are about retries.
-    """
-    from daedalus.application import orchestrator as orchestrator_module
-
-    monkeypatch.setattr(
-        orchestrator_module, "_DEFAULT_SLEEPER", lambda _delay: None, raising=False
-    )

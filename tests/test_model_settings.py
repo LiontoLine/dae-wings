@@ -378,10 +378,10 @@ def test_the_console_can_be_used_with_no_model_configured_over_http(tmp_path) ->
         assert client.post("/api/model", json={
             "base_url": "http://127.0.0.1:11434/v1", "model": "typed", "api_key": SECRET,
         }).status_code == 200
-        # The intake now has a model to call, so it fails at the endpoint rather than at the
-        # configuration — which is a different, and actionable, error.
-        started = client.post("/api/intakes", json={
-            "repo_path": str(tmp_path), "objective": "x",
+        # The runtime now has a model to call, so probing the endpoint fails at connection time
+        # rather than at missing configuration — an actionable transport error.
+        started = client.post("/api/model/test", json={
+            "base_url": "http://127.0.0.1:11434/v1", "model": "typed", "api_key": SECRET,
         })
-        assert started.status_code in {400, 422, 503}, started.text
-        assert "没有配置任何模型" not in started.text
+        assert started.status_code == 200
+        assert started.json()["ok"] is False and "没有配置任何模型" not in started.text

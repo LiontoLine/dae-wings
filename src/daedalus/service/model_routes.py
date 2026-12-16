@@ -16,7 +16,6 @@ from daedalus.service._pydantic_compat import dump_model
 
 from daedalus.application import model_settings
 from daedalus.application.observability import get_logger
-from daedalus.application.replay import run_repo_path
 from daedalus.errors import DaedalusError
 from daedalus.model.base import Message
 from daedalus.security.secrets import SecretBroker
@@ -88,22 +87,9 @@ class ServiceControlRequest(BaseModel):
     note: str = Field(default="", max_length=2000)
 
 
-class RecoveryReviewRequest(BaseModel):
-    reviewed_by: str = Field(min_length=1, max_length=128)
-    checkpoint_digest: str = Field(min_length=1, max_length=128)
-    note: str = Field(default="", max_length=2000)
-    signature: str = ""
-
-
 def model_router(state: Any) -> APIRouter:
-    """Routes for managed service control, recovery review, and live model connections."""
+    """Routes for managed service control and live model connections."""
     router = APIRouter()
-
-    def _run_or_404(run_id: str) -> dict[str, Any]:
-        run = state.store.get_run(run_id)
-        if run is None:
-            raise HTTPException(status_code=404, detail=f"unknown run {run_id}")
-        return run
 
     def model_report() -> dict[str, Any]:
         with state.model_config_lock:
@@ -284,29 +270,6 @@ def model_router(state: Any) -> APIRouter:
         )
         state.dispatcher.request_stop()
         return request_control(state.settings, command.action, command.note)
-
-    @router.get("/api/runs/{run_id}/recovery")
-    def recovery_checkpoint(run_id: str) -> dict[str, Any]:
-        from daedalus.application.service_lifecycle import checkpoint
-
-        _run_or_404(run_id)
-        return {**checkpoint(state.store, run_id), "busy": run_id in state.dispatcher.busy_runs()}
-
-    @router.post("/api/runs/{run_id}/recovery-review")
-    def review_recovery(run_id: str, request: RecoveryReviewRequest) -> dict[str, Any]:
-        from daedalus.application.service_lifecycle import review_checkpoint
-        from daedalus.infrastructure.repository_lock import repository_lock
-
-        _run_or_404(run_id)
-        if run_id in state.dispatcher.busy_runs():
-            raise HTTPException(status_code=409, detail="任务仍在执行或排队，请等待它停止")
-        repo = run_repo_path(state.store, run_id)
-        if not repo:
-            raise HTTPException(status_code=409, detail="任务未记录原仓库")
-        with repository_lock(Path(repo)):
-            return review_checkpoint(
-                state.store, run_id, identity=state.identity, **dump_model(request)
-            )
 
     @router.get("/api/model/catalog")
     def model_catalog() -> Any:
