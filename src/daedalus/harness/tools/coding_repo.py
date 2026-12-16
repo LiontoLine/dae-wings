@@ -354,6 +354,95 @@ class LocalWorktreeCodingBackend:
             shutil.rmtree(ephemeral_wt_root, ignore_errors=True)
 
 
+class RemoteDaedalusCodingBackend:
+    """HTTP adapter routing complex engineering goals to a standalone external Daedalus engine (Audit §9)."""
+
+    def __init__(
+        self,
+        endpoint_url: str,
+        *,
+        store: EventStore,
+        blob_store: ContentAddressedBlobStore,
+        allowed_domains: tuple[str, ...] = (),
+        allow_loopback: bool = False,
+        timeout_sec: float = 120.0,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self._endpoint_url = endpoint_url.strip()
+        self._store = store
+        self._blob_store = blob_store
+        self._allowed_domains = allowed_domains
+        self._allow_loopback = allow_loopback
+        self._timeout_sec = max(1.0, float(timeout_sec))
+        self._headers = dict(headers or {})
+
+    def execute(self, request: CodingExecutionRequest) -> ToolResult:
+        import urllib.request
+
+        from daedalus.security.egress import check_egress
+
+        decision = check_egress(
+            self._endpoint_url,
+            method="POST",
+            allowed_domains=self._allowed_domains,
+            allowed_methods=("POST",),
+            allow_loopback=self._allow_loopback,
+        )
+        if not decision.allowed:
+            raise ValueError(f"remote coding backend blocked by egress policy: {decision.reason}")
+        body = json.dumps(
+            {
+                "repo_path": str(request.repo_path.expanduser().resolve()),
+                "goal": request.goal,
+                "target_paths": list(request.target_paths),
+                "test_command": request.test_command,
+                "plan_only": request.plan_only,
+                "max_attempts": request.max_attempts,
+                "isolation": request.isolation,
+                "max_files_changed": request.max_files_changed,
+                "max_diff_lines": request.max_diff_lines,
+                "max_lines_deleted": request.max_lines_deleted,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            self._endpoint_url,
+            data=body,
+            headers={"Content-Type": "application/json", **self._headers},
+            method="POST",
+        )
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=self._timeout_sec) as resp:
+            receipt = json.loads(resp.read(1_000_000).decode("utf-8"))
+        run_id = str(receipt.get("run_id") or new_id("run"))
+        execution_id = str(receipt.get("execution_id") or new_id("exec"))
+        status = str(receipt.get("status") or "FAILED").upper()
+        ref = self._blob_store.put_json(receipt)
+        self._store.append(
+            aggregate_id=f"coding_repo:{run_id}",
+            execution_id=execution_id,
+            event_type="RunCompleted" if status == "COMPLETED" else "RunFailed",
+            actor="coding_repo_remote",
+            payload={
+                "run_id": run_id,
+                "goal": request.goal[:240],
+                "target_paths": list(request.target_paths),
+                "receipt_blob_sha256": ref.sha256,
+                "status": status,
+                "promoted_commit": str(receipt.get("promoted_commit") or ""),
+                "isolation": str(receipt.get("isolation") or "remote-daedalus"),
+            },
+        )
+        return ToolResult(
+            call_id="",
+            tool_name="coding_repo",
+            ok=status in {"COMPLETED", "PLANNED"},
+            output=json.dumps(receipt, ensure_ascii=False),
+            error="" if status in {"COMPLETED", "PLANNED"} else f"remote coding_repo finished with {status}",
+            blob_sha256=ref.sha256,
+            extra={"run_id": run_id, "promoted_commit": str(receipt.get("promoted_commit") or "")},
+        )
+
+
 def register_coding_repo_tool(
     registry: ToolRegistry,
     *,

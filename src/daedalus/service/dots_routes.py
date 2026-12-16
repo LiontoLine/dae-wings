@@ -366,7 +366,7 @@ def _guarded(fn: Callable[..., Any]) -> Callable[..., Any]:
             return fn(*args, **kwargs)
         except HTTPException:
             raise
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001
             _raise_http(error)
 
     return wrapper

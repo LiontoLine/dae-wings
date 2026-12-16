@@ -42,6 +42,7 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "harness/memory_nebula.py",
     "harness/mobile_bridge.py",
     "harness/context_engine.py",
+    "harness/event_bus.py",
     "harness/evidence.py",
     "harness/handoff.py",
     "harness/loop.py",

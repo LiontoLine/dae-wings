@@ -22,7 +22,7 @@ from daedalus.infrastructure.redact import redact, redact_text
 
 LOGGER_NAME = "daedalus"
 
-_context: ContextVar[dict[str, str]] = ContextVar("daedalus_log_context", default={})
+_context: ContextVar[dict[str, str] | None] = ContextVar("daedalus_log_context", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +40,7 @@ class LogContext:
 @contextmanager
 def log_context(**fields: str) -> Iterator[None]:
     """Bind correlation fields for the duration of a block."""
-    merged = {**_context.get(), **{k: v for k, v in fields.items() if v}}
+    merged = {**(_context.get() or {}), **{k: v for k, v in fields.items() if v}}
     token = _context.set(merged)
     try:
         yield
@@ -49,7 +49,7 @@ def log_context(**fields: str) -> Iterator[None]:
 
 
 def current_context() -> dict[str, str]:
-    return dict(_context.get())
+    return dict(_context.get() or {})
 
 
 class JsonFormatter(logging.Formatter):

@@ -205,27 +205,57 @@ def test_coding_repo_failure_evidence_retry_diff_secret_scan_and_pluggable_backe
         assert not leak_res.ok and "secret scan blocked commit" in leak_res.output
         assert GitSandbox.main_commit(repo) == head_before_leak
 
-        # Pluggable CodingExecutionBackend (future external Daedalus DAG engine seam).
-        seen_reqs: list[CodingExecutionRequest] = []
+        # RemoteDaedalusCodingBackend HTTP contract against a real local standalone engine endpoint.
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        class _ExternalEngineAdapter:
-            def execute(self, request: CodingExecutionRequest) -> ToolResult:
-                seen_reqs.append(request)
-                return ToolResult(call_id="", tool_name="coding_repo", ok=True, output='{"status":"EXTERNAL_OK"}')
+        from daedalus.harness.tools.coding_repo import RemoteDaedalusCodingBackend
 
-        ext_reg = ToolRegistry()
-        register_coding_repo_tool(
-            ext_reg,
-            store=store,
-            blob_store=blobs,
-            worker_provider=lambda _r, _g: ScriptedWorker(),
-            backend=_ExternalEngineAdapter(),
-        )
-        ext_res = ToolExecutor(ext_reg, ActionPolicyEngine(), blob_store=blobs).execute(
-            ToolCall(call_id="ext-1", tool_name="coding_repo", arguments={"repo_path": str(repo), "goal": "complex DAG", "target_paths": ["calc.py"]}),
-            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
-        )
-        assert ext_res.ok and len(seen_reqs) == 1 and seen_reqs[0].goal == "complex DAG"
+        received_payloads: list[dict] = []
+
+        class _RemoteEngine(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                received_payloads.append(json.loads(raw.decode("utf-8")))
+                resp = json.dumps(
+                    {"run_id": "run_remote_1", "execution_id": "exec_remote_1", "status": "COMPLETED", "promoted_commit": "abc1234", "isolation": "remote-container"}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def log_message(self, fmt, *args) -> None:
+                del fmt, args
+
+        srv = HTTPServer(("127.0.0.1", 0), _RemoteEngine)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            rem_reg = ToolRegistry()
+            register_coding_repo_tool(
+                rem_reg,
+                store=store,
+                blob_store=blobs,
+                worker_provider=lambda _r, _g: ScriptedWorker(),
+                backend=RemoteDaedalusCodingBackend(
+                    f"http://127.0.0.1:{srv.server_address[1]}/v1/execute",
+                    store=store,
+                    blob_store=blobs,
+                    allowed_domains=("127.0.0.1",),
+                    allow_loopback=True,
+                ),
+            )
+            rem_res = ToolExecutor(rem_reg, ActionPolicyEngine(), blob_store=blobs).execute(
+                ToolCall(call_id="rem-1", tool_name="coding_repo", arguments={"repo_path": str(repo), "goal": "remote DAG", "target_paths": ["calc.py"], "max_files_changed": 5}),
+                constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+            )
+            assert rem_res.ok and received_payloads[0]["max_files_changed"] == 5
+            assert store.list_events_by_prefix("coding_repo:run_remote_1", limit=1)[0].event_type == "RunCompleted"
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 def test_mcp_stdio_mock_server_discover_register_execute_and_policy_audit(tmp_path: Path) -> None:

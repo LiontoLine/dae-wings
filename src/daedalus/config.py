@@ -13,8 +13,8 @@ variable that holds its key, and the key is resolved at call time through the Se
 
 from __future__ import annotations
 
-import os
 import math
+import os
 import tomllib
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
@@ -482,7 +482,7 @@ def _apply_environment(settings: Settings, env: dict[str, str]) -> Settings:
         if section == "provider":
             # Applied to every configured provider, so a deployment can point all roles at
             # one gateway without repeating itself.
-            for role, provider in settings.providers.items():
+            for role, _provider in settings.providers.items():
                 patches.setdefault(f"__provider__{role}", {})[field_name] = _cast(key, env[key], caster)
             continue
         patches.setdefault(section, {})[field_name] = _cast(key, env[key], caster)
