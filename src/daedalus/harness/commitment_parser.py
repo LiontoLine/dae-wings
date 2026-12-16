@@ -282,16 +282,35 @@ def extract_commitment_candidates(
             continue
 
         if len(future_matches) > 1:
-            # Multi-event sentence (e.g. "明天和周五各有一次会议"): emit distinct item per deadline
-            tail_context = sent[future_matches[-1][1] :].strip(" 、和与及，,")
+            # Multi-event sentence: preserve per-clause actions when distinct, or share tail context ("明天和周五各有一次会议").
+            per_match_after: list[str] = []
+            for idx, (_s_pos, e_pos, _dt_utc, _ambig) in enumerate(future_matches):
+                next_s = future_matches[idx + 1][0] if idx + 1 < len(future_matches) else len(sent)
+                per_match_after.append(sent[e_pos:next_s].strip(" 、和与及，,"))
+            has_per_clause_text = any(
+                len(per_match_after[i]) >= 2 for i in range(len(future_matches) - 1)
+            )
+            tail_context = per_match_after[-1]
             for idx, (s_pos, e_pos, dt_utc, ambig) in enumerate(future_matches):
                 local_label = dt_utc.astimezone(tz).strftime("%Y-%m-%d %H:%M")
-                seg = sent[s_pos:e_pos] + (" " + tail_context if tail_context else "")
-                title = extract_title(seg, checklist, fallback_snippet=tail_context or seg)
-                if len(future_matches) > 1 and title and tail_context:
-                    day_lbl = dt_utc.astimezone(tz).strftime("%m-%d")
-                    if day_lbl not in title:
-                        title = f"{title}（{day_lbl}）"[:60]
+                if has_per_clause_text:
+                    prev_e = future_matches[idx - 1][1] if idx > 0 else 0
+                    clause_slice = per_match_after[idx] or sent[prev_e:s_pos].strip(" 、和与及，,")
+                    clause_checklist = extract_checklist(clause_slice)
+                    seg = sent[s_pos:e_pos] + (" " + clause_slice if clause_slice else "")
+                    title = extract_title(
+                        seg,
+                        clause_checklist,
+                        fallback_snippet=clause_slice or seg,
+                    )
+                else:
+                    clause_checklist = checklist if idx == 0 else []
+                    seg = sent[s_pos:e_pos] + (" " + tail_context if tail_context else "")
+                    title = extract_title(seg, checklist, fallback_snippet=tail_context or seg)
+                    if title and tail_context:
+                        day_lbl = dt_utc.astimezone(tz).strftime("%m-%d")
+                        if day_lbl not in title:
+                            title = f"{title}（{day_lbl}）"[:60]
                 due_iso = format_utc(dt_utc)
                 k = (title, due_iso)
                 if k in seen_keys:
@@ -302,7 +321,7 @@ def extract_commitment_candidates(
                         "title": title,
                         "due_at": due_iso,
                         "due_local_label": local_label,
-                        "checklist": checklist if idx == 0 else [],
+                        "checklist": clause_checklist,
                         "time_ambiguous": ambig,
                         "source_excerpt": sent[:240],
                     }

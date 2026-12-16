@@ -157,6 +157,10 @@ class ChannelDispatcher:
             self._channels = [c for c in self._channels if c.name != channel.name]
             self._channels.append(channel)
 
+    def enabled_channel_names(self) -> list[str]:
+        with self._lock:
+            return [ch.name for ch in self._channels if bool(getattr(ch, "enabled", True))]
+
     def channels(self) -> list[dict[str, Any]]:
         with self._lock:
             return [
@@ -169,14 +173,30 @@ class ChannelDispatcher:
             items = self._receipts[-max(1, int(limit)) :]
             return [r.to_dict() for r in reversed(items)]
 
-    def notify(self, message: NotificationMessage) -> list[DeliveryReceipt]:
-        """Sanitize and deliver `message` across all enabled channels without ever raising."""
+    def notify(
+        self,
+        message: NotificationMessage,
+        *,
+        exclude_channels: Sequence[str] | set[str] | frozenset[str] = (),
+    ) -> list[DeliveryReceipt]:
+        """Sanitize and deliver `message` across enabled non-excluded channels without ever raising."""
         safe = message.sanitized()
+        excluded = {str(c).strip() for c in exclude_channels if str(c).strip()}
         with self._lock:
             targets = list(self._channels)
 
         receipts: list[DeliveryReceipt] = []
         for channel in targets:
+            if channel.name in excluded:
+                receipt = DeliveryReceipt(
+                    channel_name=channel.name,
+                    ok=True,
+                    skipped=True,
+                    detail="already_delivered",
+                    notification_id=safe.notification_id,
+                )
+                receipts.append(receipt)
+                continue
             if not getattr(channel, "enabled", True):
                 receipt = DeliveryReceipt(
                     channel_name=channel.name,

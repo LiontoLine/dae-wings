@@ -343,6 +343,7 @@ class CommitmentCreateRequest(BaseModel):
 class CommitmentUpdateRequest(BaseModel):
     status: Literal["pending", "completed", "dismissed"] | None = None
     checklist: list[str] | None = Field(default=None, max_length=16)
+    due_at: str | None = Field(default=None, max_length=64)
     reminder_at: str | None = Field(default=None, max_length=64)
 
 
@@ -1238,12 +1239,17 @@ def dots_router(state: Any) -> APIRouter:
         limit: int = Query(default=50, ge=1, le=200),
     ) -> dict[str, Any]:
         try:
-            items = _dots().proactive.list_commitments(
+            rt = _dots()
+            items = rt.proactive.list_commitments(
                 status=status,
                 mission_id=mission_id,
                 limit=limit,
             )
-            return {"commitments": [c.to_dict() for c in items]}
+            return {
+                "commitments": [c.to_dict() for c in items],
+                "action_feedback": rt.proactive.list_action_feedback(limit=200),
+                "enabled_channels": rt.channels.enabled_channel_names(),
+            }
         except Exception as error:
             _raise_http(error)
 
@@ -1272,6 +1278,7 @@ def dots_router(state: Any) -> APIRouter:
                     commitment_id,
                     status=body.status,
                     checklist=body.checklist,
+                    due_at=body.due_at,
                     reminder_at=body.reminder_at,
                 )
             }

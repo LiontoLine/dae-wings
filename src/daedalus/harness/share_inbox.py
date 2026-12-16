@@ -22,7 +22,16 @@ from daedalus.errors import DaedalusError
 from daedalus.infrastructure.store.event_store import EventStore
 
 SHARE_STATUSES = frozenset(
-    {"saved", "queued", "processing", "processed", "failed", "needs_review"}
+    {
+        "saved",
+        "queued",
+        "processing",
+        "processed",
+        "failed",
+        "needs_review",
+        "paused",
+        "awaiting_approval",
+    }
 )
 
 _ASCII_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}")
@@ -211,15 +220,21 @@ class ShareInboxStore:
         mission_id: str = "",
     ) -> ShareItem | None:
         clean_cid = str(client_share_id or "").strip()
+        clean_mid = str(mission_id or "").strip()
         if clean_cid:
-            row = conn.execute(
-                "SELECT * FROM share_items WHERE client_share_id = ? LIMIT 1",
-                (clean_cid,),
-            ).fetchone()
+            if clean_mid:
+                row = conn.execute(
+                    "SELECT * FROM share_items WHERE client_share_id = ? AND mission_id = ? LIMIT 1",
+                    (clean_cid, clean_mid),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM share_items WHERE client_share_id = ? LIMIT 1",
+                    (clean_cid,),
+                ).fetchone()
             if row is not None:
                 return ShareItem.from_row(row)
         clean_hash = str(content_hash or "").strip()
-        clean_mid = str(mission_id or "").strip()
         if clean_hash:
             if clean_mid:
                 row = conn.execute(

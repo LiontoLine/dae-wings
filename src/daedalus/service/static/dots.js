@@ -278,7 +278,285 @@
       .join("");
   }
 
-  function renderTimelineEvent(evt) {
+  function formatDatetimeLocalValue(iso) {
+    if (!iso) return "";
+    var parsed = new Date(iso);
+    if (isNaN(parsed.getTime())) return "";
+    var pad2 = function (n) {
+      return n < 10 ? "0" + n : String(n);
+    };
+    return (
+      parsed.getFullYear() +
+      "-" +
+      pad2(parsed.getMonth() + 1) +
+      "-" +
+      pad2(parsed.getDate()) +
+      "T" +
+      pad2(parsed.getHours()) +
+      ":" +
+      pad2(parsed.getMinutes())
+    );
+  }
+
+  function groupProactiveOpportunities(ops) {
+    var list = Array.isArray(ops) ? ops : [];
+    var groups = [];
+    var byKey = {};
+    list.forEach(function (op, idx) {
+      if (!op || typeof op !== "object") return;
+      var p = op.payload || {};
+      var atype = String(op.action_type || "");
+      var rawTitle = String(op.title || p.title || "");
+      var rawDue = String(p.due_at || "");
+      var gKey =
+        atype === "create_reminder" || atype === "create_checklist"
+          ? "cmt:" + rawTitle + "::" + rawDue
+          : "single:" + String(op.action_key || atype || idx);
+      if (!byKey[gKey]) {
+        byKey[gKey] = {
+          groupKey: gKey,
+          title: rawTitle || "顺手帮你记下并安排",
+          summary: String(op.summary || ""),
+          checklist: Array.isArray(p.checklist) ? p.checklist.slice() : [],
+          dueAt: rawDue,
+          reminderAt: String(p.reminder_at || ""),
+          missionId: String(p.mission_id || ""),
+          ops: [],
+        };
+        groups.push(byKey[gKey]);
+      }
+      var g = byKey[gKey];
+      g.ops.push(op);
+      if (!g.dueAt && p.due_at) g.dueAt = String(p.due_at);
+      if (!g.reminderAt && p.reminder_at) g.reminderAt = String(p.reminder_at);
+      if (!g.checklist.length && Array.isArray(p.checklist)) g.checklist = p.checklist.slice();
+      if (atype === "create_reminder" && op.summary) g.summary = String(op.summary);
+    });
+    return groups;
+  }
+
+  function resolveProactiveGroupState(group, proactiveState) {
+    var pState = proactiveState || {};
+    var fbMap = pState.feedbackByKey || {};
+    var cmts = Array.isArray(pState.commitments) ? pState.commitments : [];
+    var enabledCh = Array.isArray(pState.enabledChannels) ? pState.enabledChannels : null;
+    var ops = Array.isArray(group && group.ops) ? group.ops : [];
+    var isCmtGroup = ops.some(function (op) {
+      return op && (op.action_type === "create_reminder" || op.action_type === "create_checklist");
+    });
+
+    if (isCmtGroup && cmts.length) {
+      var matched = null;
+      for (var i = 0; i < cmts.length; i++) {
+        var c = cmts[i];
+        if (!c || c.title !== group.title) continue;
+        if (group.dueAt && c.due_at !== group.dueAt) continue;
+        if (group.missionId && c.mission_id && c.mission_id !== group.missionId) continue;
+        matched = c;
+        break;
+      }
+      if (matched) {
+        if (matched.status === "completed") {
+          return {
+            settled: true,
+            pillCls: "ok",
+            pillText: "✓ 已完成",
+            resultHtml: '<span class="dots-pill ok">✓ 已完成，停止提醒</span>',
+          };
+        }
+        if (matched.status === "dismissed") {
+          return {
+            settled: true,
+            pillCls: "neutral",
+            pillText: "已取消",
+            resultHtml: '<span class="dots-pill neutral">已取消该待办</span>',
+          };
+        }
+        if (matched.status === "pending") {
+          var remActive =
+            matched.reminder_status === "scheduled" ||
+            matched.reminder_status === "retryable" ||
+            matched.reminder_status === "delivered" ||
+            matched.reminder_status === "unavailable";
+          var hasReminderOp = ops.some(function (op) {
+            return op && op.action_type === "create_reminder";
+          });
+          if (remActive || !hasReminderOp) {
+            var icsUrl = "/api/dots/commitments/" + encodeURIComponent(matched.commitment_id) + "/ics";
+            var stTxt = remActive
+              ? enabledCh !== null && enabledCh.length === 0
+                ? "已设待办（未开启外部通知渠道，可导出 .ics）"
+                : "已设提醒，到点通知你"
+              : "已保存为待办清单";
+            return {
+              settled: true,
+              pillCls: "ok",
+              pillText: remActive ? "已安排" : "已保存",
+              resultHtml:
+                '<span class="dots-pill ok">' +
+                esc(stTxt) +
+                '</span> <a class="wings-btn ghost small" href="' +
+                esc(icsUrl) +
+                '" download>导出日历 .ics</a> ' +
+                '<button type="button" class="wings-btn ghost small" data-commitment-status="completed" data-commitment-id="' +
+                esc(matched.commitment_id) +
+                '">✓ 标记完成</button> ' +
+                '<button type="button" class="wings-btn ghost small" data-commitment-status="dismissed" data-commitment-id="' +
+                esc(matched.commitment_id) +
+                '">↩ 撤销</button>',
+            };
+          }
+        }
+      }
+    }
+
+    var allDismissed =
+      ops.length > 0 &&
+      ops.every(function (op) {
+        var fb = op && op.action_key ? fbMap[op.action_key] : null;
+        return fb && fb.status === "dismissed";
+      });
+    if (allDismissed) {
+      return {
+        settled: true,
+        pillCls: "neutral",
+        pillText: "已跳过",
+        resultHtml: '<span class="dots-pill neutral">已跳过，近期不再重复打扰</span>',
+      };
+    }
+
+    var nonCmtAccepted =
+      !isCmtGroup &&
+      ops.length > 0 &&
+      ops.some(function (op) {
+        var fb = op && op.action_key ? fbMap[op.action_key] : null;
+        return fb && fb.status === "accepted";
+      });
+    if (nonCmtAccepted) {
+      return {
+        settled: true,
+        pillCls: "ok",
+        pillText: "已处理",
+        resultHtml: '<span class="dots-pill ok">✓ 已执行采纳</span>',
+      };
+    }
+
+    return {
+      settled: false,
+      pillCls: "neutral",
+      pillText: "待你确认",
+      resultHtml: "",
+    };
+  }
+
+  function renderProactiveCard(group, seqVal, proactiveState) {
+    var firstOp = group.ops[0] || {};
+    var checklistItems = Array.isArray(group.checklist) ? group.checklist : [];
+    var remAction = group.ops.find(function (op) {
+      return op && op.action_type === "create_reminder";
+    });
+    var hasCmtOp = group.ops.some(function (op) {
+      return op && (op.action_type === "create_reminder" || op.action_type === "create_checklist");
+    });
+    var dueLocalVal = formatDatetimeLocalValue(group.dueAt);
+    var remLocalVal = formatDatetimeLocalValue(group.reminderAt || (remAction && remAction.payload ? remAction.payload.reminder_at : ""));
+    var resolved = resolveProactiveGroupState(group, proactiveState);
+
+    var listHtml = checklistItems.length
+      ? '<ul class="wings-proactive-list">' +
+        checklistItems
+          .slice(0, 6)
+          .map(function (item) {
+            return "<li>" + esc(item) + "</li>";
+          })
+          .join("") +
+        "</ul>"
+      : "";
+    var dueEditHtml =
+      hasCmtOp && (dueLocalVal || remAction)
+        ? '<label class="wings-proactive-time-row"><span>截止时间：</span><input type="datetime-local" class="wings-proactive-time" data-proactive-due value="' +
+          esc(dueLocalVal) +
+          '" /></label>'
+        : "";
+    var timeEditHtml = remAction
+      ? '<label class="wings-proactive-time-row"><span>提醒时间：</span><input type="datetime-local" class="wings-proactive-time" data-proactive-time value="' +
+        esc(remLocalVal) +
+        '" /></label>'
+      : "";
+    var actionsHtml = group.ops
+      .map(function (op, idx) {
+        var btnCls = idx === 0 ? "wings-btn primary small" : "wings-btn ghost small";
+        return (
+          '<button type="button" class="' +
+          btnCls +
+          '" data-proactive-accept="' +
+          esc(op.action_key || "") +
+          '" data-proactive-type="' +
+          esc(op.action_type || "") +
+          '" data-proactive-json="' +
+          esc(JSON.stringify(op.payload || {})) +
+          '">' +
+          esc(op.label || "确认执行") +
+          "</button>"
+        );
+      })
+      .join("");
+    var dismissTargets = group.ops.map(function (op) {
+      return {
+        action_key: String(op.action_key || ""),
+        action_type: String(op.action_type || ""),
+      };
+    });
+    var dismissHtml =
+      '<button type="button" class="wings-btn ghost small wings-proactive-dismiss" data-proactive-dismiss="' +
+      esc(firstOp.action_key || "") +
+      '" data-proactive-type="' +
+      esc(firstOp.action_type || "") +
+      '" data-proactive-dismiss-all="' +
+      esc(JSON.stringify(dismissTargets)) +
+      '">不用了</button>';
+    var groupMeta = {
+      groupKey: group.groupKey,
+      title: group.title,
+      dueAt: group.dueAt,
+      missionId: group.missionId,
+      ops: dismissTargets,
+    };
+
+    return (
+      '<article class="wings-proactive-card" data-proactive-card data-proactive-group-json="' +
+      esc(JSON.stringify(groupMeta)) +
+      '" data-seq="' +
+      esc(seqVal || "") +
+      '">' +
+      '<div class="wings-proactive-head"><strong>💡 ' +
+      esc(group.title || "顺手帮你记下并安排") +
+      '</strong><span class="dots-pill ' +
+      esc(resolved.pillCls) +
+      '" data-proactive-status-pill>' +
+      esc(resolved.pillText) +
+      "</span></div>" +
+      '<div class="wings-proactive-summary">' +
+      esc(group.summary || "") +
+      "</div>" +
+      listHtml +
+      dueEditHtml +
+      timeEditHtml +
+      '<div class="wings-proactive-source">来自刚才的对话 · 截止与提醒时间可修改</div>' +
+      '<div class="wings-proactive-actions"' +
+      (resolved.settled ? " hidden" : "") +
+      ">" +
+      actionsHtml +
+      dismissHtml +
+      '</div><div class="wings-proactive-result" data-proactive-result' +
+      (resolved.settled ? "" : " hidden") +
+      ">" +
+      resolved.resultHtml +
+      "</div></article>"
+    );
+  }
+
+  function renderTimelineEvent(evt, proactiveState) {
     var type = String(evt.type || "event");
     var payload = evt.payload || evt;
     var seq = evt.seq != null ? "#" + esc(evt.seq) : "";
@@ -538,89 +816,12 @@
     if (type === "proactive_opportunities") {
       var ops = Array.isArray(payload.opportunities) ? payload.opportunities : [];
       if (!ops.length) return "";
-      var firstOp = ops[0] || {};
-      var firstPayload = firstOp.payload || {};
-      var checklistItems = Array.isArray(firstPayload.checklist) ? firstPayload.checklist : [];
-      var remAction = ops.find(function (op) {
-        return op && op.action_type === "create_reminder";
-      });
-      var remIso = remAction && remAction.payload ? String(remAction.payload.reminder_at || "") : "";
-      var remLocalVal = "";
-      if (remIso) {
-        var parsedRem = new Date(remIso);
-        if (!isNaN(parsedRem.getTime())) {
-          var pad2 = function (n) {
-            return n < 10 ? "0" + n : String(n);
-          };
-          remLocalVal =
-            parsedRem.getFullYear() +
-            "-" +
-            pad2(parsedRem.getMonth() + 1) +
-            "-" +
-            pad2(parsedRem.getDate()) +
-            "T" +
-            pad2(parsedRem.getHours()) +
-            ":" +
-            pad2(parsedRem.getMinutes());
-        }
-      }
-      var listHtml = checklistItems.length
-        ? '<ul class="wings-proactive-list">' +
-          checklistItems
-            .slice(0, 6)
-            .map(function (item) {
-              return "<li>" + esc(item) + "</li>";
-            })
-            .join("") +
-          "</ul>"
-        : "";
-      var timeEditHtml = remAction
-        ? '<label class="wings-proactive-time-row"><span>提醒时间：</span><input type="datetime-local" class="wings-proactive-time" data-proactive-time value="' +
-          esc(remLocalVal) +
-          '" /></label>'
-        : "";
-      var actionsHtml = ops
-        .map(function (op, idx) {
-          var btnCls = idx === 0 ? "wings-btn primary small" : "wings-btn ghost small";
-          return (
-            '<button type="button" class="' +
-            btnCls +
-            '" data-proactive-accept="' +
-            esc(op.action_key || "") +
-            '" data-proactive-type="' +
-            esc(op.action_type || "") +
-            '" data-proactive-json="' +
-            esc(JSON.stringify(op.payload || {})) +
-            '">' +
-            esc(op.label || "确认执行") +
-            "</button>"
-          );
+      var groups = groupProactiveOpportunities(ops);
+      return groups
+        .map(function (group) {
+          return renderProactiveCard(group, evt.seq || "", proactiveState);
         })
         .join("");
-      var dismissHtml =
-        '<button type="button" class="wings-btn ghost small wings-proactive-dismiss" data-proactive-dismiss="' +
-        esc(firstOp.action_key || "") +
-        '" data-proactive-type="' +
-        esc(firstOp.action_type || "") +
-        '">不用了</button>';
-      return (
-        '<article class="wings-proactive-card" data-proactive-card data-seq="' +
-        esc(evt.seq || "") +
-        '">' +
-        '<div class="wings-proactive-head"><strong>💡 ' +
-        esc(firstOp.title || "顺手帮你记下并安排") +
-        '</strong><span class="dots-pill neutral">待你确认</span></div>' +
-        '<div class="wings-proactive-summary">' +
-        esc(firstOp.summary || "") +
-        "</div>" +
-        listHtml +
-        timeEditHtml +
-        '<div class="wings-proactive-source">来自刚才的对话 · 截止与提醒时间可修改</div>' +
-        '<div class="wings-proactive-actions">' +
-        actionsHtml +
-        dismissHtml +
-        '</div><div class="wings-proactive-result" data-proactive-result hidden></div></article>'
-      );
     }
 
     if (
@@ -3169,6 +3370,8 @@
     riskBadge: riskBadge,
     temperatureMeta: temperatureMeta,
     renderMissionList: renderMissionList,
+    groupProactiveOpportunities: groupProactiveOpportunities,
+    resolveProactiveGroupState: resolveProactiveGroupState,
     renderTimelineEvent: renderTimelineEvent,
     renderApprovalCards: renderApprovalCards,
     renderMemorySuggestions: renderMemorySuggestions,
@@ -3297,6 +3500,9 @@
       approvals: [],
       triggers: [],
       commitments: [],
+      allCommitments: [],
+      actionFeedbackByKey: {},
+      enabledChannels: [],
       radarItems: [],
       radarSummary: null,
       autoFollow: true,
@@ -4404,24 +4610,65 @@
       return card;
     }
 
+    function getProactiveStateSnapshot() {
+      return {
+        commitments: state.allCommitments,
+        feedbackByKey: state.actionFeedbackByKey,
+        enabledChannels: state.enabledChannels,
+      };
+    }
+
+    function hydrateProactiveCards() {
+      if (!elStream) return;
+      var cards = elStream.querySelectorAll("[data-proactive-card][data-proactive-group-json]");
+      if (!cards || !cards.length) return;
+      var snap = getProactiveStateSnapshot();
+      Array.prototype.forEach.call(cards, function (card) {
+        var meta = null;
+        try {
+          meta = JSON.parse(card.dataset.proactiveGroupJson || "{}");
+        } catch (_err) {
+          meta = null;
+        }
+        if (!meta || !Array.isArray(meta.ops)) return;
+        var resolved = resolveProactiveGroupState(meta, snap);
+        var pill = card.querySelector("[data-proactive-status-pill]");
+        var actWrap = card.querySelector(".wings-proactive-actions");
+        var resBox = card.querySelector("[data-proactive-result]");
+        if (pill) {
+          pill.className = "dots-pill " + resolved.pillCls;
+          pill.textContent = resolved.pillText;
+        }
+        if (resolved.settled) {
+          if (actWrap) actWrap.hidden = true;
+          if (resBox) {
+            resBox.hidden = false;
+            resBox.innerHTML = resolved.resultHtml;
+          }
+        }
+      });
+    }
+
     function appendStandaloneEventNode(evt) {
       var welcome = elStream.querySelector(".wings-welcome, .dots-empty");
       if (welcome) elStream.innerHTML = "";
       var wrapper = document.createElement("div");
-      wrapper.innerHTML = renderTimelineEvent(evt);
-      var node = wrapper.firstElementChild;
-      if (node) {
-        if (
-          evt &&
-          evt.type === "user_message" &&
-          state.justSentAt &&
-          Date.now() - state.justSentAt < 3500
-        ) {
-          state.justSentAt = 0;
+      wrapper.innerHTML = renderTimelineEvent(evt, getProactiveStateSnapshot());
+      var isFreshUser =
+        evt &&
+        evt.type === "user_message" &&
+        state.justSentAt &&
+        Date.now() - state.justSentAt < 3500;
+      if (isFreshUser) state.justSentAt = 0;
+      while (wrapper.firstElementChild) {
+        var node = wrapper.firstElementChild;
+        if (isFreshUser) {
           node.classList.add("is-fresh-lift");
-          setTimeout(function () {
-            node.classList.remove("is-fresh-lift");
-          }, 220);
+          (function (elLift) {
+            setTimeout(function () {
+              elLift.classList.remove("is-fresh-lift");
+            }, 220);
+          })(node);
         }
         elStream.appendChild(node);
       }
@@ -4927,7 +5174,7 @@
                   }
                   return renderTaskCard(item.summary, { live: isTailLive });
                 }
-                return renderTimelineEvent(item.event);
+                return renderTimelineEvent(item.event, getProactiveStateSnapshot());
               })
               .join("");
             maybeFollowStream("initial");
@@ -5080,9 +5327,20 @@
     }
 
     function refreshCommitments() {
-      return api("/api/dots/commitments?status=pending")
+      return api("/api/dots/commitments")
         .then(function (data) {
-          state.commitments = (data && data.commitments) || [];
+          var allCmts = (data && data.commitments) || [];
+          state.allCommitments = allCmts;
+          state.commitments = allCmts.filter(function (c) {
+            return c && c.status === "pending";
+          });
+          var fbMap = {};
+          ((data && data.action_feedback) || []).forEach(function (fb) {
+            if (fb && fb.action_key) fbMap[fb.action_key] = fb;
+          });
+          state.actionFeedbackByKey = fbMap;
+          state.enabledChannels = (data && data.enabled_channels) || [];
+          hydrateProactiveCards();
           refreshMascotHintNotice();
         })
         .catch(function () {
@@ -5561,14 +5819,26 @@
         } catch (_err) {
           payloadObj = {};
         }
-        if (actionType === "create_reminder" && proCard) {
-          var timeInput = proCard.querySelector("[data-proactive-time]");
-          if (timeInput && timeInput.value) {
-            var editedDt = new Date(timeInput.value);
-            if (!isNaN(editedDt.getTime())) {
-              payloadObj.reminder_at = editedDt.toISOString();
+        if ((actionType === "create_reminder" || actionType === "create_checklist") && proCard) {
+          var dueInput = proCard.querySelector("[data-proactive-due]");
+          if (dueInput && dueInput.value) {
+            var editedDueDt = new Date(dueInput.value);
+            if (!isNaN(editedDueDt.getTime())) {
+              payloadObj.due_at = editedDueDt.toISOString();
             }
           }
+          if (actionType === "create_reminder") {
+            var timeInput = proCard.querySelector("[data-proactive-time]");
+            if (timeInput && timeInput.value) {
+              var editedDt = new Date(timeInput.value);
+              if (!isNaN(editedDt.getTime())) {
+                payloadObj.reminder_at = editedDt.toISOString();
+              }
+            }
+          }
+        }
+        if (actionType === "recall_shares" && state.activeMissionId && !payloadObj.mission_id) {
+          payloadObj.mission_id = state.activeMissionId;
         }
         proactiveAcceptBtn.disabled = true;
         api("/api/dots/proactive/actions/accept", {
@@ -5582,10 +5852,17 @@
         })
           .then(function (res) {
             var resEl = proCard ? proCard.querySelector("[data-proactive-result]") : null;
+            var statusPill = proCard ? proCard.querySelector("[data-proactive-status-pill]") : null;
             if (res && res.commitment) {
               var cmt = res.commitment;
               var icsUrl = "/api/dots/commitments/" + encodeURIComponent(cmt.commitment_id) + "/ics";
-              var stTxt = cmt.reminder_status === "scheduled" ? "已设提醒，到点通知你" : "已保存为待办清单";
+              var stTxt =
+                res.delivery_hint ||
+                (cmt.reminder_status === "scheduled" ? "已设提醒，到点通知你" : "已保存为待办清单");
+              if (statusPill) {
+                statusPill.className = "dots-pill ok";
+                statusPill.textContent = cmt.reminder_status === "scheduled" ? "已安排" : "已保存";
+              }
               if (resEl) {
                 resEl.hidden = false;
                 resEl.innerHTML =
@@ -5605,27 +5882,38 @@
             } else if (res && Array.isArray(res.shares)) {
               var titles = res.shares
                 .map(function (s) {
-                  return "「" + (s.title || s.topic || s.rel_path) + "」";
+                  return "「" + (s.title || s.topic || s.mounted_rel_path || s.rel_path) + "」";
                 })
                 .join("、");
-              if (elInput && res.shares.length) {
-                elInput.value =
+              if (inputBox && res.shares.length) {
+                inputBox.value =
                   "请结合我之前保存的 " +
                   titles +
                   " 继续帮我整理：" +
                   res.shares
                     .slice(0, 3)
                     .map(function (s) {
-                      return s.rel_path;
+                      return s.mounted_rel_path || s.rel_path;
                     })
                     .join(" ");
-                elInput.focus();
+                if (typeof inputBox.focus === "function") inputBox.focus();
+              }
+              if (state.activeMissionId) {
+                refreshWorkspaceFiles(state.activeMissionId);
+              }
+              if (statusPill) {
+                statusPill.className = "dots-pill ok";
+                statusPill.textContent = "已挂载引用";
               }
               if (resEl) {
                 resEl.hidden = false;
                 resEl.innerHTML = '<span class="dots-pill ok">已关联历史收藏：' + esc(titles || "无") + "</span>";
               }
             } else if (res && res.memory) {
+              if (statusPill) {
+                statusPill.className = "dots-pill ok";
+                statusPill.textContent = "已记住";
+              }
               if (resEl) {
                 resEl.hidden = false;
                 resEl.innerHTML = '<span class="dots-pill ok">已确认记住偏好</span>';
@@ -5642,19 +5930,47 @@
       var proactiveDismissBtn = ev.target.closest("[data-proactive-dismiss]");
       if (proactiveDismissBtn) {
         var dismissCard = proactiveDismissBtn.closest("[data-proactive-card]");
+        var dismissTargets = [];
+        try {
+          var rawList = JSON.parse(proactiveDismissBtn.dataset.proactiveDismissAll || "[]");
+          if (Array.isArray(rawList)) dismissTargets = rawList;
+        } catch (_err) {
+          dismissTargets = [];
+        }
+        if (!dismissTargets.length) {
+          dismissTargets = [
+            {
+              action_key: proactiveDismissBtn.dataset.proactiveDismiss || "",
+              action_type: proactiveDismissBtn.dataset.proactiveType || "",
+            },
+          ];
+        }
+        dismissTargets = dismissTargets.filter(function (t) {
+          return t && t.action_key;
+        });
         proactiveDismissBtn.disabled = true;
-        api("/api/dots/proactive/actions/dismiss", {
-          method: "POST",
-          body: JSON.stringify({
-            action_key: proactiveDismissBtn.dataset.proactiveDismiss || "",
-            action_type: proactiveDismissBtn.dataset.proactiveType || "",
-          }),
-        })
+        Promise.all(
+          dismissTargets.map(function (t) {
+            return api("/api/dots/proactive/actions/dismiss", {
+              method: "POST",
+              body: JSON.stringify({
+                action_key: t.action_key,
+                action_type: t.action_type || "",
+              }),
+            });
+          })
+        )
           .then(function () {
             if (dismissCard) {
+              var statusPill = dismissCard.querySelector("[data-proactive-status-pill]");
+              if (statusPill) {
+                statusPill.className = "dots-pill neutral";
+                statusPill.textContent = "已跳过";
+              }
               var actWrap = dismissCard.querySelector(".wings-proactive-actions");
               if (actWrap) actWrap.innerHTML = '<span class="dots-pill neutral">已跳过，近期不再重复打扰</span>';
             }
+            refreshCommitments();
           })
           .catch(function (err) {
             proactiveDismissBtn.disabled = false;

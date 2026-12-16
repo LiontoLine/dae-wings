@@ -445,6 +445,21 @@ def test_p1_parsing_idempotency_mission_scoped_share_and_chatbox_e2e_lifecycle(t
             auto_chat=False,
         )
         assert s_a["share_id"] != s_b["share_id"]
+        assert s_a["processing_status"] == "saved"
+        s_a_promoted = rt.handle_mobile_share(
+            title="Python 异步并发笔记",
+            text="asyncio task group 与 cancel scope 总结。",
+            mission_id=ma.mission_id,
+            auto_chat=True,
+        )
+        assert s_a_promoted["deduplicated"] is True and s_a_promoted["share_id"] == s_a["share_id"]
+        assert s_a_promoted["dispatched"] is True
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            cur_sa = rt.shares.get_shares_by_ids([s_a["share_id"]])[0]
+            if cur_sa.processing_status not in {"saved", "queued", "processing"}:
+                break
+            time.sleep(0.05)
 
         # P1.4: Pure Q&A still gets 0 opportunities, while explicit recall finds saved Python note!
         pure_qa_ops = client.get(

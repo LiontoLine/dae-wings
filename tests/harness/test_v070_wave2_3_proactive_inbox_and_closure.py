@@ -369,7 +369,22 @@ def test_stage1_rapid_mobile_shares_queue_dedup_radar_and_merged_drain(tmp_path:
         rt: DotsRuntime = app.state.daedalus.dots
         model = _ScriptedModel(
             [
+                {
+                    "action": "tool_calls",
+                    "thought": "read food share",
+                    "tool_calls": [
+                        {"tool_name": "fs_read", "arguments": {"path": "sources/chengdu_food.md"}}
+                    ],
+                },
                 {"action": "final", "thought": "ok", "answer": "已整理成都美食攻略核心预算。"},
+                {
+                    "action": "tool_calls",
+                    "thought": "read merged hotel & metro shares",
+                    "tool_calls": [
+                        {"tool_name": "fs_read", "arguments": {"path": "sources/chengdu_hotel.md"}},
+                        {"tool_name": "fs_read", "arguments": {"path": "sources/chengdu_metro.md"}},
+                    ],
+                },
                 {"action": "final", "thought": "ok", "answer": "已合并整理成都住宿攻略与成都交通攻略要点。"},
             ],
             delay_event=gate,
@@ -379,7 +394,13 @@ def test_stage1_rapid_mobile_shares_queue_dedup_radar_and_merged_drain(tmp_path:
         # Share #1 starts processing and pauses at `gate`
         r1 = client.post(
             "/api/dots/mobile/share",
-            json={"title": "成都美食攻略", "text": "宽窄巷子与玉林路串串预算200元。", "source_app": "小红书", "client_share_id": "c-1"},
+            json={
+                "title": "成都美食攻略",
+                "text": "宽窄巷子与玉林路串串预算200元。",
+                "filename": "chengdu_food.md",
+                "source_app": "小红书",
+                "client_share_id": "c-1",
+            },
         )
         assert r1.status_code == 201
         d1 = r1.json()
@@ -388,11 +409,23 @@ def test_stage1_rapid_mobile_shares_queue_dedup_radar_and_merged_drain(tmp_path:
         # Rapid Share #2 and #3 arrive while inbox mission is busy -> HTTP 201 queued (NO 422!)
         r2 = client.post(
             "/api/dots/mobile/share",
-            json={"title": "成都住宿攻略", "text": "春熙路地铁口民宿对比每晚350元。", "source_app": "小红书", "client_share_id": "c-2"},
+            json={
+                "title": "成都住宿攻略",
+                "text": "春熙路地铁口民宿对比每晚350元。",
+                "filename": "chengdu_hotel.md",
+                "source_app": "小红书",
+                "client_share_id": "c-2",
+            },
         )
         r3 = client.post(
             "/api/dots/mobile/share",
-            json={"title": "成都交通攻略", "text": "天府机场地铁18号线直达市区指南。", "source_app": "微信", "client_share_id": "c-3"},
+            json={
+                "title": "成都交通攻略",
+                "text": "天府机场地铁18号线直达市区指南。",
+                "filename": "chengdu_metro.md",
+                "source_app": "微信",
+                "client_share_id": "c-3",
+            },
         )
         assert r2.status_code == 201 and r3.status_code == 201
         d2, d3 = r2.json(), r3.json()
@@ -425,7 +458,7 @@ def test_stage1_rapid_mobile_shares_queue_dedup_radar_and_merged_drain(tmp_path:
         final_shares = client.get("/api/dots/shares").json()["shares"]
         assert len(final_shares) == 3
         assert all(s["processing_status"] == "processed" for s in final_shares)
-        assert model.calls == 2  # Batch 1 (#1) + Merged Batch 2 (#2 & #3)
+        assert model.calls == 4  # 2 merged batches * (1 fs_read turn + 1 final turn)
 
 
 def test_stage2_opportunities_cross_day_shares_commitments_cooldown_restart_and_mobile_single_scan(

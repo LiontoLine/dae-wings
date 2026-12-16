@@ -1170,13 +1170,20 @@ class AgentLoop:
                         stop_reason = ext_rs_t
                         externally_stopped = True
                         break
-                    turn_call_logs.append(
-                        {
-                            "call_id": call.call_id,
-                            "tool_name": call.tool_name,
-                            "args_digest": call.args_digest(),
-                        }
-                    )
+                    call_path = ""
+                    for pk in ("path", "source_path", "file_path"):
+                        pval = call.arguments.get(pk)
+                        if isinstance(pval, str) and pval.strip():
+                            call_path = pval.strip()
+                            break
+                    call_log_entry: dict[str, Any] = {
+                        "call_id": call.call_id,
+                        "tool_name": call.tool_name,
+                        "args_digest": call.args_digest(),
+                    }
+                    if call_path:
+                        call_log_entry["path"] = call_path
+                    turn_call_logs.append(call_log_entry)
                     self._emit(
                         "tool_called",
                         mission_id=mission_id,
@@ -1201,6 +1208,8 @@ class AgentLoop:
                     self._active_tainted = session_tainted
                     ledger.record_tool_observation(call, res, turn=turn)
                     obs = self._format_observation(res)
+                    if not obs.get("call_id"):
+                        obs["call_id"] = call.call_id
                     turn_obs_logs.append(obs)
                     self._emit(
                         "tool_result",

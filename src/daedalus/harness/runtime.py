@@ -48,6 +48,7 @@ from daedalus.harness.contracts import (
     WorkspaceKind,
 )
 from daedalus.harness.evidence import (
+    MAX_SOURCE_UPLOAD_BYTES,
     MAX_SOURCES_PER_BATCH,
     SourceEvidenceError,
     audit_draft_evidence,
@@ -56,6 +57,7 @@ from daedalus.harness.evidence import (
     find_obsidian_vault,
     index_workspace_sources,
     parse_markdown_document,
+    read_utf8_exact,
     sanitize_source_filename,
     sha256_text,
     short_hash,
@@ -79,7 +81,7 @@ from daedalus.harness.memory_nebula import (
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
 from daedalus.harness.mobile_bridge import MobileBridge, MobileBridgeError, MobileNotFoundError
-from daedalus.harness.proactive_actions import ProactiveActionEngine
+from daedalus.harness.proactive_actions import ProactiveActionEngine, ProactiveActionError
 from daedalus.harness.proactive_sources import harvest_proactive_evidence
 from daedalus.harness.radar import (
     ActivityRadar,
@@ -799,14 +801,18 @@ class DotsRuntime:
                     summary=f"预计截止：{cmt.due_at or cmt.reminder_at}{chk_note}",
                     mission_id=cmt.mission_id or None,
                     action_url=ics_url,
-                )
+                ),
+                exclude_channels=set(cmt.reminder_delivered_channels),
             )
-            delivered = [r for r in receipts if r.ok and not r.skipped]
+            newly_delivered = [r.channel_name for r in receipts if r.ok and not r.skipped]
+            all_delivered = list(dict.fromkeys([*cmt.reminder_delivered_channels, *newly_delivered]))
             failed = [r for r in receipts if not r.ok and not r.skipped]
-            if delivered and not failed:
+            if all_delivered and not failed:
                 updated = self.proactive.record_reminder_outcome(
                     cmt.commitment_id,
                     outcome="delivered",
+                    expected_version=cmt.reminder_version,
+                    delivered_channels=all_delivered,
                     now_dt=now_dt,
                 )
                 eff_outcome = "delivered"
@@ -817,6 +823,8 @@ class DotsRuntime:
                     cmt.commitment_id,
                     outcome="retryable",
                     error=err_msg,
+                    expected_version=cmt.reminder_version,
+                    delivered_channels=all_delivered,
                     now_dt=now_dt,
                 )
                 eff_outcome = updated.reminder_status if updated is not None else "retryable"
@@ -826,6 +834,7 @@ class DotsRuntime:
                     cmt.commitment_id,
                     outcome="unavailable",
                     error="no_enabled_channel",
+                    expected_version=cmt.reminder_version,
                     now_dt=now_dt,
                 )
                 eff_outcome = "unavailable"
@@ -897,6 +906,7 @@ class DotsRuntime:
         *,
         status: str | None = None,
         checklist: Sequence[str] | None = None,
+        due_at: str | None = None,
         reminder_at: str | None = None,
     ) -> dict[str, Any]:
         self._ensure_workspace_writer_ownership()
@@ -904,6 +914,7 @@ class DotsRuntime:
             commitment_id,
             status=status,
             checklist=checklist,
+            due_at=due_at,
             reminder_at=reminder_at,
         )
         if rec.reminder_status in {"scheduled", "retryable"}:
@@ -1755,6 +1766,7 @@ class DotsRuntime:
                 "record_memory": auto_record,
                 "auto_recall_memory": auto_recall,
                 "is_scheduled": is_scheduled_run,
+                "share_batch_ids": list(share_batch_ids) if share_batch_ids else [],
             }
             memory_input_text = user_text if user_text is not None else message
             prior_history = self.events.conversation_history(mission_id)
@@ -2104,6 +2116,13 @@ class DotsRuntime:
                     raise
                 if share_batch_ids:
                     self._finalize_share_batch(share_batch_ids, result=result)
+                with self._lock:
+                    self._reserved_missions.discard(mission_id)
+                if result.status is RunState.COMPLETED and self.shares.count_queued_for_mission(mission_id) > 0:
+                    try:
+                        self._drain_share_inbox_queue(mission_id, actor="mobile")
+                    except Exception:  # noqa: BLE001
+                        pass
                 out: dict[str, Any] = {
                     "accepted": True,
                     "completed": True,
@@ -2147,8 +2166,18 @@ class DotsRuntime:
             def _on_bg_session_done(_f: Any) -> None:
                 with self._lock:
                     is_closed = self._closed
-                if not is_closed and (
-                    share_batch_ids or self.shares.count_queued_for_mission(mission_id) > 0
+                if is_closed:
+                    return
+                bg_res: LoopResult | None = None
+                try:
+                    if not _f.cancelled() and _f.exception() is None:
+                        bg_res = _f.result()
+                except Exception:  # noqa: BLE001
+                    bg_res = None
+                if (
+                    bg_res is not None
+                    and bg_res.status is RunState.COMPLETED
+                    and self.shares.count_queued_for_mission(mission_id) > 0
                 ):
                     try:
                         self._drain_share_inbox_queue(mission_id, actor="mobile")
@@ -2432,6 +2461,16 @@ class DotsRuntime:
                 if isinstance(auth_snapshot, dict)
                 else False
             )
+            raw_batch_ids = (
+                auth_snapshot.get("share_batch_ids")
+                if isinstance(auth_snapshot, dict)
+                else None
+            )
+            snap_share_batch_ids = (
+                tuple(str(sid).strip() for sid in raw_batch_ids if str(sid).strip())
+                if isinstance(raw_batch_ids, (list, tuple))
+                else ()
+            )
             try:
                 resume_payload = self.run_chat(
                     claimed.mission_id,
@@ -2444,6 +2483,7 @@ class DotsRuntime:
                     enabled_capabilities=snap_caps,
                     record_memory=snap_record,
                     is_scheduled=snap_scheduled,
+                    share_batch_ids=snap_share_batch_ids,
                 )
             except Exception as error:
                 self.outbox.release_to_awaiting(
@@ -2735,6 +2775,105 @@ class DotsRuntime:
         root = self._mission_workspace_dir(mission_id)
         report = index_workspace_sources(root, include_drafts=False, max_files=max_files)
         return {"mission_id": mission_id, **report}
+
+    def mount_shared_sources_to_mission(
+        self,
+        target_mission_id: str,
+        share_ids: Sequence[str],
+        *,
+        actor: str = "owner",
+    ) -> list[dict[str, Any]]:
+        """Safely mount authorized ShareItems read-only into `target_mission_id/sources/`."""
+        clean_target = str(target_mission_id or "").strip()
+        if not clean_target:
+            raise ProactiveActionError("target mission_id must be non-empty")
+        self._mission_workspace_dir(clean_target)
+        requested_ids = list(dict.fromkeys(str(s).strip() for s in share_ids if str(s).strip()))
+        if not requested_ids:
+            raise ProactiveActionError("未指定可挂载的收藏记录")
+        found = self.shares.get_shares_by_ids(requested_ids)
+        by_id = {it.share_id: it for it in found}
+        missing = [sid for sid in requested_ids if sid not in by_id]
+        if missing:
+            raise ProactiveActionError(f"收藏记录不存在：{missing[0]}")
+
+        results: list[dict[str, Any]] = []
+        for sid in requested_ids:
+            item = by_id[sid]
+            rel_clean = str(item.rel_path or "").strip().replace("\\", "/").lstrip("./")
+            if not rel_clean or "\x00" in rel_clean or rel_clean.startswith("/"):
+                raise ProactiveActionError(f"收藏素材路径无效：{item.rel_path!r}")
+            parts = [p for p in rel_clean.split("/") if p]
+            if len(parts) < 2 or parts[0] != "sources" or any(p in {".", ".."} for p in parts):
+                raise ProactiveActionError(f"收藏素材不在受保护 sources/ 目录内：{item.rel_path!r}")
+            if matches_any(ALWAYS_DENIED_PATHS, normalize_path(rel_clean)):
+                raise ProactiveActionError(f"安全策略禁止读取该路径：{rel_clean!r}")
+
+            src_root = self._mission_workspace_dir(item.mission_id)
+            src_sources = src_root / "sources"
+            if src_sources.is_symlink():
+                raise ProactiveActionError(f"拒绝通过符号链接读取源目录：{item.mission_id}")
+            cur = src_root
+            for part in parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ProactiveActionError(f"拒绝通过符号链接挂载素材：{rel_clean!r}")
+            resolved = cur.resolve()
+            if not resolved.is_relative_to(src_sources.resolve()) or not resolved.is_file():
+                raise ProactiveActionError(f"源分享文件不存在或不可读取：{rel_clean!r}")
+            st = resolved.stat()
+            if st.st_size > MAX_SOURCE_UPLOAD_BYTES:
+                raise ProactiveActionError(
+                    f"源分享文件过大（{st.st_size} bytes），超出只读挂载上限"
+                )
+            raw_text = read_utf8_exact(resolved)
+            source_sha = sha256_text(raw_text)
+
+            if item.mission_id == clean_target:
+                results.append(
+                    {
+                        **item.to_dict(),
+                        "mounted_rel_path": rel_clean,
+                        "mounted": True,
+                        "already_in_mission": True,
+                        "source_mission_id": item.mission_id,
+                        "mounted_sha256": source_sha,
+                    }
+                )
+                continue
+
+            mounted_name = sanitize_source_filename(f"recalled_{item.share_id}_{Path(rel_clean).name}")
+            header = (
+                "<!-- Daedalus Authorized Cross-Mission Share Mount\n"
+                f"share_id: {item.share_id}\n"
+                f"source_mission_id: {item.mission_id}\n"
+                f"source_rel_path: {rel_clean}\n"
+                f"source_sha256: {source_sha}\n"
+                f"source_app: {item.source_app}\n"
+                "-->\n\n"
+            )
+            mounted_content = header + raw_text
+            if len(mounted_content.encode("utf-8")) > MAX_SOURCE_UPLOAD_BYTES:
+                mounted_content = raw_text
+            ing_report = self.ingest_sources(
+                clean_target,
+                [{"name": mounted_name, "content": mounted_content}],
+                actor=actor,
+            )
+            ing_items = ing_report.get("sources") or []
+            mounted_info = ing_items[0] if ing_items else {}
+            mounted_rel = str(mounted_info.get("path") or f"sources/{mounted_name}")
+            results.append(
+                {
+                    **item.to_dict(),
+                    "mounted_rel_path": mounted_rel,
+                    "mounted": True,
+                    "already_in_mission": False,
+                    "source_mission_id": item.mission_id,
+                    "mounted_sha256": str(mounted_info.get("sha256") or sha256_text(mounted_content)),
+                }
+            )
+        return results
 
     def _resolve_historical_source_text(
         self,
@@ -3538,52 +3677,93 @@ class DotsRuntime:
         result: LoopResult | None,
         error: Exception | None = None,
     ) -> str:
-        """Bind final ShareItem & radar states to real execution status + source read/coverage."""
+        """Bind each `ShareItem` & radar entry to real execution status + per-item content read evidence."""
         if not share_batch_ids:
             return ""
         if error is not None or result is None or result.status in {RunState.FAILED, RunState.CANCELLED}:
             share_st, radar_st, radar_out = "failed", "attention", "整理执行失败，待重试"
-        elif result.status in {RunState.PAUSED, RunState.WAITING_EVENT}:
-            share_st, radar_st, radar_out = "queued", "pending_sync", "会话暂停，等待继续整理"
-        elif result.status is RunState.AWAITING_APPROVAL:
-            share_st, radar_st, radar_out = "processing", "attention", "待人工签批后继续整理"
-        elif result.status is RunState.COMPLETED:
-            read_tools = {"fs_read", "source_read", "source_list", "fs_list"}
-            read_tool_ok = any(
-                bool(tres.get("ok")) and str(tres.get("tool_name") or "") in read_tools
-                for trace in result.traces
-                for tres in trace.tool_results
-            )
+            self.shares.mark_status(share_batch_ids, share_st)
+            for sid in share_batch_ids:
+                self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
+            return share_st
+        if result.status in {RunState.PAUSED, RunState.WAITING_EVENT}:
+            share_st, radar_st, radar_out = "paused", "attention", "会话已暂停，等待人工恢复整理"
+            self.shares.mark_status(share_batch_ids, share_st)
+            for sid in share_batch_ids:
+                self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
+            return share_st
+        if result.status is RunState.AWAITING_APPROVAL:
+            share_st, radar_st, radar_out = "awaiting_approval", "attention", "待人工签批后继续整理"
+            self.shares.mark_status(share_batch_ids, share_st)
+            for sid in share_batch_ids:
+                self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
+            return share_st
+        if result.status is RunState.COMPLETED:
+            content_read_tools = {"fs_read", "source_read"}
+            read_paths: set[str] = set()
+            for trace in result.traces:
+                call_paths_by_id: dict[str, tuple[str, str]] = {}
+                for tc in trace.tool_calls:
+                    cid = str(tc.get("call_id") or "").strip()
+                    tname = str(tc.get("tool_name") or "").strip()
+                    tpath = str(tc.get("path") or "").strip()
+                    if cid:
+                        call_paths_by_id[cid] = (tname, tpath)
+                for idx, tres in enumerate(trace.tool_results):
+                    if not bool(tres.get("ok")):
+                        continue
+                    tname = str(tres.get("tool_name") or "").strip()
+                    if tname not in content_read_tools:
+                        continue
+                    cid = str(tres.get("call_id") or "").strip()
+                    raw_path = str(tres.get("path") or "").strip()
+                    if not raw_path and cid and cid in call_paths_by_id:
+                        _, raw_path = call_paths_by_id[cid]
+                    if (
+                        not raw_path
+                        and not cid
+                        and idx < len(trace.tool_calls)
+                        and str(trace.tool_calls[idx].get("tool_name") or "").strip() == tname
+                    ):
+                        raw_path = str(trace.tool_calls[idx].get("path") or "").strip()
+                    norm = raw_path.replace("\\", "/").strip().lstrip("./").lstrip("/")
+                    if norm:
+                        read_paths.add(norm)
+
             items = self.shares.get_shares_by_ids(share_batch_ids)
-            ans_low = str(result.answer or "").lower()
-
-            def _item_covered(it: Any) -> bool:
-                fname = Path(it.rel_path).name.lower()
-                if fname and fname in ans_low:
-                    return True
-                cand_strs = [s for s in (it.title, it.topic) if s]
-                for raw in cand_strs:
-                    clean = raw.strip().lower()
-                    if len(clean) >= 2 and clean in ans_low:
-                        return True
-                    for piece in clean.split("·"):
-                        p = piece.strip()
-                        if len(p) >= 2 and p in ans_low:
-                            return True
-                return False
-
-            covered_all = bool(items) and all(_item_covered(it) for it in items)
-            if read_tool_ok or covered_all:
-                share_st, radar_st, radar_out = "processed", "completed", "已提炼重点并同步结果"
-            else:
-                share_st, radar_st, radar_out = (
-                    "needs_review",
-                    "attention",
-                    "未读取或完整覆盖分享素材，请人工确认",
+            all_read = bool(items)
+            for it in items:
+                rel_norm = str(it.rel_path or "").replace("\\", "/").strip().lstrip("./").lstrip("/")
+                fname = Path(rel_norm).name if rel_norm else ""
+                was_read = bool(
+                    rel_norm
+                    and (
+                        rel_norm in read_paths
+                        or (
+                            fname
+                            and f"sources/{fname}" in read_paths
+                            and (rel_norm == f"sources/{fname}" or rel_norm.endswith(f"/{fname}"))
+                        )
+                    )
                 )
-        else:
-            share_st, radar_st, radar_out = "needs_review", "attention", "处理状态待确认"
+                if was_read:
+                    self.shares.mark_status((it.share_id,), "processed")
+                    self.radar.update_item_status_by_ref(
+                        it.share_id,
+                        status="completed",
+                        outcome="已读取原文并提炼重点",
+                    )
+                else:
+                    all_read = False
+                    self.shares.mark_status((it.share_id,), "needs_review")
+                    self.radar.update_item_status_by_ref(
+                        it.share_id,
+                        status="attention",
+                        outcome="未读取该分享原文，请人工核对",
+                    )
+            return "processed" if all_read else "needs_review"
 
+        share_st, radar_st, radar_out = "needs_review", "attention", "处理状态待确认"
         self.shares.mark_status(share_batch_ids, share_st)
         for sid in share_batch_ids:
             self.radar.update_item_status_by_ref(sid, status=radar_st, outcome=radar_out)
@@ -3602,6 +3782,21 @@ class DotsRuntime:
                     return {"dispatched": False, "reason": "runtime_closed", "batch_ids": []}
             if self.is_mission_busy(mission_id):
                 return {"dispatched": False, "reason": "mission_busy", "batch_ids": []}
+            mission = self.missions.get_mission(mission_id)
+            if mission is not None and mission.status in {
+                RunState.PAUSED,
+                RunState.AWAITING_APPROVAL,
+                RunState.WAITING_EVENT,
+                RunState.CANCELLED,
+            }:
+                return {
+                    "dispatched": False,
+                    "reason": f"mission_{mission.status.value.lower()}",
+                    "batch_ids": [],
+                }
+            pause_reason = self.missions.pause_block_reason(mission_id)
+            if pause_reason:
+                return {"dispatched": False, "reason": pause_reason, "batch_ids": []}
             batch = self.shares.claim_queued(mission_id, limit=12)
             if not batch:
                 return {"dispatched": False, "reason": "queue_empty", "batch_ids": []}

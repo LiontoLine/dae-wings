@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -82,6 +83,8 @@ class CommitmentRecord:
     reminder_attempt_count: int = 0
     reminder_last_error: str = ""
     reminder_next_retry_at: str = ""
+    reminder_version: int = 1
+    reminder_delivered_channels: tuple[str, ...] = ()
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> CommitmentRecord:
@@ -95,6 +98,17 @@ class CommitmentRecord:
             else ()
         )
         keys = set(row.keys())
+        raw_ch: Any = []
+        if "reminder_delivered_channels_json" in keys:
+            try:
+                raw_ch = json.loads(str(row["reminder_delivered_channels_json"] or "[]"))
+            except json.JSONDecodeError:
+                raw_ch = []
+        deliv_channels = (
+            tuple(str(x).strip() for x in raw_ch if str(x).strip())
+            if isinstance(raw_ch, list)
+            else ()
+        )
         return cls(
             commitment_id=str(row["commitment_id"]),
             title=str(row["title"]),
@@ -118,6 +132,10 @@ class CommitmentRecord:
             reminder_next_retry_at=str(row["reminder_next_retry_at"] or "")
             if "reminder_next_retry_at" in keys
             else "",
+            reminder_version=int(row["reminder_version"] or 1)
+            if "reminder_version" in keys
+            else 1,
+            reminder_delivered_channels=deliv_channels,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -133,6 +151,8 @@ class CommitmentRecord:
             "reminder_attempt_count": self.reminder_attempt_count,
             "reminder_last_error": self.reminder_last_error,
             "reminder_next_retry_at": self.reminder_next_retry_at,
+            "reminder_version": self.reminder_version,
+            "reminder_delivered_channels": list(self.reminder_delivered_channels),
             "source_ref": self.source_ref,
             "source_excerpt": self.source_excerpt,
             "mission_id": self.mission_id,
@@ -165,6 +185,8 @@ class ProactiveActionEngine:
                     reminder_attempt_count INTEGER NOT NULL DEFAULT 0,
                     reminder_last_error TEXT NOT NULL DEFAULT '',
                     reminder_next_retry_at TEXT NOT NULL DEFAULT '',
+                    reminder_version INTEGER NOT NULL DEFAULT 1,
+                    reminder_delivered_channels_json TEXT NOT NULL DEFAULT '[]',
                     source_ref TEXT NOT NULL DEFAULT '',
                     source_excerpt TEXT NOT NULL DEFAULT '',
                     mission_id TEXT NOT NULL DEFAULT '',
@@ -181,6 +203,8 @@ class ProactiveActionEngine:
                 ("reminder_attempt_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("reminder_last_error", "TEXT NOT NULL DEFAULT ''"),
                 ("reminder_next_retry_at", "TEXT NOT NULL DEFAULT ''"),
+                ("reminder_version", "INTEGER NOT NULL DEFAULT 1"),
+                ("reminder_delivered_channels_json", "TEXT NOT NULL DEFAULT '[]'"),
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE commitments ADD COLUMN {col_name} {col_ddl}")
@@ -255,8 +279,9 @@ class ProactiveActionEngine:
                     commitment_id, title, due_at, checklist_json, status,
                     reminder_at, reminder_status, reminder_fired_at,
                     reminder_attempt_count, reminder_last_error, reminder_next_retry_at,
+                    reminder_version, reminder_delivered_channels_json,
                     source_ref, source_excerpt, mission_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'pending', ?, ?, '', 0, '', '', ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'pending', ?, ?, '', 0, '', '', 1, '[]', ?, ?, ?, ?, ?)
                 """,
                 (
                     cid,
@@ -330,19 +355,31 @@ class ProactiveActionEngine:
         *,
         status: str | None = None,
         checklist: Sequence[str] | None = None,
+        due_at: str | None = None,
         reminder_at: str | None = None,
     ) -> CommitmentRecord:
         existing = self.get_commitment(commitment_id)
         if existing is None:
             raise ProactiveActionError(f"unknown commitment_id: {commitment_id!r}")
         next_status = existing.status
+        next_due_at = existing.due_at
         next_rem_at = existing.reminder_at
         next_rem_status = existing.reminder_status
         next_attempts = existing.reminder_attempt_count
         next_error = existing.reminder_last_error
         next_retry = existing.reminder_next_retry_at
+        next_version = existing.reminder_version
+        next_deliv_channels = list(existing.reminder_delivered_channels)
         next_list = list(existing.checklist)
 
+        if due_at is not None:
+            if str(due_at).strip():
+                parsed_due = parse_iso_utc(due_at)
+                if parsed_due is None:
+                    raise ProactiveActionError(f"invalid due_at timestamp: {due_at!r}")
+                next_due_at = format_utc(parsed_due)
+            else:
+                next_due_at = ""
         if status is not None:
             st = str(status).strip().lower()
             if st not in COMMITMENT_STATUSES:
@@ -355,9 +392,13 @@ class ProactiveActionEngine:
             }:
                 next_rem_status = "cancelled"
                 next_retry = ""
+                next_version = existing.reminder_version + 1
+                next_deliv_channels = []
         if checklist is not None:
             next_list = [str(x).strip()[:80] for x in checklist if str(x).strip()][:16]
         if reminder_at is not None:
+            next_version = max(next_version, existing.reminder_version + 1)
+            next_deliv_channels = []
             if str(reminder_at).strip():
                 parsed = parse_iso_utc(reminder_at)
                 if parsed is None:
@@ -371,7 +412,7 @@ class ProactiveActionEngine:
                 next_rem_at = ""
                 next_rem_status = (
                     "cancelled"
-                    if existing.reminder_status in {"scheduled", "retryable"}
+                    if existing.reminder_status in {"scheduled", "retryable", "dispatching"}
                     else ""
                 )
                 next_retry = ""
@@ -381,19 +422,23 @@ class ProactiveActionEngine:
             conn.execute(
                 """
                 UPDATE commitments
-                SET status = ?, checklist_json = ?, reminder_at = ?, reminder_status = ?,
+                SET status = ?, due_at = ?, checklist_json = ?, reminder_at = ?, reminder_status = ?,
                     reminder_attempt_count = ?, reminder_last_error = ?, reminder_next_retry_at = ?,
+                    reminder_version = ?, reminder_delivered_channels_json = ?,
                     updated_at = ?
                 WHERE commitment_id = ?
                 """,
                 (
                     next_status,
+                    next_due_at,
                     json.dumps(next_list, ensure_ascii=False),
                     next_rem_at,
                     next_rem_status,
                     next_attempts,
                     next_error,
                     next_retry,
+                    next_version,
+                    json.dumps(next_deliv_channels, ensure_ascii=False),
                     now,
                     commitment_id,
                 ),
@@ -457,9 +502,11 @@ class ProactiveActionEngine:
         *,
         outcome: str,
         error: str = "",
+        expected_version: int | None = None,
+        delivered_channels: Sequence[str] | None = None,
         now_dt: datetime | None = None,
     ) -> CommitmentRecord | None:
-        """Finalize a dispatching reminder from real notification channel receipts."""
+        """Finalize a dispatching reminder from real channel receipts (version-guarded)."""
         clean_outcome = str(outcome or "").strip().lower()
         if clean_outcome not in REMINDER_OUTCOMES:
             raise ProactiveActionError(f"unsupported reminder outcome: {outcome!r}")
@@ -474,14 +521,26 @@ class ProactiveActionEngine:
             ).fetchone()
             if row is None:
                 return None
-            attempts = int(row["reminder_attempt_count"] or 0)
+            cur_record = CommitmentRecord.from_row(row)
+            if cur_record.reminder_status != "dispatching":
+                return cur_record
+            if expected_version is not None and cur_record.reminder_version != int(expected_version):
+                return cur_record
+
+            merged_channels = list(cur_record.reminder_delivered_channels)
+            for ch in delivered_channels or ():
+                cname = str(ch).strip()
+                if cname and cname not in merged_channels:
+                    merged_channels.append(cname)
+
+            attempts = cur_record.reminder_attempt_count
             if clean_outcome == "delivered":
                 next_status = "delivered"
                 fired_at = now_iso
                 next_err = ""
                 next_retry = ""
             elif clean_outcome == "retryable":
-                fired_at = str(row["reminder_fired_at"] or "")
+                fired_at = cur_record.reminder_fired_at
                 next_err = clean_err or "notification_delivery_failed"
                 if attempts >= _MAX_REMINDER_ATTEMPTS:
                     next_status = "attention"
@@ -501,18 +560,30 @@ class ProactiveActionEngine:
                 next_err = clean_err or "reminder_attention_required"
                 next_retry = ""
 
-            conn.execute(
-                """
+            sql = """
                 UPDATE commitments
                 SET reminder_status = ?,
                     reminder_fired_at = ?,
                     reminder_last_error = ?,
                     reminder_next_retry_at = ?,
+                    reminder_delivered_channels_json = ?,
                     updated_at = ?
                 WHERE commitment_id = ?
-                """,
-                (next_status, fired_at, next_err, next_retry, now_iso, commitment_id),
-            )
+                  AND reminder_status = 'dispatching'
+            """
+            params: list[Any] = [
+                next_status,
+                fired_at,
+                next_err,
+                next_retry,
+                json.dumps(merged_channels, ensure_ascii=False),
+                now_iso,
+                commitment_id,
+            ]
+            if expected_version is not None:
+                sql += " AND reminder_version = ?"
+                params.append(int(expected_version))
+            conn.execute(sql, params)
             updated = conn.execute(
                 "SELECT * FROM commitments WHERE commitment_id = ?",
                 (commitment_id,),
@@ -564,6 +635,8 @@ class ProactiveActionEngine:
             desc_parts.append("材料清单：" + "、".join(rec.checklist))
         if rec.source_excerpt:
             desc_parts.append("原文摘要：" + rec.source_excerpt)
+        due_dt = parse_iso_utc(rec.due_at)
+        rem_dt = parse_iso_utc(rec.reminder_at)
         lines = [
             "BEGIN:VCALENDAR",
             "VERSION:2.0",
@@ -575,11 +648,48 @@ class ProactiveActionEngine:
             f"DTEND:{end_dt.strftime('%Y%m%dT%H%M%SZ')}",
             f"SUMMARY:{_ics_escape(rec.title)}",
             f"DESCRIPTION:{_ics_escape(' | '.join(desc_parts) or rec.title)}",
-            "END:VEVENT",
-            "END:VCALENDAR",
-            "",
         ]
+        if due_dt is not None and rem_dt is not None and rem_dt < due_dt:
+            lead_minutes = max(1, int(round((due_dt - rem_dt).total_seconds() / 60.0)))
+            lines.extend(
+                [
+                    "BEGIN:VALARM",
+                    "ACTION:DISPLAY",
+                    f"TRIGGER:-PT{lead_minutes}M",
+                    f"DESCRIPTION:{_ics_escape(rec.title)}",
+                    "END:VALARM",
+                ]
+            )
+        lines.extend(
+            [
+                "END:VEVENT",
+                "END:VCALENDAR",
+                "",
+            ]
+        )
         return "\r\n".join(lines)
+
+    def list_action_feedback(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        rows = self.store.connection.execute(
+            """
+            SELECT action_key, action_type, status, dismiss_count, cooldown_until, updated_at
+            FROM action_feedback
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (min(max(1, int(limit)), 500),),
+        ).fetchall()
+        return [
+            {
+                "action_key": str(r["action_key"]),
+                "action_type": str(r["action_type"]),
+                "status": str(r["status"]),
+                "dismiss_count": int(r["dismiss_count"] or 0),
+                "cooldown_until": str(r["cooldown_until"] or ""),
+                "updated_at": str(r["updated_at"] or ""),
+            }
+            for r in rows
+        ]
 
     # ------------------------------------------------------------ Action Feedback & Cooldown
     def is_in_cooldown(self, action_key: str, *, now_dt: datetime | None = None) -> bool:
@@ -784,6 +894,7 @@ class ProactiveActionEngine:
                                     "payload": {
                                         "share_ids": share_ids,
                                         "query": query_for_shares[:120],
+                                        "mission_id": mission_id,
                                         "shares": [h.to_dict() for h in hits],
                                     },
                                 },
@@ -832,6 +943,17 @@ class ProactiveActionEngine:
         suggestions.sort(key=lambda pair: -pair[0])
         return [pair[1] for pair in suggestions[:cap]]
 
+    def _hydrate_cached_action_result(self, cached: dict[str, Any]) -> dict[str, Any]:
+        """Refresh nested commitment snapshot so idempotent replays never return stale status."""
+        out = dict(cached)
+        cmt = out.get("commitment")
+        if isinstance(cmt, dict) and cmt.get("commitment_id"):
+            live = self.get_commitment(str(cmt["commitment_id"]))
+            if live is not None:
+                out["commitment"] = live.to_dict()
+        out["idempotent_replay"] = True
+        return out
+
     def accept_action(
         self,
         runtime: Any,
@@ -850,113 +972,215 @@ class ProactiveActionEngine:
             json.dumps({"action_type": atype, "payload": data}, sort_keys=True, ensure_ascii=False).encode("utf-8")
         )
 
-        # Idempotency replay guard for explicit action_key
-        if raw_key:
-            existing_exec = self.store.connection.execute(
-                "SELECT payload_digest, result_json FROM action_executions WHERE action_key = ?",
-                (raw_key,),
-            ).fetchone()
-            if existing_exec is not None and str(existing_exec["payload_digest"]) == payload_digest:
-                try:
-                    cached = json.loads(str(existing_exec["result_json"]))
-                    if isinstance(cached, dict):
-                        return {**cached, "idempotent_replay": True}
-                except json.JSONDecodeError:
-                    pass
-
+        # Atomic reservation / idempotency guard for explicit action_key
         eff_key = raw_key or f"{atype}:{new_id('act')}"
+        reserved_in_tx = False
+        if raw_key:
+            deadline = time.monotonic() + 3.0
+            while True:
+                wait_needed = False
+                with self.store.transaction() as conn:
+                    existing_exec = conn.execute(
+                        "SELECT payload_digest, result_json FROM action_executions WHERE action_key = ?",
+                        (raw_key,),
+                    ).fetchone()
+                    if existing_exec is not None:
+                        ex_digest = str(existing_exec["payload_digest"])
+                        ex_json = str(existing_exec["result_json"])
+                        if ex_json == "__IN_PROGRESS__":
+                            if time.monotonic() < deadline:
+                                wait_needed = True
+                            else:
+                                raise ProactiveActionError(
+                                    f"action {raw_key!r} is still in progress"
+                                )
+                        elif ex_digest == payload_digest:
+                            try:
+                                cached = json.loads(ex_json)
+                                if isinstance(cached, dict):
+                                    return self._hydrate_cached_action_result(cached)
+                            except json.JSONDecodeError:
+                                pass
+                        # Digest changed and previous completed -> overwrite slot atomically below
+                        if not wait_needed:
+                            conn.execute(
+                                """
+                                UPDATE action_executions
+                                SET action_type = ?, payload_digest = ?, result_json = '__IN_PROGRESS__', created_at = ?
+                                WHERE action_key = ?
+                                """,
+                                (atype, payload_digest, utc_now(), raw_key),
+                            )
+                            reserved_in_tx = True
+                            break
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO action_executions
+                                (action_key, action_type, payload_digest, result_json, created_at)
+                            VALUES (?, ?, ?, '__IN_PROGRESS__', ?)
+                            """,
+                            (raw_key, atype, payload_digest, utc_now()),
+                        )
+                        if cur.rowcount == 1:
+                            reserved_in_tx = True
+                            break
+                        wait_needed = True
+                if wait_needed:
+                    time.sleep(0.02)
+
         result: dict[str, Any]
-
-        if atype == "create_checklist":
-            title = str(data.get("title") or "待办事项")
-            due_at = str(data.get("due_at") or "")
-            existing = next(
-                (
-                    c
-                    for c in self.list_commitments(status="pending", limit=40)
-                    if c.title == title and c.due_at == due_at
-                ),
-                None,
-            )
-            if existing is not None:
-                rec = existing
-            else:
-                rec = self.create_commitment(
-                    title=title,
-                    due_at=due_at,
-                    checklist=list(data.get("checklist") or ()),
-                    source_ref=str(data.get("source_ref") or ""),
-                    source_excerpt=str(data.get("source_excerpt") or ""),
-                    mission_id=str(data.get("mission_id") or ""),
-                )
-            self.record_accept(eff_key, atype)
-            result = {"accepted": True, "action_type": atype, "commitment": rec.to_dict()}
-
-        elif atype == "create_reminder":
-            cid = str(data.get("commitment_id") or "").strip()
-            rem_at = str(data.get("reminder_at") or data.get("due_at") or "").strip()
-            if not rem_at:
-                raise ProactiveActionError("create_reminder requires reminder_at or due_at")
-            if cid:
-                rec = self.schedule_reminder(cid, rem_at)
-            else:
-                # Match on BOTH title AND due_at so similarly named deadlines never overwrite each other!
-                title = str(data.get("title") or "事项提醒")
-                raw_due = str(data.get("due_at") or rem_at)
-                parsed_due = parse_iso_utc(raw_due)
-                norm_due = format_utc(parsed_due) if parsed_due is not None else raw_due
+        try:
+            req_mid = str(data.get("mission_id") or "").strip()
+            if atype == "create_checklist":
+                title = str(data.get("title") or "待办事项")
+                due_at = str(data.get("due_at") or "")
                 existing = next(
                     (
                         c
                         for c in self.list_commitments(status="pending", limit=40)
-                        if c.title == title and c.due_at == norm_due
+                        if c.title == title and c.due_at == due_at and c.mission_id == req_mid
                     ),
                     None,
                 )
                 if existing is not None:
-                    rec = self.schedule_reminder(existing.commitment_id, rem_at)
+                    rec = existing
                 else:
                     rec = self.create_commitment(
                         title=title,
-                        due_at=norm_due,
+                        due_at=due_at,
                         checklist=list(data.get("checklist") or ()),
-                        reminder_at=rem_at,
                         source_ref=str(data.get("source_ref") or ""),
                         source_excerpt=str(data.get("source_excerpt") or ""),
-                        mission_id=str(data.get("mission_id") or ""),
+                        mission_id=req_mid,
                     )
-            self.record_accept(eff_key, atype)
-            result = {
-                "accepted": True,
-                "action_type": atype,
-                "commitment": rec.to_dict(),
-                "ics": self.render_ics(rec.commitment_id),
-            }
+                self.record_accept(eff_key, atype)
+                result = {"accepted": True, "action_type": atype, "commitment": rec.to_dict()}
 
-        elif atype == "recall_shares":
-            shares_store = getattr(runtime, "shares", None)
-            if shares_store is None:
-                raise ProactiveActionError("share_inbox unavailable")
-            raw_ids = [str(s).strip() for s in (data.get("share_ids") or ()) if str(s).strip()]
-            if raw_ids:
-                shares_store.mark_used(raw_ids)
-                selected = [it.to_dict() for it in shares_store.get_shares_by_ids(raw_ids)]
+            elif atype == "create_reminder":
+                cid = str(data.get("commitment_id") or "").strip()
+                rem_at = str(data.get("reminder_at") or data.get("due_at") or "").strip()
+                if not rem_at:
+                    raise ProactiveActionError("create_reminder requires reminder_at or due_at")
+                if cid:
+                    update_due = data.get("due_at")
+                    rec = self.update_commitment(
+                        cid,
+                        due_at=str(update_due) if update_due is not None else None,
+                        reminder_at=rem_at,
+                    )
+                else:
+                    # Match on title, due_at AND mission scope so distinct missions/deadlines stay isolated!
+                    title = str(data.get("title") or "事项提醒")
+                    raw_due = str(data.get("due_at") or rem_at)
+                    parsed_due = parse_iso_utc(raw_due)
+                    norm_due = format_utc(parsed_due) if parsed_due is not None else raw_due
+                    existing = next(
+                        (
+                            c
+                            for c in self.list_commitments(status="pending", limit=40)
+                            if c.title == title and c.due_at == norm_due and c.mission_id == req_mid
+                        ),
+                        None,
+                    )
+                    if existing is not None:
+                        rec = self.schedule_reminder(existing.commitment_id, rem_at)
+                    else:
+                        rec = self.create_commitment(
+                            title=title,
+                            due_at=norm_due,
+                            checklist=list(data.get("checklist") or ()),
+                            reminder_at=rem_at,
+                            source_ref=str(data.get("source_ref") or ""),
+                            source_excerpt=str(data.get("source_excerpt") or ""),
+                            mission_id=req_mid,
+                        )
+                self.record_accept(eff_key, atype)
+                channels_obj = getattr(runtime, "channels", None)
+                enabled_channels: list[str] = (
+                    channels_obj.enabled_channel_names()
+                    if channels_obj is not None and hasattr(channels_obj, "enabled_channel_names")
+                    else []
+                )
+                has_external = bool(enabled_channels)
+                delivery_hint = (
+                    "已设提醒，到点通知你"
+                    if has_external
+                    else "已设提醒（当前未启用桌面/Webhook 外部渠道，建议导出 .ics 日历或开启通知渠道）"
+                )
+                result = {
+                    "accepted": True,
+                    "action_type": atype,
+                    "commitment": rec.to_dict(),
+                    "ics": self.render_ics(rec.commitment_id),
+                    "enabled_channels": enabled_channels,
+                    "enabled_channels_count": len(enabled_channels),
+                    "has_external_channel": has_external,
+                    "delivery_hint": delivery_hint,
+                }
+
+            elif atype == "recall_shares":
+                shares_store = getattr(runtime, "shares", None)
+                if shares_store is None:
+                    raise ProactiveActionError("share_inbox unavailable")
+                raw_ids = [str(s).strip() for s in (data.get("share_ids") or ()) if str(s).strip()]
+                if raw_ids:
+                    raw_items = shares_store.get_shares_by_ids(raw_ids)
+                    by_id = {it.share_id: it for it in raw_items}
+                    items = [by_id[sid] for sid in raw_ids if sid in by_id]
+                else:
+                    query = str(data.get("query") or "")
+                    items = shares_store.search_relevant(query, limit=5)
+                if not items:
+                    raise ProactiveActionError("未找到可引用的历史收藏")
+
+                selected_ids = [it.share_id for it in items]
+                if req_mid and hasattr(runtime, "mount_shared_sources_to_mission"):
+                    mounted_list = runtime.mount_shared_sources_to_mission(
+                        req_mid,
+                        selected_ids,
+                        actor=actor or "owner",
+                    )
+                    shares_store.mark_used(selected_ids)
+                    refreshed = {it.share_id: it for it in shares_store.get_shares_by_ids(selected_ids)}
+                    selected = []
+                    for m_item in mounted_list:
+                        sid = str(m_item.get("share_id") or "")
+                        live_it = refreshed.get(sid)
+                        merged = live_it.to_dict() if live_it is not None else dict(m_item)
+                        merged["mounted_rel_path"] = m_item.get("mounted_rel_path") or merged.get("rel_path", "")
+                        merged["mounted"] = bool(m_item.get("mounted", True))
+                        if "source_mission_id" in m_item:
+                            merged["source_mission_id"] = m_item["source_mission_id"]
+                        if "mounted_sha256" in m_item:
+                            merged["mounted_sha256"] = m_item["mounted_sha256"]
+                        selected.append(merged)
+                else:
+                    shares_store.mark_used(selected_ids)
+                    refreshed_items = shares_store.get_shares_by_ids(selected_ids)
+                    selected = [
+                        {**it.to_dict(), "mounted_rel_path": it.rel_path, "mounted": False}
+                        for it in refreshed_items
+                    ]
+                self.record_accept(eff_key, atype)
+                result = {"accepted": True, "action_type": atype, "shares": selected}
+
             else:
-                query = str(data.get("query") or "")
-                hits = shares_store.search_relevant(query, limit=5)
-                shares_store.mark_used([h.share_id for h in hits])
-                selected = [h.to_dict() for h in hits]
-            self.record_accept(eff_key, atype)
-            result = {"accepted": True, "action_type": atype, "shares": selected}
-
-        else:
-            # Must go through DotsRuntime.confirm_memory so owner/identity checks apply uniformly!
-            mem_id = str(data.get("memory_id") or "").strip()
-            if not mem_id:
-                raise ProactiveActionError("confirm_preference requires memory_id")
-            confirmed = runtime.confirm_memory(mem_id, confirmed_by=actor or "owner")
-            self.record_accept(eff_key, atype)
-            result = {"accepted": True, "action_type": atype, "memory": confirmed.to_dict()}
+                # Must go through DotsRuntime.confirm_memory so owner/identity checks apply uniformly!
+                mem_id = str(data.get("memory_id") or "").strip()
+                if not mem_id:
+                    raise ProactiveActionError("confirm_preference requires memory_id")
+                confirmed = runtime.confirm_memory(mem_id, confirmed_by=actor or "owner")
+                self.record_accept(eff_key, atype)
+                result = {"accepted": True, "action_type": atype, "memory": confirmed.to_dict()}
+        except Exception:
+            if reserved_in_tx:
+                with self.store.transaction() as conn:
+                    conn.execute(
+                        "DELETE FROM action_executions WHERE action_key = ? AND result_json = '__IN_PROGRESS__'",
+                        (eff_key,),
+                    )
+            raise
 
         with self.store.transaction() as conn:
             conn.execute(
