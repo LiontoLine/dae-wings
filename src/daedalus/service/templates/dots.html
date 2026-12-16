@@ -39,7 +39,6 @@
           <circle cx="28.8" cy="31.8" r="1.3" fill="#FFF7DF" />
         </svg>
       </div>
-
       <div class="wings-nav-group" role="tablist" aria-label="功能视图">
         <span id="wings-nav-indicator" class="wings-nav-indicator" aria-hidden="true"></span>
         <button type="button" class="wings-nav-btn active" data-view="chat" role="tab" aria-selected="true" title="聊天协作">
@@ -65,7 +64,6 @@
           <span class="wings-nav-lbl">星云</span>
         </a>
       </div>
-
       <div class="wings-nav-foot">
         <button type="button" id="wings-drawer-toggle" class="wings-nav-btn compact" title="查看生成文件与待确认事项">
           <span class="wings-nav-ico" aria-hidden="true">📂</span>
@@ -86,13 +84,11 @@
         </button>
       </div>
     </nav>
-
     <!-- 2. Main Stage -->
     <div class="wings-stage">
       <!-- VIEW 1: 💬 对话 -->
       <section class="wings-view active" data-view-panel="chat" aria-label="对话协作主舞台">
         <div id="wings-sidebar-backdrop" class="wings-sidebar-backdrop" hidden></div>
-
         <!-- Clean History Rail: Zero Form Friction (collapsible on desktop, slide-over drawer on mobile) -->
         <aside class="wings-sessions-rail" id="wings-sessions-rail" aria-label="历史对话">
           <div class="wings-rail-head">
@@ -111,7 +107,6 @@
             <button type="button" id="wings-rail-android-btn" class="wings-btn ghost small" hidden>📱 手机权限与模式</button>
           </div>
         </aside>
-
         <div class="wings-chat-main">
           <!-- Single Clean Top Bar: Sidebar Toggle + Single-Row Role Pills + Compact Actions -->
           <header id="dots-mission-header" class="wings-chat-topbar">
@@ -121,7 +116,6 @@
                 <path d="M9 4v16" />
               </svg>
             </button>
-
             <div class="wings-roles-bar" role="group" aria-label="切换专岗搭子">
               <button type="button" class="wings-role-pill active" data-role="general">
                 <span class="wings-role-dot"></span><span>🪶 主助理</span>
@@ -136,7 +130,6 @@
                 <span class="wings-role-dot"></span><span>💻 工程官</span>
               </button>
             </div>
-
             <div class="wings-topbar-right">
               <span id="dots-active-title" class="wings-active-crumb" hidden></span>
               <span id="dots-active-meta" class="dots-badges"></span>
@@ -157,7 +150,6 @@
               </button>
             </div>
           </header>
-
           <!-- Spacious Conversation Stream / Welcome Cards + Smart Scroll Anchor -->
           <div class="wings-stream-wrap">
             <div id="dots-stream" class="dots-stream" aria-live="polite">
@@ -207,7 +199,6 @@
                       </button>
                     </div>
                   </div>
-
                   <!-- 3D Perspective Chibi Owlet Viewport -->
                   <div class="wings-mascot-viewport" id="wings-mascot-viewport">
                     <div class="wings-mascot-aura" aria-hidden="true"></div>
@@ -240,7 +231,6 @@
                     </button>
                     <div class="wings-mascot-shadow" id="wings-mascot-shadow" aria-hidden="true"></div>
                   </div>
-
                   <p class="wings-mascot-hint" id="wings-mascot-hint">
                     点一下小鸮聊聊 · 或直接在下方开聊
                   </p>
@@ -249,40 +239,33 @@
             </div>
             <button type="button" id="wings-scroll-bottom-btn" class="wings-jump-bottom" hidden>↓ 新回复</button>
           </div>
-
           <!-- Gemini-Style Ultra-Clean Composer: Airy, Never Blocks Stream Above -->
           <form id="dots-composer" class="dots-composer">
             <!-- Attachment Chips (uploaded into read-only sources/ on send) -->
             <div id="wings-attach-chips" class="wings-attach-chips" hidden></div>
-
             <!-- Auto-Growing Clean Input -->
             <textarea
               id="dots-input"
               rows="1"
               placeholder="问点什么（Enter 发送，Shift + Enter 换行），或直接拖入笔记 / Markdown 文件..."
             ></textarea>
-
             <!-- Single Airy Bottom Toolbar -->
             <div class="wings-composer-foot">
               <div class="wings-composer-left">
                 <input id="wings-file-input" type="file" accept=".md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.log,.rst" multiple hidden />
                 <button type="button" id="wings-attach-btn" class="wings-tool-btn" title="添加本地资料到只读 sources/ 目录（最大 512KB/文件，支持拖入）">📎<span class="wings-btn-lbl"> 添素材</span></button>
-
                 <span class="wings-divider" aria-hidden="true"></span>
-
                 <!-- Thinking Effort Segmented Control -->
                 <div class="wings-effort-seg" role="radiogroup" aria-label="思考强度">
                   <button type="button" class="wings-effort-btn" data-effort="low" aria-pressed="false" title="快速直接回复">⚡<span class="wings-effort-lbl"> 快速</span></button>
                   <button type="button" class="wings-effort-btn active" data-effort="medium" aria-pressed="true" title="速度与质量均衡">⚖️<span class="wings-effort-lbl"> 均衡</span></button>
                   <button type="button" class="wings-effort-btn" data-effort="high" aria-pressed="false" title="深度思考、严谨拆解与详尽汇总">🧠<span class="wings-effort-lbl"> 深度</span></button>
                 </div>
-
                 <button type="button" id="wings-more-btn" class="wings-tool-btn" title="打开高级设置窗口（读写权限、工作目录、改稿口径与外发范围）">
                   <span>⚙️<span class="wings-btn-lbl"> 高级</span></span>
                   <span id="wings-more-badge" class="wings-more-badge" hidden></span>
                 </button>
               </div>
-
               <div class="wings-composer-right">
                 <span id="dots-composer-status" class="wings-status-text"></span>
                 <button type="button" id="wings-model-pill" class="wings-model-pill" title="点击连接或切换大模型">
@@ -301,7 +284,6 @@
           </form>
         </div>
       </section>
-
       <!-- VIEW 2: ✨ 工作复盘 (Consumer Visual Story) -->
       <section class="wings-view" data-view-panel="brief" aria-label="工作复盘简报">
         <div class="wings-page-head">
@@ -322,14 +304,11 @@
             <button type="button" id="wings-brief-export" class="wings-btn primary small">导出报告</button>
           </div>
         </div>
-
         <!-- Visual Activity Ring + Proportional Outcome Bar -->
         <div id="wings-brief-hero" class="wings-card-panel wings-brief-hero">
           <div class="dots-empty">正在绘制工作成果概览...</div>
         </div>
-
         <div id="wings-brief-kpis" class="wings-kpi-grid wings-kpi-clean"></div>
-
         <div class="wings-two-col wings-brief-magazine">
           <div class="wings-magazine-col">
             <div id="wings-brief-radar-panel" class="wings-card-panel wings-brief-radar-panel">
@@ -341,7 +320,6 @@
                 <div class="dots-empty">正在汇总本地与本机助手成果...</div>
               </div>
             </div>
-
             <div id="wings-brief-drafts-wrap" class="wings-card-panel">
               <div class="wings-panel-head">
                 <strong>📝 产出草稿</strong>
@@ -352,7 +330,6 @@
               </div>
             </div>
           </div>
-
           <div class="wings-magazine-col">
             <div class="wings-card-panel">
               <div class="wings-panel-head">
@@ -362,14 +339,12 @@
               <div id="wings-brief-decisions" class="dots-card-stack">
                 <div class="dots-empty">一切顺利，当前无需你特别拍板。</div>
               </div>
-
               <details id="wings-brief-gaps-details" class="wings-soft-details">
                 <summary>🔍 出处待核验提醒</summary>
                 <div id="wings-brief-gaps" class="dots-card-stack">
                   <div class="dots-empty">草稿依据覆盖良好，暂无缺口。</div>
                 </div>
               </details>
-
               <details id="wings-brief-sources-details" class="wings-soft-details">
                 <summary>📂 参考过的只读素材</summary>
                 <div id="wings-brief-sources" class="dots-card-stack">
@@ -380,7 +355,6 @@
           </div>
         </div>
       </section>
-
       <!-- VIEW 3: 📌 帮你跟进 (Visual 1-Click Routine Cards) -->
       <section class="wings-view" data-view-panel="followups" aria-label="帮你定时跟进">
         <div class="wings-page-head">
@@ -393,7 +367,6 @@
             <button type="button" class="wings-btn ghost small" data-open-adv="system">⚙️ 自定义规则与核验</button>
           </div>
         </div>
-
         <div class="wings-routine-grid" aria-label="常用自动跟进场景">
           <article class="wings-routine-card">
             <div class="wings-routine-ico">☀️</div>
@@ -420,9 +393,7 @@
             <button type="button" class="wings-btn primary small" data-oneclick-routine="interval|1h|每小时轻巡检|hourly_patrol">一键开启</button>
           </article>
         </div>
-
         <div id="wings-tick-banner" class="dots-banner" hidden></div>
-
         <div class="wings-card-panel">
           <div class="wings-panel-head">
             <strong>正在生效的跟进助手</strong>
@@ -433,7 +404,6 @@
           </div>
         </div>
       </section>
-
       <!-- VIEW 4: 🪪 关于你 (Visual Portrait + Nebula Entry + Clean Preference Cards) -->
       <section class="wings-view" data-view-panel="about" aria-label="关于你与偏好记忆">
         <div class="wings-page-head">
@@ -445,7 +415,6 @@
             <button type="button" class="wings-btn ghost small" data-open-adv="system">⚙️ 手动录入与连接设置</button>
           </div>
         </div>
-
         <div class="wings-about-hero-row">
           <div id="wings-about-portrait" class="wings-card-panel wings-about-portrait">
             <div class="dots-empty">正在整理你的记忆画像...</div>
@@ -460,9 +429,7 @@
             <span class="wings-btn primary small">进入星云 ↗</span>
           </a>
         </div>
-
         <div id="wings-mem-suggestions" class="wings-card-panel wings-mem-suggestions" hidden></div>
-
         <div class="wings-mem-controls">
           <input id="wings-mem-search" type="search" placeholder="搜索记住了什么..." aria-label="搜索记忆" />
           <div class="wings-band-pills" role="group" aria-label="记忆温度筛选">
@@ -479,13 +446,11 @@
             <option value="working">临时备忘</option>
           </select>
         </div>
-
         <div id="dots-memories" class="wings-mem-grid">
           <div class="dots-empty">还没有记录偏好，聊几句工作习惯后就会自动记住。</div>
         </div>
       </section>
     </div>
-
     <!-- 3. Collapsible Right Drawer: Artifacts & Pending Confirmations -->
     <aside id="wings-drawer" class="dots-inspector wings-drawer" aria-label="生成文件与待你确认">
       <div class="wings-drawer-top">
@@ -502,7 +467,6 @@
         </div>
         <button type="button" id="wings-drawer-close" class="wings-icon-close" title="收起" aria-label="收起">✕</button>
       </div>
-
       <div class="dots-tab-panel active" data-panel="artifacts">
         <div class="dots-panel-toolbar">
           <span class="wings-sub">点任意文件或正文中的 📎 出处胶囊即可对照原文</span>
@@ -534,7 +498,6 @@
           <div id="wings-file-preview" class="wings-file-preview"></div>
         </div>
       </div>
-
       <div class="dots-tab-panel" data-panel="approvals">
         <div class="dots-panel-toolbar">
           <span class="wings-sub">涉及外部发送或重要变更时，会先在这里等你点头</span>
@@ -544,14 +507,12 @@
           <div class="dots-empty">暂无需要你确认的敏感操作。</div>
         </div>
       </div>
-
       <div class="dots-tab-panel" data-panel="progress">
         <div id="dots-progress" class="dots-card-stack">
           <div class="dots-empty">开始对话后，这里会自动记录已完成和待办项。</div>
         </div>
       </div>
     </aside>
-
     <!-- 4. Unified Tabbed Advanced Settings Hub -->
     <dialog id="wings-advanced-dialog" class="wings-modal wings-adv-hub" aria-labelledby="wings-adv-title">
       <div class="wings-modal-card wings-adv-card">
@@ -562,14 +523,12 @@
           </div>
           <button type="button" id="wings-adv-close" class="wings-icon-close" aria-label="关闭">✕</button>
         </header>
-
         <div id="wings-adv-tabs" class="wings-adv-tabs" role="tablist" aria-label="高级配置分页">
           <button type="button" class="wings-adv-tab active" data-adv-tab="chat" role="tab" aria-selected="true">💬 对话与权限</button>
           <button type="button" class="wings-adv-tab" data-adv-tab="radar" role="tab" aria-selected="false">🫧 动态监听源</button>
           <button type="button" class="wings-adv-tab" data-adv-tab="mobile" role="tab" aria-selected="false">📱 安卓联动</button>
           <button type="button" class="wings-adv-tab" data-adv-tab="system" role="tab" aria-selected="false">🛠️ 自动化与系统</button>
         </div>
-
         <div class="wings-adv-panels">
           <!-- Tab 1: Chat Permissions & Scope -->
           <div id="wings-more-popover" class="wings-adv-body wings-adv-panel active" data-adv-panel="chat">
@@ -582,7 +541,6 @@
                 <button type="button" class="wings-cap-btn" data-cap="web" aria-pressed="false" title="查阅外部网页资料（自动隔离风险）">🌐 联网</button>
               </div>
             </div>
-
             <div class="wings-adv-section">
               <span class="wings-more-label">进阶工程权限（默认关闭）</span>
               <div class="wings-caps-group" role="group" aria-label="进阶权限">
@@ -591,7 +549,6 @@
                 <button type="button" class="wings-cap-btn" data-cap="code" aria-pressed="false" title="允许受控修改本地代码仓库">🛠️ 代码交付</button>
               </div>
             </div>
-
             <div class="wings-adv-section">
               <span class="wings-more-label">工作目录与读写隔离</span>
               <div class="wings-more-grid">
@@ -610,7 +567,6 @@
               </div>
               <div id="wings-scope-lock-note" class="wings-sub" hidden></div>
             </div>
-
             <div class="wings-adv-section">
               <span class="wings-more-label">本轮对话控制</span>
               <label class="dots-check" title="正在执行的任务，在不打断前文的前提下调整方向">
@@ -624,10 +580,8 @@
                 </label>
               </div>
             </div>
-
             <div id="wings-egress-badge" class="wings-egress-pill">正在检查模型数据外发范围...</div>
           </div>
-
           <!-- Tab 2: Local/Remote Git & Agent Watch Sources -->
           <div class="wings-adv-body wings-adv-panel" data-adv-panel="radar">
             <div id="wings-radar-config" class="wings-radar-config">
@@ -652,7 +606,6 @@
               <div id="wings-radar-sources-list" class="wings-radar-sources-list"></div>
             </div>
           </div>
-
           <!-- Tab 3: Automation, Custom Triggers, Manual Memory, Channels & Diagnostics -->
           <div class="wings-adv-body wings-adv-panel" data-adv-panel="system">
             <div id="wings-kill-card" class="wings-kill-banner">
@@ -662,7 +615,6 @@
               </div>
               <button type="button" id="wings-kill-toggle-btn" class="wings-btn danger-soft small">一键暂停全部</button>
             </div>
-
             <div class="wings-adv-section">
               <div class="wings-panel-head">
                 <strong>⏱️ 自定义跟进规则与巡检</strong>
@@ -707,7 +659,6 @@
                 </div>
               </form>
             </div>
-
             <div class="wings-adv-section">
               <div class="wings-panel-head">
                 <strong>🔎 真实进度核对</strong>
@@ -717,7 +668,6 @@
                 <div class="dots-empty">检查 AI 声称完成的文件是否真实落盘，防止虚报进度。</div>
               </div>
             </div>
-
             <div class="wings-adv-section">
               <div class="wings-panel-head">
                 <strong>✏️ 手动记忆录入与低温清理</strong>
@@ -746,7 +696,6 @@
                 </div>
               </form>
             </div>
-
             <div class="wings-two-col">
               <div class="wings-adv-section">
                 <strong>🔐 已授权连接器</strong>
@@ -761,7 +710,6 @@
                 </div>
               </div>
             </div>
-
             <details class="wings-soft-details">
               <summary>📊 系统运行诊断与底层计数</summary>
               <div id="wings-brief-meta" class="wings-sub"></div>
@@ -771,7 +719,6 @@
               </div>
             </details>
           </div>
-
           <!-- Tab 4: Android Companion Pairing & Cross-App Accessibility Actions -->
           <div class="wings-adv-body wings-adv-panel" data-adv-panel="mobile">
             <div class="wings-adv-section">
@@ -788,7 +735,6 @@
                 <div class="dots-empty">还没有已配对的安卓设备。</div>
               </div>
             </div>
-
             <div class="wings-adv-section">
               <div class="wings-panel-head">
                 <strong>🤖 跨 App 无障碍待办队列（须人工确认后手机才执行）</strong>
@@ -814,14 +760,12 @@
             </div>
           </div>
         </div>
-
         <div class="wings-modal-actions">
           <div class="wings-roles-spacer"></div>
           <button type="button" id="wings-adv-done" class="wings-btn primary">完成</button>
         </div>
       </div>
     </dialog>
-
     <!-- 5. Built-in Native Model Settings Modal -->
     <dialog id="wings-model-dialog" class="wings-modal" aria-labelledby="wings-model-title">
       <div class="wings-modal-card">
@@ -832,10 +776,8 @@
           </div>
           <button type="button" id="wings-model-close" class="wings-icon-close" aria-label="关闭">✕</button>
         </header>
-
         <div id="wings-model-active-box" class="wings-model-active"></div>
         <div id="wings-model-egress-note" class="wings-egress-pill"></div>
-
         <form id="wings-model-form" class="wings-modal-form">
           <div class="wings-form-grid">
             <label>
@@ -876,7 +818,6 @@
               <select id="wings-m-model-picker" class="wings-model-picker" hidden aria-label="从已识别模型中选择"></select>
             </div>
           </div>
-
           <label class="dots-check">
             <input id="wings-m-persist" type="checkbox" checked />
             <span>安全保存到系统钥匙串（下次打开自动连上）</span>
@@ -885,9 +826,7 @@
             <input id="wings-m-ack" type="checkbox" checked />
             <span>确认将本次对话发送到所选模型服务</span>
           </label>
-
           <div id="wings-model-feedback" class="dots-banner" hidden></div>
-
           <div class="wings-modal-actions">
             <button type="button" id="wings-model-reset" class="wings-btn ghost small">恢复默认</button>
             <div class="wings-roles-spacer"></div>
@@ -897,7 +836,6 @@
         </form>
       </div>
     </dialog>
-
     <!-- 6. Translucent Edge-Tucked Glass Bubble & Consumer Observer Popover -->
     <button
       type="button"
@@ -915,7 +853,6 @@
       <span id="wings-radar-orb-count" class="wings-radar-orb-count">0</span>
       <span id="wings-radar-orb-label" class="wings-radar-orb-label">实时泡泡</span>
     </button>
-
     <aside id="wings-radar-panel" class="wings-radar-panel" aria-label="实时任务成果泡泡观察窗" hidden>
       <header class="wings-radar-head">
         <div>
@@ -929,7 +866,6 @@
           <button type="button" id="wings-radar-close" class="wings-icon-close" aria-label="收起泡泡">✕</button>
         </div>
       </header>
-
       <div class="wings-radar-filters" role="tablist" aria-label="成果筛选">
         <button type="button" class="wings-chip-btn active" data-radar-filter="">全部</button>
         <button type="button" class="wings-chip-btn" data-radar-filter="running">进行中</button>
@@ -937,31 +873,24 @@
         <button type="button" class="wings-chip-btn" data-radar-filter="remote_git">线上 Git</button>
         <button type="button" class="wings-chip-btn" data-radar-filter="local_agent">本机 Agent</button>
       </div>
-
       <div id="wings-radar-items" class="wings-radar-items">
         <div class="dots-empty">点击右上角「⚙️ 监听源」一键发现本机仓库或 Agent 后，这里会安静呈现正在推进的任务与成果。</div>
       </div>
-
       <footer class="wings-radar-foot">
         <span id="wings-radar-status-msg" class="wings-sub">侧栏轻贴 · 不打扰聊天</span>
         <button type="button" id="wings-radar-open-yesterday" class="wings-btn ghost small">📊 昨日复盘 →</button>
       </footer>
     </aside>
   </section>
-
   {% if android_preview %}
   <script>
-    window.DaeWingsNative = {
-      isAndroidApp: function () { return true; },
-      getMode: function () { return "standalone"; },
+    window.DaeWingsNative = { isAndroidApp: function () { return true; }, getMode: function () { return "standalone"; },
       openSettings: function () {
-        try { window.parent.postMessage({ type: "daewings_preview_open_settings" }, window.location.origin); } catch (_e) {}
-      },
+        try { window.parent.postMessage({ type: "daewings_preview_open_settings" }, window.location.origin); } catch (_e) {} },
       setTheme: function (theme) {
         try { window.parent.postMessage({ type: "daewings_preview_theme", theme: theme }, window.location.origin); } catch (_e) {}
-      }
-    };
-  </script>
+      } };
+</script>
   {% endif %}
   <script src="/static/wings-md.js?v=wings-p6-4"></script>
   <script src="/static/dots.js?v=wings-p6-4"></script>
