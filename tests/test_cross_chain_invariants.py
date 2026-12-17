@@ -959,4 +959,113 @@ def test_stage2_resume_inherits_permissions_cancel_settles_pending_outbox_reject
             rt2.close()
 
 
+def test_stage3_coding_delivery_git_tree_gitignore_unauthorized_delete_and_rename_verifier_parity(tmp_path: Path) -> None:
+    """P1.3: Rejects unauthorized target deletion and `.gitignore` ghost targets; splits created/modified/deleted from committed Git tree so legitimate rename is NOT falsely downgraded to PARTIAL."""
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+    with EventStore(tmp_path / "code_s3.db") as store:
+        # 1. Unauthorized deletion: goal does NOT mention deleting/renaming -> deleting pre-existing concrete target MUST fail!
+        repo_del = tmp_path / "projects/unauth_del"
+        _init_git_repo(repo_del, {"app.py": "A = 1\n", "helper.py": "H = 1\n"})
+        head_del = GitSandbox.main_commit(repo_del)
+        reg_del = ToolRegistry()
+        register_coding_repo_tool(
+            reg_del,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(
+                ops=(FileOp(op="delete", path="app.py"), FileOp(op="write", path="helper.py", content="H = 2\n"))
+            ),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_del = ToolExecutor(reg_del, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="unauth-del",
+                tool_name="coding_repo",
+                arguments={"repo_path": str(repo_del), "goal": "更新 helper.py 与 app.py 常量", "target_paths": ["app.py", "helper.py"], "max_attempts": 1},
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not res_del.ok and "missing required target file: app.py" in res_del.output
+        assert GitSandbox.main_commit(repo_del) == head_del
+
+        # 2. `.gitignore` ghost target: file exists on disk in worktree, ignored by Git -> MUST fail staged-index check!
+        repo_ign = tmp_path / "projects/gitignore_ghost"
+        _init_git_repo(repo_ign, {".gitignore": "ignored_out.py\n", "kept.py": "K = 1\n"})
+        head_ign = GitSandbox.main_commit(repo_ign)
+        reg_ign = ToolRegistry()
+        register_coding_repo_tool(
+            reg_ign,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(
+                ops=(
+                    FileOp(op="write", path="kept.py", content="K = 2\n"),
+                    FileOp(op="write", path="ignored_out.py", content="GHOST = True\n"),
+                )
+            ),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_ign = ToolExecutor(reg_ign, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="ign-ghost",
+                tool_name="coding_repo",
+                arguments={"repo_path": str(repo_ign), "goal": "生成 kept.py 和 ignored_out.py", "target_paths": ["kept.py", "ignored_out.py"], "max_attempts": 1},
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not res_ign.ok and "ignored or unstaged in git: ignored_out.py" in res_ign.output
+        assert GitSandbox.main_commit(repo_ign) == head_ign
+
+    # 3. Legitimate rename inside an AgentLoop mission with generation intent MUST NOT be downgraded to PARTIAL!
+    ws_root = tmp_path / "ws_ren"
+    with EventStore(tmp_path / "dots_ren.db") as dstore:
+        rt = DotsRuntime(
+            store=dstore,
+            workspace_root=ws_root,
+            identity=OwnerRegistry(store=dstore),
+            model_factory=lambda: ScriptedModel([]),
+            coding_worker_factory=lambda _r, _g: ScriptedWorker(
+                ops=(
+                    FileOp(op="delete", path="old.py"),
+                    FileOp(op="write", path="new.py", content="def hello():\n    return 'world'\n"),
+                )
+            ),
+        )
+        try:
+            m = rt.create_mission(objective="将 repo/old.py 重命名为 repo/new.py 并写入文件", title="合法重命名交付")
+            repo = Path(m.workspace_root) / "repo"
+            _init_git_repo(repo, {"old.py": "def hello():\n    return 'world'\n"})
+            rt._model_factory = lambda: ScriptedModel(
+                [
+                    {
+                        "action": "tool_calls",
+                        "thought": "rename old.py to new.py",
+                        "tool_calls": [
+                            {
+                                "call_id": "ren-1",
+                                "tool_name": "coding_repo",
+                                "arguments": {
+                                    "repo_path": str(repo),
+                                    "goal": "重命名 old.py 为 new.py",
+                                    "target_paths": ["old.py", "new.py"],
+                                },
+                            }
+                        ],
+                    },
+                    {"action": "final", "thought": "done", "answer": "已完成重命名并交付 repo/new.py。"},
+                ]
+            )
+            r = rt.run_chat(m.mission_id, message="执行重命名", wait=True)
+            assert r["result"]["status"] == RunState.COMPLETED.value
+            assert r["result"]["artifacts_written"] == ["repo/new.py"]  # Deleted `old.py` excluded!
+            assert r["delivery"]["verification_status"] != "DRIFT_DETECTED"
+            assert r["delivery"]["grade"] != "PARTIAL"
+            assert not (repo / "old.py").exists() and (repo / "new.py").is_file()
+        finally:
+            rt.close()
+
+
+
 

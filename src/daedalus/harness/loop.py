@@ -1470,15 +1470,26 @@ class AgentLoop:
             return
         if not isinstance(receipt, dict):
             return
-        changed = receipt.get("changed_files")
-        if not isinstance(changed, list):
-            return
+        has_split = isinstance(receipt.get("created_files"), list) or isinstance(receipt.get("modified_files"), list)
+        if has_split:
+            candidates = [
+                *(receipt.get("created_files") if isinstance(receipt.get("created_files"), list) else ()),
+                *(receipt.get("modified_files") if isinstance(receipt.get("modified_files"), list) else ()),
+            ]
+        else:
+            raw_changed = receipt.get("changed_files")
+            if not isinstance(raw_changed, list):
+                return
+            candidates = list(raw_changed)
+        deleted_set = {str(p).strip() for p in (receipt.get("deleted_files") or ()) if str(p).strip()}
         repo_raw = str(call.arguments.get("repo_path") or "").strip()
         ws_path = Path(workspace_root).resolve() if workspace_root else None
         repo_path = Path(repo_raw).expanduser().resolve() if repo_raw else None
-        for rel in changed:
+        for rel in candidates:
             text = str(rel or "").strip()
-            if not text:
+            if not text or text in deleted_set:
+                continue
+            if not has_split and repo_path is not None and not (repo_path / text).exists():
                 continue
             recorded = text
             if ws_path is not None and repo_path is not None:

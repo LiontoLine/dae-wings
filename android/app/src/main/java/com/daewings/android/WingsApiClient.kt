@@ -59,9 +59,17 @@ class WingsApiClient(private val store: PrefsStore) {
         clientShareId: String = "",
     ): Boolean {
         return try {
+            val trimmedText = text.trim()
+            val boundedText = if (trimmedText.length > WingsProtocol.MAX_SHARE_TEXT_CHARS) {
+                val notice = "\n\n[已截断：原文共 ${trimmedText.length} 字，超过单次文本上限仅保留前 ${WingsProtocol.MAX_SHARE_TEXT_CHARS} 字]"
+                val keep = (WingsProtocol.MAX_SHARE_TEXT_CHARS - notice.length).coerceAtLeast(0)
+                trimmedText.take(keep) + notice
+            } else {
+                trimmedText
+            }
             val payload = JSONObject()
                 .put("title", title.trim().take(WingsProtocol.MAX_SHARE_TITLE_CHARS))
-                .put("text", text.trim().take(WingsProtocol.MAX_SHARE_TEXT_CHARS))
+                .put("text", boundedText)
                 .put("url", url.trim().take(WingsProtocol.MAX_SHARE_URL_CHARS))
                 .put("source_app", sourceApp.trim().take(WingsProtocol.MAX_SHARE_SOURCE_APP_CHARS))
                 .put("auto_chat", autoChat)

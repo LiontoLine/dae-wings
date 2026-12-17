@@ -8,6 +8,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import java.util.UUID
 import kotlin.concurrent.thread
 
 /** Capability 1: Receive Android System Share Sheet content and feed it into Dae-Wings. */
@@ -22,6 +23,9 @@ class ShareReceiverActivity : AppCompatActivity() {
         val sharedText = intent?.getStringExtra(Intent.EXTRA_TEXT) ?: ""
         val sharedSubject = intent?.getStringExtra(Intent.EXTRA_SUBJECT) ?: ""
         val callingPkg = referrer?.host ?: "Android"
+        val trimmedLen = sharedText.trim().length
+        val willTruncate = trimmedLen > WingsProtocol.MAX_SHARE_TEXT_CHARS
+        val clientShareId = "andshr_" + UUID.randomUUID().toString()
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -32,7 +36,12 @@ class ShareReceiverActivity : AppCompatActivity() {
             textSize = 18f
         }
         val previewTv = TextView(this).apply {
-            text = (sharedSubject + "\n" + sharedText).trim().take(240).ifEmpty { "(已附带分享条目)" }
+            val basePreview = (sharedSubject + "\n" + sharedText).trim().take(240).ifEmpty { "(已附带分享条目)" }
+            text = if (willTruncate) {
+                "⚠️ 正文共 $trimmedLen 字，超出单次文本上限（${WingsProtocol.MAX_SHARE_TEXT_CHARS} 字），发送时将保留前 ${WingsProtocol.MAX_SHARE_TEXT_CHARS} 字并标注截断。\n\n$basePreview"
+            } else {
+                basePreview
+            }
             setPadding(0, 12, 0, 16)
         }
         val autoChatChk = CheckBox(this).apply {
@@ -56,12 +65,18 @@ class ShareReceiverActivity : AppCompatActivity() {
                         url = extractFirstUrl(sharedText),
                         sourceApp = callingPkg,
                         autoChat = autoChatChk.isChecked,
+                        clientShareId = clientShareId,
                     )
                     runOnUiThread {
+                        val msg = when {
+                            ok && willTruncate -> "已送达 Dae-Wings 收件箱（正文超长已标注截断）"
+                            ok -> "已送达 Dae-Wings 收件箱"
+                            else -> "发送失败，请检查主机连接"
+                        }
                         Toast.makeText(
                             this@ShareReceiverActivity,
-                            if (ok) "已送达 Dae-Wings 收件箱" else "发送失败，请检查主机连接",
-                            Toast.LENGTH_SHORT
+                            msg,
+                            Toast.LENGTH_LONG
                         ).show()
                         finish()
                     }

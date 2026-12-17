@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import tempfile
@@ -151,13 +152,20 @@ def _validate_target_paths(target_paths: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+_GOAL_ALLOWS_DELETE_RE = re.compile(
+    r"(?:delete|remove|drop|rename|move|clean\s*up|删除|移除|去掉|清理|重命名|改名)",
+    re.IGNORECASE,
+)
+
+
 def _check_required_artifacts(
     worktree: Path,
     target_paths: tuple[str, ...],
     *,
     deleted_targets: set[str] | None = None,
+    verify_git_index: bool = True,
 ) -> list[str]:
-    """Ensure every concrete declared target file exists as a non-empty regular file (unless validly deleted)."""
+    """Ensure every concrete declared target file is staged in Git as a non-empty regular file (unless validly deleted)."""
     missing: list[str] = []
     deleted = deleted_targets or set()
     root = worktree.resolve()
@@ -180,7 +188,39 @@ def _check_required_artifacts(
             missing.append(f"missing required target file: {norm}")
         elif p.stat().st_size == 0:
             missing.append(f"empty required target file: {norm}")
+        elif verify_git_index:
+            ls_res = _git(worktree, ["-c", "core.quotepath=false", "ls-files", "--cached", "--", norm], check=False)
+            if not ls_res.ok or not ls_res.stdout.strip():
+                missing.append(f"required target file is ignored or unstaged in git: {norm}")
     return missing
+
+
+def _classify_committed_tree_changes(worktree: Path, commit_sha: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Inspect the actual committed Git tree (`--no-renames`) and split into created, modified, and deleted files."""
+    res = _git(
+        worktree,
+        ["-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", commit_sha],
+        check=False,
+    )
+    created: list[str] = []
+    modified: list[str] = []
+    deleted: list[str] = []
+    if not res.ok:
+        return (), (), ()
+    for line in res.stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        code, raw_path = parts[0].strip(), normalize_path(parts[1].strip())
+        if not raw_path:
+            continue
+        if code == "A":
+            created.append(raw_path)
+        elif code == "D":
+            deleted.append(raw_path)
+        else:
+            modified.append(raw_path)
+    return tuple(sorted(set(created))), tuple(sorted(set(modified))), tuple(sorted(set(deleted)))
 
 
 def _check_basic_syntax(worktree: Path, changed_paths: tuple[str, ...]) -> list[str]:
@@ -294,6 +334,9 @@ class LocalWorktreeCodingBackend:
         status = "FAILED"
         actual_driver = driver_choice.report.driver
         final_changed: tuple[str, ...] = ()
+        final_created: tuple[str, ...] = ()
+        final_modified: tuple[str, ...] = ()
+        final_deleted: tuple[str, ...] = ()
         total_tokens = 0
         max_attempts = max(1, min(int(request.max_attempts), 3))
         attempts_used = 0
@@ -360,13 +403,23 @@ class LocalWorktreeCodingBackend:
                     notes.append(f"attempt {attempt}: diff secret scan blocked commit: {leak.message}")
                     break  # Credential leak fails closed without retry.
 
-                deleted_targets = {
-                    rel
-                    for rel in diff.files
-                    if not (sandbox.worktree_path / rel).exists()
-                    and _git(sandbox.worktree_path, ["cat-file", "-e", f"{sandbox.base_commit}:{rel}"], check=False).ok
-                }
-                artifact_errors = _check_required_artifacts(sandbox.worktree_path, safe_targets, deleted_targets=deleted_targets)
+                allow_delete = bool(_GOAL_ALLOWS_DELETE_RE.search(request.goal or ""))
+                deleted_targets = (
+                    {
+                        rel
+                        for rel in diff.files
+                        if not (sandbox.worktree_path / rel).exists()
+                        and _git(sandbox.worktree_path, ["cat-file", "-e", f"{sandbox.base_commit}:{rel}"], check=False).ok
+                    }
+                    if allow_delete
+                    else set()
+                )
+                artifact_errors = _check_required_artifacts(
+                    sandbox.worktree_path,
+                    safe_targets,
+                    deleted_targets=deleted_targets,
+                    verify_git_index=True,
+                )
                 if artifact_errors:
                     msg = "required artifacts incomplete: " + "; ".join(artifact_errors)
                     notes.append(f"attempt {attempt}: {msg}")
@@ -446,6 +499,7 @@ class LocalWorktreeCodingBackend:
                     final_changed = changed
 
                 commit_sha = sandbox.commit(request.goal)
+                final_created, final_modified, final_deleted = _classify_committed_tree_changes(sandbox.worktree_path, commit_sha)
                 promoted_commit = sandbox.integrate(branch, request.goal)
                 commits.append(commit_sha)
                 status = "COMPLETED"
@@ -459,6 +513,9 @@ class LocalWorktreeCodingBackend:
                 "promoted_commit": promoted_commit,
                 "commits": commits,
                 "changed_files": list(final_changed),
+                "created_files": list(final_created),
+                "modified_files": list(final_modified),
+                "deleted_files": list(final_deleted),
                 "escalated_steps": [],
                 "steps": [
                     {

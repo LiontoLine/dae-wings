@@ -2317,7 +2317,7 @@
         return; }
       var steerEl = document.getElementById("wings-steer-check");
       var isSteer = Boolean(steerEl && steerEl.checked && state.activeMissionId);
-      if (isSteer && baseText.length > 980) { elComposerStatus.textContent = "方向调整指令上限为 1,000 字，当前 " + baseText.length + " 字，请精简后再发送。";
+      if (isSteer && baseText.length > 1000) { elComposerStatus.textContent = "方向调整指令上限为 1,000 字，当前 " + baseText.length + " 字，请精简后再发送。";
         return; }
       var savePref = Boolean(elSavePrefCheck && elSavePrefCheck.checked && !isSteer);
       closeAdvancedDialog();
@@ -2330,16 +2330,23 @@
         return chain.then(function () { var refBlock = "";
           if (uploadedSources.length) { refBlock = "\n\n" + uploadedSources.map(function (s) { var hs = (s.headings || []).slice(0, 4).map(function (h) { return h.text; }).join(" / ");
                   return ("[已挂载只读素材: " + s.path + " @" + s.short_hash + (hs ? " · 小标题: " + hs : "") + "]"); }).join("\n"); }
-          var finalMessage = (baseText || "请使用 source_search 或 fs_read 阅读刚挂载到 sources/ 的只读素材，生成带 [来源: 文件#小标题 @短哈希] 出处的草稿写入 drafts/。") + refBlock;
-          if (!isSteer && finalMessage.length > 8000) { finalMessage = finalMessage.slice(0, 8000); }
-          if (isSteer && finalMessage.length > 1000) { finalMessage = finalMessage.slice(0, 1000); }
+          var bodyText = baseText || "请使用 source_search 或 fs_read 阅读刚挂载到 sources/ 的只读素材，生成带 [来源: 文件#小标题 @短哈希] 出处的草稿写入 drafts/。";
+          var maxMsgLen = isSteer ? 1000 : 8000;
+          var finalMessage = bodyText + refBlock;
+          if (finalMessage.length > maxMsgLen) {
+            if (refBlock && refBlock.length < maxMsgLen) {
+              finalMessage = bodyText.slice(0, maxMsgLen - refBlock.length) + refBlock;
+            } else {
+              finalMessage = finalMessage.slice(0, maxMsgLen);
+            }
+          }
           var path = isSteer
             ? "/api/dots/missions/" + encodeURIComponent(mid) + "/steer"
             : "/api/dots/missions/" + encodeURIComponent(mid) + "/chat";
           var body = isSteer
             ? { actor: "owner", instruction: finalMessage }
             : { actor: "user", message: finalMessage, user_text: baseText, wait: false, thinking_effort: state.thinkingEffort,
-                role_preset: state.activeRole, enabled_capabilities: enabledCapabilitiesList(), save_preference: savePref, preference_rule: savePref ? baseText : "", };
+                role_preset: state.activeRole, enabled_capabilities: enabledCapabilitiesList(), save_preference: savePref, preference_rule: savePref ? baseText.slice(0, 600) : "", };
           elComposerStatus.textContent = isSteer ? "正在调整方向..." : "发送中...";
           return api(path, { method: "POST", body: JSON.stringify(body) }).then(function () { state.justSentAt = Date.now();
             triggerSendWingSpread();
