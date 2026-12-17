@@ -10,7 +10,7 @@ from typing import Any
 
 from daedalus.application.worker import WorkerContext, WorkerResult
 from daedalus.domain.pathglob import normalize_path
-from daedalus.errors import BoundaryViolation, ModelError
+from daedalus.errors import BoundaryViolation, ModelBudgetExceeded, ModelError, ModelTimeout, ModelUnavailable
 from daedalus.infrastructure.git_sandbox import GitSandbox
 from daedalus.model.base import Message, TokenBudget, budgeted_completion
 from daedalus.security.boundary import BoundaryGuard
@@ -213,9 +213,20 @@ class ModelWorker:
         step_rem = max(0, int(desc["max_tokens_per_step"]) - int(desc["step_used"]) - int(desc["step_reserved"]))
         run_rem = max(0, int(desc["max_tokens_per_run"]) - int(desc["run_used"]) - int(desc["run_reserved"]))
         avail_tokens = min(step_rem, run_rem)
-        max_out_tokens = min(4096, max(512, avail_tokens // 3)) if avail_tokens > 0 else 4096
-        prompt_token_cap = max(512, avail_tokens - max_out_tokens - 256)
-        total_snapshot_chars = min(48_000, max(1024, (prompt_token_cap - 400) * 3))
+        if avail_tokens <= 128:
+            return WorkerResult(
+                ok=False,
+                summary="insufficient token budget for coding worker",
+                execution_log=f"remaining budget {avail_tokens} tokens is below minimum coding threshold",
+                error="model_budget_exceeded",
+                worker_id=self.worker_id,
+                tokens_used=0,
+            )
+        feedback_text = context.revision_feedback[:2000] if context.revision_feedback else ""
+        max_out_tokens = min(4096, max(64, avail_tokens // 3))
+        prompt_token_cap = max(128, avail_tokens - max_out_tokens - 96)
+        fixed_overhead_chars = len(_CODER_SYSTEM) + len(context.node.objective) + len(feedback_text) + 400
+        total_snapshot_chars = min(48_000, max(0, prompt_token_cap * 3 - fixed_overhead_chars))
 
         existing_files: list[str] = []
         for rel in context.writable_paths[:8]:
@@ -229,8 +240,8 @@ class ModelWorker:
                 continue
 
         snapshots: dict[str, str] = {}
-        if existing_files:
-            per_file_cap = min(12_000, max(400, total_snapshot_chars // len(existing_files)))
+        if existing_files and total_snapshot_chars > 0:
+            per_file_cap = min(12_000, max(128, total_snapshot_chars // len(existing_files)))
             for rel in existing_files:
                 snapshots[rel] = sandbox.read_file(rel)[:per_file_cap]
 
@@ -240,12 +251,22 @@ class ModelWorker:
             "writable_paths": list(context.writable_paths),
             "current_files": snapshots,
         }
-        if context.revision_feedback:
-            payload_in["previous_failure"] = context.revision_feedback[:2000]
+        if feedback_text:
+            payload_in["previous_failure"] = feedback_text
         prompt = json.dumps(payload_in, ensure_ascii=False)
         assert_outbound_clean(prompt, where="coding_worker_prompt")
         messages = [Message(role="system", content=_CODER_SYSTEM), Message(role="user", content=prompt)]
-        estimated_prompt_tokens = max(64, (len(_CODER_SYSTEM) + len(prompt)) // 3 + 64)
+        estimated_prompt_tokens = max(32, (len(_CODER_SYSTEM) + len(prompt)) // 3 + 32)
+        if estimated_prompt_tokens >= avail_tokens:
+            return WorkerResult(
+                ok=False,
+                summary="insufficient token budget for coding worker prompt",
+                execution_log=f"estimated prompt {estimated_prompt_tokens} >= remaining {avail_tokens} tokens",
+                error="model_budget_exceeded",
+                worker_id=self.worker_id,
+                tokens_used=0,
+            )
+        max_out_tokens = min(max_out_tokens, max(1, avail_tokens - estimated_prompt_tokens))
         used_before = int(self.budget.run_used)
         try:
             response = budgeted_completion(
@@ -255,12 +276,13 @@ class ModelWorker:
                 estimated=estimated_prompt_tokens + max_out_tokens,
                 max_tokens=max_out_tokens,
             )
-        except ModelError as error:
+        except (ModelError, ModelBudgetExceeded, ModelTimeout, ModelUnavailable) as error:
             budget_delta = max(0, int(self.budget.run_used) - used_before)
             return WorkerResult(
                 ok=False,
                 summary="model call failed",
-                error=str(error),
+                execution_log=str(error),
+                error=getattr(error, "code", "") or str(error),
                 worker_id=self.worker_id,
                 tokens_used=budget_delta,
             )

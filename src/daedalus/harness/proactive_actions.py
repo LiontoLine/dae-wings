@@ -403,7 +403,10 @@ class ProactiveActionEngine:
                 if parsed is None:
                     raise ProactiveActionError(f"invalid reminder_at timestamp: {reminder_at!r}")
                 next_rem_at = format_utc(parsed)
-                next_rem_status = "scheduled"
+                if next_status in {"completed", "dismissed"}:
+                    next_rem_status = "cancelled"
+                else:
+                    next_rem_status = "scheduled"
                 next_attempts = 0
                 next_error = ""
                 next_retry = ""

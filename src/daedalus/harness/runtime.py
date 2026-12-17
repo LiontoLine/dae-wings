@@ -588,6 +588,7 @@ class DotsRuntime:
         reuse_mission: bool = False,
     ) -> dict[str, Any]:
         """Register a scheduled task plan, isolating a dedicated mission per plan by default."""
+        self._ensure_workspace_writer_ownership()
         tpl = TASK_PLAN_TEMPLATES.get(str(template_id or "").strip())
         target_mid = str(mission_id or "").strip()
         if not target_mid or target_mid.lower() == "auto":
@@ -655,6 +656,7 @@ class DotsRuntime:
         return self.triggers.describe_trigger(trg)
 
     def toggle_trigger(self, trigger_id: str, enabled: bool) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
         trg = self.triggers.set_enabled(trigger_id, enabled)
         if trg.enabled:
             self._ensure_triggers_daemon_started()
@@ -1291,6 +1293,7 @@ class DotsRuntime:
         trigger_detected_anomalies: tuple[str, ...] = (),
         is_scheduled: bool | None = None,
         share_batch_ids: tuple[str, ...] = (),
+        resumed_event_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._ensure_workspace_writer_ownership()
         with self._lock:
@@ -1446,6 +1449,16 @@ class DotsRuntime:
             latest_assessment_holder: list[DeliveryAssessment | None] = [None]
             latest_opportunities_holder: list[list[dict[str, Any]]] = [[]]
 
+            def _on_started(sid: str) -> None:
+                owned_session_id[0] = sid
+                if resumed_event_payload is not None:
+                    self.events.publish(
+                        mission_id,
+                        "mission_resumed",
+                        {**resumed_event_payload, "session_id": sid},
+                        actor=str(resumed_event_payload.get("actor") or actor),
+                    )
+
             def _execute() -> LoopResult:
                 latest = self.missions.get_mission(mission_id) or mission
                 tools_override = (
@@ -1462,7 +1475,7 @@ class DotsRuntime:
                     allowed_tools_override=tools_override,
                     auth_snapshot=auth_snapshot,
                     is_scheduled=is_scheduled_run,
-                    on_session_started=lambda sid: owned_session_id.__setitem__(0, sid),
+                    on_session_started=_on_started,
                 )
                 result = loop.run_mission_session(
                     mission_id,
@@ -1543,7 +1556,16 @@ class DotsRuntime:
 
                 # P2: Record async trigger execution receipt & low-noise notification
                 if trigger_run_id:
-                    run_ok = result.status not in {RunState.FAILED, RunState.CANCELLED}
+                    run_ok = result.status is RunState.COMPLETED
+                    exec_status_map = {
+                        RunState.COMPLETED: "COMPLETED",
+                        RunState.PAUSED: "INTERRUPTED",
+                        RunState.WAITING_EVENT: "WAITING_EVENT",
+                        RunState.AWAITING_APPROVAL: "AWAITING_APPROVAL",
+                        RunState.CANCELLED: "CANCELLED",
+                        RunState.FAILED: "FAILED",
+                    }
+                    exec_status = exec_status_map.get(result.status, "FAILED")
                     grade_val = assessment.grade.value
                     grade_lbl = assessment.grade_label
                     out_files = assessment.verified_files
@@ -1551,7 +1573,7 @@ class DotsRuntime:
                         trigger_run_id,
                         ok=run_ok,
                         session_id=result.session_id,
-                        execution_status="COMPLETED" if run_ok else "FAILED",
+                        execution_status=exec_status,
                         delivery_grade=grade_val,
                         output_paths=out_files,
                         summary=(redact_text(result.answer or "")[:240] or f"状态：{grade_lbl}"),
@@ -1832,6 +1854,7 @@ class DotsRuntime:
         return {"mission": mission.to_dict(), "directive": directive.to_dict()}
 
     def _lifecycle_transition(self, fn: Any, event_name: str, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
         mission = fn(mission_id, actor=actor, reason=reason)
         self.events.publish(mission_id, event_name, {"actor": actor, "reason": reason, "status": mission.status.value})
         return mission.to_dict()
@@ -1840,9 +1863,24 @@ class DotsRuntime:
         return self._lifecycle_transition(self.missions.pause_mission, "mission_paused", mission_id, actor=actor, reason=reason)
 
     def cancel_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
-        return self._lifecycle_transition(self.missions.cancel_mission, "mission_cancelled", mission_id, actor=actor, reason=reason)
+        cancelled = self._lifecycle_transition(self.missions.cancel_mission, "mission_cancelled", mission_id, actor=actor, reason=reason)
+        # Clean up mission-scoped pending approvals and non-terminal share items so cancelled missions never leak alerts or dead queue entries.
+        for pending in self.list_approvals(mission_id=mission_id, status=OutboxStatus.AWAITING_APPROVAL.value, limit=200):
+            oid = str(pending.get("outbox_id") or "")
+            if not oid:
+                continue
+            try:
+                self.outbox.reject(oid, reason=f"mission_cancelled: {reason}", actor=actor)
+                self._delete_pending_call(oid)
+            except OutboxError:
+                pass
+        cancelled_share_ids = self.shares.fail_active_for_mission(mission_id)
+        for sid in cancelled_share_ids:
+            self.radar.update_item_status_by_ref(sid, status="attention", outcome="所属任务已取消")
+        return cancelled
 
     def recover_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
         if self.is_mission_busy(mission_id):
             raise DotsRuntimeError(f"mission {mission_id!r} is actively running in background; pause or wait before recovering")
         current = self.missions.get_mission(mission_id)
@@ -1857,12 +1895,31 @@ class DotsRuntime:
             actor=actor,
             reason=reason,
         )
+        # Reconcile mission-scoped orphaned sub-states consistently with startup recovery.
+        reconciled_outbox = self.outbox.reconcile_orphaned_pending(mission_id=mission_id, actor=actor)
+        reconciled_triggers = self.triggers.reconcile_orphaned_dispatched(mission_id=mission_id, actor=actor)
+        recovered_shares = self.shares.recover_orphaned_processing(mission_id=mission_id, target_status="paused")
+        for sid in recovered_shares:
+            self.radar.update_item_status_by_ref(sid, status="attention", outcome="崩溃恢复后已暂停，等待人工 /resume 继续")
         self.events.publish(
             mission_id,
             "mission_recovered",
-            {"session_id": session.session_id, "status": mission.status.value, "reason": reason},
+            {
+                "session_id": session.session_id,
+                "status": mission.status.value,
+                "reason": reason,
+                "reconciled_outbox": len(reconciled_outbox),
+                "reconciled_triggers": len(reconciled_triggers),
+                "recovered_shares": len(recovered_shares),
+            },
         )
-        return {"mission": mission.to_dict(), "session": session.to_dict()}
+        return {
+            "mission": mission.to_dict(),
+            "session": session.to_dict(),
+            "reconciled_outbox": reconciled_outbox,
+            "reconciled_triggers": reconciled_triggers,
+            "recovered_shares": recovered_shares,
+        }
 
     def resume_mission(
         self,
@@ -1873,6 +1930,7 @@ class DotsRuntime:
         instruction: str = "",
         wait: bool = False,
     ) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
         if self.is_mission_busy(mission_id):
             raise DotsRuntimeError(f"mission {mission_id!r} is already running in background")
         current = self.missions.get_mission(mission_id)
@@ -1886,12 +1944,6 @@ class DotsRuntime:
             raise DotsRuntimeError(f"mission {mission_id!r} is AWAITING_APPROVAL; approve or reject pending actions first")
         if current.status not in {RunState.PAUSED, RunState.WAITING_EVENT}:
             raise DotsRuntimeError(f"mission {mission_id!r} is {current.status.value} and cannot be resumed")
-        self.events.publish(
-            mission_id,
-            "mission_resumed",
-            {"actor": actor, "reason": reason, "from_status": current.status.value},
-            actor=actor,
-        )
         prompt = instruction.strip() or "请承接上次暂停的进度继续完成任务。"
         return self.run_chat(
             mission_id,
@@ -1899,9 +1951,11 @@ class DotsRuntime:
             actor=actor,
             wait=wait,
             allow_reopen=False,
+            resumed_event_payload={"actor": actor, "reason": reason, "from_status": current.status.value},
         )
 
     def clear_taint(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
         if self.is_mission_busy(mission_id):
             raise DotsRuntimeError(f"cannot clear taint while mission {mission_id!r} has a running session")
         current = self.missions.get_mission(mission_id)
@@ -1935,6 +1989,7 @@ class DotsRuntime:
         )
 
     def set_kill_switch(self, *, active: bool, actor: str, reason: str) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
         if active:
             return self.triggers.activate_kill_switch(actor=actor, reason=reason)
         self._require_enrolled_owner(actor, action="deactivate_kill_switch")
@@ -2007,6 +2062,14 @@ class DotsRuntime:
         if expected_args_digest and expected_args_digest.strip() != record.args_digest:
             raise OutboxError(f"args_digest mismatch for {outbox_id!r}; refusing tampered approval")
 
+        if record.mission_id:
+            target_mission = self.missions.get_mission(record.mission_id)
+            if target_mission is None:
+                raise DotsMissionNotFound(f"unknown mission {record.mission_id!r}")
+            if target_mission.status in RUN_TERMINAL:
+                raise DotsRuntimeError(
+                    f"cannot approve outbox {outbox_id!r}: mission {record.mission_id!r} is already terminal ({target_mission.status.value})"
+                )
         if auto_resume and record.mission_id and self.is_mission_busy(record.mission_id):
             raise DotsRuntimeError(f"mission {record.mission_id!r} already has a running session")
 
@@ -2053,9 +2116,15 @@ class DotsRuntime:
             snap_record = auth_snapshot.get("record_memory") if isinstance(auth_snapshot, dict) and "record_memory" in auth_snapshot else None
             snap_scheduled = bool(auth_snapshot.get("is_scheduled", False)) if isinstance(auth_snapshot, dict) else False
             raw_batch_ids = auth_snapshot.get("share_batch_ids") if isinstance(auth_snapshot, dict) else None
-            snap_share_batch_ids = (
-                tuple(str(sid).strip() for sid in raw_batch_ids if str(sid).strip()) if isinstance(raw_batch_ids, (list, tuple)) else ()
-            )
+            raw_resumed_ids = auth_snapshot.get("resumed_paused_share_ids") if isinstance(auth_snapshot, dict) else None
+            combined_share_ids: list[str] = []
+            for raw_list in (raw_batch_ids, raw_resumed_ids):
+                if isinstance(raw_list, (list, tuple)):
+                    for sid in raw_list:
+                        clean_sid = str(sid).strip()
+                        if clean_sid and clean_sid not in combined_share_ids:
+                            combined_share_ids.append(clean_sid)
+            snap_share_batch_ids = tuple(combined_share_ids)
             try:
                 resume_payload = self.run_chat(
                     claimed.mission_id,
@@ -2091,6 +2160,7 @@ class DotsRuntime:
         rejected_by: str,
         reason: str = "rejected_by_operator",
     ) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
         record = self.outbox.get(outbox_id)
         if record is None:
             raise DotsApprovalNotFound(f"unknown outbox approval {outbox_id!r}")

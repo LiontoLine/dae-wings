@@ -556,6 +556,7 @@ class ToolOutbox:
         self,
         *,
         active_mission_ids: tuple[str, ...] | set[str] | list[str] = (),
+        mission_id: str = "",
         actor: str = "startup_reconcile",
     ) -> list[dict[str, Any]]:
         """Authoritative crash/restart recovery for any `PENDING` outbox rows left by a dead process.
@@ -568,10 +569,17 @@ class ToolOutbox:
           idempotency key is not permanently locked in `PENDING`.
         """
         skip_missions = {str(m) for m in active_mission_ids if m}
-        rows = self.store.connection.execute(
-            "SELECT * FROM tool_outbox WHERE status = ? ORDER BY created_at ASC",
-            (OutboxStatus.PENDING.value,),
-        ).fetchall()
+        clean_mid = str(mission_id or "").strip()
+        if clean_mid:
+            rows = self.store.connection.execute(
+                "SELECT * FROM tool_outbox WHERE status = ? AND mission_id = ? ORDER BY created_at ASC",
+                (OutboxStatus.PENDING.value, clean_mid),
+            ).fetchall()
+        else:
+            rows = self.store.connection.execute(
+                "SELECT * FROM tool_outbox WHERE status = ? ORDER BY created_at ASC",
+                (OutboxStatus.PENDING.value,),
+            ).fetchall()
         reconciled: list[dict[str, Any]] = []
         for row in rows:
             record = OutboxRecord.from_row(row)

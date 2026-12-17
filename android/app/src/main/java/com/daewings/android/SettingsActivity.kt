@@ -67,7 +67,11 @@ class SettingsActivity : AppCompatActivity() {
             text = "保存配置并检测运行状态"
             setOnClickListener {
                 val useStandalone = modeGroup.checkedRadioButtonId == rbStandalone.id
-                val url = urlInput.text.toString().trim().trimEnd('/')
+                val rawUrl = urlInput.text.toString().trim()
+                val rawToken = tokenInput.text.toString().trim()
+                val parsedPair = WingsProtocol.parsePairUri(rawUrl) ?: WingsProtocol.parsePairUri(rawToken)
+                val url = (parsedPair?.serverUrl ?: rawUrl).trim().trimEnd('/')
+                val tok = (parsedPair?.token ?: rawToken).trim()
                 if (!useStandalone && !WingsProtocol.isAllowedServerUrl(url)) {
                     Toast.makeText(
                         this@SettingsActivity,
@@ -76,9 +80,19 @@ class SettingsActivity : AppCompatActivity() {
                     ).show()
                     return@setOnClickListener
                 }
+                val prevUrl = store.serverUrl
+                val prevToken = store.deviceToken
                 store.standaloneMode = useStandalone
                 store.serverUrl = url
-                store.deviceToken = tokenInput.text.toString().trim()
+                store.deviceToken = tok
+                if (parsedPair != null && parsedPair.deviceId.isNotBlank()) {
+                    store.pairedDeviceId = parsedPair.deviceId
+                    if (parsedPair.deviceName.isNotBlank()) {
+                        store.deviceName = parsedPair.deviceName
+                    }
+                } else if (url != prevUrl || tok != prevToken) {
+                    store.pairedDeviceId = ""
+                }
                 store.notifWhitelistCsv = whitelistInput.text.toString().trim()
 
                 if (useStandalone) {
@@ -90,6 +104,12 @@ class SettingsActivity : AppCompatActivity() {
 
                 thread {
                     val status = WingsApiClient(store).getStatus()
+                    if (status != null) {
+                        val authDevId = status.optString("authenticated_device_id", "").trim()
+                        if (authDevId.isNotEmpty()) {
+                            store.pairedDeviceId = authDevId
+                        }
+                    }
                     runOnUiThread {
                         if (status != null) {
                             Toast.makeText(

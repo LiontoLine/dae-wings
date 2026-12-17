@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 import shutil
 import tempfile
 import tomllib
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -16,6 +18,7 @@ from typing import Any, Protocol
 from daedalus.application.identity import OwnerRegistry
 from daedalus.application.worker import CodingWorker, WorkerContext
 from daedalus.domain.ids import new_id
+from daedalus.domain.pathglob import normalize_path
 from daedalus.domain.spec import (
     AcceptanceCriterion,
     AssertionKind,
@@ -32,6 +35,7 @@ from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.git_sandbox import GitSandbox, _git
 from daedalus.infrastructure.sandbox.probe import DriverRegistry
 from daedalus.infrastructure.store.event_store import EventStore
+from daedalus.model.base import TokenBudget
 from daedalus.security.boundary import BoundaryGuard
 from daedalus.security.outbound import SecretInPayload, assert_outbound_clean
 
@@ -124,17 +128,55 @@ def _check_diff_limits(diff: Any, changed_paths: tuple[str, ...], boundary: Boun
     return violations
 
 
-def _check_required_artifacts(worktree: Path, target_paths: tuple[str, ...]) -> list[str]:
-    """Ensure every concrete declared target file exists as a non-empty regular file."""
+def _validate_target_paths(target_paths: tuple[str, ...]) -> tuple[str, ...]:
+    """Normalize target paths and fail closed on empty, absolute, or parent-escaping entries."""
+    cleaned: list[str] = []
+    for raw in target_paths:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if text.startswith("/") or text.startswith("\\") or (len(text) >= 2 and text[1] == ":"):
+            raise ValueError(f"target_paths must be repository-relative, got {text!r}")
+        norm = normalize_path(text)
+        parts = Path(norm).parts
+        if not norm or norm == "." or ".." in parts:
+            raise ValueError(f"target_paths contains unsafe traversal path {text!r}")
+        if norm not in cleaned:
+            cleaned.append(norm)
+    if not cleaned:
+        raise ValueError("target_paths must include at least one non-empty relative path")
+    return tuple(cleaned)
+
+
+def _check_required_artifacts(
+    worktree: Path,
+    target_paths: tuple[str, ...],
+    *,
+    deleted_targets: set[str] | None = None,
+) -> list[str]:
+    """Ensure every concrete declared target file exists as a non-empty regular file (unless validly deleted)."""
     missing: list[str] = []
+    deleted = deleted_targets or set()
+    root = worktree.resolve()
     for rel in target_paths:
         if any(ch in rel for ch in "*?[]"):
             continue
-        p = worktree / rel
-        if p.is_symlink() or not p.is_file():
-            missing.append(f"missing required target file: {rel}")
+        norm = normalize_path(rel)
+        if norm in deleted:
+            continue
+        p = worktree / norm
+        if p.is_symlink():
+            missing.append(f"symlink target file not allowed: {norm}")
+            continue
+        try:
+            p.resolve().relative_to(root)
+        except ValueError:
+            missing.append(f"target path escapes worktree: {norm}")
+            continue
+        if not p.is_file():
+            missing.append(f"missing required target file: {norm}")
         elif p.stat().st_size == 0:
-            missing.append(f"empty required target file: {rel}")
+            missing.append(f"empty required target file: {norm}")
     return missing
 
 
@@ -148,26 +190,32 @@ def _check_basic_syntax(worktree: Path, changed_paths: tuple[str, ...]) -> list[
         suffix = p.suffix.lower()
         try:
             if suffix == ".py":
-                compile(p.read_text(encoding="utf-8"), rel, "exec")
+                compile(p.read_bytes(), rel, "exec")
             elif suffix == ".json":
-                json.loads(p.read_text(encoding="utf-8"))
+                json.loads(p.read_text(encoding="utf-8-sig"))
             elif suffix == ".toml":
-                tomllib.loads(p.read_text(encoding="utf-8"))
+                tomllib.loads(p.read_text(encoding="utf-8-sig"))
         except Exception as exc:  # noqa: BLE001
             errors.append(f"syntax error in {rel}: {type(exc).__name__}: {exc}")
     return errors
 
 
 def _snapshot_candidate_digests(worktree: Path, paths: tuple[str, ...]) -> dict[str, str]:
-    """Hash exact bytes of every candidate path so post-test mutation cannot slip into promotion."""
+    """Hash exact bytes (or symlink target) of every candidate path so post-test mutation cannot slip into promotion."""
     digests: dict[str, str] = {}
     for rel in sorted(set(paths)):
         p = worktree / rel
-        if p.is_file() and not p.is_symlink():
+        if p.is_symlink():
+            digests[rel] = f"<symlink:{os.readlink(p)}>"
+        elif p.is_file():
             digests[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
         else:
             digests[rel] = "<absent>"
     return digests
+
+
+def _check_no_symlinks(worktree: Path, paths: tuple[str, ...]) -> list[str]:
+    return [f"symlink not allowed in candidate diff: {rel}" for rel in paths if (worktree / rel).is_symlink()]
 
 
 class LocalWorktreeCodingBackend:
@@ -197,11 +245,12 @@ class LocalWorktreeCodingBackend:
     def execute(self, request: CodingExecutionRequest) -> ToolResult:
         repo = request.repo_path.expanduser().resolve()
         self._assert_repo_allowed(repo)
+        safe_targets = _validate_target_paths(request.target_paths)
         goal_id = new_id("dots_code")
         bundle = _build_bundle(
             goal_id=goal_id,
             goal=request.goal,
-            target_paths=request.target_paths,
+            target_paths=safe_targets,
             test_command=request.test_command,
             isolation=request.isolation or self._isolation,
             max_files_changed=request.max_files_changed,
@@ -263,12 +312,17 @@ class LocalWorktreeCodingBackend:
                     attempt=attempt,
                     revision_feedback=revision_feedback,
                 )
-                outcome = worker.implement(sandbox, ctx)
+                worker_budget = getattr(worker, "budget", None)
+                scope_cm = worker_budget.step_scope(ctx.step_id, attempt) if isinstance(worker_budget, TokenBudget) else nullcontext()
+                with scope_cm:
+                    outcome = worker.implement(sandbox, ctx)
                 total_tokens += int(outcome.tokens_used)
                 if not outcome.ok:
                     err = outcome.error or outcome.execution_log or "worker failed"
                     notes.append(f"attempt {attempt}: {err}")
                     revision_feedback = err
+                    if outcome.error == "model_budget_exceeded":
+                        break
                     continue
 
                 diff = sandbox.diff()
@@ -285,6 +339,11 @@ class LocalWorktreeCodingBackend:
                     revision_feedback = msg
                     break  # Boundary/MetaSpec violation fails closed without retry.
 
+                symlink_errors = _check_no_symlinks(sandbox.worktree_path, changed)
+                if symlink_errors:
+                    notes.append(f"attempt {attempt}: " + "; ".join(symlink_errors))
+                    break
+
                 size_violations = _check_diff_limits(diff, changed, bundle.boundary)
                 if size_violations:
                     msg = "diff budget violation: " + "; ".join(size_violations)
@@ -298,7 +357,13 @@ class LocalWorktreeCodingBackend:
                     notes.append(f"attempt {attempt}: diff secret scan blocked commit: {leak.message}")
                     break  # Credential leak fails closed without retry.
 
-                artifact_errors = _check_required_artifacts(sandbox.worktree_path, request.target_paths)
+                deleted_targets = {
+                    rel
+                    for rel in diff.files
+                    if not (sandbox.worktree_path / rel).exists()
+                    and _git(sandbox.worktree_path, ["cat-file", "-e", f"{sandbox.base_commit}:{rel}"], check=False).ok
+                }
+                artifact_errors = _check_required_artifacts(sandbox.worktree_path, safe_targets, deleted_targets=deleted_targets)
                 if artifact_errors:
                     msg = "required artifacts incomplete: " + "; ".join(artifact_errors)
                     notes.append(f"attempt {attempt}: {msg}")
@@ -313,10 +378,22 @@ class LocalWorktreeCodingBackend:
                     continue
 
                 if request.test_command:
+                    cmd_decision = guard.check_command(request.test_command)
+                    if not cmd_decision.allowed:
+                        notes.append(f"attempt {attempt}: test_command blocked by boundary guard: " + "; ".join(cmd_decision.violations))
+                        break
+                    try:
+                        argv = shlex.split(request.test_command)
+                    except ValueError as exc:
+                        notes.append(f"attempt {attempt}: invalid test_command syntax: {exc}")
+                        break
+                    if not argv:
+                        notes.append(f"attempt {attempt}: empty test_command")
+                        break
                     pre_test_digests = _snapshot_candidate_digests(sandbox.worktree_path, changed)
                     cmd = driver_choice.driver.run(
                         worktree=sandbox.worktree_path,
-                        command=shlex.split(request.test_command),
+                        command=argv,
                         timeout_sec=bundle.boundary.max_runtime_sec,
                         boundary=bundle.boundary,
                         environment={"PYTHONDONTWRITEBYTECODE": "1"},
@@ -336,6 +413,10 @@ class LocalWorktreeCodingBackend:
                         break
                     if not post_decision.allowed:
                         notes.append(f"attempt {attempt}: post-test boundary violation: " + "; ".join(post_decision.violations))
+                        break
+                    post_symlinks = _check_no_symlinks(sandbox.worktree_path, post_changed)
+                    if post_symlinks:
+                        notes.append(f"attempt {attempt}: " + "; ".join(post_symlinks))
                         break
                     post_size_violations = _check_diff_limits(post_diff, post_changed, bundle.boundary)
                     if post_size_violations:
@@ -494,7 +575,7 @@ class RemoteDaedalusCodingBackend:
         self._store.append(
             aggregate_id=f"coding_repo:{run_id}",
             execution_id=execution_id,
-            event_type="RunCompleted" if status == "COMPLETED" else "RunFailed",
+            event_type="RunCompleted" if status == "COMPLETED" else ("RunPlanned" if status == "PLANNED" else "RunFailed"),
             actor="coding_repo_remote",
             payload={
                 "run_id": run_id,

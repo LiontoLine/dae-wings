@@ -353,7 +353,12 @@ def mount_shared_sources_to_mission(
                 raise ProactiveActionError(f"源分享不可变版本缺失或已损坏（{expected_sha[:8]}）：{blob_err}") from blob_err
         source_sha = expected_sha or disk_sha
         disp_name = Path(item.original_filename or rel_clean).name
-        mounted_name = sanitize_source_filename(f"recalled_{item.share_id}_{disp_name}")
+        prefix = f"recalled_{item.share_id}_"
+        disp_path = Path(disp_name)
+        suffix = disp_path.suffix[:16]
+        max_stem = max(1, 120 - len(prefix) - len(suffix))
+        safe_disp = f"{disp_path.stem[:max_stem]}{suffix}"
+        mounted_name = sanitize_source_filename(f"{prefix}{safe_disp}")
         header = (
             "<!-- Daedalus Authorized Cross-Mission Share Mount\n"
             f"share_id: {item.share_id}\nsource_mission_id: {item.mission_id}\n"

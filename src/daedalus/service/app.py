@@ -398,10 +398,11 @@ def create_app(settings: Settings | None = None, *, config_path: str = "") -> Fa
 
     @app.post("/api/restore")
     def restore(request: RestoreRequest) -> dict[str, Any]:
-        try:
-            return restore_backup(state.settings.workspace, source=request.source, force=request.force).describe()
-        except BackupError as error:
-            raise HTTPException(status_code=409, detail=error.message) from error
+        del request
+        raise HTTPException(
+            status_code=409,
+            detail="服务运行期间禁止热覆盖活动数据库（避免 WAL/文件句柄分裂）；请先停止服务后执行 `daedalus restore`。",
+        )
 
     if templates is not None:
         from daedalus.service.console_routes import console_router

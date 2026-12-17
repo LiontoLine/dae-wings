@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64 as _b64
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -597,14 +598,16 @@ def finalize_share_batch(
     """Bind each `ShareItem` & radar entry to real execution status + content-version read evidence."""
     if not share_batch_ids and not resumed_paused_ids:
         return ""
+    all_target_ids = tuple(dict.fromkeys([*share_batch_ids, *resumed_paused_ids]))
     if isinstance(error, MissionAutoResumeBlockedError):
         return _mark_batch(runtime, share_batch_ids, "paused_user")
     if error is not None or result is None or result.status in {RunState.FAILED, RunState.CANCELLED}:
-        return _mark_batch(runtime, share_batch_ids, "failed")
+        fail_ids = all_target_ids if (result is not None and result.status is RunState.CANCELLED) else share_batch_ids
+        return _mark_batch(runtime, fail_ids, "failed")
     if result.status in {RunState.PAUSED, RunState.WAITING_EVENT}:
         return _mark_batch(runtime, share_batch_ids, "paused_session")
     if result.status is RunState.AWAITING_APPROVAL:
-        return _mark_batch(runtime, share_batch_ids, "awaiting_approval")
+        return _mark_batch(runtime, all_target_ids, "awaiting_approval")
     if result.status is not RunState.COMPLETED:
         return _mark_batch(runtime, share_batch_ids, "needs_review") if share_batch_ids else ""
 
@@ -632,6 +635,31 @@ def finalize_share_batch(
             if not obs_sha and not bool(tres.get("truncated")) and tres.get("output"):
                 obs_sha = sha256_text(str(tres["output"]))
             observed_reads.append((norm, obs_sha))
+
+    # Merge verified prior-session read observations from persisted mission timeline so Pause->Resume
+    # or Approval->Resume does not lose Session 1's version-bound read evidence.
+    target_mission_id = str(getattr(result, "mission_id", "") or "").strip()
+    if target_mission_id and hasattr(runtime, "events"):
+        prior_call_paths: dict[str, str] = {}
+        for evt in runtime.events.events_after(target_mission_id, 0):
+            p = evt.payload if isinstance(evt.payload, dict) else {}
+            if evt.event_type == "tool_called" and str(p.get("tool_name") or "") in {"fs_read", "source_read"}:
+                cid = str(p.get("call_id") or "").strip()
+                preview = str(p.get("arguments_preview") or "")
+                if cid and preview:
+                    try:
+                        parsed_prev = json.loads(preview)
+                        if isinstance(parsed_prev, dict) and parsed_prev.get("path"):
+                            prior_call_paths[cid] = str(parsed_prev["path"]).strip()
+                    except ValueError:
+                        pass
+            elif evt.event_type == "tool_result" and bool(p.get("ok")) and str(p.get("tool_name") or "") in {"fs_read", "source_read"}:
+                cid = str(p.get("call_id") or "").strip()
+                raw_path = str(p.get("path") or "").strip() or prior_call_paths.get(cid, "")
+                norm = raw_path.replace("\\", "/").strip().lstrip("./").lstrip("/")
+                obs_sha = str(p.get("blob_sha256") or "").strip()
+                if norm and obs_sha and (norm, obs_sha) not in observed_reads:
+                    observed_reads.append((norm, obs_sha))
 
     def _read_with_version(it: Any) -> bool:
         rel_norm = str(it.rel_path or "").replace("\\", "/").strip().lstrip("./").lstrip("/")
@@ -673,12 +701,15 @@ def drain_share_inbox_queue(runtime: Any, mission_id: str, *, actor: str = "mobi
         if runtime.is_mission_busy(mission_id):
             return {"dispatched": False, "reason": "mission_busy", "batch_ids": []}
         mission = runtime.missions.get_mission(mission_id)
-        if mission is not None and mission.status in {
+        if mission is None or mission.status in {
+            RunState.RUNNING,
             RunState.AWAITING_APPROVAL,
             RunState.WAITING_EVENT,
             RunState.CANCELLED,
+            RunState.PARTIAL_FAILURE,
         }:
-            return {"dispatched": False, "reason": f"mission_{mission.status.value.lower()}", "batch_ids": []}
+            reason_suffix = "missing" if mission is None else mission.status.value.lower()
+            return {"dispatched": False, "reason": f"mission_{reason_suffix}", "batch_ids": []}
         pause_reason = runtime.missions.pause_block_reason(mission_id)
         if pause_reason:
             return {"dispatched": False, "reason": pause_reason, "batch_ids": []}
@@ -739,7 +770,12 @@ def handle_mobile_share(
 
     target_mid = mission_id.strip()
     if not target_mid:
-        existing = [m for m in runtime.list_missions(limit=30) if m.get("title") == "📱 手机分享收件箱"]
+        existing = [
+            m
+            for m in runtime.list_missions(limit=30)
+            if m.get("title") == "📱 手机分享收件箱"
+            and str(m.get("status") or "") not in {RunState.CANCELLED.value, RunState.PARTIAL_FAILURE.value}
+        ]
         target_mid = (
             str(existing[0]["mission_id"])
             if existing

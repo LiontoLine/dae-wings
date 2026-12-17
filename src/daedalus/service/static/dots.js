@@ -356,6 +356,9 @@
         var sigInput = isPending && (signatureEnforced || item.signature_required)
             ? '<input type="text" class="dots-sig-input" placeholder="输入 HMAC 签名（sign_subject 见上）" />'
             : "";
+        var sigSubjectRow = isPending && (signatureEnforced || item.signature_required) && item.sign_subject
+            ? '<div class="dots-kv mono"><span>sign_subject: ' + esc(item.sign_subject) + "</span></div>"
+            : "";
         var unknownBanner = isUnknown
           ? '<div class="dots-banner warn">⚠️ 该外部动作在执行中遭遇中断或来自旧版在途记录，结果未知。系统已阻止自动重发，请先人工核实目标系统状态。' + (item.error ? "（" + esc(item.error) + "）" : "") + "</div>"
           : "";
@@ -369,7 +372,7 @@
           '<div class="dots-badges">' + taintBanner + '<span class="dots-pill ' + phaseTone + '">' +
           esc(phaseLabels[phase] || phase) + "</span></div>" + unknownBanner + '<div class="dots-kv mono">' + "<span>outbox: " +
           esc(item.outbox_id) + "</span>" + "<span>digest: " + esc(String(item.args_digest || "").slice(0, 24)) + "</span>" +
-          "</div>" + '<pre class="dots-pre">' + esc(JSON.stringify(item.arguments_preview || {}, null, 2)) + "</pre>" + actions + "</article>"); }).join(""); }
+          "</div>" + sigSubjectRow + '<pre class="dots-pre">' + esc(JSON.stringify(item.arguments_preview || {}, null, 2)) + "</pre>" + actions + "</article>"); }).join(""); }
   function renderMemorySuggestions(memories, promotionCandidates) { var pending = (Array.isArray(memories) ? memories : []).filter(function (m) {
       return !m.verified && !m.tainted && m.layer === "procedural"; });
     var promos = (Array.isArray(promotionCandidates) ? promotionCandidates : []).filter(function (p) { return !p.pinned && !p.tainted; });
@@ -1628,7 +1631,7 @@
         "mission_steered", "approval_parked", "approval_approved", "approval_rejected", "approved_tool_executed",
         "memory_auto_updated", "delivery_verified", "proactive_opportunities", "commitment_reminder_delivered",
         "commitment_reminder_unavailable", "commitment_reminder_failed", "session_finished", "session_failed", "mission_paused",
-        "mission_recovered", "taint_cleared", "trigger_fired",].forEach(function (evName) { es.addEventListener(evName, function (ev) { try { var data = JSON.parse(ev.data);
+        "mission_resumed", "mission_cancelled", "mission_recovered", "taint_cleared", "trigger_fired",].forEach(function (evName) { es.addEventListener(evName, function (ev) { try { var data = JSON.parse(ev.data);
             var seq = Number(data.seq || ev.lastEventId || 0);
             if (seq <= state.lastSeq) return;
             state.lastSeq = seq;
@@ -1890,7 +1893,14 @@
         refreshMascotHintNotice();
         if (state.activeMissionId) { var exists = state.missions.some(function (m) { return m.mission_id === state.activeMissionId; });
           if (!exists) state.activeMissionId = ""; } }); }
-    function refreshApprovals() { return api("/api/dots/approvals").then(function (data) { var list = data.approvals || [];
+    function refreshApprovals() { return Promise.all([api("/api/dots/approvals?status=AWAITING_APPROVAL&limit=100"), api("/api/dots/approvals?limit=40")]).then(function (pair) {
+        var pendingData = pair[0] || {};
+        var recentData = pair[1] || {};
+        var seen = {};
+        var list = [];
+        [].concat(pendingData.approvals || [], recentData.approvals || []).forEach(function (a) {
+          if (a && a.outbox_id && !seen[a.outbox_id]) { seen[a.outbox_id] = true; list.push(a); }
+        });
         state.approvals = list;
         refreshMascotHintNotice();
         var pending = list.filter(function (a) { return a.status === "AWAITING_APPROVAL"; }).length;
@@ -1899,7 +1909,7 @@
           navCount.hidden = pending === 0; }
         var drawerBadge = document.getElementById("wings-drawer-approvals-badge");
         if (drawerBadge) drawerBadge.textContent = String(pending);
-        elApprovals.innerHTML = renderApprovalCards(list, Boolean(data.signature_enforced));
+        elApprovals.innerHTML = renderApprovalCards(list, Boolean(pendingData.signature_enforced || recentData.signature_enforced));
         if (pending > 0 && shell.dataset.initialOutbox) { shell.dataset.initialOutbox = "";
           setDrawerOpen(true, "approvals"); } }); }
     function refreshCommitments() { return api("/api/dots/commitments").then(function (data) { var allCmts = (data && data.commitments) || [];
@@ -2301,7 +2311,9 @@
         return; }
       var steerEl = document.getElementById("wings-steer-check");
       var isSteer = Boolean(steerEl && steerEl.checked && state.activeMissionId);
-      var savePref = Boolean(elSavePrefCheck && elSavePrefCheck.checked && state.activeMissionId && !isSteer);
+      if (isSteer && baseText.length > 980) { elComposerStatus.textContent = "方向调整指令上限为 1,000 字，当前 " + baseText.length + " 字，请精简后再发送。";
+        return; }
+      var savePref = Boolean(elSavePrefCheck && elSavePrefCheck.checked && !isSteer);
       closeAdvancedDialog();
       setSubmitting(true);
       function uploadAndDispatch(mid) { var uploadedSources = [];
@@ -2313,6 +2325,8 @@
           if (uploadedSources.length) { refBlock = "\n\n" + uploadedSources.map(function (s) { var hs = (s.headings || []).slice(0, 4).map(function (h) { return h.text; }).join(" / ");
                   return ("[已挂载只读素材: " + s.path + " @" + s.short_hash + (hs ? " · 小标题: " + hs : "") + "]"); }).join("\n"); }
           var finalMessage = (baseText || "请使用 source_search 或 fs_read 阅读刚挂载到 sources/ 的只读素材，生成带 [来源: 文件#小标题 @短哈希] 出处的草稿写入 drafts/。") + refBlock;
+          if (!isSteer && finalMessage.length > 8000) { finalMessage = finalMessage.slice(0, 8000); }
+          if (isSteer && finalMessage.length > 1000) { finalMessage = finalMessage.slice(0, 1000); }
           var path = isSteer
             ? "/api/dots/missions/" + encodeURIComponent(mid) + "/steer"
             : "/api/dots/missions/" + encodeURIComponent(mid) + "/chat";
@@ -2719,7 +2733,8 @@
     if (mobilePairForm) { mobilePairForm.addEventListener("submit", function (ev) { ev.preventDefault();
         var devName = document.getElementById("wings-mobile-dev-name").value.trim() || "我的安卓手机";
         api("/api/dots/mobile/devices", { method: "POST", body: JSON.stringify({ name: devName, platform: "android" }), }).then(function (res) { if (elMobilePairResult) { elMobilePairResult.hidden = false;
-              elMobilePairResult.textContent = "服务器：" + res.server_url + " ｜ 一次性配对令牌（请立即复制进安卓端设置）：" + res.token; }
+              var devId = (res.device && res.device.device_id) ? res.device.device_id : "";
+              elMobilePairResult.textContent = "服务器：" + res.server_url + (devId ? " ｜ 设备ID：" + devId : "") + " ｜ 一次性配对令牌：" + res.token + (res.pair_uri ? " ｜ 配对链接：" + res.pair_uri : ""); }
             mobilePairForm.reset();
             refreshMobileBridge(); }).catch(function (err) { if (elMobilePairResult) { elMobilePairResult.hidden = false;
               elMobilePairResult.textContent = "生成配对令牌失败：" + err.message; } }); }); }
@@ -2738,17 +2753,18 @@
         api("/api/dots/mobile/actions", { method: "POST", body: JSON.stringify({ device_id: targetDevice || "android-default",
             target_app: targetApp, action_kind: actionKind, payload: textVal ? { text: textVal } : {}, reason: reasonVal, }), }).then(function () { mobileActionForm.reset();
           refreshMobileBridge(); }); }); }
-    if (elMobileActionsList) { elMobileActionsList.addEventListener("click", function (ev) { var appBtn = ev.target.closest("[data-ma-approve]");
-        if (appBtn) { api("/api/dots/mobile/actions/" + encodeURIComponent(appBtn.dataset.maApprove) + "/approve", { method: "POST", body: JSON.stringify({ approved_by: "owner" }), }).then(refreshMobileBridge);
+    if (elMobileActionsList) { elMobileActionsList.addEventListener("click", function (ev) { var onErr = function (err) { if (elMobilePairResult) { elMobilePairResult.hidden = false; elMobilePairResult.textContent = "手机动作操作失败：" + (err && err.message ? err.message : String(err)); } refreshMobileBridge(); };
+        var appBtn = ev.target.closest("[data-ma-approve]");
+        if (appBtn) { api("/api/dots/mobile/actions/" + encodeURIComponent(appBtn.dataset.maApprove) + "/approve", { method: "POST", body: JSON.stringify({ approved_by: "owner" }), }).then(refreshMobileBridge).catch(onErr);
           return; }
         var rejBtn = ev.target.closest("[data-ma-reject]");
         if (rejBtn) { api("/api/dots/mobile/actions/" + encodeURIComponent(rejBtn.dataset.maReject) + "/reject", {
-            method: "POST", body: JSON.stringify({ rejected_by: "owner", reason: "rejected_in_workbench" }), }).then(refreshMobileBridge);
+            method: "POST", body: JSON.stringify({ rejected_by: "owner", reason: "rejected_in_workbench" }), }).then(refreshMobileBridge).catch(onErr);
           return; }
         var recBtn = ev.target.closest("[data-ma-reconcile]");
         if (recBtn) { api("/api/dots/mobile/actions/" + encodeURIComponent(recBtn.dataset.maReconcile) + "/reconcile", {
             method: "POST", body: JSON.stringify({ outcome: recBtn.dataset.maOutcome || "FAILED", actor: "owner", note: "reconciled_in_workbench", expected_claim_token: recBtn.dataset.maClaimToken || "", }),
-          }).then(refreshMobileBridge); } }); }
+          }).then(refreshMobileBridge).catch(onErr); } }); }
     bindWelcomeMascotParallax();
     refreshMissions().then(function () { if (state.activeMissionId) loadMissionDetail(state.activeMissionId, false); });
     refreshApprovals();

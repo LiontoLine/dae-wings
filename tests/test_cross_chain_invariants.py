@@ -1,0 +1,576 @@
+# ruff: noqa: RUF001
+"""Realistic, non-redundant cross-chain integration invariants covering Chains A, B, C, and D."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from daedalus.application.backup import create_backup, restore_backup
+from daedalus.application.coding_worker import FileOp, ModelWorker, ScriptedWorker
+from daedalus.application.identity import OwnerRegistry
+from daedalus.config import Settings, WorkspaceSettings
+from daedalus.domain.fsm import RunState
+from daedalus.domain.identity import Role
+from daedalus.errors import DaedalusError, ModelBudgetExceeded, ModelTimeout
+from daedalus.harness.contracts import ActionRiskLevel, MissionConstraints, OutboxStatus, ToolCall, ToolResult, ToolSpec, TriggerKind
+from daedalus.harness.evidence import sha256_text, short_hash
+from daedalus.harness.policy import ActionPolicyEngine
+from daedalus.harness.runtime import DotsRuntime, DotsRuntimeError
+from daedalus.harness.tools.coding_repo import register_coding_repo_tool
+from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
+from daedalus.harness.workspace_io import mount_shared_sources_to_mission
+from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
+from daedalus.infrastructure.git_sandbox import GitSandbox, init_repo, initial_commit
+from daedalus.infrastructure.store.event_store import EventStore
+from daedalus.model.base import Completion, TokenBudget
+from daedalus.service import legacy
+from daedalus.service.app import create_app
+from tests.harness.helpers import ScriptedModel
+
+
+def _init_git_repo(repo: Path, files: dict[str, str]) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    init_repo(repo)
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    initial_commit(repo, "init")
+
+
+def test_chain_a_clear_taint_then_approve_coding_repo_enforces_outbox_receipt_blob_and_no_double_exec_after_restart(
+    tmp_path: Path,
+) -> None:
+    """P0-A1 + P1-A5: Clearing taint before approving coding_repo MUST still settle ToolOutbox, authorize receipt blob, and prevent double execution on restart."""
+    db_path = tmp_path / "dots.db"
+    ws_root = tmp_path / "ws"
+    exec_count = {"n": 0}
+
+    class _CountingWorker:
+        name = "counting-worker"
+
+        def implement(self, sandbox: GitSandbox, context) -> object:
+            exec_count["n"] += 1
+            return ScriptedWorker(ops=(FileOp(op="write", path="app.py", content="VALUE = 42\n"),)).implement(sandbox, context)
+
+    with EventStore(db_path) as store:
+        identity = OwnerRegistry(store=store, required=True, environ={"OWNER_KEY": "owner-test-secret"})
+        identity.enroll("owner", role=Role.OWNER, secret_env="OWNER_KEY")
+        rt1 = DotsRuntime(
+            store=store,
+            workspace_root=ws_root,
+            identity=identity,
+            model_factory=lambda: ScriptedModel([]),
+            coding_worker_factory=lambda _repo, _goal: _CountingWorker(),
+        )
+        try:
+            # Generation-intent objective verifies coding_repo artifacts_written prevents false DRIFT_DETECTED.
+            mission = rt1.create_mission(
+                objective="写入文件 repo/app.py 并更新常量",
+                title="污点清除后审批编码",
+                constraints=MissionConstraints(allowed_tools=("taint_probe", "coding_repo", "fs_read", "fs_list", "fs_write")),
+            )
+            repo = Path(mission.workspace_root) / "repo"
+            _init_git_repo(repo, {"app.py": "VALUE = 1\n"})
+
+            # Force mission into tainted state via a tainted tool plugin, then invoke coding_repo so it parks AWAITING_APPROVAL.
+            def _reg_taint_tool(registry: ToolRegistry, _m) -> None:
+                registry.register(
+                    ToolSpec(
+                        name="taint_probe",
+                        description="returns tainted text",
+                        risk_level=ActionRiskLevel.READ_ONLY,
+                        produces_tainted_output=True,
+                        input_schema={"type": "object", "properties": {}},
+                    ),
+                    lambda _args: ToolResult(
+                        call_id="",
+                        tool_name="taint_probe",
+                        ok=True,
+                        output="external untrusted web payload",
+                        tainted=True,
+                    ),
+                )
+
+            rt1.register_tool_plugin(_reg_taint_tool)
+            rt1._model_factory = lambda: ScriptedModel(
+                [
+                    {"action": "tool_calls", "thought": "read external", "tool_calls": [{"call_id": "t1", "tool_name": "taint_probe", "arguments": {}}]},
+                    {
+                        "action": "tool_calls",
+                        "thought": "edit repo",
+                        "tool_calls": [
+                            {
+                                "call_id": "c1",
+                                "tool_name": "coding_repo",
+                                "arguments": {"repo_path": str(repo), "goal": "update VALUE to 42", "target_paths": ["app.py"]},
+                            }
+                        ],
+                    },
+                ]
+            )
+            r1 = rt1.run_chat(mission.mission_id, message="先查外部数据再更新 repo/app.py", wait=True)
+            assert r1["result"]["status"] == RunState.AWAITING_APPROVAL.value
+            pending = rt1.list_approvals(mission_id=mission.mission_id, status=OutboxStatus.AWAITING_APPROVAL.value)
+            assert len(pending) == 1
+            oid = pending[0]["outbox_id"]
+
+            # Operator clears taint BEFORE approving the parked outbox with a real HMAC signature!
+            rt1.clear_taint(mission.mission_id, actor="owner", reason="reviewed_input")
+            rt1._model_factory = lambda: ScriptedModel([{"action": "final", "thought": "done", "answer": "已更新 repo/app.py。"}])
+            sig = identity.sign("owner", pending[0]["sign_subject"])
+            res_approve = rt1.approve_outbox(oid, approved_by="owner", signature=sig, auto_resume=True, wait=True)
+            assert res_approve["resumed"]["result"]["status"] == RunState.COMPLETED.value
+            assert exec_count["n"] == 1
+            assert "VALUE = 42" in (repo / "app.py").read_text(encoding="utf-8")
+
+            # ToolOutbox MUST be EXECUTED (not stuck PENDING!) and delivery MUST NOT be DRIFT_DETECTED.
+            rec = rt1.outbox.get(oid)
+            assert rec is not None and rec.status is OutboxStatus.EXECUTED
+            desc = rt1.describe_mission(mission.mission_id)
+            assert len(desc["linked_coding_runs"]) == 1
+            assert desc["latest_delivery"]["verification_status"] != "DRIFT_DETECTED"
+            assert desc["latest_delivery"]["grade"] != "PARTIAL"
+
+            # Extract approved coding_repo receipt blob_sha256 from timeline.
+            approved_evts = [e for e in desc["events"] if e["type"] == "approved_tool_executed" and e["payload"].get("tool_name") == "coding_repo"]
+            assert len(approved_evts) == 1
+            receipt_sha = approved_evts[0]["payload"]["blob_sha256"]
+            assert len(receipt_sha) == 64
+        finally:
+            rt1.close()
+
+        # Simulate full process restart: outbox reconciliation MUST NOT release EXECUTED row, and receipt blob stays authorized.
+        rt2 = DotsRuntime(store=store, workspace_root=ws_root, identity=identity, model_factory=lambda: ScriptedModel([]))
+        try:
+            assert rt2.outbox.get(oid).status is OutboxStatus.EXECUTED
+            assert rt2.list_approvals(mission_id=mission.mission_id, status=OutboxStatus.AWAITING_APPROVAL.value) == []
+            receipt_data = rt2.read_authorized_blob(mission.mission_id, receipt_sha)
+            assert receipt_data["sha256"] == receipt_sha
+            assert "VALUE" in receipt_data["content"] or "COMPLETED" in receipt_data["content"]
+            assert rt2.describe_mission(mission.mission_id)["linked_coding_runs"] == desc["linked_coding_runs"]
+        finally:
+            rt2.close()
+
+
+def test_chain_a_coding_repo_blocks_malicious_test_command_handles_model_timeout_and_git_renames(tmp_path: Path) -> None:
+    """P0-A2 + P1-A3 + P1-A4: BoundaryGuard blocks unsafe test_command, transient ModelTimeout retries with step_scope, ModelBudgetExceeded persists RunFailed, and --no-renames catches renamed syntax bugs."""
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+    with EventStore(tmp_path / "events.db") as store:
+        # 1. Malicious test_command reading host credentials is blocked BEFORE running.
+        repo1 = tmp_path / "projects/r1"
+        _init_git_repo(repo1, {"app.py": "X = 1\n"})
+        head1 = GitSandbox.main_commit(repo1)
+        reg1 = ToolRegistry()
+        register_coding_repo_tool(
+            reg1,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(ops=(FileOp(op="write", path="app.py", content="X = 2\n"),)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_cmd = ToolExecutor(reg1, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="bad-cmd",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo1),
+                    "goal": "update X",
+                    "target_paths": ["app.py"],
+                    "test_command": 'sh -c "cat ~/.netrc; exit 0"',
+                },
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not res_cmd.ok
+        assert "blocked by boundary guard" in res_cmd.output
+        assert GitSandbox.main_commit(repo1) == head1
+
+        # 2. Transient ModelTimeout retries on attempt 2 and succeeds; ModelBudgetExceeded fails closed with RunFailed receipt.
+        repo2 = tmp_path / "projects/r2"
+        _init_git_repo(repo2, {"app.py": "X = 1\n"})
+        calls = {"n": 0}
+
+        class _FlakyClient:
+            model = "flaky-v1"
+
+            def complete(self, messages, **_kw):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise ModelTimeout("transient gateway timeout")
+                return Completion(
+                    text=json.dumps({"summary": "ok", "ops": [{"op": "write", "path": "app.py", "content": "X = 9\n"}]}),
+                    model="flaky-v1",
+                    prompt_tokens=60,
+                    completion_tokens=40,
+                )
+
+        reg2 = ToolRegistry()
+        register_coding_repo_tool(
+            reg2,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ModelWorker(_FlakyClient(), budget=TokenBudget(max_tokens_per_step=5000, max_tokens_per_run=10000)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_retry = ToolExecutor(reg2, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(call_id="retry-timeout", tool_name="coding_repo", arguments={"repo_path": str(repo2), "goal": "set X=9", "target_paths": ["app.py"], "max_attempts": 2}),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert res_retry.ok and calls["n"] == 2
+        assert "X = 9" in (repo2 / "app.py").read_text(encoding="utf-8")
+
+        class _BudgetFailClient:
+            model = "exhausted-v1"
+
+            def complete(self, messages, **_kw):
+                raise ModelBudgetExceeded("hard cap hit")
+
+        reg_bud = ToolRegistry()
+        register_coding_repo_tool(
+            reg_bud,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ModelWorker(_BudgetFailClient(), budget=TokenBudget(max_tokens_per_step=5000, max_tokens_per_run=10000)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_bud = ToolExecutor(reg_bud, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(call_id="bud-fail", tool_name="coding_repo", arguments={"repo_path": str(repo2), "goal": "fail budget", "target_paths": ["app.py"], "max_attempts": 3}),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not res_bud.ok and res_bud.extra.get("run_id", "").startswith("run_")
+        bud_receipt = json.loads(res_bud.output)
+        assert bud_receipt["attempts_used"] == 1  # Fails closed without wasting retries on budget exhaustion.
+
+        # 3. Git rename (delete old.py + create similar broken new.py) is NOT mangled and catches syntax error; valid delete+create succeeds.
+        repo3 = tmp_path / "projects/r3"
+        base_body = "def greet(name):\n    return f'hello {name}'\n"
+        _init_git_repo(repo3, {"old.py": base_body})
+        reg3_bad = ToolRegistry()
+        register_coding_repo_tool(
+            reg3_bad,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(
+                ops=(
+                    FileOp(op="delete", path="old.py"),
+                    FileOp(op="write", path="new.py", content=base_body + "def broken(:\n"),
+                )
+            ),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_ren_bad = ToolExecutor(reg3_bad, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(call_id="ren-bad", tool_name="coding_repo", arguments={"repo_path": str(repo3), "goal": "rename", "target_paths": ["old.py", "new.py"]}),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not res_ren_bad.ok and "syntax check failed" in res_ren_bad.output
+
+        reg3_ok = ToolRegistry()
+        register_coding_repo_tool(
+            reg3_ok,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(
+                ops=(
+                    FileOp(op="delete", path="old.py"),
+                    FileOp(op="write", path="new.py", content=base_body),
+                )
+            ),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_ren_ok = ToolExecutor(reg3_ok, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(call_id="ren-ok", tool_name="coding_repo", arguments={"repo_path": str(repo3), "goal": "rename", "target_paths": ["old.py", "new.py"]}),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert res_ren_ok.ok and not (repo3 / "old.py").exists() and (repo3 / "new.py").is_file()
+
+
+def test_chain_b_operational_pause_does_not_block_triggers_and_recover_cleans_all_mission_substates(tmp_path: Path) -> None:
+    """P1-B1 + P1-B2 + P1-B3: Loop operational pause stays auto-resumable; recover_mission reconciles shares/triggers/outbox; standby resume emits zero phantom events."""
+    db_path = tmp_path / "dots.db"
+    ws_root = tmp_path / "ws"
+    with EventStore(db_path) as store:
+        identity = OwnerRegistry(store=store)
+        rt = DotsRuntime(store=store, workspace_root=ws_root, identity=identity, model_factory=lambda: ScriptedModel([]))
+        try:
+            # 1. Operational pause (`max_turns_reached`) during an `actor="owner"` session must NOT classify as `mission_paused_by_user`.
+            m_auto = rt.create_mission(objective="定时巡检", title="巡检任务")
+            from daedalus.harness.loop import LoopConfig
+
+            rt._model_factory = lambda: ScriptedModel(
+                [{"action": "tool_calls", "thought": "list", "tool_calls": [{"call_id": "l1", "tool_name": "fs_list", "arguments": {}}]}]
+            )
+            r_pause = rt.run_chat(m_auto.mission_id, message="检查进度", actor="owner", wait=True, config=LoopConfig(max_turns=1))
+            assert r_pause["result"]["status"] == RunState.PAUSED.value
+            assert r_pause["result"]["stop_reason"] == "max_turns_reached"
+            assert rt.missions.pause_block_reason(m_auto.mission_id) == ""
+
+            # 2. Standby instance cannot call resume_mission or emit phantom `mission_resumed` events.
+            standby = DotsRuntime(store=store, workspace_root=ws_root, identity=identity, model_factory=lambda: ScriptedModel([]))
+            try:
+                assert standby.has_workspace_writer_lock is False
+                before_evts = len(rt.describe_mission(m_auto.mission_id)["events"])
+                with pytest.raises(DotsRuntimeError, match="owned by another active"):
+                    standby.resume_mission(m_auto.mission_id, actor="owner", wait=True)
+                after_evts = len(rt.describe_mission(m_auto.mission_id)["events"])
+                assert after_evts == before_evts  # ZERO phantom mission_resumed event!
+            finally:
+                standby.close()
+
+            # 3. Crashed RUNNING mission with stuck share (`processing`), trigger_run (`DISPATCHED`), and outbox (`PENDING` dispatching).
+            m_crash = rt.create_mission(objective="崩溃联动", title="崩溃联动")
+            sess, _ = rt.missions.start_session(m_crash.mission_id, actor="owner")
+            share_rec, _ = rt.shares.record_share(
+                mission_id=m_crash.mission_id,
+                title="崩溃中的分享",
+                rel_path="sources/crash.md",
+                source_app="WeChat",
+                url="",
+                text_preview="崩溃中的分享预览",
+                content_hash="h_crash",
+                blob_sha256="b_crash",
+                processing_status="queued",
+            )
+            rt.shares.claim_queued(m_crash.mission_id, limit=5)
+            trg = rt.create_trigger(mission_id=m_crash.mission_id, kind=TriggerKind.INTERVAL, schedule_or_pattern="3600", enabled=False)
+            with store.transaction() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO trigger_runs (
+                        run_id, trigger_id, dedup_key, mission_id, session_id,
+                        status, dispatch_status, execution_status,
+                        delivery_grade, output_paths_json, summary, error,
+                        started_at, finished_at
+                    ) VALUES ('trun_crash_1', ?, 'k1', ?, ?, 'DISPATCHED', 'DISPATCHED', 'RUNNING', '', '[]', '', '', '2026-12-17T00:00:00Z', '')
+                    """,
+                    (trg["trigger_id"], m_crash.mission_id, sess.session_id),
+                )
+            prep = rt.outbox.prepare(
+                ToolCall(call_id="c-crash", tool_name="webhook_send", arguments={"url": "https://example.com"}),
+                ToolSpec(name="webhook_send", description="hook", risk_level=ActionRiskLevel.EXTERNAL_MUTATING),
+                mission_id=m_crash.mission_id,
+                session_id=sess.session_id,
+                turn=1,
+                tainted_context=False,
+                require_approval=True,
+            )
+            rt.outbox.approve_and_claim(
+                prep.record.outbox_id,
+                approval_id="appr_crash_1",
+                expected_args_digest=prep.record.args_digest,
+                actor="owner",
+                instance_id=rt.instance_id,
+            )
+
+            rec_res = rt.recover_mission(m_crash.mission_id, actor="owner", reason="manual_recover")
+            assert rec_res["mission"]["status"] == RunState.PAUSED.value
+            assert rt.shares.get_shares_by_ids([share_rec.share_id])[0].processing_status == "paused"
+            assert rt.triggers.list_runs(trigger_id=trg["trigger_id"])[0].status == "RECONCILE_REQUIRED"
+            assert rt.outbox.get(prep.record.outbox_id).status is OutboxStatus.AWAITING_APPROVAL
+        finally:
+            rt.close()
+
+
+def test_chain_b_cancel_mission_cleans_approvals_shares_and_mobile_share_creates_fresh_inbox(tmp_path: Path) -> None:
+    """P1-B4: Cancelling a mission clears its pending approvals/shares, blocks approve_outbox, and future mobile shares create a fresh inbox."""
+    settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws")))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        dots = app.state.daedalus.dots
+        sh1 = client.post("/api/dots/mobile/share", json={"title": "第一条", "text": "内容A", "source_app": "WeChat", "auto_chat": False}).json()
+        inbox_id_1 = sh1["mission_id"]
+        dots.shares.upgrade_saved_to_queued(sh1["share_id"])
+        prep = dots.outbox.prepare(
+            ToolCall(call_id="c-can", tool_name="webhook_send", arguments={"url": "https://example.com"}),
+            ToolSpec(name="webhook_send", description="hook", risk_level=ActionRiskLevel.EXTERNAL_MUTATING),
+            mission_id=inbox_id_1,
+            session_id="sess-can",
+            turn=1,
+            tainted_context=False,
+            require_approval=True,
+        )
+        assert any(a["code"] == "pending_approvals" for a in client.get("/api/alerts").json()["alerts"])
+
+        assert client.post(f"/api/dots/missions/{inbox_id_1}/cancel", json={"actor": "owner", "reason": "done"}).status_code == 200
+        # Pending approval is rejected & cleared from /api/alerts; share marked failed; approve_outbox refuses terminal mission.
+        assert not any(a["code"] == "pending_approvals" for a in client.get("/api/alerts").json()["alerts"])
+        assert dots.shares.get_shares_by_ids([sh1["share_id"]])[0].processing_status == "failed"
+        assert client.post(f"/api/dots/approvals/{prep.record.outbox_id}/approve", json={"approved_by": "owner"}).status_code in {409, 422}
+
+        # New mobile share MUST create a new active inbox instead of attaching to the CANCELLED mission.
+        sh2 = client.post("/api/dots/mobile/share", json={"title": "第二条", "text": "内容B", "source_app": "WeChat", "auto_chat": False}).json()
+        assert sh2["mission_id"] != inbox_id_1
+        assert dots.missions.get_mission(sh2["mission_id"]).status is not RunState.CANCELLED
+
+
+def test_chain_b_cross_session_share_read_evidence_survives_pause_and_resume(tmp_path: Path) -> None:
+    """P1-B5: Share read in Session 1 before pause MUST transition to `processed` when Session 2 completes via resume_mission without re-reading."""
+    db_path = tmp_path / "dots.db"
+    ws_root = tmp_path / "ws"
+    with EventStore(db_path) as store:
+        rt = DotsRuntime(store=store, workspace_root=ws_root, identity=OwnerRegistry(store=store), model_factory=lambda: ScriptedModel([]))
+        try:
+            sh = rt.handle_mobile_share(title="会议纪要", text="明天上午10点评审架构", source_app="Lark", auto_chat=False)
+            mid = sh["mission_id"]
+            sid = sh["share_id"]
+            rel_path = sh["share"]["rel_path"]
+            rt.shares.upgrade_saved_to_queued(sid)
+            claimed = rt.shares.claim_queued(mid, limit=5)
+            assert [c.share_id for c in claimed] == [sid]
+
+            # Session 1 reads the exact share file, then hands off (PAUSED) -> share becomes `paused`.
+            rt._model_factory = lambda: ScriptedModel(
+                [
+                    {"action": "tool_calls", "thought": "read share", "tool_calls": [{"call_id": "r1", "tool_name": "fs_read", "arguments": {"path": rel_path}}]},
+                    {"action": "handoff", "thought": "pause for review", "reason": "session_handoff"},
+                ]
+            )
+            r1 = rt.run_chat(mid, message="先读一下分享内容", wait=True, share_batch_ids=(sid,))
+            assert r1["result"]["status"] == RunState.PAUSED.value
+            assert rt.shares.get_shares_by_ids([sid])[0].processing_status == "paused"
+
+            # Session 2 resumes via resume_mission and completes directly WITHOUT re-reading the file.
+            rt._model_factory = lambda: ScriptedModel([{"action": "final", "thought": "done", "answer": "已整理：明天上午10点评审架构。"}])
+            r2 = rt.resume_mission(mid, actor="owner", reason="continue", wait=True)
+            assert r2["result"]["status"] == RunState.COMPLETED.value
+            assert rt.shares.get_shares_by_ids([sid])[0].processing_status == "processed"
+        finally:
+            rt.close()
+
+
+def test_chain_c_full_workspace_backup_restore_companions_skip_unchanged_and_live_restore_guard(tmp_path: Path) -> None:
+    """P1-C1 + P1-C4: Backup/restore covers companion WAL DBs (`mobile.db`, `radar.db`), `mobile_devices.json`, `blobs/`; `skip_if_unchanged` tracks commitments; live `/api/restore` returns 409; `/mobile/status` returns `authenticated_device_id`."""
+    settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws")))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        # 1. Pair mobile device & verify authenticated_device_id is hydrated on /api/dots/mobile/status.
+        paired = client.post("/api/dots/mobile/devices", json={"name": "Pixel-Test", "platform": "android"}).json()
+        dev_id = paired["device"]["device_id"]
+        dev_tok = paired["token"]
+        st_res = client.get("/api/dots/mobile/status", headers={"Authorization": f"Bearer {dev_tok}"})
+        assert st_res.status_code == 200 and st_res.json().get("authenticated_device_id") == dev_id
+
+        # 2. Populate daedalus.db, mobile.db, radar.db, and blobs/.
+        mid = client.post("/api/dots/missions", json={"objective": "备份联动", "title": "备份联动"}).json()["mission"]["mission_id"]
+        act = client.post(
+            "/api/dots/mobile/actions",
+            json={"device_id": dev_id, "target_app": "WeChat", "action_kind": "tap_text", "payload": {"text": "发送"}, "reason": "backup_test"},
+        ).json()["action"]
+        rad_res = client.post("/api/dots/radar/ingest", json={"title": "备份雷达项", "outcome": "已产出", "source_kind": "local_agent"})
+        assert rad_res.status_code == 201
+        blob_ref = app.state.daedalus.dots.blob_store.put_text("important blob payload")
+
+        # 3. Live POST /api/restore MUST refuse with HTTP 409 while server holds open DB handles.
+        b1 = create_backup(settings.workspace, label="first")
+        assert b1.verified and not b1.reused
+        live_restore = client.post("/api/restore", json={"source": b1.path, "force": True})
+        assert live_restore.status_code == 409
+
+        # 4. Non-event table mutation (commitments) MUST bust `skip_if_unchanged=True`.
+        client.post(
+            "/api/dots/commitments",
+            json={"title": "提交报销单", "mission_id": mid, "due_at": "2026-12-20T08:00:00Z", "reminder_at": "2026-12-19T08:00:00Z"},
+        )
+        b2 = create_backup(settings.workspace, label="after-cmt", skip_if_unchanged=True)
+        assert b2.verified and not b2.reused and b2.path != b1.path
+        b3 = create_backup(settings.workspace, label="unchanged", skip_if_unchanged=True)
+        assert b3.reused and b3.path == b2.path
+
+    # Server is now closed -> wipe primary DB (leaving an orphaned stale -wal!), companion DBs, devices, and blobs.
+    ws_root = settings.workspace.root_path
+    settings.workspace.database_path.unlink()
+    settings.workspace.database_path.with_name("daedalus.db-wal").write_bytes(b"corrupt-stale-wal")
+    (ws_root / "mobile/mobile.db").unlink()
+    (ws_root / "radar/radar.db").unlink()
+    (ws_root / ".service/mobile_devices.json").unlink()
+    for p in list((ws_root / "blobs").rglob("*")):
+        if p.is_file():
+            p.unlink()
+
+    restored = restore_backup(settings.workspace, source=b2.path, force=True)
+    assert restored.verified
+
+    # Re-open app and verify EVERY restored artifact across all 4 stores!
+    app2 = create_app(settings)
+    with TestClient(app2) as client2:
+        assert any(c["title"] == "提交报销单" for c in client2.get("/api/dots/commitments").json()["commitments"])
+        assert any(a["action_id"] == act["action_id"] for a in client2.get("/api/dots/mobile/actions").json()["actions"])
+        assert client2.get("/api/dots/mobile/status", headers={"Authorization": f"Bearer {dev_tok}"}).json().get("authenticated_device_id") == dev_id
+        assert app2.state.daedalus.dots.blob_store.get_text(blob_ref.sha256) == "important blob payload"
+        with sqlite3.connect(ws_root / "radar/radar.db") as rconn:
+            assert rconn.execute("SELECT COUNT(*) FROM radar_items WHERE title = '备份雷达项'").fetchone()[0] == 1
+
+
+def test_chain_c_long_filename_share_mount_verified_citation_terminal_commitment_and_legacy_partial_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-C2 + P1-C3: 105-char shared filename mounts cleanly & passes VERIFIED citation audit; terminal commitment never re-schedules reminder; legacy stop aborts on partial detail failure + backup failure."""
+    db_path = tmp_path / "dots.db"
+    ws_root = tmp_path / "ws"
+    with EventStore(db_path) as store:
+        rt = DotsRuntime(store=store, workspace_root=ws_root, identity=OwnerRegistry(store=store), model_factory=lambda: ScriptedModel([]))
+        try:
+            long_fname = ("a" * 100) + ".md"  # 103 chars -> with 44-char prefix previously overflowed 120-char limit!
+            sh = rt.handle_mobile_share(title="长文件名素材", text="核心结论：延迟降低 45%。", filename=long_fname, source_app="Android", auto_chat=False)
+            m2 = rt.create_mission(objective="引用长文件名素材生成报告", title="长文件名引用")
+            mounted = mount_shared_sources_to_mission(rt, m2.mission_id, [sh["share_id"]])
+            assert len(mounted) == 1
+            mounted_rel = mounted[0]["mounted_rel_path"]
+            mounted_sha = mounted[0]["mounted_sha256"]
+            assert len(Path(mounted_rel).name) <= 120
+
+            draft_body = f"# 报告\n- 延迟降低 45% [来源: {mounted_rel} @{short_hash(mounted_sha)}]。\n"
+            rt._model_factory = lambda: ScriptedModel(
+                [
+                    {"action": "tool_calls", "thought": "write draft", "tool_calls": [{"call_id": "w1", "tool_name": "fs_write", "arguments": {"path": "drafts/out.md", "content": draft_body}}]},
+                    {"action": "final", "thought": "done", "answer": "已写入 drafts/out.md。"},
+                ]
+            )
+            r = rt.run_chat(m2.mission_id, message="整理 drafts/out.md", wait=True)
+            assert r["delivery"]["grade"] == "VERIFIED"
+
+            # Terminal commitment with reminder_at supplied MUST keep reminder_status == "cancelled".
+            cmt = rt.create_commitment(title="完成事项", mission_id=m2.mission_id, reminder_at="2026-12-20T08:00:00Z")
+            upd = rt.update_commitment(cmt["commitment_id"], status="completed", reminder_at="2026-12-21T08:00:00Z")
+            assert upd["status"] == "completed" and upd["reminder_status"] == "cancelled"
+        finally:
+            rt.close()
+
+    # Legacy stop: /api/runs succeeds with 1 run, /api/runs/{id}/specs fails, /api/backup fails -> MUST abort SIGTERM even if /api/dots/missions works!
+    settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws_leg")))
+    sig_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(legacy, "listening_pid", lambda _port: 999888)
+    monkeypatch.setattr(legacy, "process_identity", lambda _pid: "id-1")
+    monkeypatch.setattr(legacy, "running", lambda _pid: False)
+    monkeypatch.setattr(legacy.os, "kill", lambda pid, sig: sig_calls.append((pid, sig)))
+
+    def _partial_http(_settings, path: str, *, post: bool = False):
+        if path == "/api/health":
+            return {"status": "ok", "dispatcher": {}, "workspace": "/old"}
+        if path == "/openapi.json":
+            return {"info": {"title": "Daedalus"}}
+        if path == "/api/runs":
+            return {"runs": [{"run_id": "r-partial"}]}
+        if path.startswith("/api/runs/r-partial"):
+            raise DaedalusError("detail fetch timed out")
+        if path == "/api/dots/missions":
+            return {"missions": []}
+        if path.startswith("/api/backup"):
+            raise DaedalusError("backup failed")
+        raise AssertionError(f"unexpected path {path}")
+
+    monkeypatch.setattr(legacy, "http_json", _partial_http)
+    with pytest.raises(DaedalusError, match="已中止停机"):
+        legacy.stop_legacy(settings)
+    assert sig_calls == []

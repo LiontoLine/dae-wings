@@ -893,8 +893,15 @@ def dots_router(state: Any) -> APIRouter:
         return {"report": _dots().build_daily_report(day_iso=day, scan=scan, include_remote=fetch_remote, push=push)}
 
     @router.get("/mobile/status")
-    def get_mobile_status() -> dict[str, Any]:
-        return _dots().get_mobile_status()
+    def get_mobile_status(request: Request) -> dict[str, Any]:
+        payload = _dots().get_mobile_status()
+        guard = getattr(request.app.state, "access", None)
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        if guard is not None and auth_hdr.lower().startswith("bearer "):
+            dev_id = guard.resolve_device_id(auth_hdr[7:].strip())
+            if dev_id:
+                payload["authenticated_device_id"] = dev_id
+        return payload
 
     @router.get("/mobile/devices")
     def list_mobile_devices(request: Request) -> dict[str, Any]:

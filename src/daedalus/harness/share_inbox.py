@@ -452,14 +452,54 @@ class ShareInboxStore:
         ).fetchall()
         return [ShareItem.from_row(r) for r in rows]
 
-    def recover_orphaned_processing(self) -> list[str]:
-        """Recover crash-orphaned `processing` shares back to `queued` on startup/takeover."""
+    def recover_orphaned_processing(self, *, mission_id: str = "", target_status: str = "queued") -> list[str]:
+        """Recover crash-orphaned `processing` shares back to `target_status` (`queued` or `paused`)."""
+        clean_mid = str(mission_id or "").strip()
+        next_status = target_status if target_status in {"queued", "paused"} else "queued"
         with self.store.transaction() as conn:
-            rows = conn.execute("SELECT share_id FROM share_items WHERE processing_status = 'processing'").fetchall()
+            if clean_mid:
+                rows = conn.execute(
+                    "SELECT share_id FROM share_items WHERE processing_status = 'processing' AND mission_id = ?",
+                    (clean_mid,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT share_id FROM share_items WHERE processing_status = 'processing'").fetchall()
             if not rows:
                 return []
             ids = [str(r["share_id"]) for r in rows]
-            conn.execute("UPDATE share_items SET processing_status = 'queued' WHERE processing_status = 'processing'")
+            if clean_mid:
+                conn.execute(
+                    "UPDATE share_items SET processing_status = ? WHERE processing_status = 'processing' AND mission_id = ?",
+                    (next_status, clean_mid),
+                )
+            else:
+                conn.execute("UPDATE share_items SET processing_status = ? WHERE processing_status = 'processing'", (next_status,))
+            return ids
+
+    def fail_active_for_mission(self, mission_id: str) -> list[str]:
+        """Mark all non-terminal (`queued`/`paused`/`awaiting_approval`/`processing`) shares on a cancelled mission as `failed`."""
+        clean_mid = str(mission_id or "").strip()
+        if not clean_mid:
+            return []
+        with self.store.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT share_id FROM share_items
+                WHERE mission_id = ? AND processing_status IN ('queued', 'paused', 'awaiting_approval', 'processing')
+                """,
+                (clean_mid,),
+            ).fetchall()
+            if not rows:
+                return []
+            ids = [str(r["share_id"]) for r in rows]
+            conn.execute(
+                """
+                UPDATE share_items
+                SET processing_status = 'failed'
+                WHERE mission_id = ? AND processing_status IN ('queued', 'paused', 'awaiting_approval', 'processing')
+                """,
+                (clean_mid,),
+            )
             return ids
 
     def upgrade_saved_to_queued(self, share_id: str) -> ShareItem | None:

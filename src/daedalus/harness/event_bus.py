@@ -228,7 +228,7 @@ class MissionEventBus:
         authorized: dict[str, bool] = {}
         for evt in self.events_after(mission_id, 0):
             p = evt.payload
-            if evt.event_type == "tool_result":
+            if evt.event_type in {"tool_result", "approved_tool_executed"}:
                 digest = str(p.get("blob_sha256") or "").strip().lower()
                 if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
                     tainted = bool(p.get("tainted", False))

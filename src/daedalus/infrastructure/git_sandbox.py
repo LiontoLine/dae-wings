@@ -232,7 +232,7 @@ class GitSandbox:
         ).stdout.strip()
         numstat = _git(
             self.worktree_path,
-            ["diff", "--cached", "--numstat", self.base_commit],
+            ["-c", "core.quotepath=false", "diff", "--cached", "--no-renames", "--numstat", self.base_commit],
             check=True,
         ).stdout
         files: list[str] = []

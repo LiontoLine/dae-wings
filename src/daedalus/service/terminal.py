@@ -99,8 +99,18 @@ def _inspect_mission(settings, mission_id: str, output) -> dict:
             print("待继续：" + "；".join(pending[:3])[:240], file=output)
         if blockers:
             print("当前阻塞：" + "；".join(blockers[:3])[:240], file=output)
-    elif isinstance(payload.get("latest_handoff"), dict) and payload["latest_handoff"].get("summary"):
-        print("最近进度摘要：" + str(payload["latest_handoff"]["summary"])[:240], file=output)
+    elif isinstance(payload.get("latest_delivery"), dict) and payload["latest_delivery"].get("grade_label"):
+        deliv = payload["latest_delivery"]
+        reasons = "；".join(str(r) for r in (deliv.get("reasons") or [])[:2] if str(r).strip())
+        suffix = f"（{reasons}）" if reasons else ""
+        print(f"最近交付核验：{deliv['grade_label']}{suffix}"[:240], file=output)
+    elif isinstance(payload.get("sessions"), list) and payload["sessions"]:
+        last_sess = payload["sessions"][-1]
+        if isinstance(last_sess, dict):
+            print(
+                f"最近会话：{last_sess.get('session_id', '')} · {last_sess.get('status', 'UNKNOWN')} · 轮次 {last_sess.get('turn_count', 0)}",
+                file=output,
+            )
     linked_runs = payload.get("linked_coding_runs") or []
     if linked_runs:
         print("关联编码记录：" + ", ".join(str(r) for r in linked_runs[:5]), file=output)

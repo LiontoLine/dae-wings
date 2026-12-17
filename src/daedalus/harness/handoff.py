@@ -1564,17 +1564,53 @@ class MissionManager:
             if m_row is None:
                 raise HandoffError(f"unknown mission_id: {mission_id!r}")
             mission = MissionRecord.from_row(m_row)
-            if mission.status is not RunState.RUNNING or not mission.active_session_id:
+            if mission.status is not RunState.RUNNING:
                 raise HandoffError(f"mission {mission_id!r} is not RUNNING (status={mission.status.value})")
             if expected_session_id and mission.active_session_id != expected_session_id:
                 raise HandoffError(
                     f"mission {mission_id!r} active_session_id={mission.active_session_id!r} "
                     f"does not match expected_session_id={expected_session_id!r}"
                 )
-            s_row = conn.execute(
-                "SELECT * FROM sessions WHERE session_id = ?",
-                (mission.active_session_id,),
-            ).fetchone()
+            s_row = (
+                conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?",
+                    (mission.active_session_id,),
+                ).fetchone()
+                if mission.active_session_id
+                else None
+            )
+            if s_row is None:
+                # Mission was left RUNNING without a valid session row (corrupted/interrupted cold start).
+                next_state = resolve_run_transition(mission.status, "RunPaused")
+                conn.execute(
+                    "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
+                    (next_state.value, now, mission_id),
+                )
+                self._append_mission_event(
+                    mission_id=mission_id,
+                    execution_id=mission.active_session_id or mission_id,
+                    event_type="MissionPaused",
+                    actor=actor,
+                    payload={"session_id": mission.active_session_id, "reason": reason, "recovered": True},
+                )
+                updated_mission = MissionRecord.from_row(
+                    conn.execute("SELECT * FROM missions WHERE mission_id = ?", (mission_id,)).fetchone()
+                )
+                synthetic = SessionRecord(
+                    session_id=mission.active_session_id or "",
+                    mission_id=mission_id,
+                    parent_session_id="",
+                    status=next_state,
+                    spec_digest="",
+                    progress_blob_sha256="",
+                    tainted=False,
+                    turn_count=0,
+                    tokens_used=0,
+                    started_at=mission.created_at,
+                    finished_at=now,
+                    updated_at=now,
+                )
+                return synthetic, updated_mission
             session = SessionRecord.from_row(s_row)
             next_state = resolve_run_transition(mission.status, "RunPaused")
 

@@ -56,14 +56,19 @@ class WingsApiClient(private val store: PrefsStore) {
         url: String,
         sourceApp: String,
         autoChat: Boolean = true,
+        clientShareId: String = "",
     ): Boolean {
         return try {
             val payload = JSONObject()
-                .put("title", title)
-                .put("text", text)
-                .put("url", url)
-                .put("source_app", sourceApp)
+                .put("title", title.trim().take(WingsProtocol.MAX_SHARE_TITLE_CHARS))
+                .put("text", text.trim().take(WingsProtocol.MAX_SHARE_TEXT_CHARS))
+                .put("url", url.trim().take(WingsProtocol.MAX_SHARE_URL_CHARS))
+                .put("source_app", sourceApp.trim().take(WingsProtocol.MAX_SHARE_SOURCE_APP_CHARS))
                 .put("auto_chat", autoChat)
+            val cleanShareId = clientShareId.trim().take(120)
+            if (cleanShareId.isNotEmpty()) {
+                payload.put("client_share_id", cleanShareId)
+            }
             val req = buildRequest("/api/dots/mobile/share")
                 .post(payload.toString().toRequestBody(jsonType))
                 .build()
@@ -81,11 +86,11 @@ class WingsApiClient(private val store: PrefsStore) {
     ): Boolean {
         return try {
             val payload = JSONObject()
-                .put("device_id", store.deviceName)
-                .put("app_package", appPackage)
-                .put("app_label", appLabel)
-                .put("title", title)
-                .put("body", body)
+                .put("device_id", store.effectiveDeviceId().trim().take(WingsProtocol.MAX_NOTIF_DEVICE_ID_CHARS))
+                .put("app_package", appPackage.trim().take(WingsProtocol.MAX_NOTIF_APP_PACKAGE_CHARS))
+                .put("app_label", appLabel.trim().take(WingsProtocol.MAX_NOTIF_APP_LABEL_CHARS))
+                .put("title", title.trim().take(WingsProtocol.MAX_NOTIF_TITLE_CHARS))
+                .put("body", body.trim().take(WingsProtocol.MAX_NOTIF_BODY_CHARS))
             val req = buildRequest("/api/dots/mobile/notifications")
                 .post(payload.toString().toRequestBody(jsonType))
                 .build()

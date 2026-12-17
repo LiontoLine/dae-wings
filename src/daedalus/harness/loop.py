@@ -33,7 +33,8 @@ from daedalus.harness.context_engine import (
     EvidenceLedger,
     WorkingTurnRecord,
 )
-from daedalus.harness.contracts import MemoryLayer, MissionConstraints, ProgressArtifact, ToolCall
+from pathlib import Path
+from daedalus.harness.contracts import MemoryLayer, MissionConstraints, PauseReason, ProgressArtifact, ToolCall
 from daedalus.harness.handoff import (
     ColdStartBundle,
     HandoffDriftError,
@@ -702,6 +703,8 @@ class AgentLoop:
                         written_path = str(call.arguments.get("path") or "").strip()
                         if written_path and written_path not in artifacts_written:
                             artifacts_written.append(written_path)
+                    elif call.tool_name == "coding_repo":
+                        self._collect_coding_written_artifacts(call, res, bundle.mission.workspace_root, artifacts_written)
                 session_tainted = session_tainted or res.tainted
                 self._active_tainted = session_tainted
                 ledger.record_tool_observation(call, res, turn=0)
@@ -713,6 +716,7 @@ class AgentLoop:
                     outbox_id=outbox_id,
                     tool_name=call.tool_name,
                     ok=res.ok,
+                    tainted=res.tainted,
                     blob_sha256=res.blob_sha256,
                     coding_run_id=str(res.extra.get("run_id") or ""),
                 )
@@ -766,6 +770,10 @@ class AgentLoop:
                     )
                 )
             except ModelBudgetExceeded:
+                hit_budget = True
+            if total_tokens >= effective_max_tokens or (
+                budget.max_tokens_per_run > 0 and budget.run_used >= budget.max_tokens_per_run
+            ):
                 hit_budget = True
             return spent, hit_budget
 
@@ -1066,7 +1074,7 @@ class AgentLoop:
 
                 if parsed.action == "handoff":
                     target_status = RunState.PAUSED
-                    stop_reason = parsed.reason or "model_handoff"
+                    stop_reason = parsed.reason or PauseReason.SESSION_HANDOFF.value
                     traces.append(
                         TurnTrace(
                             turn=turn,
@@ -1174,6 +1182,7 @@ class AgentLoop:
                         ok=res.ok,
                         tainted=res.tainted,
                         blob_sha256=res.blob_sha256,
+                        path=str(call.arguments.get("path") or "") if call.tool_name in {"fs_read", "source_read"} else "",
                         coding_run_id=str(res.extra.get("run_id") or ""),
                         output_preview=redact_text(str(res.output or ""))[:420],
                         error=redact_text(str(res.error or ""))[:220],
@@ -1215,6 +1224,8 @@ class AgentLoop:
                             written_path = str(call.arguments.get("path") or "").strip()
                             if written_path and written_path not in artifacts_written:
                                 artifacts_written.append(written_path)
+                        elif call.tool_name == "coding_repo":
+                            self._collect_coding_written_artifacts(call, res, bundle.mission.workspace_root, artifacts_written)
                     else:
                         sig = (call.tool_name, call.args_digest(), res.error[:120])
                         failure_counts[sig] = failure_counts.get(sig, 0) + 1
@@ -1251,7 +1262,7 @@ class AgentLoop:
                     break
                 if not _safe_checkpoint_turn(
                     turn_count=turn,
-                    tokens_delta=turn_tokens,
+                    tokens_delta=max(0, total_tokens - persisted_tokens),
                     progress=current_progress,
                     summary=f"tools:{','.join(c.tool_name for c in calls_to_run)}",
                 ):
@@ -1311,6 +1322,7 @@ class AgentLoop:
                 stop_reason = ext_rs_h
         if not externally_stopped:
             try:
+                handoff_actor = "agent_loop" if target_status is RunState.PAUSED else actor
                 _sess, _mission, progress_sha = self.missions.record_handoff(
                     session.session_id,
                     current_progress,
@@ -1319,7 +1331,7 @@ class AgentLoop:
                     tokens_used_total=total_tokens,
                     tainted=session_tainted,
                     reason=stop_reason,
-                    actor=actor,
+                    actor=handoff_actor,
                 )
                 persisted_tokens = max(persisted_tokens, total_tokens)
             except HandoffDriftError:
@@ -1422,6 +1434,38 @@ class AgentLoop:
             tools_executed=tools_executed_count,
             tools_succeeded=tools_succeeded_count,
         )
+
+    @staticmethod
+    def _collect_coding_written_artifacts(
+        call: ToolCall,
+        res: Any,
+        workspace_root: str,
+        artifacts_written: list[str],
+    ) -> None:
+        try:
+            receipt = json.loads(str(res.output or "{}"))
+        except (ValueError, TypeError):
+            return
+        if not isinstance(receipt, dict):
+            return
+        changed = receipt.get("changed_files")
+        if not isinstance(changed, list):
+            return
+        repo_raw = str(call.arguments.get("repo_path") or "").strip()
+        ws_path = Path(workspace_root).resolve() if workspace_root else None
+        repo_path = Path(repo_raw).expanduser().resolve() if repo_raw else None
+        for rel in changed:
+            text = str(rel or "").strip()
+            if not text:
+                continue
+            recorded = text
+            if ws_path is not None and repo_path is not None:
+                try:
+                    recorded = (repo_path / text).resolve().relative_to(ws_path).as_posix()
+                except ValueError:
+                    recorded = text
+            if recorded and recorded not in artifacts_written:
+                artifacts_written.append(recorded)
 
 
 def make_tool_call(

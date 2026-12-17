@@ -72,6 +72,15 @@ interface ActionResultQueueStorage {
 object WingsProtocol {
     const val MAX_RESULT_SUMMARY_CHARS = 500
     const val MAX_ERROR_CHARS = 300
+    const val MAX_SHARE_TITLE_CHARS = 200
+    const val MAX_SHARE_TEXT_CHARS = 32_000
+    const val MAX_SHARE_URL_CHARS = 1_000
+    const val MAX_SHARE_SOURCE_APP_CHARS = 60
+    const val MAX_NOTIF_DEVICE_ID_CHARS = 64
+    const val MAX_NOTIF_APP_PACKAGE_CHARS = 120
+    const val MAX_NOTIF_APP_LABEL_CHARS = 48
+    const val MAX_NOTIF_TITLE_CHARS = 160
+    const val MAX_NOTIF_BODY_CHARS = 400
     const val STATE_PENDING_UPLOAD = "PENDING_UPLOAD"
     const val STATE_CONFLICT = "CONFLICT_NEEDS_RECONCILE"
 

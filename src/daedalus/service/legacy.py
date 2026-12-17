@@ -52,12 +52,19 @@ def running(pid: int) -> bool:
 
 
 def http_json(settings, path: str, *, post=False):
+    from daedalus.service.access import owner_headers
+
     host = settings.service.host
     if host in {"0.0.0.0", "::"}:
         host = "127.0.0.1"
     if ":" in host:
         host = "[" + host + "]"
-    request = urllib.request.Request(f"http://{host}:{settings.service.port}{path}", method="POST" if post else "GET")
+    headers = owner_headers(settings) if getattr(settings.service, "auth_required", False) else {}
+    request = urllib.request.Request(
+        f"http://{host}:{settings.service.port}{path}",
+        headers=headers,
+        method="POST" if post else "GET",
+    )
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as response:
             raw = response.read(32 * 1024 * 1024 + 1)
@@ -119,19 +126,30 @@ def stop_legacy(settings, *, wait_timeout=35) -> dict | None:
     # This view is NOT called a database backup and never authorises an automatic resume.
     records: dict[str, object] = {"health": health, "runs": {"runs": []}, "details": {}}
     captured_state = False
+    runs_payload = None
     try:
         runs_payload = http_json(settings, "/api/runs")
+    except (OSError, ValueError, DaedalusError):
+        runs_payload = None
+    if runs_payload is not None:
         records["runs"] = runs_payload
         details: dict[str, object] = {}
+        detail_errors: dict[str, str] = {}
         for row in runs_payload.get("runs", []):
             run_id = str(row["run_id"])
             prefix = "/api/runs/" + urllib.parse.quote(run_id, safe="")
-            details[run_id] = {
-                name: http_json(settings, prefix + suffix) for name, suffix in (("run", ""), ("specs", "/specs"), ("audit", "/audit"))
-            }
+            try:
+                details[run_id] = {
+                    name: http_json(settings, prefix + suffix) for name, suffix in (("run", ""), ("specs", "/specs"), ("audit", "/audit"))
+                }
+            except (OSError, ValueError, DaedalusError) as err:
+                detail_errors[run_id] = str(err)
         records["details"] = details
-        captured_state = True
-    except (OSError, ValueError, DaedalusError):
+        if detail_errors:
+            records["detail_errors"] = detail_errors
+        else:
+            captured_state = True
+    else:
         try:
             records["missions"] = http_json(settings, "/api/dots/missions")
             captured_state = True

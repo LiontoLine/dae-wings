@@ -250,7 +250,7 @@ class ToolExecutor:
             )
 
         active_outbox_id = ""
-        if decision.requires_outbox or decision.requires_approval:
+        if approved_outbox_id or decision.requires_outbox or decision.requires_approval:
             if self.outbox is None:
                 return ToolResult(
                     call_id=call.call_id,

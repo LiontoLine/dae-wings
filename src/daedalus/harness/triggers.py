@@ -22,6 +22,7 @@ Safety & resilience guardrails:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from collections.abc import Callable, Sequence
@@ -616,6 +617,7 @@ class TriggerDaemon:
     def reconcile_orphaned_dispatched(
         self,
         *,
+        mission_id: str = "",
         actor: str = "startup_reconcile",
     ) -> list[dict[str, Any]]:
         """Mark crash-orphaned `DISPATCHED` trigger runs as `RECONCILE_REQUIRED`/`INTERRUPTED`.
@@ -623,9 +625,16 @@ class TriggerDaemon:
         Must only be invoked by an instance holding the workspace writer lock.
         """
         now_iso = utc_now()
+        clean_mid = str(mission_id or "").strip()
         reconciled: list[dict[str, Any]] = []
         with self.store.transaction() as conn:
-            rows = conn.execute("SELECT * FROM trigger_runs WHERE status = 'DISPATCHED' ORDER BY started_at ASC").fetchall()
+            if clean_mid:
+                rows = conn.execute(
+                    "SELECT * FROM trigger_runs WHERE status = 'DISPATCHED' AND mission_id = ? ORDER BY started_at ASC",
+                    (clean_mid,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM trigger_runs WHERE status = 'DISPATCHED' ORDER BY started_at ASC").fetchall()
             for r in rows:
                 run_id = str(r["run_id"])
                 trigger_id = str(r["trigger_id"])
@@ -1463,15 +1472,17 @@ class TriggerDaemon:
                 ),
             )
             if (not ok or final_status == "SKIPPED") and rollback_fire_count and prev_status == "DISPATCHED":
-                # Do NOT count failed or skipped launches as completed daily executions.
+                # Do NOT count failed or skipped launches as completed daily executions, and release dedup_key for retry.
+                run_dedup = str(row["dedup_key"] or "")
                 conn.execute(
                     """
                     UPDATE triggers
                     SET fires_today = CASE WHEN fires_today > 0 THEN fires_today - 1 ELSE 0 END,
+                        last_dedup_key = CASE WHEN last_dedup_key = ? THEN '' ELSE last_dedup_key END,
                         updated_at = ?
                     WHERE trigger_id = ?
                     """,
-                    (now_iso, trigger_id),
+                    (run_dedup, now_iso, trigger_id),
                 )
             updated_row = conn.execute(
                 "SELECT * FROM trigger_runs WHERE run_id = ?",
@@ -1581,9 +1592,13 @@ class TriggerDaemon:
             self._stop_event.clear()
 
             def _loop() -> None:
+                log = logging.getLogger("daedalus.harness.triggers")
                 while not self._stop_event.wait(self.poll_interval_sec):
                     if not self.kill_switch_active:
-                        self.tick()
+                        try:
+                            self.tick()
+                        except Exception:  # noqa: BLE001 - background daemon must survive transient tick errors
+                            log.exception("trigger daemon tick failed")
 
             self._thread = threading.Thread(
                 target=_loop,

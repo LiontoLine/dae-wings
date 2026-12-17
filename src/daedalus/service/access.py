@@ -295,6 +295,24 @@ class AccessControl:
                     pass
             return True
 
+    def resolve_device_id(self, token: str) -> str:
+        """Return the registered `device_id` matching a valid non-revoked mobile device token, or empty string."""
+        if not isinstance(token, str) or not token.startswith("dwdev_") or len(token) > 128:
+            return ""
+        cand_sha = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self._lock:
+            try:
+                rows = self._load_devices_locked()
+            except ConfigError:
+                return ""
+            for row in rows:
+                if row.get("revoked"):
+                    continue
+                stored = str(row.get("token_sha256") or "")
+                if len(stored) == 64 and hmac.compare_digest(cand_sha, stored):
+                    return str(row.get("device_id") or "")
+        return ""
+
     @staticmethod
     def local(request):
         return bool(request.client and loopback(request.client.host) and loopback(request.url.hostname or ""))

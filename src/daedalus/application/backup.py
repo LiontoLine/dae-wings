@@ -142,17 +142,133 @@ def _verify(path: Path) -> _Verification:
         connection.close()
 
 
-def _source_state(path: Path) -> tuple[int, str, int]:
-    """Return `(event_count, last_event_id, schema_version)` of the live database."""
+def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
+    """Return `(event_count, last_event_id, schema_version, state_fingerprint)` of the live workspace."""
+    path = workspace.database_path
     connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     try:
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         events = int(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
         last_row = connection.execute("SELECT event_id FROM events ORDER BY rowid DESC LIMIT 1").fetchone()
-        return events, (str(last_row["event_id"]) if last_row else ""), version
+        last_id = str(last_row["event_id"]) if last_row else ""
+        # Include non-event tables (commitments, share_items, action_feedback, action_executions)
+        # so skip_if_unchanged never drops mutations outside the `events` table.
+        extra_parts: list[str] = []
+        present = {str(r[0]) for r in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        for tbl, ts_col in (
+            ("commitments", "updated_at"),
+            ("action_feedback", "updated_at"),
+            ("action_executions", "updated_at"),
+            ("share_items", "received_at"),
+        ):
+            if tbl in present:
+                try:
+                    row = connection.execute(f"SELECT COUNT(*), COALESCE(MAX({ts_col}), '') FROM {tbl}").fetchone()
+                    extra_parts.append(f"{tbl}:{int(row[0])}:{row[1]}")
+                except sqlite3.DatabaseError:
+                    pass
     finally:
         connection.close()
+    root = workspace.root_path
+    for rel in ("mobile/mobile.db", "radar/radar.db", ".service/mobile_devices.json"):
+        fp = root / rel
+        if fp.is_file():
+            st = fp.stat()
+            extra_parts.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
+            wal = fp.with_name(fp.name + "-wal")
+            if wal.is_file():
+                wst = wal.stat()
+                extra_parts.append(f"{rel}-wal:{wst.st_size}:{wst.st_mtime_ns}")
+    blobs_dir = root / "blobs"
+    if blobs_dir.is_dir():
+        blob_count = sum(1 for p in blobs_dir.rglob("*") if p.is_file())
+        extra_parts.append(f"blobs:{blob_count}")
+    fingerprint = "|".join(extra_parts)
+    return events, last_id, version, fingerprint
+
+
+def _sqlite_backup_and_check(src_path: Path, dst_path: Path) -> str:
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(str(src_path))
+    try:
+        dst = sqlite3.connect(str(dst_path))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    check_conn = sqlite3.connect(f"file:{dst_path}?mode=ro", uri=True)
+    try:
+        return str(check_conn.execute("PRAGMA integrity_check").fetchone()[0])
+    finally:
+        check_conn.close()
+
+
+def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict[str, object]:
+    """Snapshot companion WAL SQLite stores (`mobile.db`, `radar.db`), `mobile_devices.json`, and `blobs/`."""
+    root = workspace.root_path
+    comp_root = target_dir / "companions"
+    recorded: dict[str, object] = {}
+    for key, rel in (("mobile_db", "mobile/mobile.db"), ("radar_db", "radar/radar.db")):
+        src = root / rel
+        if src.is_file():
+            dst = comp_root / rel
+            integrity = _sqlite_backup_and_check(src, dst)
+            if integrity != "ok":
+                raise BackupError(f"companion database {rel} failed integrity_check: {integrity}", path=str(dst))
+            recorded[key] = {"rel": rel, "integrity": integrity, "bytes": dst.stat().st_size}
+    dev_file = root / ".service" / "mobile_devices.json"
+    if dev_file.is_file():
+        dst = comp_root / ".service" / "mobile_devices.json"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(dev_file, dst)
+        try:
+            dst.chmod(0o600)
+        except OSError:
+            pass
+        recorded["mobile_devices"] = {"rel": ".service/mobile_devices.json", "bytes": dst.stat().st_size}
+    blobs_src = root / "blobs"
+    if blobs_src.is_dir():
+        blobs_dst = comp_root / "blobs"
+        shutil.copytree(blobs_src, blobs_dst, dirs_exist_ok=True, symlinks=False)
+        count = sum(1 for p in blobs_dst.rglob("*") if p.is_file())
+        recorded["blobs"] = {"rel": "blobs", "files": count}
+    return recorded
+
+
+def _restore_companions(workspace: WorkspaceSettings, snapshot_dir: Path, stamp: str) -> None:
+    comp_root = snapshot_dir / "companions"
+    if not comp_root.is_dir():
+        return
+    root = workspace.root_path
+    for rel in ("mobile/mobile.db", "radar/radar.db"):
+        src = comp_root / rel
+        if not src.is_file():
+            continue
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            dst.rename(dst.with_name(f"{dst.name}.replaced-{stamp}"))
+        for suffix in ("-wal", "-shm"):
+            sidecar = dst.with_name(dst.name + suffix)
+            if sidecar.exists():
+                sidecar.rename(dst.with_name(f"{dst.name}.replaced-{stamp}{suffix}"))
+        shutil.copy2(src, dst)
+    dev_src = comp_root / ".service" / "mobile_devices.json"
+    if dev_src.is_file():
+        dev_dst = root / ".service" / "mobile_devices.json"
+        dev_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(dev_src, dev_dst)
+        try:
+            dev_dst.chmod(0o600)
+        except OSError:
+            pass
+    blobs_src = comp_root / "blobs"
+    if blobs_src.is_dir():
+        blobs_dst = root / "blobs"
+        shutil.copytree(blobs_src, blobs_dst, dirs_exist_ok=True, symlinks=False)
 
 
 def _prune_old_backups(root: Path, *, max_keep: int) -> int:
@@ -184,14 +300,15 @@ def create_backup(
     if not source.is_file():
         raise BackupError(f"no database to back up at {source}", path=str(source))
 
+    live_events, live_last, live_version, live_fp = _source_state(workspace)
     if skip_if_unchanged and workspace.backups_path.is_dir():
-        live_events, live_last, live_version = _source_state(source)
         for existing in list_backups(workspace):
             if (
                 existing.get("verified") is True
                 and existing.get("events") == live_events
                 and existing.get("last_event_id") == live_last
                 and existing.get("schema_version") == live_version
+                and existing.get("state_fingerprint") == live_fp
             ):
                 db_path = Path(str(existing["path"])) / "daedalus.db"
                 if db_path.is_file():
@@ -240,6 +357,7 @@ def create_backup(
         src.close()
 
     verification = _verify(target)
+    companions = _snapshot_companions(workspace, target_dir)
     manifest_path = target_dir / "manifest.json"
     manifest_path.write_text(
         json.dumps(
@@ -250,6 +368,8 @@ def create_backup(
                 "events": verification.events,
                 "last_event_id": verification.last_event_id,
                 "schema_version": verification.schema_version,
+                "state_fingerprint": live_fp,
+                "companions": companions,
                 "integrity": verification.integrity,
                 "sequence_ok": verification.sequence_ok,
                 "verified": verification.verified,
@@ -315,23 +435,25 @@ def restore_backup(
 
     target = workspace.database_path
     moved = ""
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
+    aside = target.with_name(f"daedalus.db.replaced-{stamp}")
     if target.exists():
         if not force:
             raise BackupError(
                 f"{target} already exists; pass --force to replace it. The current database will be moved aside, never deleted.",
                 path=str(target),
             )
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
-        aside = target.with_name(f"daedalus.db.replaced-{stamp}")
         target.rename(aside)
-        for suffix in ("-wal", "-shm"):
-            sidecar = target.with_name(target.name + suffix)
-            if sidecar.exists():
-                sidecar.rename(aside.with_name(aside.name + suffix))
         moved = str(aside)
+    # Always clear orphaned WAL/SHM sidecars even when the primary DB file was missing.
+    for suffix in ("-wal", "-shm"):
+        sidecar = target.with_name(target.name + suffix)
+        if sidecar.exists():
+            sidecar.rename(aside.with_name(aside.name + suffix))
 
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(candidate, target)
+    _restore_companions(workspace, candidate.parent, stamp)
     restored = _verify(target)
     if not restored.verified:
         raise BackupError(
