@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import shutil
 import tempfile
+import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -120,6 +122,52 @@ def _check_diff_limits(diff: Any, changed_paths: tuple[str, ...], boundary: Boun
     if boundary.max_diff_lines > 0 and total_lines > boundary.max_diff_lines:
         violations.append(f"diff {total_lines} lines > max_diff_lines ({boundary.max_diff_lines})")
     return violations
+
+
+def _check_required_artifacts(worktree: Path, target_paths: tuple[str, ...]) -> list[str]:
+    """Ensure every concrete declared target file exists as a non-empty regular file."""
+    missing: list[str] = []
+    for rel in target_paths:
+        if any(ch in rel for ch in "*?[]"):
+            continue
+        p = worktree / rel
+        if p.is_symlink() or not p.is_file():
+            missing.append(f"missing required target file: {rel}")
+        elif p.stat().st_size == 0:
+            missing.append(f"empty required target file: {rel}")
+    return missing
+
+
+def _check_basic_syntax(worktree: Path, changed_paths: tuple[str, ...]) -> list[str]:
+    """Deterministic zero-LLM syntax gate for Python, JSON, and TOML deliverables."""
+    errors: list[str] = []
+    for rel in changed_paths:
+        p = worktree / rel
+        if p.is_symlink() or not p.is_file():
+            continue
+        suffix = p.suffix.lower()
+        try:
+            if suffix == ".py":
+                compile(p.read_text(encoding="utf-8"), rel, "exec")
+            elif suffix == ".json":
+                json.loads(p.read_text(encoding="utf-8"))
+            elif suffix == ".toml":
+                tomllib.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"syntax error in {rel}: {type(exc).__name__}: {exc}")
+    return errors
+
+
+def _snapshot_candidate_digests(worktree: Path, paths: tuple[str, ...]) -> dict[str, str]:
+    """Hash exact bytes of every candidate path so post-test mutation cannot slip into promotion."""
+    digests: dict[str, str] = {}
+    for rel in sorted(set(paths)):
+        p = worktree / rel
+        if p.is_file() and not p.is_symlink():
+            digests[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+        else:
+            digests[rel] = "<absent>"
+    return digests
 
 
 class LocalWorktreeCodingBackend:
@@ -250,7 +298,22 @@ class LocalWorktreeCodingBackend:
                     notes.append(f"attempt {attempt}: diff secret scan blocked commit: {leak.message}")
                     break  # Credential leak fails closed without retry.
 
+                artifact_errors = _check_required_artifacts(sandbox.worktree_path, request.target_paths)
+                if artifact_errors:
+                    msg = "required artifacts incomplete: " + "; ".join(artifact_errors)
+                    notes.append(f"attempt {attempt}: {msg}")
+                    revision_feedback = msg
+                    continue
+
+                syntax_errors = _check_basic_syntax(sandbox.worktree_path, changed)
+                if syntax_errors:
+                    msg = "syntax check failed: " + "; ".join(syntax_errors)
+                    notes.append(f"attempt {attempt}: {msg}")
+                    revision_feedback = msg
+                    continue
+
                 if request.test_command:
+                    pre_test_digests = _snapshot_candidate_digests(sandbox.worktree_path, changed)
                     cmd = driver_choice.driver.run(
                         worktree=sandbox.worktree_path,
                         command=shlex.split(request.test_command),
@@ -277,6 +340,17 @@ class LocalWorktreeCodingBackend:
                     post_size_violations = _check_diff_limits(post_diff, post_changed, bundle.boundary)
                     if post_size_violations:
                         notes.append(f"attempt {attempt}: post-test diff budget violation: " + "; ".join(post_size_violations))
+                        break
+                    post_test_digests = _snapshot_candidate_digests(sandbox.worktree_path, post_changed)
+                    if post_test_digests != pre_test_digests:
+                        mutated = sorted(
+                            k
+                            for k in (set(pre_test_digests) | set(post_test_digests))
+                            if pre_test_digests.get(k) != post_test_digests.get(k)
+                        )
+                        notes.append(
+                            f"attempt {attempt}: candidate mutated during test_command ({', '.join(mutated)}); refusing unverified promotion"
+                        )
                         break
                     try:
                         assert_outbound_clean(post_diff.patch, where="coding_repo_post_test_diff")

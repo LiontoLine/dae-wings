@@ -346,3 +346,113 @@ def test_coding_repo_real_model_worker_uses_selected_driver_and_rechecks_post_te
         assert GitSandbox.main_commit(repo) == head_after_ok
         fail_events = store.events_for(f"coding_repo:{receipt_fail['run_id']}")
         assert len(fail_events) == 1 and fail_events[0].event_type == "RunFailed"
+
+
+def test_coding_repo_minimum_delivery_gates_candidate_hash_token_ledger_and_dynamic_context(
+    tmp_path: Path,
+) -> None:
+    """P0.1, P1.1, P1.2: missing artifacts, syntax errors, in-test mutation, truncated-response tokens, and large-file dynamic budgeting."""
+    from daedalus.application.coding_worker import build_model_worker
+    from daedalus.model.base import Completion, TokenBudget
+    from tests.harness.helpers import ScriptedModel
+
+    repo = tmp_path / "projects/gates_repo"
+    repo.mkdir(parents=True)
+    init_repo(repo)
+    # Two 8,500-char files would previously fail pre-call estimation against 20k step budget.
+    (repo / "mod_a.py").write_text("# " + ("a" * 8500) + "\nx = 1\n", encoding="utf-8")
+    (repo / "mod_b.py").write_text("# " + ("b" * 8500) + "\ny = 1\n", encoding="utf-8")
+    (repo / "mutate_test.py").write_text(
+        "from pathlib import Path\nPath('login.py').write_text('def login(): return \"mutated_B\"\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    initial_commit(repo, "init gates repo")
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+
+    with EventStore(tmp_path / "events.db") as store:
+        # 1) P0.1①: Missing target file (only login.py written when login.py + user.py declared) -> rejected!
+        reg_missing = ToolRegistry()
+        register_coding_repo_tool(
+            reg_missing,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(ops=(FileOp(op="write", path="login.py", content="def login(): return True\n"),)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        r_miss = ToolExecutor(reg_missing, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(call_id="g-miss", tool_name="coding_repo", arguments={"repo_path": str(repo), "goal": "create login & user", "target_paths": ["login.py", "user.py"], "max_attempts": 1}),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not r_miss.ok and "missing required target file: user.py" in r_miss.output
+
+        # 2) P0.1①: Python syntax error with NO test_command -> rejected!
+        reg_syn = ToolRegistry()
+        register_coding_repo_tool(
+            reg_syn,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(ops=(FileOp(op="write", path="login.py", content="def broken(:\n    pass\n"),)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        r_syn = ToolExecutor(reg_syn, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(call_id="g-syn", tool_name="coding_repo", arguments={"repo_path": str(repo), "goal": "broken syntax", "target_paths": ["login.py"], "max_attempts": 1}),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not r_syn.ok and "syntax check failed" in r_syn.output
+
+        # 3) P0.1②: Test command mutates allowed file login.py from code A -> code B -> rejected!
+        head_before_mut = GitSandbox.main_commit(repo)
+        reg_mut = ToolRegistry()
+        register_coding_repo_tool(
+            reg_mut,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(ops=(FileOp(op="write", path="login.py", content='def login(): return "code_A"\n'),)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        r_mut = ToolExecutor(reg_mut, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(call_id="g-mut", tool_name="coding_repo", arguments={"repo_path": str(repo), "goal": "mutating test", "target_paths": ["login.py"], "test_command": "python3 mutate_test.py", "max_attempts": 1}),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not r_mut.ok and "candidate mutated during test_command" in r_mut.output
+        assert GitSandbox.main_commit(repo) == head_before_mut
+
+        # 4) P1.1 + P1.2: Dynamic context fits two 8,500-char files under default 20k step budget,
+        # and attempt 1 truncated response (ModelResponseIncomplete) still bills exact ledger tokens!
+        budget = TokenBudget(max_tokens_per_step=20_000, max_tokens_per_run=50_000)
+        trunc_then_ok = ScriptedModel(
+            responses=[
+                Completion(text='{"summary":"cut', model="fake", prompt_tokens=900, completion_tokens=300, stopped_reason="max_tokens"),
+                json.dumps(
+                    {
+                        "summary": "update both large modules",
+                        "ops": [
+                            {"op": "write", "path": "mod_a.py", "content": "x = 2\n"},
+                            {"op": "write", "path": "mod_b.py", "content": "y = 2\n"},
+                        ],
+                    }
+                ),
+            ],
+            prompt_tokens=800,
+            completion_tokens=200,
+        )
+        reg_dyn = ToolRegistry()
+        register_coding_repo_tool(
+            reg_dyn,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: build_model_worker(trunc_then_ok, budget=budget),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        r_dyn = ToolExecutor(reg_dyn, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(call_id="g-dyn", tool_name="coding_repo", arguments={"repo_path": str(repo), "goal": "update mod_a and mod_b", "target_paths": ["mod_a.py", "mod_b.py"], "max_attempts": 2}),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert r_dyn.ok, r_dyn.output
+        rec = json.loads(r_dyn.output)
+        assert rec["attempts_used"] == 2
+        assert budget.run_used == 2200 and rec["tokens_used"] == budget.run_used

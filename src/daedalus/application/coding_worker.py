@@ -209,16 +209,31 @@ class ModelWorker:
         self.worker_id = f"worker-{getattr(client, 'model', 'model')}"
 
     def implement(self, sandbox: GitSandbox, context: WorkerContext) -> WorkerResult:
-        snapshots: dict[str, str] = {}
+        desc = self.budget.describe()
+        step_rem = max(0, int(desc["max_tokens_per_step"]) - int(desc["step_used"]) - int(desc["step_reserved"]))
+        run_rem = max(0, int(desc["max_tokens_per_run"]) - int(desc["run_used"]) - int(desc["run_reserved"]))
+        avail_tokens = min(step_rem, run_rem)
+        max_out_tokens = min(4096, max(512, avail_tokens // 3)) if avail_tokens > 0 else 4096
+        prompt_token_cap = max(512, avail_tokens - max_out_tokens - 256)
+        total_snapshot_chars = min(48_000, max(1024, (prompt_token_cap - 400) * 3))
+
+        existing_files: list[str] = []
         for rel in context.writable_paths[:8]:
             if any(ch in rel for ch in "*?[]"):
                 continue
             try:
                 p = _regular_edit_path(sandbox, rel)
                 if p.is_file():
-                    snapshots[rel] = sandbox.read_file(rel)[:12000]
+                    existing_files.append(rel)
             except BoundaryViolation:
                 continue
+
+        snapshots: dict[str, str] = {}
+        if existing_files:
+            per_file_cap = min(12_000, max(400, total_snapshot_chars // len(existing_files)))
+            for rel in existing_files:
+                snapshots[rel] = sandbox.read_file(rel)[:per_file_cap]
+
         payload_in: dict[str, Any] = {
             "objective": context.node.objective,
             "attempt": context.attempt,
@@ -230,19 +245,36 @@ class ModelWorker:
         prompt = json.dumps(payload_in, ensure_ascii=False)
         assert_outbound_clean(prompt, where="coding_worker_prompt")
         messages = [Message(role="system", content=_CODER_SYSTEM), Message(role="user", content=prompt)]
+        estimated_prompt_tokens = max(64, (len(_CODER_SYSTEM) + len(prompt)) // 3 + 64)
+        used_before = int(self.budget.run_used)
         try:
-            response = budgeted_completion(self.client, messages, budget=self.budget, max_tokens=4096)
+            response = budgeted_completion(
+                self.client,
+                messages,
+                budget=self.budget,
+                estimated=estimated_prompt_tokens + max_out_tokens,
+                max_tokens=max_out_tokens,
+            )
         except ModelError as error:
-            return WorkerResult(ok=False, summary="model call failed", error=str(error), worker_id=self.worker_id)
+            budget_delta = max(0, int(self.budget.run_used) - used_before)
+            return WorkerResult(
+                ok=False,
+                summary="model call failed",
+                error=str(error),
+                worker_id=self.worker_id,
+                tokens_used=budget_delta,
+            )
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(response.text or "").strip())
         if not raw.startswith("{"):
             match = re.search(r"\{.*\}", raw, re.DOTALL)
             if match:
                 raw = match.group(0)
-        tokens = int(
+        budget_delta = max(0, int(self.budget.run_used) - used_before)
+        reported_tokens = int(
             getattr(response, "total_tokens", 0)
             or (int(getattr(response, "prompt_tokens", 0) or 0) + int(getattr(response, "completion_tokens", 0) or 0))
         )
+        tokens = budget_delta if budget_delta > 0 else reported_tokens
         try:
             payload = json.loads(raw)
             ops = [FileOp.from_dict(item) for item in payload.get("ops", ())]
