@@ -672,15 +672,22 @@ class AgentLoop:
             for idx_appr, (outbox_id, call) in enumerate(approved_calls):
                 stopped, ext_status, ext_reason = _check_external_stop()
                 if stopped:
-                    # Release any unexecuted approved outbox intents so none stay stranded in PENDING.
+                    # Settle any unexecuted approved outbox intents: reject if CANCELLED, else release to AWAITING_APPROVAL.
                     if self.executor.outbox is not None:
                         for rem_outbox_id, _rem_call in approved_calls[idx_appr:]:
                             try:
-                                self.executor.outbox.release_to_awaiting(
-                                    rem_outbox_id,
-                                    reason=f"cancelled_before_dispatch:{ext_reason}",
-                                    actor="agent_loop",
-                                )
+                                if ext_status is RunState.CANCELLED:
+                                    self.executor.outbox.reject(
+                                        rem_outbox_id,
+                                        reason=f"mission_cancelled_before_dispatch:{ext_reason}",
+                                        actor="agent_loop",
+                                    )
+                                else:
+                                    self.executor.outbox.release_to_awaiting(
+                                        rem_outbox_id,
+                                        reason=f"cancelled_before_dispatch:{ext_reason}",
+                                        actor="agent_loop",
+                                    )
                             except Exception:  # noqa: BLE001
                                 pass
                     externally_stopped = True
@@ -1190,6 +1197,21 @@ class AgentLoop:
 
                     if res.extra.get("approval_required"):
                         outbox_id = str(res.extra.get("outbox_id") or "")
+                        stopped_post_park, ext_st_park, ext_rs_park = _check_external_stop()
+                        if stopped_post_park and ext_st_park is RunState.CANCELLED:
+                            if outbox_id and self.executor.outbox is not None:
+                                try:
+                                    self.executor.outbox.reject(
+                                        outbox_id,
+                                        reason=f"mission_cancelled_during_park:{ext_rs_park}",
+                                        actor="agent_loop",
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            externally_stopped = True
+                            target_status = RunState.CANCELLED
+                            stop_reason = ext_rs_park
+                            break
                         if outbox_id:
                             pending_outbox_ids.append(outbox_id)
                         blocker = f"awaiting_approval:{outbox_id}:{call.tool_name}"

@@ -192,9 +192,7 @@ class BoundaryGuard:
                     r"(^|[\s;&|])(curl|wget|nc|ncat|telnet|socat)(\s|$)|(^|[\s;&|])git\s+(clone|fetch|pull)(\s|$)",
                     re.IGNORECASE,
                 )
-                if any(net_cli_pattern.search(view) for view in scan_views) or any(
-                    hint in lv for lv in lowered_views for hint in NETWORK_COMMAND_HINTS
-                ):
+                if any(net_cli_pattern.search(view) for view in scan_views):
                     violations.append(f"command performs network access while network_policy=deny: {command.strip()}")
             if not violations and any(
                 re.search(

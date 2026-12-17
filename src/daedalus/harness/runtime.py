@@ -1578,6 +1578,7 @@ class DotsRuntime:
                         output_paths=out_files,
                         summary=(redact_text(result.answer or "")[:240] or f"状态：{grade_lbl}"),
                         error=(result.stop_reason if not run_ok else ""),
+                        rollback_fire_count=False,
                     )
                     needs_attn = (
                         not run_ok or assessment.grade in {DeliveryGrade.PARTIAL, DeliveryGrade.NEEDS_CONFIRMATION} or bool(result.pending_outbox_ids)
@@ -1643,10 +1644,20 @@ class DotsRuntime:
                 return result
 
             def _handle_failure(error: Exception) -> None:
-                # Release any approved outbox intents that NEVER entered tool execution so async
-                # pre-run failures (e.g. model quota/auth errors) never wedge approvals in PENDING.
+                # Settle approved outbox intents that NEVER entered tool execution:
+                # reject if mission is CANCELLED, else release back to AWAITING_APPROVAL.
+                live_m = self.missions.get_mission(mission_id)
+                is_cancelled = live_m is not None and live_m.status is RunState.CANCELLED
                 for pending_oid, _pending_call in approved_calls or ():
                     try:
+                        if is_cancelled:
+                            self.outbox.reject(
+                                pending_oid,
+                                reason=f"mission_cancelled_async_failure:{type(error).__name__}",
+                                actor="harness.runtime",
+                            )
+                            self._delete_pending_call(pending_oid)
+                            continue
                         rec_after = self.outbox.release_to_awaiting(
                             pending_oid,
                             reason=f"async_resume_failed:{type(error).__name__}: {redact_text(str(error))[:200]}",

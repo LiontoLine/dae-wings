@@ -1893,9 +1893,15 @@
         refreshMascotHintNotice();
         if (state.activeMissionId) { var exists = state.missions.some(function (m) { return m.mission_id === state.activeMissionId; });
           if (!exists) state.activeMissionId = ""; } }); }
-    function refreshApprovals() { return Promise.all([api("/api/dots/approvals?status=AWAITING_APPROVAL&limit=100"), api("/api/dots/approvals?limit=40")]).then(function (pair) {
-        var pendingData = pair[0] || {};
-        var recentData = pair[1] || {};
+    function refreshApprovals() { return Promise.all([
+        api("/api/dots/approvals?status=AWAITING_APPROVAL&limit=100").catch(function () { return null; }),
+        api("/api/dots/approvals?limit=40").catch(function () { return null; }),
+      ]).then(function (pair) {
+        var pendingData = pair[0];
+        var recentData = pair[1];
+        if (!pendingData && !recentData) return;
+        pendingData = pendingData || {};
+        recentData = recentData || {};
         var seen = {};
         var list = [];
         [].concat(pendingData.approvals || [], recentData.approvals || []).forEach(function (a) {

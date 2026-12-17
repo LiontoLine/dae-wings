@@ -166,6 +166,11 @@ def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
                 try:
                     row = connection.execute(f"SELECT COUNT(*), COALESCE(MAX({ts_col}), '') FROM {tbl}").fetchone()
                     extra_parts.append(f"{tbl}:{int(row[0])}:{row[1]}")
+                    if tbl == "share_items":
+                        st_rows = connection.execute(
+                            "SELECT processing_status, COUNT(*) FROM share_items GROUP BY processing_status ORDER BY processing_status"
+                        ).fetchall()
+                        extra_parts.append("share_status:" + ",".join(f"{r[0]}={int(r[1])}" for r in st_rows))
                 except sqlite3.DatabaseError:
                     pass
     finally:
@@ -238,27 +243,56 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
     return recorded
 
 
-def _restore_companions(workspace: WorkspaceSettings, snapshot_dir: Path, stamp: str) -> None:
+def _verify_companions(snapshot_dir: Path) -> None:
+    """Verify companion SQLite backups BEFORE touching any live workspace files."""
     comp_root = snapshot_dir / "companions"
     if not comp_root.is_dir():
         return
-    root = workspace.root_path
     for rel in ("mobile/mobile.db", "radar/radar.db"):
         src = comp_root / rel
         if not src.is_file():
             continue
+        conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        try:
+            integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
+        except sqlite3.DatabaseError as err:
+            raise BackupError(f"companion snapshot {rel} is unreadable: {err}", path=str(src)) from err
+        finally:
+            conn.close()
+        if integrity != "ok":
+            raise BackupError(f"companion snapshot {rel} failed integrity_check: {integrity}", path=str(src))
+
+
+def _restore_companions(workspace: WorkspaceSettings, snapshot_dir: Path, stamp: str) -> None:
+    comp_root = snapshot_dir / "companions"
+    manifest_file = snapshot_dir / "manifest.json"
+    has_companion_manifest = comp_root.is_dir()
+    if not has_companion_manifest and manifest_file.is_file():
+        try:
+            manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            has_companion_manifest = isinstance(manifest_data, dict) and "companions" in manifest_data
+        except (OSError, ValueError):
+            has_companion_manifest = False
+    if not has_companion_manifest:
+        return
+    root = workspace.root_path
+    for rel in ("mobile/mobile.db", "radar/radar.db"):
+        src = comp_root / rel
         dst = root / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.exists():
             dst.rename(dst.with_name(f"{dst.name}.replaced-{stamp}"))
         for suffix in ("-wal", "-shm"):
             sidecar = dst.with_name(dst.name + suffix)
             if sidecar.exists():
                 sidecar.rename(dst.with_name(f"{dst.name}.replaced-{stamp}{suffix}"))
-        shutil.copy2(src, dst)
+        if src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
     dev_src = comp_root / ".service" / "mobile_devices.json"
+    dev_dst = root / ".service" / "mobile_devices.json"
+    if dev_dst.exists():
+        dev_dst.rename(dev_dst.with_name(f"{dev_dst.name}.replaced-{stamp}"))
     if dev_src.is_file():
-        dev_dst = root / ".service" / "mobile_devices.json"
         dev_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(dev_src, dev_dst)
         try:
@@ -266,8 +300,10 @@ def _restore_companions(workspace: WorkspaceSettings, snapshot_dir: Path, stamp:
         except OSError:
             pass
     blobs_src = comp_root / "blobs"
+    blobs_dst = root / "blobs"
+    if blobs_dst.exists():
+        blobs_dst.rename(blobs_dst.with_name(f"blobs.replaced-{stamp}"))
     if blobs_src.is_dir():
-        blobs_dst = root / "blobs"
         shutil.copytree(blobs_src, blobs_dst, dirs_exist_ok=True, symlinks=False)
 
 
@@ -432,6 +468,7 @@ def restore_backup(
             f"refusing to restore a snapshot that does not verify: integrity={verification.integrity} sequence_ok={verification.sequence_ok}",
             path=str(candidate),
         )
+    _verify_companions(candidate.parent)
 
     target = workspace.database_path
     moved = ""

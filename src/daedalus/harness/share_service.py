@@ -599,6 +599,19 @@ def finalize_share_batch(
     if not share_batch_ids and not resumed_paused_ids:
         return ""
     all_target_ids = tuple(dict.fromkeys([*share_batch_ids, *resumed_paused_ids]))
+    # Guard against concurrent cancel_mission() race: never resurrect shares on a CANCELLED mission.
+    target_mission_id = str(getattr(result, "mission_id", "") or "").strip()
+    if not target_mission_id:
+        sample_items = runtime.shares.get_shares_by_ids(all_target_ids[:1])
+        if sample_items:
+            target_mission_id = str(sample_items[0].mission_id or "").strip()
+    if target_mission_id:
+        live_mission = runtime.missions.get_mission(target_mission_id)
+        if live_mission is not None and live_mission.status is RunState.CANCELLED:
+            runtime.shares.mark_status(all_target_ids, "failed")
+            for sid in all_target_ids:
+                runtime.radar.update_item_status_by_ref(sid, status="attention", outcome="所属任务已取消")
+            return "failed"
     if isinstance(error, MissionAutoResumeBlockedError):
         return _mark_batch(runtime, share_batch_ids, "paused_user")
     if error is not None or result is None or result.status in {RunState.FAILED, RunState.CANCELLED}:
@@ -611,7 +624,7 @@ def finalize_share_batch(
     if result.status is not RunState.COMPLETED:
         return _mark_batch(runtime, share_batch_ids, "needs_review") if share_batch_ids else ""
 
-    observed_reads: list[tuple[str, str]] = []
+    observed_reads: list[tuple[str, str, str]] = []
     for trace in result.traces:
         call_paths = {
             str(tc.get("call_id") or "").strip(): str(tc.get("path") or "").strip() for tc in trace.tool_calls if str(tc.get("call_id") or "").strip()
@@ -634,11 +647,10 @@ def finalize_share_batch(
             obs_sha = str(tres.get("blob_sha256") or "").strip()
             if not obs_sha and not bool(tres.get("truncated")) and tres.get("output"):
                 obs_sha = sha256_text(str(tres["output"]))
-            observed_reads.append((norm, obs_sha))
+            observed_reads.append((norm, obs_sha, ""))
 
     # Merge verified prior-session read observations from persisted mission timeline so Pause->Resume
-    # or Approval->Resume does not lose Session 1's version-bound read evidence.
-    target_mission_id = str(getattr(result, "mission_id", "") or "").strip()
+    # or Approval->Resume does not lose Session 1's version-bound & post-receive read evidence.
     if target_mission_id and hasattr(runtime, "events"):
         prior_call_paths: dict[str, str] = {}
         for evt in runtime.events.events_after(target_mission_id, 0):
@@ -658,8 +670,9 @@ def finalize_share_batch(
                 raw_path = str(p.get("path") or "").strip() or prior_call_paths.get(cid, "")
                 norm = raw_path.replace("\\", "/").strip().lstrip("./").lstrip("/")
                 obs_sha = str(p.get("blob_sha256") or "").strip()
-                if norm and obs_sha and (norm, obs_sha) not in observed_reads:
-                    observed_reads.append((norm, obs_sha))
+                evt_ts = str(getattr(evt, "created_at", "") or "").strip()
+                if norm and obs_sha:
+                    observed_reads.append((norm, obs_sha, evt_ts))
 
     def _read_with_version(it: Any) -> bool:
         rel_norm = str(it.rel_path or "").replace("\\", "/").strip().lstrip("./").lstrip("/")
@@ -667,11 +680,19 @@ def finalize_share_batch(
             return False
         fname = Path(rel_norm).name
         expected_sha = str(getattr(it, "blob_sha256", "") or "").strip()
-        for norm, obs_sha in observed_reads:
+        received_at = str(getattr(it, "received_at", "") or "").strip()
+        for norm, obs_sha, evt_ts in observed_reads:
+            if evt_ts and received_at and evt_ts < received_at:
+                continue
             path_ok = norm == rel_norm or (
                 bool(fname) and norm == f"sources/{fname}" and (rel_norm == f"sources/{fname}" or rel_norm.endswith(f"/{fname}"))
             )
-            if path_ok and (not expected_sha or (obs_sha and obs_sha == expected_sha)):
+            if not path_ok:
+                continue
+            if expected_sha:
+                if obs_sha and obs_sha == expected_sha:
+                    return True
+            elif not evt_ts or (received_at and evt_ts >= received_at):
                 return True
         return False
 

@@ -137,6 +137,9 @@ def _validate_target_paths(target_paths: tuple[str, ...]) -> tuple[str, ...]:
             continue
         if text.startswith("/") or text.startswith("\\") or (len(text) >= 2 and text[1] == ":"):
             raise ValueError(f"target_paths must be repository-relative, got {text!r}")
+        raw_parts = text.replace("\\", "/").split("/")
+        if ".." in raw_parts:
+            raise ValueError(f"target_paths contains unsafe traversal path {text!r}")
         norm = normalize_path(text)
         parts = Path(norm).parts
         if not norm or norm == "." or ".." in parts:

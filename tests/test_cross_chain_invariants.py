@@ -574,3 +574,134 @@ def test_chain_c_long_filename_share_mount_verified_citation_terminal_commitment
     with pytest.raises(DaedalusError, match="已中止停机"):
         legacy.stop_legacy(settings)
     assert sig_calls == []
+
+
+def test_round2_target_path_traversal_blocked_and_async_pytest_allowed() -> None:
+    """R2-1 + R2-8: `_validate_target_paths` rejects raw `..` before normalization; `pytest -k test_async -q` is allowed while real `nc` is blocked."""
+    from daedalus.domain.spec import BoundarySpec, MetaSpec, NetworkPolicy
+    from daedalus.harness.tools.coding_repo import _validate_target_paths
+    from daedalus.security.boundary import BoundaryGuard
+
+    with pytest.raises(ValueError, match="traversal"):
+        _validate_target_paths(("../secret.py",))
+    with pytest.raises(ValueError, match="traversal"):
+        _validate_target_paths(("src/../../etc/passwd",))
+    assert _validate_target_paths(("src/*.py", "src/app.py")) == ("src/*.py", "src/app.py")
+
+    guard = BoundaryGuard(
+        boundary=BoundarySpec(boundary_id="b-r2", goal_id="g-r2", fs_whitelist=("src/**",), network_policy=NetworkPolicy.DENY),
+        meta=MetaSpec.default(),
+    )
+    assert guard.check_command("python3 -m pytest -k test_async -q").allowed is True
+    assert guard.check_command("python3 -m pytest -k sync -q").allowed is True
+    assert guard.check_command("nc 1.2.3.4 443").allowed is False
+
+
+def test_round2_trigger_paused_session_keeps_daily_fire_quota_and_dedup_key(tmp_path: Path) -> None:
+    """R2-2: A scheduled trigger session that actually runs via tick() and ends PAUSED keeps `fires_today=1`, keeps `last_dedup_key`, and does not trip failure backoff."""
+    import time
+
+    db_path = tmp_path / "dots.db"
+    ws_root = tmp_path / "ws"
+    with EventStore(db_path) as store:
+        rt = DotsRuntime(
+            store=store,
+            workspace_root=ws_root,
+            identity=OwnerRegistry(store=store),
+            model_factory=lambda: ScriptedModel([{"action": "handoff", "thought": "pause for next slot", "reason": "session_handoff"}]),
+        )
+        try:
+            m = rt.create_mission(objective="巡检限额验证", title="巡检限额")
+            trg = rt.create_trigger(
+                mission_id=m.mission_id,
+                kind=TriggerKind.INTERVAL,
+                schedule_or_pattern="60",
+                min_interval_sec=0,
+                max_fires_per_day=1,
+                enabled=True,
+            )
+            tid = trg["trigger_id"]
+            # Stop background polling so our single deterministic tick() owns the exact fire.
+            rt.triggers.stop()
+            decisions = rt.triggers.tick(now_iso="2026-12-17T06:00:00Z")
+            fired = [d for d in decisions if d.trigger_id == tid and d.fired]
+            assert len(fired) == 1
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                runs = rt.triggers.list_runs(trigger_id=tid)
+                if runs and runs[0].execution_status != "RUNNING" and not rt.is_mission_busy(m.mission_id):
+                    break
+                time.sleep(0.05)
+            runs = rt.triggers.list_runs(trigger_id=tid)
+            assert runs and runs[0].execution_status == "INTERRUPTED"
+            live_trg = rt.triggers.get_trigger(tid)
+            assert live_trg is not None
+            assert live_trg.fires_today == 1  # Daily quota NOT rolled back after a real session ran!
+            assert live_trg.last_dedup_key == fired[0].dedup_key
+            assert rt.triggers._consecutive_failures.get(tid, 0) == 0
+        finally:
+            rt.close()
+
+
+def test_round2_backup_verifies_companions_evicts_rogue_device_and_legacy_500_aborts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-5 + R2-6: Corrupted companion aborts restore before touching live DB; restoring pre-pairing backup evicts rogue device; legacy `/api/runs` 500 does not fall back to missions."""
+    settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws_r2")))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        client.post("/api/dots/missions", json={"objective": "初始状态", "title": "初始"})
+        snap_before_pair = create_backup(settings.workspace, label="pre-pair")
+        assert snap_before_pair.verified
+
+        # Pair a rogue device AFTER the snapshot was taken.
+        rogue = client.post("/api/dots/mobile/devices", json={"name": "Rogue-Phone", "platform": "android"}).json()
+        rogue_tok = rogue["token"]
+        assert client.get("/api/dots/mobile/status", headers={"Authorization": f"Bearer {rogue_tok}"}).json().get("authenticated_device_id")
+
+    # 1. Corrupt a companion DB copy in a duplicate snapshot -> restore MUST fail BEFORE renaming live daedalus.db.
+    corrupt_snap = tmp_path / "corrupt_snap"
+    import shutil
+
+    shutil.copytree(snap_before_pair.path, corrupt_snap)
+    bad_mobile = corrupt_snap / "companions/mobile/mobile.db"
+    bad_mobile.parent.mkdir(parents=True, exist_ok=True)
+    bad_mobile.write_bytes(b"not-a-valid-sqlite-database")
+    live_db_bytes_before = settings.workspace.database_path.read_bytes()
+    with pytest.raises(Exception, match="companion snapshot"):
+        restore_backup(settings.workspace, source=str(corrupt_snap), force=True)
+    assert settings.workspace.database_path.read_bytes() == live_db_bytes_before
+
+    # 2. Restoring the clean pre-pairing snapshot MUST move aside the post-backup rogue mobile_devices.json!
+    restored = restore_backup(settings.workspace, source=snap_before_pair.path, force=True)
+    assert restored.verified
+    app2 = create_app(settings)
+    with TestClient(app2) as client2:
+        st_after = client2.get("/api/dots/mobile/status", headers={"Authorization": f"Bearer {rogue_tok}"}).json()
+        assert not st_after.get("authenticated_device_id")
+
+    # 3. Legacy stop: `/api/runs` HTTP 500 + `/api/backup` failure MUST abort even if `/api/dots/missions` returns 200!
+    sig_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(legacy, "listening_pid", lambda _port: 888777)
+    monkeypatch.setattr(legacy, "process_identity", lambda _pid: "id-500")
+    monkeypatch.setattr(legacy, "running", lambda _pid: False)
+    monkeypatch.setattr(legacy.os, "kill", lambda pid, sig: sig_calls.append((pid, sig)))
+
+    def _http_500(_settings, path: str, *, post: bool = False):
+        if path == "/api/health":
+            return {"status": "ok", "dispatcher": {}, "workspace": "/old"}
+        if path == "/openapi.json":
+            return {"info": {"title": "Daedalus"}}
+        if path == "/api/runs":
+            raise DaedalusError("HTTP 500: Internal Server Error", status_code=500)
+        if path == "/api/dots/missions":
+            return {"missions": []}
+        if path.startswith("/api/backup"):
+            raise DaedalusError("backup failed")
+        raise AssertionError(f"unexpected path {path}")
+
+    monkeypatch.setattr(legacy, "http_json", _http_500)
+    with pytest.raises(DaedalusError, match="已中止停机"):
+        legacy.stop_legacy(settings)
+    assert sig_calls == []
+

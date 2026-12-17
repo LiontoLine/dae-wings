@@ -1496,7 +1496,7 @@ class TriggerDaemon:
                     self._last_failure_at.pop(trigger_id, None)
                     for k in [k for k in self._blocked_cooldown if k[0] == trigger_id]:
                         self._blocked_cooldown.pop(k, None)
-                else:
+                elif eff_exec_status not in {"AWAITING_APPROVAL", "WAITING_EVENT", "INTERRUPTED"}:
                     self._consecutive_failures[trigger_id] = self._consecutive_failures.get(trigger_id, 0) + 1
                     self._last_failure_at[trigger_id] = eff_now
         return TriggerRunReceipt.from_row(updated_row) if updated_row is not None else None

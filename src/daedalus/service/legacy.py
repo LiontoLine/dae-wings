@@ -69,7 +69,7 @@ def http_json(settings, path: str, *, post=False):
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as response:
             raw = response.read(32 * 1024 * 1024 + 1)
     except urllib.error.HTTPError as error:
-        raise DaedalusError(f"读取旧服务接口失败：HTTP {error.code}，未完成服务重启") from None
+        raise DaedalusError(f"读取旧服务接口失败：HTTP {error.code}，未完成服务重启", status_code=error.code) from None
     except OSError:
         raise DaedalusError("无法读取旧服务接口，未完成服务重启") from None
     if len(raw) > 32 * 1024 * 1024:
@@ -127,10 +127,12 @@ def stop_legacy(settings, *, wait_timeout=35) -> dict | None:
     records: dict[str, object] = {"health": health, "runs": {"runs": []}, "details": {}}
     captured_state = False
     runs_payload = None
+    runs_error: Exception | None = None
     try:
         runs_payload = http_json(settings, "/api/runs")
-    except (OSError, ValueError, DaedalusError):
+    except (OSError, ValueError, DaedalusError) as err:
         runs_payload = None
+        runs_error = err
     if runs_payload is not None:
         records["runs"] = runs_payload
         details: dict[str, object] = {}
@@ -150,11 +152,16 @@ def stop_legacy(settings, *, wait_timeout=35) -> dict | None:
         else:
             captured_state = True
     else:
-        try:
-            records["missions"] = http_json(settings, "/api/dots/missions")
-            captured_state = True
-        except (OSError, ValueError, DaedalusError):
-            records["missions"] = {"missions": []}
+        status_code = getattr(runs_error, "context", {}).get("status_code") if isinstance(runs_error, DaedalusError) else None
+        is_not_found = status_code in {404, 405} or ("404" in str(runs_error or ""))
+        if is_not_found:
+            try:
+                records["missions"] = http_json(settings, "/api/dots/missions")
+                captured_state = True
+            except (OSError, ValueError, DaedalusError):
+                records["missions"] = {"missions": []}
+        else:
+            records["runs_error"] = str(runs_error or "unavailable")
     backup = None
     try:
         result = http_json(settings, "/api/backup?label=before-terminal-restart", post=True)

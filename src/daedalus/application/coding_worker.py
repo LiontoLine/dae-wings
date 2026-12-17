@@ -241,9 +241,10 @@ class ModelWorker:
 
         snapshots: dict[str, str] = {}
         if existing_files and total_snapshot_chars > 0:
-            per_file_cap = min(12_000, max(128, total_snapshot_chars // len(existing_files)))
-            for rel in existing_files:
-                snapshots[rel] = sandbox.read_file(rel)[:per_file_cap]
+            per_file_cap = min(12_000, total_snapshot_chars // len(existing_files))
+            if per_file_cap >= 64:
+                for rel in existing_files:
+                    snapshots[rel] = sandbox.read_file(rel)[:per_file_cap]
 
         payload_in: dict[str, Any] = {
             "objective": context.node.objective,
@@ -257,16 +258,16 @@ class ModelWorker:
         assert_outbound_clean(prompt, where="coding_worker_prompt")
         messages = [Message(role="system", content=_CODER_SYSTEM), Message(role="user", content=prompt)]
         estimated_prompt_tokens = max(32, (len(_CODER_SYSTEM) + len(prompt)) // 3 + 32)
-        if estimated_prompt_tokens >= avail_tokens:
+        if avail_tokens - estimated_prompt_tokens < 64:
             return WorkerResult(
                 ok=False,
                 summary="insufficient token budget for coding worker prompt",
-                execution_log=f"estimated prompt {estimated_prompt_tokens} >= remaining {avail_tokens} tokens",
+                execution_log=f"estimated prompt {estimated_prompt_tokens} leaves <64 output tokens of {avail_tokens}",
                 error="model_budget_exceeded",
                 worker_id=self.worker_id,
                 tokens_used=0,
             )
-        max_out_tokens = min(max_out_tokens, max(1, avail_tokens - estimated_prompt_tokens))
+        max_out_tokens = min(max_out_tokens, avail_tokens - estimated_prompt_tokens)
         used_before = int(self.budget.run_used)
         try:
             response = budgeted_completion(
