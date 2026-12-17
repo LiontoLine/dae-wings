@@ -705,3 +705,101 @@ def test_round2_backup_verifies_companions_evicts_rogue_device_and_legacy_500_ab
         legacy.stop_legacy(settings)
     assert sig_calls == []
 
+
+def test_stage1_backup_restore_fences_real_world_actions_blocks_revoked_devices_enforces_manifest_and_writer_lock(
+    tmp_path: Path,
+) -> None:
+    """P0.1 + P0.2 + P1-Backup-1 + P1-Backup-2: Restoring old backup MUST NOT replay mobile actions or resurrect revoked devices, MUST fail closed on missing declared companions, and MUST respect `.runtime_writer.lock`."""
+    import shutil
+
+    from daedalus.application.backup import BackupError
+
+    settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws_s1")))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        # Pair two devices: one stays active, one will be revoked after backup.
+        d_keep = client.post("/api/dots/mobile/devices", json={"name": "Keep-Phone", "platform": "android"}).json()
+        d_lost = client.post("/api/dots/mobile/devices", json={"name": "Lost-Phone", "platform": "android"}).json()
+        lost_id, lost_tok = d_lost["device"]["device_id"], d_lost["token"]
+        keep_id, keep_tok = d_keep["device"]["device_id"], d_keep["token"]
+
+        # Create & approve a mobile action (`APPROVED`) AND park + claim a PENDING tool_outbox intent.
+        mid = client.post("/api/dots/missions", json={"objective": "备份现实边界", "title": "现实边界"}).json()["mission"]["mission_id"]
+        act = client.post(
+            "/api/dots/mobile/actions",
+            json={"device_id": keep_id, "target_app": "WeChat", "action_kind": "tap_text", "payload": {"text": "转账确认"}, "reason": "s1"},
+        ).json()["action"]
+        aid = act["action_id"]
+        assert client.post(f"/api/dots/mobile/actions/{aid}/approve", json={"approved_by": "owner"}).status_code == 200
+
+        dots = app.state.daedalus.dots
+        prep = dots.outbox.prepare(
+            ToolCall(call_id="c-bk-1", tool_name="webhook_send", arguments={"url": "https://example.com/pay"}),
+            ToolSpec(name="webhook_send", description="pay", risk_level=ActionRiskLevel.EXTERNAL_MUTATING),
+            mission_id=mid,
+            session_id="sess-bk-1",
+            turn=1,
+            tainted_context=False,
+            require_approval=True,
+        )
+        dots.outbox.approve_and_claim(
+            prep.record.outbox_id,
+            approval_id="appr_bk_1",
+            expected_args_digest=prep.record.args_digest,
+            actor="owner",
+            instance_id=dots.instance_id,
+        )
+
+        # Snapshot while action is APPROVED, outbox is PENDING, and Lost-Phone is still paired.
+        snap = create_backup(settings.workspace, label="before-exec-and-revoke")
+        assert snap.verified
+
+        # P1-Backup-2: CLI restore_backup() MUST refuse while live service holds `.runtime_writer.lock`!
+        with pytest.raises(BackupError, match="写锁"):
+            restore_backup(settings.workspace, source=snap.path, force=True)
+
+        # Real-world events AFTER backup: mobile executes action, and user revokes Lost-Phone!
+        claimed = client.post("/api/dots/mobile/actions/claim", json={"device_id": keep_id, "limit": 5}).json()["actions"]
+        assert len(claimed) == 1 and claimed[0]["action_id"] == aid
+        assert (
+            client.post(
+                f"/api/dots/mobile/actions/{aid}/result",
+                json={"device_id": keep_id, "claim_token": claimed[0]["claim_token"], "attempt_id": claimed[0]["attempt_id"], "ok": True, "result_summary": "已发送"},
+            ).status_code
+            == 200
+        )
+        assert client.delete(f"/api/dots/mobile/devices/{lost_id}").status_code == 200
+
+    # P1-Backup-1: Missing a manifest-declared companion file MUST fail closed before touching live DB.
+    incomplete = tmp_path / "incomplete_snap"
+    shutil.copytree(snap.path, incomplete)
+    (incomplete / "companions/mobile/mobile.db").unlink()
+    live_bytes_before = settings.workspace.database_path.read_bytes()
+    with pytest.raises(BackupError, match="declared in manifest is missing"):
+        restore_backup(settings.workspace, source=str(incomplete), force=True)
+    assert settings.workspace.database_path.read_bytes() == live_bytes_before
+
+    # Now perform genuine offline restore of the older backup.
+    restored = restore_backup(settings.workspace, source=snap.path, force=True)
+    assert restored.verified
+
+    # Restart app and verify P0.1 & P0.2 hold end-to-end!
+    app2 = create_app(settings)
+    with TestClient(app2) as client2:
+        # P0.1: Restored mobile action MUST be RECONCILE_REQUIRED and MUST NOT be claimable again!
+        acts_after = {a["action_id"]: a for a in client2.get("/api/dots/mobile/actions").json()["actions"]}
+        assert acts_after[aid]["status"] == "RECONCILE_REQUIRED"
+        reclaim = client2.post("/api/dots/mobile/actions/claim", json={"device_id": keep_id, "limit": 5}).json()["actions"]
+        assert reclaim == []
+        # P0.1 (outbox): Restored PENDING outbox MUST be fenced to FAILED (outcome_unknown)!
+        ob_after = app2.state.daedalus.dots.outbox.get(prep.record.outbox_id)
+        assert ob_after is not None and ob_after.status is OutboxStatus.FAILED and "outcome_unknown" in ob_after.error
+
+        # P0.2: Lost-Phone MUST remain permanently revoked even though it existed in the restored backup!
+        assert not client2.get("/api/dots/mobile/status", headers={"Authorization": f"Bearer {lost_tok}"}).json().get("authenticated_device_id")
+        assert not app2.state.access.valid_device_token(lost_tok)
+        assert all(d["device_id"] != lost_id for d in client2.get("/api/dots/mobile/devices").json()["devices"])
+        # Non-revoked Keep-Phone still works cleanly.
+        assert client2.get("/api/dots/mobile/status", headers={"Authorization": f"Bearer {keep_tok}"}).json().get("authenticated_device_id") == keep_id
+
+

@@ -167,6 +167,62 @@ class AccessControl:
     def _devices_path(self):
         return self.settings.workspace.root_path / ".service" / "mobile_devices.json"
 
+    def _revoked_devices_path(self):
+        return self.settings.workspace.root_path / ".service" / "revoked_devices.json"
+
+    def _load_revoked_locked(self) -> tuple[set[str], set[str]]:
+        """Load persistent device revocation tombstones (intentionally excluded from business backup rollbacks)."""
+        path = self._revoked_devices_path()
+        if path.parent.is_symlink() or path.is_symlink():
+            raise ConfigError("设备撤销记录路径不能是符号链接")
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            return set(), set()
+        except OSError as error:
+            raise ConfigError("无法安全读取设备撤销记录") from error
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ConfigError("设备撤销记录必须为普通文件")
+            if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise ConfigError("设备撤销记录权限必须为当前用户 0600")
+            with os.fdopen(fd, "r", encoding="utf-8") as source:
+                fd = -1
+                data = json.loads(source.read(262_144) or "[]")
+            if not isinstance(data, list):
+                return set(), set()
+            rev_ids = {str(r.get("device_id") or "").strip() for r in data if isinstance(r, dict) and str(r.get("device_id") or "").strip()}
+            rev_shas = {str(r.get("token_sha256") or "").strip() for r in data if isinstance(r, dict) and str(r.get("token_sha256") or "").strip()}
+            return rev_ids, rev_shas
+        except (ValueError, TypeError) as error:
+            raise ConfigError("设备撤销记录格式无效") from error
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    def _append_revoked_locked(self, device_id: str, token_sha256: str) -> None:
+        path = self._revoked_devices_path()
+        if path.parent.is_symlink() or path.is_symlink():
+            raise ConfigError("设备撤销记录路径不能是符号链接")
+        existing: list[dict] = []
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8") or "[]")
+                if isinstance(loaded, list):
+                    existing = [r for r in loaded if isinstance(r, dict)]
+            except (OSError, ValueError):
+                existing = []
+        existing.append(
+            {
+                "device_id": str(device_id or "").strip(),
+                "token_sha256": str(token_sha256 or "").strip(),
+                "revoked_at": utc_now(),
+            }
+        )
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_json(path, existing)
+
     def _load_devices_locked(self) -> list[dict]:
         path = self._devices_path()
         if path.parent.is_symlink() or path.is_symlink():
@@ -203,6 +259,7 @@ class AccessControl:
     def list_devices(self) -> list[dict]:
         with self._lock:
             rows = self._load_devices_locked()
+            rev_ids, rev_shas = self._load_revoked_locked()
         return [
             {
                 "device_id": str(r.get("device_id") or ""),
@@ -216,6 +273,8 @@ class AccessControl:
             }
             for r in rows
             if not r.get("revoked")
+            and str(r.get("device_id") or "") not in rev_ids
+            and str(r.get("token_sha256") or "") not in rev_shas
         ]
 
     def issue_device_token(
@@ -256,13 +315,16 @@ class AccessControl:
         with self._lock:
             rows = self._load_devices_locked()
             found = False
+            revoked_sha = ""
             kept = []
             for row in rows:
                 if str(row.get("device_id") or "") == target and not row.get("revoked"):
                     found = True
+                    revoked_sha = str(row.get("token_sha256") or "")
                     continue
                 kept.append(row)
             if found:
+                self._append_revoked_locked(target, revoked_sha)
                 self._save_devices_locked(kept)
             return found
 
@@ -273,11 +335,14 @@ class AccessControl:
         with self._lock:
             try:
                 rows = self._load_devices_locked()
+                rev_ids, rev_shas = self._load_revoked_locked()
             except ConfigError:
+                return False
+            if cand_sha in rev_shas:
                 return False
             matched_idx = -1
             for idx, row in enumerate(rows):
-                if row.get("revoked"):
+                if row.get("revoked") or str(row.get("device_id") or "") in rev_ids:
                     continue
                 stored = str(row.get("token_sha256") or "")
                 if len(stored) == 64 and hmac.compare_digest(cand_sha, stored):
@@ -303,10 +368,13 @@ class AccessControl:
         with self._lock:
             try:
                 rows = self._load_devices_locked()
+                rev_ids, rev_shas = self._load_revoked_locked()
             except ConfigError:
                 return ""
+            if cand_sha in rev_shas:
+                return ""
             for row in rows:
-                if row.get("revoked"):
+                if row.get("revoked") or str(row.get("device_id") or "") in rev_ids:
                     continue
                 stored = str(row.get("token_sha256") or "")
                 if len(stored) == 64 and hmac.compare_digest(cand_sha, stored):

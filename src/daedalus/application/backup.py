@@ -244,8 +244,39 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
 
 
 def _verify_companions(snapshot_dir: Path) -> None:
-    """Verify companion SQLite backups BEFORE touching any live workspace files."""
+    """Verify every manifest-declared companion exists and passes integrity checks BEFORE touching live files."""
     comp_root = snapshot_dir / "companions"
+    manifest_file = snapshot_dir / "manifest.json"
+    declared: dict[str, object] = {}
+    if manifest_file.is_file():
+        try:
+            manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(manifest_data, dict) and isinstance(manifest_data.get("companions"), dict):
+                declared = dict(manifest_data["companions"])
+        except (OSError, ValueError) as err:
+            raise BackupError(f"backup manifest is unreadable: {err}", path=str(manifest_file)) from err
+
+    for key, meta in declared.items():
+        if not isinstance(meta, dict):
+            continue
+        rel = str(meta.get("rel") or "").strip()
+        if not rel:
+            continue
+        expected = comp_root / rel
+        if key == "blobs":
+            if not expected.is_dir():
+                raise BackupError(f"backup companion 'blobs' declared in manifest is missing", path=str(expected))
+            expected_files = int(meta.get("files") or 0)
+            actual_files = sum(1 for p in expected.rglob("*") if p.is_file())
+            if actual_files < expected_files:
+                raise BackupError(
+                    f"backup companion 'blobs' is incomplete ({actual_files}/{expected_files} files)",
+                    path=str(expected),
+                )
+        else:
+            if not expected.is_file():
+                raise BackupError(f"backup companion {key!r} ({rel}) declared in manifest is missing", path=str(expected))
+
     if not comp_root.is_dir():
         return
     for rel in ("mobile/mobile.db", "radar/radar.db"):
@@ -261,6 +292,74 @@ def _verify_companions(snapshot_dir: Path) -> None:
             conn.close()
         if integrity != "ok":
             raise BackupError(f"companion snapshot {rel} failed integrity_check: {integrity}", path=str(src))
+
+
+def _load_revocation_tombstones(workspace: WorkspaceSettings) -> tuple[set[str], set[str]]:
+    rev_path = workspace.root_path / ".service" / "revoked_devices.json"
+    if not rev_path.is_file() or rev_path.is_symlink():
+        return set(), set()
+    try:
+        data = json.loads(rev_path.read_text(encoding="utf-8") or "[]")
+    except (OSError, ValueError):
+        return set(), set()
+    if not isinstance(data, list):
+        return set(), set()
+    rev_ids = {str(r.get("device_id") or "").strip() for r in data if isinstance(r, dict) and str(r.get("device_id") or "").strip()}
+    rev_shas = {str(r.get("token_sha256") or "").strip() for r in data if isinstance(r, dict) and str(r.get("token_sha256") or "").strip()}
+    return rev_ids, rev_shas
+
+
+def _fence_restored_external_actions(workspace: WorkspaceSettings) -> None:
+    """Prevent historical backup restores from re-executing real-world external actions (`P0.1`)."""
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    # 1. Fence mobile_actions in restored mobile/mobile.db: APPROVED/CLAIMED -> RECONCILE_REQUIRED.
+    mobile_db = workspace.root_path / "mobile" / "mobile.db"
+    if mobile_db.is_file():
+        mconn = sqlite3.connect(str(mobile_db))
+        try:
+            tables = {str(r[0]) for r in mconn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "mobile_actions" in tables:
+                mconn.execute(
+                    """
+                    UPDATE mobile_actions
+                    SET status = 'RECONCILE_REQUIRED',
+                        claim_token = '',
+                        lease_expires_at = '',
+                        error = CASE
+                            WHEN error = '' THEN 'backup_restored_reconcile_required: 历史备份恢复后无法确认外部执行结果，请人工核对后再决定'
+                            ELSE error
+                        END,
+                        updated_at = ?
+                    WHERE status IN ('APPROVED', 'CLAIMED')
+                    """,
+                    (now_iso,),
+                )
+                mconn.commit()
+        finally:
+            mconn.close()
+    # 2. Fence in-flight PENDING tool_outbox rows in restored daedalus.db -> FAILED (outcome_unknown).
+    primary_db = workspace.database_path
+    if primary_db.is_file():
+        pconn = sqlite3.connect(str(primary_db))
+        try:
+            tables = {str(r[0]) for r in pconn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "tool_outbox" in tables:
+                pconn.execute(
+                    """
+                    UPDATE tool_outbox
+                    SET status = 'FAILED',
+                        error = CASE
+                            WHEN error = '' THEN 'outcome_unknown:backup_restored_reconcile_required'
+                            ELSE error
+                        END,
+                        updated_at = ?
+                    WHERE status = 'PENDING'
+                    """,
+                    (now_iso,),
+                )
+                pconn.commit()
+        finally:
+            pconn.close()
 
 
 def _restore_companions(workspace: WorkspaceSettings, snapshot_dir: Path, stamp: str) -> None:
@@ -294,7 +393,23 @@ def _restore_companions(workspace: WorkspaceSettings, snapshot_dir: Path, stamp:
         dev_dst.rename(dev_dst.with_name(f"{dev_dst.name}.replaced-{stamp}"))
     if dev_src.is_file():
         dev_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(dev_src, dev_dst)
+        # Filter out any permanently revoked devices so backup restore can NEVER resurrect a revoked token (`P0.2`).
+        rev_ids, rev_shas = _load_revocation_tombstones(workspace)
+        try:
+            loaded_devs = json.loads(dev_src.read_text(encoding="utf-8") or "[]")
+            if isinstance(loaded_devs, list) and (rev_ids or rev_shas):
+                filtered = [
+                    row
+                    for row in loaded_devs
+                    if isinstance(row, dict)
+                    and str(row.get("device_id") or "") not in rev_ids
+                    and str(row.get("token_sha256") or "") not in rev_shas
+                ]
+                dev_dst.write_text(json.dumps(filtered, ensure_ascii=False, indent=2), encoding="utf-8")
+            else:
+                shutil.copy2(dev_src, dev_dst)
+        except (OSError, ValueError):
+            shutil.copy2(dev_src, dev_dst)
         try:
             dev_dst.chmod(0o600)
         except OSError:
@@ -455,57 +570,74 @@ def restore_backup(
     source: str,
     force: bool = False,
 ) -> RestoreResult:
-    """Restore a verified snapshot, moving any existing database aside."""
-    candidate = Path(source).expanduser()
-    if candidate.is_dir():
-        candidate = candidate / "daedalus.db"
-    if not candidate.is_file():
-        raise BackupError(f"no snapshot database at {candidate}", path=str(candidate))
+    """Restore a verified snapshot, moving any existing database aside.
 
-    verification = _verify(candidate)
-    if not verification.verified:
+    Enforces workspace writer-lock exclusion (refusing restore while a live service holds
+    `.runtime_writer.lock`), verifies all manifest-declared companions, fences restored
+    external actions to `RECONCILE_REQUIRED`/`outcome_unknown`, and preserves device revocations.
+    """
+    from daedalus.harness.event_bus import _WorkspaceWriterLock
+
+    writer_lock = _WorkspaceWriterLock(workspace.root_path / ".runtime_writer.lock", instance_id="cli-restore")
+    if not writer_lock.try_acquire():
         raise BackupError(
-            f"refusing to restore a snapshot that does not verify: integrity={verification.integrity} sequence_ok={verification.sequence_ok}",
-            path=str(candidate),
+            "工作区正被运行中的服务持有写锁（.runtime_writer.lock）；请先停止服务再执行恢复。",
+            path=str(workspace.root_path),
         )
-    _verify_companions(candidate.parent)
+    try:
+        candidate = Path(source).expanduser()
+        if candidate.is_dir():
+            candidate = candidate / "daedalus.db"
+        if not candidate.is_file():
+            raise BackupError(f"no snapshot database at {candidate}", path=str(candidate))
 
-    target = workspace.database_path
-    moved = ""
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
-    aside = target.with_name(f"daedalus.db.replaced-{stamp}")
-    if target.exists():
-        if not force:
+        verification = _verify(candidate)
+        if not verification.verified:
             raise BackupError(
-                f"{target} already exists; pass --force to replace it. The current database will be moved aside, never deleted.",
+                f"refusing to restore a snapshot that does not verify: integrity={verification.integrity} sequence_ok={verification.sequence_ok}",
+                path=str(candidate),
+            )
+        _verify_companions(candidate.parent)
+
+        target = workspace.database_path
+        moved = ""
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
+        aside = target.with_name(f"daedalus.db.replaced-{stamp}")
+        if target.exists():
+            if not force:
+                raise BackupError(
+                    f"{target} already exists; pass --force to replace it. The current database will be moved aside, never deleted.",
+                    path=str(target),
+                )
+            target.rename(aside)
+            moved = str(aside)
+        # Always clear orphaned WAL/SHM sidecars even when the primary DB file was missing.
+        for suffix in ("-wal", "-shm"):
+            sidecar = target.with_name(target.name + suffix)
+            if sidecar.exists():
+                sidecar.rename(aside.with_name(aside.name + suffix))
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(candidate, target)
+        _restore_companions(workspace, candidate.parent, stamp)
+        _fence_restored_external_actions(workspace)
+        restored = _verify(target)
+        if not restored.verified:
+            raise BackupError(
+                f"the restored database does not verify; the previous one is still at {moved or '<none>'}",
                 path=str(target),
             )
-        target.rename(aside)
-        moved = str(aside)
-    # Always clear orphaned WAL/SHM sidecars even when the primary DB file was missing.
-    for suffix in ("-wal", "-shm"):
-        sidecar = target.with_name(target.name + suffix)
-        if sidecar.exists():
-            sidecar.rename(aside.with_name(aside.name + suffix))
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(candidate, target)
-    _restore_companions(workspace, candidate.parent, stamp)
-    restored = _verify(target)
-    if not restored.verified:
-        raise BackupError(
-            f"the restored database does not verify; the previous one is still at {moved or '<none>'}",
-            path=str(target),
+        logger.info("restored %d events from %s", restored.events, candidate)
+        return RestoreResult(
+            restored_from=str(candidate),
+            database=str(target),
+            previous_moved_to=moved,
+            events=restored.events,
+            integrity=restored.integrity,
+            verified=restored.verified,
         )
-    logger.info("restored %d events from %s", restored.events, candidate)
-    return RestoreResult(
-        restored_from=str(candidate),
-        database=str(target),
-        previous_moved_to=moved,
-        events=restored.events,
-        integrity=restored.integrity,
-        verified=restored.verified,
-    )
+    finally:
+        writer_lock.release()
 
 
 def list_backups(workspace: WorkspaceSettings) -> list[dict[str, object]]:
