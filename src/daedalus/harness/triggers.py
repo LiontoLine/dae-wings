@@ -585,9 +585,10 @@ class TriggerDaemon:
         """Restore per-trigger failure backoff streaks across restarts without cross-trigger starvation."""
         rows = self.store.connection.execute(
             """
-            SELECT trigger_id, status, ts FROM (
+            SELECT trigger_id, status, execution_status, ts FROM (
                 SELECT trigger_id,
                        status,
+                       execution_status,
                        COALESCE(NULLIF(finished_at, ''), started_at) AS ts,
                        ROW_NUMBER() OVER (PARTITION BY trigger_id ORDER BY started_at DESC) AS _rn
                 FROM trigger_runs
@@ -596,15 +597,19 @@ class TriggerDaemon:
             ORDER BY trigger_id ASC, _rn ASC
             """
         ).fetchall()
-        grouped: dict[str, list[tuple[str, str]]] = {}
+        grouped: dict[str, list[tuple[str, str, str]]] = {}
         for r in rows:
-            grouped.setdefault(str(r["trigger_id"]), []).append((str(r["status"]), str(r["ts"])))
+            grouped.setdefault(str(r["trigger_id"]), []).append(
+                (str(r["status"]), str(r["execution_status"] or ""), str(r["ts"]))
+            )
         with self._lock:
             for tid, hist in grouped.items():
                 streak = 0
                 latest_fail_dt: datetime | None = None
-                for st, ts in hist:
+                for st, exec_st, ts in hist:
                     if st == "FAILED":
+                        if exec_st.upper() in {"INTERRUPTED", "AWAITING_APPROVAL", "WAITING_EVENT"}:
+                            continue
                         streak += 1
                         if latest_fail_dt is None:
                             latest_fail_dt = _parse_iso(ts)

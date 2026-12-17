@@ -677,7 +677,7 @@ class AgentLoop:
                         for rem_outbox_id, _rem_call in approved_calls[idx_appr:]:
                             try:
                                 if ext_status is RunState.CANCELLED:
-                                    self.executor.outbox.reject(
+                                    self.executor.outbox.cancel_for_mission_cancellation(
                                         rem_outbox_id,
                                         reason=f"mission_cancelled_before_dispatch:{ext_reason}",
                                         actor="agent_loop",
@@ -1201,7 +1201,7 @@ class AgentLoop:
                         if stopped_post_park and ext_st_park is RunState.CANCELLED:
                             if outbox_id and self.executor.outbox is not None:
                                 try:
-                                    self.executor.outbox.reject(
+                                    self.executor.outbox.cancel_for_mission_cancellation(
                                         outbox_id,
                                         reason=f"mission_cancelled_during_park:{ext_rs_park}",
                                         actor="agent_loop",

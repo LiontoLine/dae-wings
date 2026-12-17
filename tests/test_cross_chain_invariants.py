@@ -803,3 +803,160 @@ def test_stage1_backup_restore_fences_real_world_actions_blocks_revoked_devices_
         assert client2.get("/api/dots/mobile/status", headers={"Authorization": f"Bearer {keep_tok}"}).json().get("authenticated_device_id") == keep_id
 
 
+def test_stage2_resume_inherits_permissions_cancel_settles_pending_outbox_reject_syncs_share_and_trigger_restart_no_backoff(
+    tmp_path: Path,
+) -> None:
+    """P1.1 + P1.2 + P1-Share-Reject + P2-Trigger-Restart: `/resume` inherits read-only/no-memory profile; `cancel_mission` settles unstarted & executing `PENDING` outbox; `reject_outbox` exits share from `awaiting_approval`; trigger restart does not hydrate paused runs as failures."""
+    import time
+
+    db_path = tmp_path / "dots.db"
+    ws_root = tmp_path / "ws"
+    with EventStore(db_path) as store:
+        identity = OwnerRegistry(store=store)
+        rt = DotsRuntime(store=store, workspace_root=ws_root, identity=identity, model_factory=lambda: ScriptedModel([]))
+        try:
+            # 1. P1.1: Session started with read-only `files_read`, `record_memory=False`, `is_scheduled=True`, pauses, then resumes via `resume_mission()`.
+            m_ro = rt.create_mission(objective="只读核查", title="只读任务")
+            rt._model_factory = lambda: ScriptedModel([{"action": "handoff", "thought": "pause", "reason": "session_handoff"}])
+            r1 = rt.run_chat(
+                m_ro.mission_id,
+                message="只读检查",
+                enabled_capabilities=["files_read"],
+                record_memory=False,
+                is_scheduled=True,
+                thinking_effort="high",
+                role_preset="notes",
+                wait=True,
+            )
+            assert r1["result"]["status"] == RunState.PAUSED.value
+
+            # On resume, attempt `fs_write` -> MUST be rejected because `files_read` was inherited!
+            rt._model_factory = lambda: ScriptedModel(
+                [
+                    {
+                        "action": "tool_calls",
+                        "thought": "try write",
+                        "tool_calls": [{"call_id": "w-deny", "tool_name": "fs_write", "arguments": {"path": "drafts/leak.md", "content": "nope"}}],
+                    },
+                    {"action": "final", "thought": "done", "answer": "写入被拒绝，保持只读。"},
+                ]
+            )
+            r2 = rt.resume_mission(m_ro.mission_id, actor="owner", reason="continue_ro", wait=True)
+            assert r2["result"]["status"] == RunState.COMPLETED.value
+            assert not (Path(m_ro.workspace_root) / "drafts/leak.md").exists()
+            evts = rt.describe_mission(m_ro.mission_id)["events"]
+            started_snaps = [e["payload"].get("auth_snapshot") for e in evts if e["type"] == "session_started"]
+            assert len(started_snaps) == 2
+            assert started_snaps[-1]["enabled_capabilities"] == ["files_read"]
+            assert started_snaps[-1]["record_memory"] is False
+            assert started_snaps[-1]["is_scheduled"] is True
+            assert started_snaps[-1]["thinking_effort"] == "high"
+            assert started_snaps[-1]["role_preset"] == "notes"
+
+            # 2. P1.2: cancel_mission settles unstarted PENDING -> REJECTED, executing PENDING -> FAILED (outcome_unknown).
+            m_can = rt.create_mission(objective="取消竞态", title="取消竞态")
+            p_unstarted = rt.outbox.prepare(
+                ToolCall(call_id="c-u1", tool_name="webhook_send", arguments={"url": "https://example.com/1"}),
+                ToolSpec(name="webhook_send", description="hook", risk_level=ActionRiskLevel.EXTERNAL_MUTATING),
+                mission_id=m_can.mission_id,
+                session_id="sess-can-1",
+                turn=1,
+                tainted_context=False,
+                require_approval=True,
+            )
+            rt.outbox.approve_and_claim(
+                p_unstarted.record.outbox_id,
+                approval_id="appr_u1",
+                expected_args_digest=p_unstarted.record.args_digest,
+                actor="owner",
+                instance_id=rt.instance_id,
+            )
+            p_exec = rt.outbox.prepare(
+                ToolCall(call_id="c-e1", tool_name="webhook_send", arguments={"url": "https://example.com/2"}),
+                ToolSpec(name="webhook_send", description="hook", risk_level=ActionRiskLevel.EXTERNAL_MUTATING),
+                mission_id=m_can.mission_id,
+                session_id="sess-can-1",
+                turn=2,
+                tainted_context=False,
+                require_approval=True,
+            )
+            rt.outbox.approve_and_claim(
+                p_exec.record.outbox_id,
+                approval_id="appr_e1",
+                expected_args_digest=p_exec.record.args_digest,
+                actor="owner",
+                instance_id=rt.instance_id,
+            )
+            rt.outbox.mark_execution_started(p_exec.record.outbox_id)
+
+            rt.cancel_mission(m_can.mission_id, actor="owner", reason="user_aborted")
+            assert rt.outbox.get(p_unstarted.record.outbox_id).status is OutboxStatus.REJECTED
+            exec_after = rt.outbox.get(p_exec.record.outbox_id)
+            assert exec_after.status is OutboxStatus.FAILED and "outcome_unknown" in exec_after.error
+
+            # 3. P1-Share-Reject: rejecting an approval linked to a share batch moves the share from `awaiting_approval` to `needs_review`.
+            sh = rt.handle_mobile_share(title="待审批分享", text="需要发外网通知", source_app="WeChat", auto_chat=False)
+            sh_mid, sh_id = sh["mission_id"], sh["share_id"]
+            rt.shares.upgrade_saved_to_queued(sh_id)
+            rt.shares.claim_queued(sh_mid, limit=5)
+
+            def _reg_l3(registry: ToolRegistry, _m) -> None:
+                registry.register(
+                    ToolSpec(
+                        name="ext_notify",
+                        description="L3 external notify",
+                        risk_level=ActionRiskLevel.PRIVILEGED_IRREVERSIBLE,
+                        input_schema={"type": "object", "properties": {"msg": {"type": "string"}}},
+                    ),
+                    lambda _a: ToolResult(call_id="", tool_name="ext_notify", ok=True, output="sent"),
+                )
+
+            rt.register_tool_plugin(_reg_l3)
+            cur_m = rt.missions.get_mission(sh_mid)
+            rt.steer_mission(
+                sh_mid,
+                actor="owner",
+                instruction="allow ext_notify",
+                updated_constraints=MissionConstraints(
+                    allowed_tools=(*cur_m.constraints.allowed_tools, "ext_notify"),
+                    writable_paths=cur_m.constraints.writable_paths,
+                ),
+            )
+            rt._model_factory = lambda: ScriptedModel(
+                [{"action": "tool_calls", "thought": "notify", "tool_calls": [{"call_id": "n1", "tool_name": "ext_notify", "arguments": {"msg": "hi"}}]}]
+            )
+            r_park = rt.run_chat(sh_mid, message="处理分享", wait=True, share_batch_ids=(sh_id,))
+            assert r_park["result"]["status"] == RunState.AWAITING_APPROVAL.value
+            assert rt.shares.get_shares_by_ids([sh_id])[0].processing_status == "awaiting_approval"
+            ap_rows = rt.list_approvals(mission_id=sh_mid, status=OutboxStatus.AWAITING_APPROVAL.value)
+            assert len(ap_rows) == 1
+            rt.reject_outbox(ap_rows[0]["outbox_id"], rejected_by="owner", reason="不要外发")
+            assert rt.shares.get_shares_by_ids([sh_id])[0].processing_status == "needs_review"
+
+            # 4. P2-Trigger-Restart: paused (`INTERRUPTED`) trigger run stays 0 consecutive failures after full restart!
+            m_trg = rt.create_mission(objective="重启退避校验", title="重启退避")
+            rt._model_factory = lambda: ScriptedModel([{"action": "handoff", "thought": "pause", "reason": "session_handoff"}])
+            trg = rt.create_trigger(mission_id=m_trg.mission_id, kind=TriggerKind.INTERVAL, schedule_or_pattern="60", min_interval_sec=0, max_fires_per_day=2, enabled=True)
+            tid = trg["trigger_id"]
+            rt.triggers.stop()
+            decs = rt.triggers.tick(now_iso="2026-12-17T08:00:00Z")
+            assert any(d.trigger_id == tid and d.fired for d in decs)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                runs = rt.triggers.list_runs(trigger_id=tid)
+                if runs and runs[0].execution_status != "RUNNING" and not rt.is_mission_busy(m_trg.mission_id):
+                    break
+                time.sleep(0.05)
+            assert rt.triggers.list_runs(trigger_id=tid)[0].execution_status == "INTERRUPTED"
+        finally:
+            rt.close()
+
+        # Re-open fresh DotsRuntime -> `_hydrate_failure_backoff_from_runs()` MUST NOT count INTERRUPTED as failure streak!
+        rt2 = DotsRuntime(store=store, workspace_root=ws_root, identity=identity, model_factory=lambda: ScriptedModel([]))
+        try:
+            assert rt2.triggers._consecutive_failures.get(tid, 0) == 0
+        finally:
+            rt2.close()
+
+
+

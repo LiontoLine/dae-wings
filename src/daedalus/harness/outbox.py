@@ -511,6 +511,72 @@ class ToolOutbox:
             updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             return OutboxRecord.from_row(updated)
 
+    def cancel_for_mission_cancellation(
+        self,
+        outbox_id: str,
+        *,
+        reason: str,
+        actor: str = "owner",
+    ) -> OutboxRecord:
+        """Atomically settle an `AWAITING_APPROVAL` or `PENDING` outbox row when its mission is cancelled (`P1.2`).
+
+        - `AWAITING_APPROVAL`: transitions to `REJECTED`.
+        - `PENDING` before `mark_execution_started` (`APPROVED_DISPATCHING`): transitions to `REJECTED`.
+        - `PENDING` after `mark_execution_started` (`EXECUTING`): transitions to `FAILED` (`outcome_unknown:`)
+          so an already-dispatched real-world side effect is never falsely reported as cleanly cancelled.
+        - Already terminal (`EXECUTED`/`REJECTED`/`FAILED`): returned unchanged (idempotent).
+        """
+        now = utc_now()
+        safe_reason = redact_text(reason)[:500]
+        with self.store.transaction() as connection:
+            row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
+            if row is None:
+                raise OutboxError(f"unknown outbox intent: {outbox_id}")
+            record = OutboxRecord.from_row(row)
+            if record.status in {OutboxStatus.EXECUTED, OutboxStatus.REJECTED, OutboxStatus.FAILED}:
+                return record
+            if record.status is OutboxStatus.PENDING and self._has_execution_started_in_conn(
+                connection,
+                outbox_id,
+                approval_id=record.approval_id,
+            ):
+                unknown_err = f"outcome_unknown:mission_cancelled_while_executing:{safe_reason}"[:500]
+                connection.execute(
+                    """
+                    UPDATE tool_outbox
+                    SET status = ?, error = ?, updated_at = ?
+                    WHERE outbox_id = ? AND status = 'PENDING'
+                    """,
+                    (OutboxStatus.FAILED.value, unknown_err, now, outbox_id),
+                )
+                self._append_outbox_event(
+                    connection,
+                    outbox_id=outbox_id,
+                    session_id=record.session_id,
+                    event_type="AuditNote",
+                    actor=actor,
+                    payload={"kind": "outbox_outcome_unknown", "outbox_id": outbox_id, "approval_id": record.approval_id, "reason": unknown_err},
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE tool_outbox
+                    SET status = ?, error = ?, updated_at = ?
+                    WHERE outbox_id = ? AND status IN ('AWAITING_APPROVAL', 'PENDING')
+                    """,
+                    (OutboxStatus.REJECTED.value, safe_reason, now, outbox_id),
+                )
+                self._append_outbox_event(
+                    connection,
+                    outbox_id=outbox_id,
+                    session_id=record.session_id,
+                    event_type="ToolActionRejected",
+                    actor=actor,
+                    payload={"outbox_id": outbox_id, "previous_status": record.status.value, "reason": safe_reason},
+                )
+            updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
+            return OutboxRecord.from_row(updated)
+
     def record_outcome(self, outbox_id: str, result: ToolResult) -> OutboxRecord:
         """Persist the deduplicated redacted result and finalize the outbox row."""
         now = utc_now()

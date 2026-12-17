@@ -1115,6 +1115,19 @@ class DotsRuntime:
             etype = str(evt.get("type") or "loop_event")
             cleaned = {k: v for k, v in evt.items() if k != "type"}
             if etype == "session_started":
+                if isinstance(auth_snapshot, dict):
+                    cleaned["auth_snapshot"] = {
+                        k: auth_snapshot[k]
+                        for k in (
+                            "enabled_capabilities",
+                            "thinking_effort",
+                            "role_preset",
+                            "record_memory",
+                            "auto_recall_memory",
+                            "is_scheduled",
+                        )
+                        if k in auth_snapshot
+                    }
                 sid = str(cleaned.get("session_id") or "")
                 if sid and on_session_started is not None:
                     on_session_started(sid)
@@ -1651,7 +1664,7 @@ class DotsRuntime:
                 for pending_oid, _pending_call in approved_calls or ():
                     try:
                         if is_cancelled:
-                            self.outbox.reject(
+                            self.outbox.cancel_for_mission_cancellation(
                                 pending_oid,
                                 reason=f"mission_cancelled_async_failure:{type(error).__name__}",
                                 actor="harness.runtime",
@@ -1875,16 +1888,18 @@ class DotsRuntime:
 
     def cancel_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
         cancelled = self._lifecycle_transition(self.missions.cancel_mission, "mission_cancelled", mission_id, actor=actor, reason=reason)
-        # Clean up mission-scoped pending approvals and non-terminal share items so cancelled missions never leak alerts or dead queue entries.
-        for pending in self.list_approvals(mission_id=mission_id, status=OutboxStatus.AWAITING_APPROVAL.value, limit=200):
-            oid = str(pending.get("outbox_id") or "")
-            if not oid:
-                continue
-            try:
-                self.outbox.reject(oid, reason=f"mission_cancelled: {reason}", actor=actor)
-                self._delete_pending_call(oid)
-            except OutboxError:
-                pass
+        # Clean up BOTH AWAITING_APPROVAL and unstarted PENDING outbox rows so cancelled missions never leak alerts or wedged claims (`P1.2`).
+        for target_status in (OutboxStatus.AWAITING_APPROVAL.value, OutboxStatus.PENDING.value):
+            for pending in self.list_approvals(mission_id=mission_id, status=target_status, limit=200):
+                oid = str(pending.get("outbox_id") or "")
+                if not oid:
+                    continue
+                try:
+                    settled = self.outbox.cancel_for_mission_cancellation(oid, reason=f"mission_cancelled: {reason}", actor=actor)
+                    if settled.status in {OutboxStatus.REJECTED, OutboxStatus.FAILED, OutboxStatus.EXECUTED}:
+                        self._delete_pending_call(oid)
+                except OutboxError:
+                    pass
         cancelled_share_ids = self.shares.fail_active_for_mission(mission_id)
         for sid in cancelled_share_ids:
             self.radar.update_item_status_by_ref(sid, status="attention", outcome="所属任务已取消")
@@ -1932,6 +1947,15 @@ class DotsRuntime:
             "recovered_shares": recovered_shares,
         }
 
+    def _latest_session_auth_snapshot(self, mission_id: str) -> dict[str, Any]:
+        """Recover the latest session's persisted permission & execution profile so `/resume` never resets permissions (`P1.1`)."""
+        for evt in reversed(self.events.events_after(mission_id, 0)):
+            if evt.event_type == "session_started" and isinstance(evt.payload, dict):
+                snap = evt.payload.get("auth_snapshot")
+                if isinstance(snap, dict):
+                    return dict(snap)
+        return {}
+
     def resume_mission(
         self,
         mission_id: str,
@@ -1955,12 +1979,46 @@ class DotsRuntime:
             raise DotsRuntimeError(f"mission {mission_id!r} is AWAITING_APPROVAL; approve or reject pending actions first")
         if current.status not in {RunState.PAUSED, RunState.WAITING_EVENT}:
             raise DotsRuntimeError(f"mission {mission_id!r} is {current.status.value} and cannot be resumed")
+        snap = self._latest_session_auth_snapshot(mission_id)
+        snap_caps = snap.get("enabled_capabilities") if isinstance(snap.get("enabled_capabilities"), list) else None
+        snap_effort = str(snap.get("thinking_effort") or "medium")
+        snap_role = str(snap.get("role_preset") or "general")
+        snap_record = snap.get("record_memory") if "record_memory" in snap else None
+        snap_scheduled = bool(snap.get("is_scheduled", False))
+        snap_config: LoopConfig | None = None
+        if snap.get("auto_recall_memory") is False:
+            base_cfg = build_effort_loop_config(thinking_effort=snap_effort, role_preset=snap_role)
+            snap_config = LoopConfig(
+                max_turns=base_cfg.max_turns,
+                max_tokens=base_cfg.max_tokens,
+                max_wall_sec=base_cfg.max_wall_sec,
+                max_tool_calls_per_turn=base_cfg.max_tool_calls_per_turn,
+                max_consecutive_error_turns=base_cfg.max_consecutive_error_turns,
+                max_identical_failures=base_cfg.max_identical_failures,
+                max_history_chars=base_cfg.max_history_chars,
+                max_input_tokens=base_cfg.max_input_tokens,
+                max_observation_chars=base_cfg.max_observation_chars,
+                temperature=base_cfg.temperature,
+                max_completion_tokens=base_cfg.max_completion_tokens,
+                max_adaptive_completion_tokens=base_cfg.max_adaptive_completion_tokens,
+                thinking_effort=base_cfg.thinking_effort,
+                role_preset=base_cfg.role_preset,
+                auto_recall_memory=False,
+                auto_record_episodic=bool(snap_record) if snap_record is not None else base_cfg.auto_record_episodic,
+                auto_clear_working_memory=base_cfg.auto_clear_working_memory,
+            )
         prompt = instruction.strip() or "请承接上次暂停的进度继续完成任务。"
         return self.run_chat(
             mission_id,
             message=prompt,
             actor=actor,
             wait=wait,
+            config=snap_config,
+            thinking_effort=snap_effort,
+            role_preset=snap_role,
+            enabled_capabilities=snap_caps,
+            record_memory=snap_record,
+            is_scheduled=snap_scheduled,
             allow_reopen=False,
             resumed_event_payload={"actor": actor, "reason": reason, "from_status": current.status.value},
         )
@@ -2179,12 +2237,32 @@ class DotsRuntime:
             owner = self.identity.get(rejected_by.strip())
             if owner is None or owner.revoked:
                 raise DotsRuntimeError(f"owner {rejected_by!r} is not an active registered principal")
+        _, auth_snapshot = self._load_pending_envelope(outbox_id)
         rejected = self.outbox.reject(
             outbox_id,
             reason=reason,
             actor=rejected_by.strip() or "owner",
         )
         self._delete_pending_call(outbox_id)
+        if isinstance(auth_snapshot, dict):
+            share_ids: list[str] = []
+            for key in ("share_batch_ids", "resumed_paused_share_ids"):
+                raw_ids = auth_snapshot.get(key)
+                if isinstance(raw_ids, (list, tuple)):
+                    for sid in raw_ids:
+                        clean_sid = str(sid).strip()
+                        if clean_sid and clean_sid not in share_ids:
+                            share_ids.append(clean_sid)
+            if share_ids:
+                waiting_ids = [
+                    it.share_id
+                    for it in self.shares.get_shares_by_ids(share_ids)
+                    if it.processing_status in {"awaiting_approval", "processing"}
+                ]
+                if waiting_ids:
+                    self.shares.mark_status(waiting_ids, "needs_review")
+                    for sid in waiting_ids:
+                        self.radar.update_item_status_by_ref(sid, status="attention", outcome="关联动作审批已拒绝，请人工核对")
         if rejected.mission_id:
             self.events.publish(
                 rejected.mission_id,
