@@ -95,8 +95,13 @@ def run_benchmark() -> dict:
             # 3. Proactive opportunity detection + commitment + ICS VALARM
             opps = client.get(
                 "/api/dots/proactive/opportunities",
-                params={"mission_id": m1, "user_text": "本周五下午四点前提交报名表，需要身份证复印件和一寸照片", "assistant_text": "好的"},
+                params={"mission_id": m1, "message": "本周五下午四点前提交报名表，需要身份证复印件和一寸照片", "answer": "好的"},
             ).json()
+            opps_list = opps.get("opportunities", [])
+            opp_kinds = sorted({str(o.get("action_type") or "") for o in opps_list})
+            opp_blob = json.dumps(opps_list, ensure_ascii=False)
+            assert {"create_reminder", "create_checklist"} <= set(opp_kinds), f"expected real deadline+checklist opportunities, got {opps_list}"
+            assert ("报名表" in opp_blob) and ("身份证" in opp_blob), f"opportunity did not parse user text: {opps_list}"
             cm = client.post(
                 "/api/dots/commitments",
                 json={
@@ -137,8 +142,11 @@ def run_benchmark() -> dict:
             # 7. Mobile share ingest + cross-mission read-only mount
             sh = client.post(
                 "/api/dots/mobile/share",
-                json={"title": "成都旅游攻略", "text": "宽窄巷子与熊猫基地", "source_app": "WeChat", "auto_process": False},
+                json={"title": "成都旅游攻略", "text": "宽窄巷子与熊猫基地", "source_app": "WeChat", "auto_chat": False},
             ).json()["share"]
+            assert sh.get("processing_status") == "saved", f"auto_chat=False must stay saved, got {sh}"
+            shares_listed = client.get("/api/dots/shares").json().get("shares", [])
+            assert any(item.get("share_id") == sh["share_id"] for item in shares_listed)
             m2 = client.post("/api/dots/missions", json={"objective": "旅游规划", "title": "旅游规划"}).json()["mission"]["mission_id"]
             mounted = app.state.daedalus.dots.mount_shared_sources_to_mission(m2, [sh["share_id"]])
             m2_sources = client.get(f"/api/dots/missions/{m2}/sources").json().get("sources", [])
@@ -174,7 +182,8 @@ def run_benchmark() -> dict:
             )
         head1 = GitSandbox.main_commit(repo)
 
-        return {
+        metrics = {
+            "evaluation_scope": "deterministic_offline_pipeline",
             "http_statuses": [c1.status_code, c2.status_code, c3.status_code, ing.status_code, c4.status_code, ics_res.status_code],
             "model_calls": model.calls,
             "c4_tokens_used": c4j.get("result", {}).get("tokens_used"),
@@ -185,17 +194,26 @@ def run_benchmark() -> dict:
             "has_risk_control_memory": any("风控组" in x for x in mems),
             "question_polluted_memory": any("哪个组" in x for x in mems),
             "draft_content_match": (prev.get("content") or prev.get("file", {}).get("content")) == draft_body,
-            "proactive_opp_count": len(opps.get("opportunities", [])),
+            "proactive_opp_count": len(opps_list),
+            "proactive_action_kinds": opp_kinds,
+            "proactive_parsed_deadline_or_checklist": ("报名表" in opp_blob) or ("身份证" in opp_blob),
             "commitment_checklist_len": len(cm.get("checklist", [])),
             "ics_has_valarm": "BEGIN:VALARM" in ics_res.text and "SUMMARY:提交报名表" in ics_res.text,
             "trigger_created": tr_res.status_code in (200, 201),
             "kill_switch_toggled": ks_on.status_code == 200 and ks_off.status_code == 200,
             "crash_recovered": rec.status_code == 200,
             "approval_rejected": rej.status_code == 200,
+            "share_processing_status": sh.get("processing_status"),
             "share_mounted_count": len(mounted),
             "m2_sources_count": len(m2_sources),
             "coding_repo_ok": bool(cres.ok and head1 != head0 and "a + b" in (repo / "calc.py").read_text(encoding="utf-8")),
         }
+        assert metrics["c4_delivery_grade"] == "VERIFIED"
+        assert metrics["manual_verify_grade"] == "VERIFIED"
+        assert metrics["has_risk_control_memory"] and not metrics["question_polluted_memory"]
+        assert metrics["proactive_parsed_deadline_or_checklist"] and metrics["share_processing_status"] == "saved"
+        assert metrics["coding_repo_ok"]
+        return metrics
 
 
 def compare_against_ref(repo_root: Path, ref: str) -> int:
@@ -220,7 +238,7 @@ def compare_against_ref(repo_root: Path, ref: str) -> int:
     if diffs:
         print(f"DIFFS: {json.dumps(diffs, ensure_ascii=False, sort_keys=True)}", file=sys.stderr)
         return 1
-    print("BENCHMARK_EXACT_EQUIVALENCE_OK (20 metrics identical)")
+    print(f"BENCHMARK_EXACT_EQUIVALENCE_OK ({len(curr)} verified deterministic metrics identical)")
     return 0
 
 

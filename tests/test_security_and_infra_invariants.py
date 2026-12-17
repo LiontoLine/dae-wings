@@ -470,3 +470,131 @@ def test_linked_coding_runs_are_mission_scoped_and_survive_restart(tmp_path: Pat
             assert rt2.describe_mission(m_b.mission_id)["linked_coding_runs"] == []
         finally:
             rt2.close()
+
+
+def test_real_legacy_v4_schema_migrates_structurally_to_v8_without_data_loss(tmp_path: Path) -> None:
+    """Constructs an authentic pre-v8 (v4) SQLite schema missing v5-v8 tables/columns and upgrades cleanly to v8."""
+    from daedalus.infrastructure.store.schema import SCHEMA_VERSION
+    from tests.harness.helpers import ScriptedModel
+
+    legacy_db = tmp_path / "legacy_v4.db"
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE events (
+                global_sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                aggregate_id TEXT NOT NULL,
+                execution_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                schema_version INTEGER NOT NULL,
+                actor TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                correlation_id TEXT NOT NULL DEFAULT '',
+                causation_id TEXT NOT NULL DEFAULT '',
+                payload TEXT NOT NULL,
+                body_digest TEXT NOT NULL,
+                UNIQUE (aggregate_id, sequence)
+            );
+            CREATE TABLE runs (
+                run_id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                execution_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE specs (
+                spec_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                digest TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE artifacts (
+                artifact_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                step_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                path TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                node_spec_digest TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE approvals (
+                approval_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                step_id TEXT NOT NULL DEFAULT '',
+                decision TEXT NOT NULL,
+                approver TEXT NOT NULL,
+                artifact_digest TEXT NOT NULL DEFAULT '',
+                approval_digest TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE workers (
+                worker_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                current_step_id TEXT,
+                last_heartbeat_at TEXT,
+                started_at TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE owners (
+                owner_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                public_key_b64 TEXT NOT NULL DEFAULT '',
+                key_fingerprint TEXT NOT NULL DEFAULT '',
+                enrolled_at TEXT NOT NULL,
+                revoked_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE executions (
+                execution_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'RUNNING'
+            );
+            INSERT INTO runs (run_id, goal_id, status, execution_id, title, created_at, updated_at)
+            VALUES ('run_legacy_001', 'goal_legacy', 'COMPLETED', 'exec_legacy_001', 'Legacy v4 Run', '2026-01-01T00:00:00Z', '2026-01-01T00:05:00Z');
+            INSERT INTO events (event_id, aggregate_id, execution_id, sequence, event_type, schema_version, actor, timestamp, payload, body_digest)
+            VALUES ('evt_legacy_001', 'run_legacy_001', 'exec_legacy_001', 1, 'RunCreated', 1, 'owner', '2026-01-01T00:00:00Z', '{"title":"Legacy v4 Run"}', 'digest_legacy_001');
+            INSERT INTO executions (execution_id, run_id, started_at, finished_at, status)
+            VALUES ('exec_legacy_001', 'run_legacy_001', '2026-01-01T00:00:00Z', '2026-01-01T00:05:00Z', 'COMPLETED');
+            INSERT INTO approvals (approval_id, run_id, step_id, decision, approver, artifact_digest, approval_digest, created_at)
+            VALUES ('appr_legacy_001', 'run_legacy_001', 'step1', 'proceed', 'owner', 'abc123', 'dig123', '2026-01-01T00:01:00Z');
+            PRAGMA user_version = 4;
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with EventStore(legacy_db) as store:
+        assert store.connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        tables = {str(r[0]) for r in store.connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        for expected in ("intakes", "blobs", "missions", "sessions", "tool_outbox", "memories", "triggers"):
+            assert expected in tables, f"missing migrated table {expected}"
+        approval_cols = {str(r[1]) for r in store.connection.execute("PRAGMA table_info(approvals)")}
+        assert {"verified", "approval_scheme", "key_fingerprint"} <= approval_cols
+        exec_cols = {str(r[1]) for r in store.connection.execute("PRAGMA table_info(executions)")}
+        assert "step_neutral" in exec_cols
+        # Verify zero historical data loss & intact event sequence.
+        assert store.connection.execute("SELECT title FROM runs WHERE run_id = 'run_legacy_001'").fetchone()[0] == "Legacy v4 Run"
+        assert store.connection.execute("SELECT approval_id FROM approvals WHERE approval_id = 'appr_legacy_001'").fetchone()[0] == "appr_legacy_001"
+        assert store.verify_sequences() == []
+        # Verify DotsRuntime can immediately operate on the structurally upgraded DB.
+        rt = DotsRuntime(store=store, workspace_root=tmp_path / "ws", identity=OwnerRegistry(store=store), model_factory=lambda: ScriptedModel([]))
+        try:
+            m = rt.create_mission(objective="迁移后新任务", title="迁移验证")
+            assert rt.describe_mission(m.mission_id)["mission"]["mission_id"] == m.mission_id
+            runtime_tables = {str(r[0]) for r in store.connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            assert {"commitments", "share_inbox"} <= runtime_tables or "commitments" in runtime_tables
+        finally:
+            rt.close()

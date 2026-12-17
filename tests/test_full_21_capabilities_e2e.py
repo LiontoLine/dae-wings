@@ -83,9 +83,14 @@ def test_all_21_wings_capabilities_chain_end_to_end(tmp_path: Path) -> None:
         # 5. Proactive cards + single-shot commitment + ICS + scheduled triggers + kill-switch.
         opps = client.get(
             "/api/dots/proactive/opportunities",
-            params={"mission_id": m1, "user_text": "本周五下午四点前提交报名表，需要身份证复印件和一寸照片", "assistant_text": "好的"},
+            params={"mission_id": m1, "message": "本周五下午四点前提交报名表，需要身份证复印件和一寸照片", "answer": "好的"},
         )
         assert opps.status_code == 200
+        opp_items = opps.json().get("opportunities", [])
+        opp_kinds = {str(o.get("action_type") or "") for o in opp_items}
+        opp_text = json.dumps(opp_items, ensure_ascii=False)
+        assert {"create_reminder", "create_checklist"} <= opp_kinds, f"unexpected proactive opportunities: {opp_items}"
+        assert ("报名表" in opp_text) and ("身份证" in opp_text), f"proactive engine ignored message: {opp_items}"
         cm = client.post(
             "/api/dots/commitments",
             json={"title": "提交报名表", "mission_id": m1, "due_at": "2026-12-18T08:00:00Z", "reminder_at": "2026-12-18T07:00:00Z", "checklist": ["身份证"]},
@@ -98,9 +103,12 @@ def test_all_21_wings_capabilities_chain_end_to_end(tmp_path: Path) -> None:
         # 6. Mobile share inbox + cross-mission mount + Android cross-app action lifecycle.
         sh = client.post(
             "/api/dots/mobile/share",
-            json={"title": "成都攻略", "text": "宽窄巷子与熊猫基地", "source_app": "WeChat", "auto_process": False},
+            json={"title": "成都攻略", "text": "宽窄巷子与熊猫基地", "source_app": "WeChat", "auto_chat": False},
         ).json()["share"]
-        assert client.get("/api/dots/shares").status_code == 200
+        assert sh.get("processing_status") == "saved"
+        shares_res = client.get("/api/dots/shares")
+        assert shares_res.status_code == 200
+        assert any(item.get("share_id") == sh["share_id"] for item in shares_res.json().get("shares", []))
         m2 = client.post("/api/dots/missions", json={"objective": "旅游", "title": "旅游"}).json()["mission"]["mission_id"]
         mounted = app.state.daedalus.dots.mount_shared_sources_to_mission(m2, [sh["share_id"]])
         assert len(mounted) == 1
