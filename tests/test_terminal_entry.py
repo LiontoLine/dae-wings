@@ -36,8 +36,28 @@ def console_fixture(tmp_path, monkeypatch, lines):
         if path == "/api/dots/missions":
             return {"missions": [{"mission_id": "task-1", "title": "演示任务", "status": "PAUSED"}]}
         if path == "/api/dots/missions/task-1":
-            return {"mission": {"mission_id": "task-1", "title": "演示任务", "status": "PAUSED"}, "latest_handoff": {"summary": "已保存断点"}}
-        if path == "/api/dots/approvals":
+            return {
+                "mission": {"mission_id": "task-1", "title": "演示任务", "status": "PAUSED"},
+                "running_in_background": False,
+                "latest_progress": {
+                    "completed_items": ["整理需求"],
+                    "pending_items": ["提交代码"],
+                    "open_blockers": [],
+                },
+            }
+        if path == "/api/dots/missions/task-crashed":
+            return {
+                "mission": {"mission_id": "task-crashed", "title": "中断任务", "status": "RUNNING"},
+                "running_in_background": False,
+                "latest_progress": {"completed_items": ["步骤1"], "pending_items": ["步骤2"], "open_blockers": []},
+            }
+        if path == "/api/dots/missions/task-live":
+            return {
+                "mission": {"mission_id": "task-live", "title": "运行中任务", "status": "RUNNING"},
+                "running_in_background": True,
+                "latest_progress": {},
+            }
+        if path.startswith("/api/dots/approvals"):
             return {"approvals": []}
         return {"ok": True}
 
@@ -70,17 +90,40 @@ def test_ctrl_c_saves_and_stops_the_managed_backend(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("confirm", [False, True])
-def test_review_is_read_only_and_recover_requires_explicit_confirmation(tmp_path, monkeypatch, confirm):
-    lines = ["/review task-1", "/recover task-1", "operator", "verified checkpoint", "y" if confirm else "n", "/detach"]
+def test_review_is_read_only_and_resume_vs_recover_semantics_are_separated(tmp_path, monkeypatch, confirm):
+    lines = [
+        "/review task-1",
+        "/recover task-1",  # must refuse PAUSED mission
+        "/resume task-1",
+        "operator",
+        "continue work",
+        "y" if confirm else "n",
+        "/resume task-crashed",  # must refuse unrecovered RUNNING mission
+        "/recover task-crashed",
+        "operator",
+        "verified crash",
+        "y" if confirm else "n",
+        "/recover task-live",  # must refuse live background worker
+        "/resume task-live",  # must refuse live background worker
+        "/approvals",
+        "/detach",
+    ]
     config, commands, requests, read, output = console_fixture(tmp_path, monkeypatch, lines)
     assert terminal.run_console(config_path=str(config), read=read, output=output) == 0
+    text = output.getvalue()
     posts = [(path, body) for path, body in requests if body is not None]
     if confirm:
-        assert posts == [("/api/dots/missions/task-1/recover", {"actor": "operator", "reason": "verified checkpoint"})]
+        assert posts == [
+            ("/api/dots/missions/task-1/resume", {"actor": "operator", "reason": "continue work", "wait": False}),
+            ("/api/dots/missions/task-crashed/recover", {"actor": "operator", "reason": "verified crash"}),
+        ]
     else:
         assert posts == []
-        assert "任务保持暂停" in output.getvalue()
-    assert "审查仅查看状态" in output.getvalue()
+        assert "任务保持暂停" in text
+    assert "已完成：整理需求" in text and "待继续：提交代码" in text
+    assert "审查仅查看状态" in text
+    assert "拒绝执行崩溃恢复" in text
+    assert any(path == "/api/dots/approvals?status=AWAITING_APPROVAL" for path, _ in requests)
     assert commands == ["start"]
 
 
@@ -90,6 +133,7 @@ def test_terminal_routes_and_management_endpoints_exist_on_real_app(tmp_path):
     from daedalus.cli import main
     from daedalus.config import load_settings
     from daedalus.service.app import create_app
+    from tests.harness.helpers import ScriptedModel
 
     cfg = tmp_path / "daedalus.toml"
     ws = tmp_path / "ws"
@@ -98,6 +142,9 @@ def test_terminal_routes_and_management_endpoints_exist_on_real_app(tmp_path):
     assert settings.workspace.root_path.resolve() == ws.resolve()
     app = create_app(settings)
     with TestClient(app) as client:
+        app.state.daedalus.dots._model_factory = lambda: ScriptedModel(
+            [{"action": "final", "thought": "done", "answer": "已从断点继续并完成。"}]
+        )
         mid = client.post("/api/dots/missions", json={"objective": "断点恢复验证", "title": "断点恢复验证"}).json()["mission"]["mission_id"]
         app.state.daedalus.dots.missions.start_session(mid, actor="owner")
         svc = client.get("/api/service")
@@ -105,8 +152,15 @@ def test_terminal_routes_and_management_endpoints_exist_on_real_app(tmp_path):
         assert any(r["mission_id"] == mid for r in svc.json()["reminders"])
         assert client.get("/api/dots/missions").status_code == 200
         assert client.get(f"/api/dots/missions/{mid}").status_code == 200
-        assert client.get("/api/dots/approvals").status_code == 200
+        assert client.get("/api/dots/approvals?status=AWAITING_APPROVAL").status_code == 200
+        # Unrecovered RUNNING mission cannot be resumed directly; must recover first.
+        assert client.post(f"/api/dots/missions/{mid}/resume", json={"actor": "owner", "wait": True}).status_code == 422
         assert client.post(f"/api/dots/missions/{mid}/recover", json={"actor": "owner", "reason": "ok"}).status_code == 200
+        # Already PAUSED mission cannot be recovered again; must use /resume.
+        assert client.post(f"/api/dots/missions/{mid}/recover", json={"actor": "owner", "reason": "again"}).status_code == 422
+        resumed = client.post(f"/api/dots/missions/{mid}/resume", json={"actor": "owner", "reason": "continue", "wait": True})
+        assert resumed.status_code == 200
+        assert resumed.json()["result"]["status"] == "COMPLETED"
         assert client.get("/api/backups").status_code == 200
         owners = client.get("/api/owners")
         assert owners.status_code == 200 and "owners" in owners.json()

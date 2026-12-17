@@ -713,6 +713,8 @@ class AgentLoop:
                     outbox_id=outbox_id,
                     tool_name=call.tool_name,
                     ok=res.ok,
+                    blob_sha256=res.blob_sha256,
+                    coding_run_id=str(res.extra.get("run_id") or ""),
                 )
             # Clear ONLY actually resolved approval blockers (keep blockers released back to AWAITING_APPROVAL).
             resolved_ids: set[str] = set()
@@ -1172,6 +1174,7 @@ class AgentLoop:
                         ok=res.ok,
                         tainted=res.tainted,
                         blob_sha256=res.blob_sha256,
+                        coding_run_id=str(res.extra.get("run_id") or ""),
                         output_preview=redact_text(str(res.output or ""))[:420],
                         error=redact_text(str(res.error or ""))[:220],
                     )

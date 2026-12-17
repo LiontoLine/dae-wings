@@ -104,6 +104,13 @@ class LifecycleActionRequest(BaseModel):
     reason: str = Field(default="operator_requested", max_length=240)
 
 
+class ResumeMissionRequest(BaseModel):
+    actor: str = Field(default="owner", min_length=1, max_length=80)
+    reason: str = Field(default="operator_resumed", max_length=240)
+    instruction: str = Field(default="", max_length=4000)
+    wait: bool = False
+
+
 class ApproveOutboxRequest(BaseModel):
     approved_by: str = Field(min_length=1, max_length=80)
     signature: str = Field(default="", max_length=256)
@@ -487,6 +494,17 @@ def dots_router(state: Any) -> APIRouter:
     @_guarded
     def recover_mission(mission_id: str, body: LifecycleActionRequest) -> dict[str, Any]:
         return _dots().recover_mission(mission_id, actor=body.actor, reason=body.reason)
+
+    @router.post("/missions/{mission_id}/resume")
+    @_guarded
+    def resume_mission(mission_id: str, body: ResumeMissionRequest) -> dict[str, Any]:
+        return _dots().resume_mission(
+            mission_id,
+            actor=body.actor,
+            reason=body.reason,
+            instruction=body.instruction,
+            wait=body.wait,
+        )
 
     @router.post("/missions/{mission_id}/clear-taint")
     @_guarded

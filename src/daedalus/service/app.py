@@ -342,7 +342,7 @@ def create_app(settings: Settings | None = None, *, config_path: str = "") -> Fa
     @app.get("/api/alerts")
     def alerts() -> dict[str, Any]:
         items: list[dict[str, Any]] = []
-        pending_approvals = state.dots.list_approvals()
+        pending_approvals = state.dots.list_approvals(status="AWAITING_APPROVAL")
         if pending_approvals:
             items.append({"code": "pending_approvals", "severity": "warning", "count": len(pending_approvals)})
         reminders = state.lifecycle.describe(state.dispatcher.busy_runs()).get("reminders", [])

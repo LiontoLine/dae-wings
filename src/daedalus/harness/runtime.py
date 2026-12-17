@@ -1014,8 +1014,7 @@ class DotsRuntime:
                 break
         approvals = self.list_approvals(mission_id=mission_id)
         stream_events = [e.to_dict() for e in self.events.events_after(mission_id, 0)]
-        with self._lock:
-            coding_runs = list(self._linked_runs.get(mission_id, ()))
+        coding_runs = self._collect_linked_coding_runs(mission_id, stream_events)
         latest_delivery = self._latest_delivery_for_mission(mission_id)
         return {
             "mission": mission.to_dict(),
@@ -1128,6 +1127,11 @@ class DotsRuntime:
                         OutboxStatus.FAILED,
                     }:
                         self._delete_pending_call(done_outbox)
+                if cleaned.get("tool_name") == "coding_repo":
+                    rid = self._extract_coding_run_id(cleaned)
+                    if rid:
+                        cleaned["coding_run_id"] = rid
+                        self._record_coding_run(mission.mission_id, rid)
             elif etype == "approval_parked":
                 raw_args = cleaned.pop("call_arguments", None)
                 outbox_id = str(cleaned.get("outbox_id") or "")
@@ -1152,7 +1156,10 @@ class DotsRuntime:
                     tainted=bool(cleaned.get("tainted", False)),
                 )
             elif etype == "tool_result" and cleaned.get("tool_name") == "coding_repo":
-                self._record_coding_runs_from_events(mission.mission_id)
+                rid = self._extract_coding_run_id(cleaned)
+                if rid:
+                    cleaned["coding_run_id"] = rid
+                    self._record_coding_run(mission.mission_id, rid)
             self.events.publish(mission.mission_id, etype, cleaned)
 
         loop = AgentLoop(
@@ -1183,14 +1190,48 @@ class DotsRuntime:
             registry.retain_only(allowed_tools_override)
         return loop
 
-    def _record_coding_runs_from_events(self, mission_id: str) -> None:
-        rows = self.store.connection.execute("SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 5").fetchall()
+    def _extract_coding_run_id(self, payload: dict[str, Any]) -> str:
+        rid = str(payload.get("coding_run_id") or payload.get("run_id") or "").strip()
+        if rid:
+            return rid
+        sha = str(payload.get("blob_sha256") or "").strip()
+        if sha:
+            try:
+                blob = self.blob_store.get_json(sha)
+                if isinstance(blob, dict):
+                    return str(blob.get("run_id") or "").strip()
+            except Exception:  # noqa: BLE001
+                return ""
+        return ""
+
+    def _record_coding_run(self, mission_id: str, run_id: str) -> None:
+        rid = str(run_id or "").strip()
+        if not rid:
+            return
         with self._lock:
             linked = self._linked_runs.setdefault(mission_id, [])
-            for row in rows:
-                rid = str(row["run_id"])
-                if rid and rid not in linked:
-                    linked.append(rid)
+            if rid not in linked:
+                linked.append(rid)
+
+    def _collect_linked_coding_runs(self, mission_id: str, stream_events: list[dict[str, Any]]) -> list[str]:
+        seen: list[str] = []
+        for evt in stream_events:
+            etype = str(evt.get("type") or evt.get("event_type") or "")
+            if etype not in {"tool_result", "approved_tool_executed"}:
+                continue
+            payload = evt.get("payload")
+            if not isinstance(payload, dict) or payload.get("tool_name") != "coding_repo":
+                continue
+            rid = self._extract_coding_run_id(payload)
+            if rid and rid not in seen:
+                seen.append(rid)
+        with self._lock:
+            for rid in self._linked_runs.get(mission_id, ()):
+                if rid and rid not in seen:
+                    seen.append(rid)
+            if seen:
+                self._linked_runs[mission_id] = list(seen)
+        return seen
 
     def _notify_approval_required(
         self,
@@ -1440,10 +1481,7 @@ class DotsRuntime:
                                 parsed = {}
                             rid = str(parsed.get("run_id") or "")
                             if rid:
-                                with self._lock:
-                                    bucket = self._linked_runs.setdefault(mission_id, [])
-                                    if rid not in bucket:
-                                        bucket.append(rid)
+                                self._record_coding_run(mission_id, rid)
                 # Use LoopResult's authoritative turn-scoped counts & artifacts directly
                 # (including human-approved outbox executions) without scanning full history.
                 tools_executed = result.tools_executed
@@ -1805,6 +1843,15 @@ class DotsRuntime:
         return self._lifecycle_transition(self.missions.cancel_mission, "mission_cancelled", mission_id, actor=actor, reason=reason)
 
     def recover_mission(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
+        if self.is_mission_busy(mission_id):
+            raise DotsRuntimeError(f"mission {mission_id!r} is actively running in background; pause or wait before recovering")
+        current = self.missions.get_mission(mission_id)
+        if current is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+        if current.status is not RunState.RUNNING:
+            raise DotsRuntimeError(
+                f"mission {mission_id!r} is {current.status.value}, not an unrecovered RUNNING session; use resume for PAUSED missions"
+            )
         session, mission = self.missions.recover_crashed_session(
             mission_id,
             actor=actor,
@@ -1816,6 +1863,43 @@ class DotsRuntime:
             {"session_id": session.session_id, "status": mission.status.value, "reason": reason},
         )
         return {"mission": mission.to_dict(), "session": session.to_dict()}
+
+    def resume_mission(
+        self,
+        mission_id: str,
+        *,
+        actor: str,
+        reason: str = "operator_resumed",
+        instruction: str = "",
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        if self.is_mission_busy(mission_id):
+            raise DotsRuntimeError(f"mission {mission_id!r} is already running in background")
+        current = self.missions.get_mission(mission_id)
+        if current is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+        if current.status is RunState.RUNNING:
+            raise DotsRuntimeError(
+                f"mission {mission_id!r} is stuck in RUNNING without an active worker; run recover first before resuming"
+            )
+        if current.status is RunState.AWAITING_APPROVAL:
+            raise DotsRuntimeError(f"mission {mission_id!r} is AWAITING_APPROVAL; approve or reject pending actions first")
+        if current.status not in {RunState.PAUSED, RunState.WAITING_EVENT}:
+            raise DotsRuntimeError(f"mission {mission_id!r} is {current.status.value} and cannot be resumed")
+        self.events.publish(
+            mission_id,
+            "mission_resumed",
+            {"actor": actor, "reason": reason, "from_status": current.status.value},
+            actor=actor,
+        )
+        prompt = instruction.strip() or "请承接上次暂停的进度继续完成任务。"
+        return self.run_chat(
+            mission_id,
+            message=prompt,
+            actor=actor,
+            wait=wait,
+            allow_reopen=False,
+        )
 
     def clear_taint(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
         if self.is_mission_busy(mission_id):

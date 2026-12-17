@@ -233,3 +233,19 @@ def test_stop_legacy_handles_unmanaged_wings_instance_without_legacy_runs_endpoi
     assert calls == [(765432, signal.SIGTERM)]
     snapshot = json.loads(Path(result["snapshot"]).read_text())
     assert snapshot["records"]["missions"]["missions"][0]["mission_id"] == "m-1"
+
+
+def test_stop_legacy_refuses_shutdown_when_state_capture_and_backup_both_fail(tmp_path, monkeypatch):
+    _, settings, calls = legacy_fixture(tmp_path, monkeypatch)
+
+    def http_broken(settings, path, post=False):
+        if path == "/api/health":
+            return {"status": "ok", "dispatcher": {}, "workspace": "/old/workspace"}
+        if path == "/openapi.json":
+            return {"info": {"title": "Daedalus"}}
+        raise DaedalusError(f"unavailable: {path}")
+
+    monkeypatch.setattr(legacy, "http_json", http_broken)
+    with pytest.raises(DaedalusError, match="已中止停机"):
+        legacy.stop_legacy(settings)
+    assert calls == []

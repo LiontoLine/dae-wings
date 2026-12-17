@@ -118,6 +118,7 @@ def stop_legacy(settings, *, wait_timeout=35) -> dict | None:
     # Preserve what the old API can still read before its process releases open DB handles.
     # This view is NOT called a database backup and never authorises an automatic resume.
     records: dict[str, object] = {"health": health, "runs": {"runs": []}, "details": {}}
+    captured_state = False
     try:
         runs_payload = http_json(settings, "/api/runs")
         records["runs"] = runs_payload
@@ -129,9 +130,11 @@ def stop_legacy(settings, *, wait_timeout=35) -> dict | None:
                 name: http_json(settings, prefix + suffix) for name, suffix in (("run", ""), ("specs", "/specs"), ("audit", "/audit"))
             }
         records["details"] = details
+        captured_state = True
     except (OSError, ValueError, DaedalusError):
         try:
             records["missions"] = http_json(settings, "/api/dots/missions")
+            captured_state = True
         except (OSError, ValueError, DaedalusError):
             records["missions"] = {"missions": []}
     backup = None
@@ -141,6 +144,8 @@ def stop_legacy(settings, *, wait_timeout=35) -> dict | None:
             backup = result
     except (OSError, ValueError, DaedalusError):
         pass  # A missing /tmp database is represented explicitly in the saved view.
+    if not captured_state and backup is None:
+        raise DaedalusError("无法读取旧服务任务快照，且数据库备份也失败；已中止停机以保护现有状态")
     snapshot_id = new_id("legacy")
     snapshot = directory / "legacy" / (snapshot_id + ".json")
     atomic_json(

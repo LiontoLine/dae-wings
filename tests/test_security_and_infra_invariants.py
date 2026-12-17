@@ -355,3 +355,118 @@ def test_workspace_write_verify_and_preview_share_identical_symlink_policy(tmp_p
             assert not any("escape_dir" in p or "secret.md" in p for p in listed_paths)
         finally:
             rt.close()
+
+
+def test_alerts_only_counts_awaiting_approval_and_ignores_historical_outbox(tmp_path: Path) -> None:
+    """P1.5: /api/alerts reports pending_approvals ONLY for AWAITING_APPROVAL items."""
+    from fastapi.testclient import TestClient
+
+    from daedalus.config import Settings, WorkspaceSettings
+    from daedalus.harness.contracts import ActionRiskLevel, ToolCall, ToolSpec
+    from daedalus.service.app import create_app
+
+    settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws")))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        dots = app.state.daedalus.dots
+        mid = dots.create_mission(objective="告警过滤验证", title="告警过滤").mission_id
+        outcome = dots.outbox.prepare(
+            ToolCall(call_id="c-alert-1", tool_name="shell_exec", arguments={"command": "echo hi"}, idempotency_key="alert-filter-1"),
+            ToolSpec(name="shell_exec", description="shell", risk_level=ActionRiskLevel.EXTERNAL_MUTATING),
+            mission_id=mid,
+            session_id="sess-alert-1",
+            turn=1,
+            tainted_context=False,
+            require_approval=True,
+        )
+        rec = outcome.record
+        before = client.get("/api/alerts").json()
+        assert any(a["code"] == "pending_approvals" and a["count"] == 1 for a in before["alerts"])
+
+        rej = client.post(
+            f"/api/dots/approvals/{rec.outbox_id}/reject",
+            json={"rejected_by": "owner", "reason": "no longer needed"},
+        )
+        assert rej.status_code == 200
+        after = client.get("/api/alerts").json()
+        assert not any(a["code"] == "pending_approvals" for a in after["alerts"])
+
+
+def test_linked_coding_runs_are_mission_scoped_and_survive_restart(tmp_path: Path) -> None:
+    """P1.3: coding_repo run linkage is scoped per-mission and persists across DotsRuntime restarts."""
+    import subprocess
+
+    from daedalus.application.coding_worker import FileOp, ScriptedWorker
+    from tests.harness.helpers import ScriptedModel
+
+    db_path = tmp_path / "dots.db"
+    ws_root = tmp_path / "ws"
+    worker = ScriptedWorker(ops=(FileOp(op="write", path="app.py", content="VALUE = 2\n"),))
+    with EventStore(db_path) as store:
+        rt1 = DotsRuntime(
+            store=store,
+            workspace_root=ws_root,
+            identity=OwnerRegistry(store=store),
+            model_factory=lambda: ScriptedModel([]),
+            coding_worker_factory=lambda _bundle, _store: worker,
+        )
+        try:
+            m_a = rt1.create_mission(objective="编码任务A", title="任务A")
+            m_b = rt1.create_mission(objective="无关任务B", title="任务B")
+            repo = Path(m_a.workspace_root) / "repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            model = ScriptedModel(
+                [
+                    {
+                        "action": "tool_calls",
+                        "thought": "apply repo change",
+                        "tool_calls": [
+                            {
+                                "call_id": "c-code-1",
+                                "tool_name": "coding_repo",
+                                "arguments": {
+                                    "repo_path": str(repo),
+                                    "goal": "将 VALUE 更新为 2",
+                                    "target_paths": ["app.py"],
+                                    "plan_only": False,
+                                },
+                            }
+                        ],
+                    },
+                    {"action": "final", "thought": "done", "answer": "已完成编码更新。"},
+                ]
+            )
+            rt1._model_factory = lambda: model
+            rt1.run_chat(m_a.mission_id, message="更新 app.py", wait=True)
+            pending = rt1.list_approvals(mission_id=m_a.mission_id, status="AWAITING_APPROVAL")
+            if pending:
+                rt1.approve_outbox(pending[0]["outbox_id"], approved_by="owner", auto_resume=True, wait=True)
+            desc_a = rt1.describe_mission(m_a.mission_id)
+            desc_b = rt1.describe_mission(m_b.mission_id)
+            assert len(desc_a["linked_coding_runs"]) == 1
+            linked_id = desc_a["linked_coding_runs"][0]
+            assert linked_id.startswith("run_")
+            assert desc_b["linked_coding_runs"] == []
+            assert "VALUE = 2" in (repo / "app.py").read_text(encoding="utf-8")
+        finally:
+            rt1.close()
+
+        # Re-instantiate DotsRuntime from scratch on the same SQLite DB (simulates full process restart).
+        rt2 = DotsRuntime(
+            store=store,
+            workspace_root=ws_root,
+            identity=OwnerRegistry(store=store),
+            model_factory=lambda: ScriptedModel([]),
+        )
+        try:
+            assert rt2.describe_mission(m_a.mission_id)["linked_coding_runs"] == [linked_id]
+            assert rt2.describe_mission(m_b.mission_id)["linked_coding_runs"] == []
+        finally:
+            rt2.close()
