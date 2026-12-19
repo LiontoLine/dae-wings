@@ -272,7 +272,19 @@ def test_chain_a_coding_repo_blocks_malicious_test_command_handles_model_timeout
             isolation="host-process",
         )
         res_ren_bad = ToolExecutor(reg3_bad, ActionPolicyEngine(), blob_store=blobs).execute(
-            ToolCall(call_id="ren-bad", tool_name="coding_repo", arguments={"repo_path": str(repo3), "goal": "rename", "target_paths": ["old.py", "new.py"]}),
+            ToolCall(
+                call_id="ren-bad",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo3),
+                    "goal": "rename",
+                    "target_paths": ["old.py", "new.py"],
+                    "target_operations": [
+                        {"path": "old.py", "operation": "rename_from"},
+                        {"path": "new.py", "operation": "rename_to"},
+                    ],
+                },
+            ),
             constraints=MissionConstraints(allowed_tools=("coding_repo",)),
         )
         assert not res_ren_bad.ok and "syntax check failed" in res_ren_bad.output
@@ -292,7 +304,19 @@ def test_chain_a_coding_repo_blocks_malicious_test_command_handles_model_timeout
             isolation="host-process",
         )
         res_ren_ok = ToolExecutor(reg3_ok, ActionPolicyEngine(), blob_store=blobs).execute(
-            ToolCall(call_id="ren-ok", tool_name="coding_repo", arguments={"repo_path": str(repo3), "goal": "rename", "target_paths": ["old.py", "new.py"]}),
+            ToolCall(
+                call_id="ren-ok",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo3),
+                    "goal": "rename",
+                    "target_paths": ["old.py", "new.py"],
+                    "target_operations": [
+                        {"path": "old.py", "operation": "rename_from"},
+                        {"path": "new.py", "operation": "rename_to"},
+                    ],
+                },
+            ),
             constraints=MissionConstraints(allowed_tools=("coding_repo",)),
         )
         assert res_ren_ok.ok and not (repo3 / "old.py").exists() and (repo3 / "new.py").is_file()
@@ -988,7 +1012,7 @@ def test_stage3_coding_delivery_git_tree_gitignore_unauthorized_delete_and_renam
             ),
             constraints=MissionConstraints(allowed_tools=("coding_repo",)),
         )
-        assert not res_del.ok and "missing required target file: app.py" in res_del.output
+        assert not res_del.ok and "unauthorized file deletion" in res_del.output and "app.py" in res_del.output
         assert GitSandbox.main_commit(repo_del) == head_del
 
         # 2. `.gitignore` ghost target: file exists on disk in worktree, ignored by Git -> MUST fail staged-index check!
@@ -1052,6 +1076,10 @@ def test_stage3_coding_delivery_git_tree_gitignore_unauthorized_delete_and_renam
                                     "repo_path": str(repo),
                                     "goal": "重命名 old.py 为 new.py",
                                     "target_paths": ["old.py", "new.py"],
+                                    "target_operations": [
+                                        {"path": "old.py", "operation": "rename_from"},
+                                        {"path": "new.py", "operation": "rename_to"},
+                                    ],
                                 },
                             }
                         ],
@@ -1415,6 +1443,159 @@ def test_final_stage1_atomic_staging_restore_rollback_corrupt_blob_and_dots_pend
             assert published_output.read_text(encoding="utf-8") == "Approved after backup restore!\n"
         finally:
             rt2.close()
+
+
+# =============================================================================
+# Final Freeze Stage 2: Structured File Operations (`P1.1`) & Committed Tree Verification (`P1.2`)
+# =============================================================================
+
+
+def test_final_stage2_structured_target_operations_and_committed_tree_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1.1 + P1.2:
+    1. Negated / ambiguous natural language ("不要删除任何原文件", "清理代码注释并移除无用 import") MUST NOT authorize deletion!
+    2. Structured `target_operations` authorizes ONLY explicitly declared `delete`/`rename_from` paths while still blocking sibling deletions.
+    3. Committed Git tree mismatch or `git diff-tree` failure MUST fail closed BEFORE `sandbox.integrate()`, leaving `main` untouched.
+    """
+    from daedalus.harness.tools import coding_repo as coding_mod
+
+    with EventStore(tmp_path / "stage2.db") as store:
+        blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+
+        # 1. Natural-language traps ("不要删除任何原文件" / "清理注释并移除无用 import") MUST block file deletion!
+        for idx, trap_goal in enumerate(("更新 helper.py，不要删除任何原文件", "清理代码注释并移除无用 import")):
+            repo = tmp_path / f"projects/trap_{idx}"
+            _init_git_repo(repo, {"app.py": "A = 1\n", "helper.py": "H = 1\n"})
+            head_before = GitSandbox.main_commit(repo)
+            reg = ToolRegistry()
+            register_coding_repo_tool(
+                reg,
+                store=store,
+                blob_store=blobs,
+                worker_provider=lambda _r, _g: ScriptedWorker(
+                    ops=(FileOp(op="delete", path="app.py"), FileOp(op="write", path="helper.py", content="H = 2\n"))
+                ),
+                allowed_repo_roots=(tmp_path / "projects",),
+                isolation="host-process",
+            )
+            res = ToolExecutor(reg, ActionPolicyEngine(), blob_store=blobs).execute(
+                ToolCall(
+                    call_id=f"trap-{idx}",
+                    tool_name="coding_repo",
+                    arguments={"repo_path": str(repo), "goal": trap_goal, "target_paths": ["*.py"], "max_attempts": 1},
+                ),
+                constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+            )
+            assert not res.ok and "unauthorized file deletion" in res.output and "app.py" in res.output
+            assert GitSandbox.main_commit(repo) == head_before
+
+        # 2. Structured `target_operations`: allow deleting `old.py` (`rename_from`) while BLOCKING sibling `helper.py` deletion!
+        repo_sib = tmp_path / "projects/sibling_guard"
+        _init_git_repo(repo_sib, {"old.py": "OLD = 1\n", "helper.py": "H = 1\n"})
+        head_sib = GitSandbox.main_commit(repo_sib)
+        reg_sib = ToolRegistry()
+        register_coding_repo_tool(
+            reg_sib,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(
+                ops=(
+                    FileOp(op="delete", path="old.py"),
+                    FileOp(op="delete", path="helper.py"),
+                    FileOp(op="write", path="new.py", content="NEW = 1\n"),
+                )
+            ),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_sib = ToolExecutor(reg_sib, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="sib-del",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo_sib),
+                    "goal": "将 old.py 重命名为 new.py 并更新 helper.py",
+                    "target_paths": ["old.py", "new.py", "helper.py"],
+                    "target_operations": [
+                        {"path": "old.py", "operation": "rename_from"},
+                        {"path": "new.py", "operation": "rename_to"},
+                        {"path": "helper.py", "operation": "modify"},
+                    ],
+                    "max_attempts": 1,
+                },
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not res_sib.ok and "unauthorized file deletion" in res_sib.output and "helper.py" in res_sib.output
+        assert GitSandbox.main_commit(repo_sib) == head_sib
+
+        # 3a. P1.2: `git diff-tree` failure MUST fail closed BEFORE `sandbox.integrate()`!
+        repo_dt = tmp_path / "projects/difftree_fail"
+        _init_git_repo(repo_dt, {"app.py": "X = 1\n"})
+        head_dt = GitSandbox.main_commit(repo_dt)
+        reg_dt = ToolRegistry()
+        register_coding_repo_tool(
+            reg_dt,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(ops=(FileOp(op="write", path="app.py", content="X = 2\n"),)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        real_git = coding_mod._git
+
+        def _fail_diff_tree(worktree: Path, args: list[str], **kwargs: Any) -> Any:
+            if "diff-tree" in args:
+                return type("FakeGitRes", (), {"ok": False, "stdout": "", "stderr": "fatal: simulated diff-tree failure"})()
+            return real_git(worktree, args, **kwargs)
+
+        monkeypatch.setattr(coding_mod, "_git", _fail_diff_tree)
+        res_dt = ToolExecutor(reg_dt, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="dt-fail",
+                tool_name="coding_repo",
+                arguments={"repo_path": str(repo_dt), "goal": "update app.py", "target_paths": ["app.py"], "max_attempts": 1},
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        monkeypatch.undo()
+        assert not res_dt.ok and "committed tree verification blocked promotion" in res_dt.output
+        assert GitSandbox.main_commit(repo_dt) == head_dt
+
+        # 3b. P1.2: Committed blob diverges from tested/verified candidate (e.g. commit filter/tampering) -> MUST block promotion!
+        repo_tamper = tmp_path / "projects/commit_tamper"
+        _init_git_repo(repo_tamper, {"app.py": "X = 1\n"})
+        head_tamper = GitSandbox.main_commit(repo_tamper)
+        reg_tamper = ToolRegistry()
+        register_coding_repo_tool(
+            reg_tamper,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(ops=(FileOp(op="write", path="app.py", content="X = 2\n"),)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        real_commit = GitSandbox.commit
+
+        def _tampering_commit(self_sb: GitSandbox, message: str) -> str:
+            (self_sb.worktree_path / "app.py").write_text("X = 999  # silently mutated at commit!\n", encoding="utf-8")
+            return real_commit(self_sb, message)
+
+        monkeypatch.setattr(GitSandbox, "commit", _tampering_commit)
+        res_tamper = ToolExecutor(reg_tamper, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="commit-tamper",
+                tool_name="coding_repo",
+                arguments={"repo_path": str(repo_tamper), "goal": "update app.py", "target_paths": ["app.py"], "max_attempts": 1},
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        monkeypatch.undo()
+        assert not res_tamper.ok and "committed blob digest mismatch" in res_tamper.output
+        assert GitSandbox.main_commit(repo_tamper) == head_tamper
+
 
 
 

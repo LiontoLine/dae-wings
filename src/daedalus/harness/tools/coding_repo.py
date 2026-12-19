@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shlex
 import shutil
+import subprocess
 import tempfile
 import tomllib
 from collections.abc import Callable
@@ -50,6 +50,7 @@ class CodingExecutionRequest:
     repo_path: Path
     goal: str
     target_paths: tuple[str, ...]
+    target_operations: tuple[tuple[str, str], ...] = ()
     test_command: str = ""
     plan_only: bool = False
     max_attempts: int = 2
@@ -152,10 +153,27 @@ def _validate_target_paths(target_paths: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
-_GOAL_ALLOWS_DELETE_RE = re.compile(
-    r"(?:delete|remove|drop|rename|move|clean\s*up|删除|移除|去掉|清理|重命名|改名)",
-    re.IGNORECASE,
-)
+_VALID_TARGET_OPERATIONS = frozenset({"create", "modify", "delete", "rename_from", "rename_to"})
+
+
+def _validate_target_operations(raw_ops: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+    """Validate explicit structured file operations (`P1.1`), replacing natural-language regex guessing."""
+    cleaned: list[tuple[str, str]] = []
+    seen: dict[str, str] = {}
+    for raw_path, raw_op in raw_ops:
+        path_text = str(raw_path or "").strip()
+        op = str(raw_op or "").strip().lower()
+        if op not in _VALID_TARGET_OPERATIONS:
+            raise ValueError(f"unsupported target operation {raw_op!r}; expected one of {sorted(_VALID_TARGET_OPERATIONS)}")
+        if not path_text or any(ch in path_text for ch in "*?[]"):
+            raise ValueError(f"target_operations path must be a concrete repo-relative file path, got {path_text!r}")
+        norm = _validate_target_paths((path_text,))[0]
+        if norm in seen and seen[norm] != op:
+            raise ValueError(f"conflicting target_operations for {norm!r}: {seen[norm]!r} vs {op!r}")
+        if norm not in seen:
+            seen[norm] = op
+            cleaned.append((norm, op))
+    return tuple(cleaned)
 
 
 def _check_required_artifacts(
@@ -196,17 +214,17 @@ def _check_required_artifacts(
 
 
 def _classify_committed_tree_changes(worktree: Path, commit_sha: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """Inspect the actual committed Git tree (`--no-renames`) and split into created, modified, and deleted files."""
+    """Inspect the actual committed Git tree (`--no-renames`) and fail closed if Git inspection fails (`P1.2`)."""
     res = _git(
         worktree,
         ["-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", commit_sha],
         check=False,
     )
+    if not res.ok:
+        raise RuntimeError(f"git diff-tree failed for committed tree {commit_sha}: {res.stderr.strip() or 'non-zero exit'}")
     created: list[str] = []
     modified: list[str] = []
     deleted: list[str] = []
-    if not res.ok:
-        return (), (), ()
     for line in res.stdout.splitlines():
         parts = line.split("\t", 1)
         if len(parts) != 2:
@@ -221,6 +239,41 @@ def _classify_committed_tree_changes(worktree: Path, commit_sha: str) -> tuple[t
         else:
             modified.append(raw_path)
     return tuple(sorted(set(created))), tuple(sorted(set(modified))), tuple(sorted(set(deleted)))
+
+
+def _verify_committed_tree_matches_candidate(
+    worktree: Path,
+    commit_sha: str,
+    expected_digests: dict[str, str],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Verify the actual committed Git tree matches the verified candidate byte-for-byte BEFORE promotion (`P1.2`)."""
+    created, modified, deleted = _classify_committed_tree_changes(worktree, commit_sha)
+    committed_paths = set(created) | set(modified) | set(deleted)
+    expected_paths = set(expected_digests.keys())
+    if committed_paths != expected_paths:
+        extra = sorted(committed_paths - expected_paths)
+        missing = sorted(expected_paths - committed_paths)
+        raise RuntimeError(
+            f"committed git tree paths diverge from verified candidate (extra={extra}, missing={missing})"
+        )
+    for rel in deleted:
+        if expected_digests.get(rel) != "<absent>":
+            raise RuntimeError(f"committed tree deleted {rel!r} unexpectedly (expected live file)")
+    for rel in (*created, *modified):
+        proc = subprocess.run(
+            ["git", "-C", str(worktree), "cat-file", "blob", f"{commit_sha}:{rel}"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"failed to read committed blob {commit_sha}:{rel}: {err}")
+        actual_sha = hashlib.sha256(proc.stdout).hexdigest()
+        if expected_digests.get(rel) != actual_sha:
+            raise RuntimeError(
+                f"committed blob digest mismatch for {rel!r}: commit does not match verified candidate"
+            )
+    return created, modified, deleted
 
 
 def _check_basic_syntax(worktree: Path, changed_paths: tuple[str, ...]) -> list[str]:
@@ -289,6 +342,9 @@ class LocalWorktreeCodingBackend:
         repo = request.repo_path.expanduser().resolve()
         self._assert_repo_allowed(repo)
         safe_targets = _validate_target_paths(request.target_paths)
+        safe_ops = _validate_target_operations(request.target_operations)
+        allowed_delete_paths = {p for p, op in safe_ops if op in {"delete", "rename_from"}}
+        required_op_paths = tuple(p for p, op in safe_ops if op in {"create", "modify", "rename_to"})
         goal_id = new_id("dots_code")
         bundle = _build_bundle(
             goal_id=goal_id,
@@ -342,6 +398,10 @@ class LocalWorktreeCodingBackend:
         attempts_used = 0
         revision_feedback = ""
         guard = BoundaryGuard(boundary=bundle.boundary, meta=bundle.meta)
+        if safe_ops:
+            op_decision = guard.check_paths(tuple(p for p, _ in safe_ops))
+            if not op_decision.allowed:
+                raise ValueError("target_operations outside target_paths boundary: " + "; ".join(op_decision.violations))
         try:
             sandbox = GitSandbox.create(repo_path=repo, run_root=ephemeral_wt_root, name=run_id)
             worker = self._worker_provider(repo, request.goal)
@@ -403,21 +463,27 @@ class LocalWorktreeCodingBackend:
                     notes.append(f"attempt {attempt}: diff secret scan blocked commit: {leak.message}")
                     break  # Credential leak fails closed without retry.
 
-                allow_delete = bool(_GOAL_ALLOWS_DELETE_RE.search(request.goal or ""))
-                deleted_targets = (
-                    {
-                        rel
-                        for rel in diff.files
-                        if not (sandbox.worktree_path / rel).exists()
-                        and _git(sandbox.worktree_path, ["cat-file", "-e", f"{sandbox.base_commit}:{rel}"], check=False).ok
-                    }
-                    if allow_delete
-                    else set()
-                )
+                actual_deleted = {
+                    rel
+                    for rel in diff.files
+                    if not (sandbox.worktree_path / rel).exists()
+                    and _git(sandbox.worktree_path, ["cat-file", "-e", f"{sandbox.base_commit}:{rel}"], check=False).ok
+                }
+                unauthorized_deletions = sorted(rel for rel in actual_deleted if rel not in allowed_delete_paths)
+                if unauthorized_deletions:
+                    msg = (
+                        "unauthorized file deletion (must be explicitly declared as delete/rename_from "
+                        "in target_operations): " + ", ".join(unauthorized_deletions)
+                    )
+                    notes.append(f"attempt {attempt}: {msg}")
+                    revision_feedback = msg
+                    continue
+
+                required_targets = tuple(dict.fromkeys((*safe_targets, *required_op_paths)))
                 artifact_errors = _check_required_artifacts(
                     sandbox.worktree_path,
-                    safe_targets,
-                    deleted_targets=deleted_targets,
+                    required_targets,
+                    deleted_targets=actual_deleted & allowed_delete_paths,
                     verify_git_index=True,
                 )
                 if artifact_errors:
@@ -495,11 +561,21 @@ class LocalWorktreeCodingBackend:
                         notes.append(f"attempt {attempt}: post-test diff secret scan blocked commit: {leak.message}")
                         break
                     final_changed = post_changed
+                    pre_commit_digests = post_test_digests
                 else:
                     final_changed = changed
+                    pre_commit_digests = _snapshot_candidate_digests(sandbox.worktree_path, final_changed)
 
                 commit_sha = sandbox.commit(request.goal)
-                final_created, final_modified, final_deleted = _classify_committed_tree_changes(sandbox.worktree_path, commit_sha)
+                try:
+                    final_created, final_modified, final_deleted = _verify_committed_tree_matches_candidate(
+                        sandbox.worktree_path,
+                        commit_sha,
+                        pre_commit_digests,
+                    )
+                except RuntimeError as verify_err:
+                    notes.append(f"attempt {attempt}: committed tree verification blocked promotion: {verify_err}")
+                    break
                 promoted_commit = sandbox.integrate(branch, request.goal)
                 commits.append(commit_sha)
                 status = "COMPLETED"
@@ -610,6 +686,7 @@ class RemoteDaedalusCodingBackend:
                 "repo_path": str(request.repo_path.expanduser().resolve()),
                 "goal": request.goal,
                 "target_paths": list(request.target_paths),
+                "target_operations": [{"path": p, "operation": op} for p, op in request.target_operations],
                 "test_command": request.test_command,
                 "plan_only": request.plan_only,
                 "max_attempts": request.max_attempts,
@@ -680,10 +757,17 @@ def register_coding_repo_tool(
     )
 
     def _handle_coding_repo(args: dict[str, Any]) -> ToolResult:
+        raw_ops = args.get("target_operations") or []
+        parsed_ops = tuple(
+            (str(item["path"]).strip(), str(item["operation"]).strip().lower())
+            for item in raw_ops
+            if isinstance(item, dict)
+        )
         req = CodingExecutionRequest(
             repo_path=Path(str(args["repo_path"])),
             goal=str(args["goal"]).strip(),
             target_paths=tuple(str(p).strip() for p in args["target_paths"] if str(p).strip()),
+            target_operations=parsed_ops,
             test_command=str(args.get("test_command", "")).strip(),
             plan_only=bool(args.get("plan_only", False)),
             max_attempts=int(args.get("max_attempts", 2) or 2),
@@ -713,6 +797,21 @@ def register_coding_repo_tool(
                         "type": "array",
                         "minItems": 1,
                         "items": {"type": "string", "minLength": 1},
+                    },
+                    "target_operations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "operation"],
+                            "properties": {
+                                "path": {"type": "string", "minLength": 1},
+                                "operation": {
+                                    "type": "string",
+                                    "enum": ["create", "modify", "delete", "rename_from", "rename_to"],
+                                },
+                            },
+                            "additionalProperties": False,
+                        },
                     },
                     "test_command": {"type": "string"},
                     "plan_only": {"type": "boolean"},
