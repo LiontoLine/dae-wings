@@ -2310,14 +2310,14 @@
       var baseText = inputBox.value.trim();
       var pendingAttachments = state.attachments.slice();
       if (!baseText && !pendingAttachments.length) return;
-      if (baseText.length > 7900) { elComposerStatus.textContent = "当前指令共 " + baseText.length + " 字，超出单条消息上限（8,000 字）；建议存成 .md 文件通过「📎 添素材」挂载到只读区。";
-        return; }
       var oversized = pendingAttachments.find(function (a) { return a.size > 512000; });
       if (oversized) { elComposerStatus.textContent = oversized.name + " 超过 512KB 上限，请移除或精简后再发送。";
         return; }
       var steerEl = document.getElementById("wings-steer-check");
       var isSteer = Boolean(steerEl && steerEl.checked && state.activeMissionId);
       if (isSteer && baseText.length > 1000) { elComposerStatus.textContent = "方向调整指令上限为 1,000 字，当前 " + baseText.length + " 字，请精简后再发送。";
+        return; }
+      if (!isSteer && baseText.length > 8000) { elComposerStatus.textContent = "当前指令共 " + baseText.length + " 字，超出单条消息上限（8,000 字）；建议存成 .md 文件通过「📎 添素材」挂载到只读区。";
         return; }
       var savePref = Boolean(elSavePrefCheck && elSavePrefCheck.checked && !isSteer);
       closeAdvancedDialog();
@@ -2327,25 +2327,19 @@
         pendingAttachments.forEach(function (att) { chain = chain.then(function () { if (att.status === "ingested" && att.uploadedSource) { uploadedSources.push(att.uploadedSource);
               return null; }
             return uploadSingleAttachment(mid, att).then(function (src) { if (src) uploadedSources.push(src); }); }); });
-        return chain.then(function () { var refBlock = "";
-          if (uploadedSources.length) { refBlock = "\n\n" + uploadedSources.map(function (s) { var hs = (s.headings || []).slice(0, 4).map(function (h) { return h.text; }).join(" / ");
-                  return ("[已挂载只读素材: " + s.path + " @" + s.short_hash + (hs ? " · 小标题: " + hs : "") + "]"); }).join("\n"); }
+        return chain.then(function () { var sourceRefLines = uploadedSources.map(function (s) { var hs = (s.headings || []).slice(0, 4).map(function (h) { return h.text; }).join(" / ");
+                  return ("[已挂载只读素材: " + s.path + " @" + s.short_hash + (hs ? " · 小标题: " + hs : "") + "]"); });
+          var refBlock = sourceRefLines.length ? ("\n\n" + sourceRefLines.join("\n")) : "";
           var bodyText = baseText || "请使用 source_search 或 fs_read 阅读刚挂载到 sources/ 的只读素材，生成带 [来源: 文件#小标题 @短哈希] 出处的草稿写入 drafts/。";
-          var maxMsgLen = isSteer ? 1000 : 8000;
-          var finalMessage = bodyText + refBlock;
-          if (finalMessage.length > maxMsgLen) {
-            if (refBlock && refBlock.length < maxMsgLen) {
-              finalMessage = bodyText.slice(0, maxMsgLen - refBlock.length) + refBlock;
-            } else {
-              finalMessage = finalMessage.slice(0, maxMsgLen);
-            }
+          if (isSteer && (bodyText + refBlock).length > 1000) {
+            throw new Error("方向调整指令连同素材引用共 " + (bodyText + refBlock).length + " 字，超过 1,000 字上限，请精简后再发送。");
           }
           var path = isSteer
             ? "/api/dots/missions/" + encodeURIComponent(mid) + "/steer"
             : "/api/dots/missions/" + encodeURIComponent(mid) + "/chat";
           var body = isSteer
-            ? { actor: "owner", instruction: finalMessage }
-            : { actor: "user", message: finalMessage, user_text: baseText, wait: false, thinking_effort: state.thinkingEffort,
+            ? { actor: "owner", instruction: bodyText + refBlock }
+            : { actor: "user", message: bodyText, user_text: baseText, attached_sources: sourceRefLines, wait: false, thinking_effort: state.thinkingEffort,
                 role_preset: state.activeRole, enabled_capabilities: enabledCapabilitiesList(), save_preference: savePref, preference_rule: savePref ? baseText.slice(0, 600) : "", };
           elComposerStatus.textContent = isSteer ? "正在调整方向..." : "发送中...";
           return api(path, { method: "POST", body: JSON.stringify(body) }).then(function () { state.justSentAt = Date.now();

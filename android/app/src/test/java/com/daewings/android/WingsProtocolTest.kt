@@ -249,5 +249,15 @@ class WingsProtocolTest {
         )
         assertEquals(listOf("dev_old"), reportedDeviceIds)
         assertEquals(0, repairStore.listPendingUpload("http://100.88.1.9:13475").size)
+
+        // Unicode code-point counting & truncation matches Python len(str) without splitting UTF-16 surrogates
+        val emoji = "\uD83D\uDE00" // U+1F600 (2 UTF-16 chars, 1 Unicode code point)
+        assertEquals(3, WingsProtocol.codePointCount(emoji + "a" + emoji))
+        val cut = WingsProtocol.takeCodePoints(emoji + emoji + emoji, 2)
+        assertEquals(emoji + emoji, cut)
+        assertEquals(2, WingsProtocol.codePointCount(cut))
+        assertFalse(Character.isHighSurrogate(cut.last()))
+        val sanitizedEmoji = WingsProtocol.sanitizeActionResult(true, emoji.repeat(510), "")
+        assertEquals(500, WingsProtocol.codePointCount(sanitizedEmoji.resultSummary))
     }
 }

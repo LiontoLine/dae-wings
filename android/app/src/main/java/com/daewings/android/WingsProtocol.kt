@@ -84,6 +84,17 @@ object WingsProtocol {
     const val STATE_PENDING_UPLOAD = "PENDING_UPLOAD"
     const val STATE_CONFLICT = "CONFLICT_NEEDS_RECONCILE"
 
+    /** Unicode code-point length matching Python `len(str)` even for supplementary emoji / surrogate pairs (`P2`). */
+    fun codePointCount(text: String): Int = text.codePointCount(0, text.length)
+
+    /** Safe Unicode code-point prefix truncation that never splits UTF-16 surrogate pairs (`P2`). */
+    fun takeCodePoints(text: String, maxCodePoints: Int): String {
+        if (maxCodePoints <= 0 || text.isEmpty()) return ""
+        if (codePointCount(text) <= maxCodePoints) return text
+        val endIndex = text.offsetByCodePoints(0, maxCodePoints)
+        return text.substring(0, endIndex)
+    }
+
     val DEFAULT_WHITELIST_PACKAGES = setOf(
         "com.ss.android.lark",        // 飞书
         "com.tencent.wework",         // 企业微信
@@ -150,7 +161,7 @@ object WingsProtocol {
         if (isOngoing) return false
         val allowed = parseWhitelist(whitelistCsv)
         if (!allowed.contains(packageName.trim())) return false
-        return (title.trim() + text.trim()).length >= 4
+        return codePointCount(title.trim() + text.trim()) >= 4
     }
 
     fun parseWhitelist(csv: String): Set<String> {
@@ -167,8 +178,8 @@ object WingsProtocol {
         resultSummary: String,
         error: String,
     ): SanitizedActionPayload {
-        val cleanSummary = if (ok) resultSummary.trim().take(MAX_RESULT_SUMMARY_CHARS) else ""
-        val cleanError = if (!ok) error.trim().take(MAX_ERROR_CHARS) else ""
+        val cleanSummary = if (ok) takeCodePoints(resultSummary.trim(), MAX_RESULT_SUMMARY_CHARS) else ""
+        val cleanError = if (!ok) takeCodePoints(error.trim(), MAX_ERROR_CHARS) else ""
         return SanitizedActionPayload(
             ok = ok,
             resultSummary = cleanSummary,

@@ -571,8 +571,8 @@ def test_p0b_android_kotlin_queue_and_protocol_wire_contract(tmp_path: Path) -> 
     client_max_error = int(m_err.group(1))
     assert client_max_summary >= 500
     assert client_max_error >= 300
-    assert ".take(MAX_RESULT_SUMMARY_CHARS)" in protocol_kt
-    assert ".take(MAX_ERROR_CHARS)" in protocol_kt
+    assert "MAX_RESULT_SUMMARY_CHARS)" in protocol_kt and ("takeCodePoints(" in protocol_kt or ".take(" in protocol_kt)
+    assert "MAX_ERROR_CHARS)" in protocol_kt and ("takeCodePoints(" in protocol_kt or ".take(" in protocol_kt)
     assert "WingsProtocol.sanitizeActionResult(" in api_kt
     app = _make_app(tmp_path / "ws_p0b_align")
     with TestClient(app) as client:

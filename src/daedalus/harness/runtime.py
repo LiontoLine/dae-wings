@@ -15,7 +15,7 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -210,6 +210,139 @@ def _build_default_channels() -> ChannelDispatcher:
             ),
         )
     )
+
+
+def _clean_str_tuple(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[str] = []
+    for item in raw:
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionExecutionProfile:
+    """Single source of truth for session permissions, LoopConfig overrides, and scheduled delivery contracts (`P1.3`)."""
+
+    enabled_capabilities: tuple[str, ...] | None = None
+    thinking_effort: str = "medium"
+    role_preset: str = "general"
+    record_memory: bool | None = None
+    auto_recall_memory: bool | None = None
+    is_scheduled: bool = False
+    share_batch_ids: tuple[str, ...] = ()
+    resumed_paused_share_ids: tuple[str, ...] = ()
+    trigger_run_id: str = ""
+    trigger_expected_output: str = ""
+    trigger_notify_mode: str = ""
+    trigger_name: str = ""
+    trigger_template_id: str = ""
+    trigger_checked_sources: tuple[str, ...] = ()
+    trigger_missing_sources: tuple[str, ...] = ()
+    trigger_failed_sources: tuple[str, ...] = ()
+    trigger_truncated_sources: tuple[str, ...] = ()
+    trigger_detected_anomalies: tuple[str, ...] = ()
+
+    def build_loop_config(self, base_config: LoopConfig | None = None) -> LoopConfig:
+        cfg = base_config or build_effort_loop_config(
+            thinking_effort=self.thinking_effort,
+            role_preset=self.role_preset,
+        )
+        auto_recall = cfg.auto_recall_memory if self.auto_recall_memory is None else bool(self.auto_recall_memory)
+        auto_record = cfg.auto_record_episodic
+        if self.enabled_capabilities is not None and "memory" not in self.enabled_capabilities:
+            auto_recall = False
+            auto_record = False
+        if self.record_memory is not None:
+            auto_record = bool(self.record_memory)
+        if auto_recall == cfg.auto_recall_memory and auto_record == cfg.auto_record_episodic:
+            return cfg
+        return replace(cfg, auto_recall_memory=auto_recall, auto_record_episodic=auto_record)
+
+    def to_snapshot(self, eff_config: LoopConfig) -> dict[str, Any]:
+        snap: dict[str, Any] = {
+            "enabled_capabilities": list(self.enabled_capabilities) if self.enabled_capabilities is not None else None,
+            "thinking_effort": eff_config.thinking_effort,
+            "role_preset": eff_config.role_preset,
+            "record_memory": eff_config.auto_record_episodic,
+            "auto_recall_memory": eff_config.auto_recall_memory,
+            "is_scheduled": self.is_scheduled,
+            "share_batch_ids": list(self.share_batch_ids),
+            "resumed_paused_share_ids": list(self.resumed_paused_share_ids),
+        }
+        if self.is_scheduled or self.trigger_run_id or self.trigger_expected_output or self.trigger_template_id:
+            snap["trigger_contract"] = {
+                "trigger_run_id": self.trigger_run_id,
+                "trigger_expected_output": self.trigger_expected_output,
+                "trigger_notify_mode": self.trigger_notify_mode,
+                "trigger_name": self.trigger_name,
+                "trigger_template_id": self.trigger_template_id,
+                "trigger_checked_sources": list(self.trigger_checked_sources),
+                "trigger_missing_sources": list(self.trigger_missing_sources),
+                "trigger_failed_sources": list(self.trigger_failed_sources),
+                "trigger_truncated_sources": list(self.trigger_truncated_sources),
+                "trigger_detected_anomalies": list(self.trigger_detected_anomalies),
+            }
+        return snap
+
+    @classmethod
+    def from_snapshot(cls, snap: dict[str, Any] | None) -> SessionExecutionProfile:
+        if not isinstance(snap, dict):
+            return cls()
+        raw_caps = snap.get("enabled_capabilities")
+        caps = tuple(str(c).strip().lower() for c in raw_caps if str(c).strip()) if isinstance(raw_caps, list) else None
+        tc = snap.get("trigger_contract") if isinstance(snap.get("trigger_contract"), dict) else {}
+        return cls(
+            enabled_capabilities=caps,
+            thinking_effort=str(snap.get("thinking_effort") or "medium"),
+            role_preset=str(snap.get("role_preset") or "general"),
+            record_memory=bool(snap["record_memory"]) if "record_memory" in snap and snap["record_memory"] is not None else None,
+            auto_recall_memory=(
+                bool(snap["auto_recall_memory"])
+                if "auto_recall_memory" in snap and snap["auto_recall_memory"] is not None
+                else None
+            ),
+            is_scheduled=bool(snap.get("is_scheduled", False)),
+            share_batch_ids=_clean_str_tuple(snap.get("share_batch_ids")),
+            resumed_paused_share_ids=_clean_str_tuple(snap.get("resumed_paused_share_ids")),
+            trigger_run_id=str(tc.get("trigger_run_id") or ""),
+            trigger_expected_output=str(tc.get("trigger_expected_output") or ""),
+            trigger_notify_mode=str(tc.get("trigger_notify_mode") or ""),
+            trigger_name=str(tc.get("trigger_name") or ""),
+            trigger_template_id=str(tc.get("trigger_template_id") or ""),
+            trigger_checked_sources=_clean_str_tuple(tc.get("trigger_checked_sources")),
+            trigger_missing_sources=_clean_str_tuple(tc.get("trigger_missing_sources")),
+            trigger_failed_sources=_clean_str_tuple(tc.get("trigger_failed_sources")),
+            trigger_truncated_sources=_clean_str_tuple(tc.get("trigger_truncated_sources")),
+            trigger_detected_anomalies=_clean_str_tuple(tc.get("trigger_detected_anomalies")),
+        )
+
+    def to_run_chat_kwargs(self, *, include_share_batch: bool = False) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "config": self.build_loop_config() if self.auto_recall_memory is False else None,
+            "thinking_effort": self.thinking_effort,
+            "role_preset": self.role_preset,
+            "enabled_capabilities": list(self.enabled_capabilities) if self.enabled_capabilities is not None else None,
+            "record_memory": self.record_memory,
+            "is_scheduled": self.is_scheduled,
+            "trigger_run_id": self.trigger_run_id,
+            "trigger_expected_output": self.trigger_expected_output,
+            "trigger_notify_mode": self.trigger_notify_mode,
+            "trigger_name": self.trigger_name,
+            "trigger_template_id": self.trigger_template_id,
+            "trigger_checked_sources": self.trigger_checked_sources,
+            "trigger_missing_sources": self.trigger_missing_sources,
+            "trigger_failed_sources": self.trigger_failed_sources,
+            "trigger_truncated_sources": self.trigger_truncated_sources,
+            "trigger_detected_anomalies": self.trigger_detected_anomalies,
+        }
+        if include_share_batch:
+            merged = list(dict.fromkeys((*self.share_batch_ids, *self.resumed_paused_share_ids)))
+            kwargs["share_batch_ids"] = tuple(merged)
+        return kwargs
 
 
 class DotsRuntime:
@@ -1125,6 +1258,7 @@ class DotsRuntime:
                             "record_memory",
                             "auto_recall_memory",
                             "is_scheduled",
+                            "trigger_contract",
                         )
                         if k in auth_snapshot
                     }
@@ -1283,6 +1417,7 @@ class DotsRuntime:
         *,
         message: str = "",
         user_text: str | None = None,
+        attached_sources: Sequence[str] = (),
         approved_calls: list[tuple[str, ToolCall]] | None = None,
         wait: bool = False,
         actor: str = "user",
@@ -1349,58 +1484,43 @@ class DotsRuntime:
             elif mission.status in RUN_TERMINAL:
                 raise DotsRuntimeError(f"mission {mission_id!r} is terminal ({mission.status.value})")
 
-            eff_config = config or build_effort_loop_config(
-                thinking_effort=thinking_effort,
-                role_preset=role_preset,
+            normalized_caps = (
+                [str(c).strip().lower() for c in enabled_capabilities if str(c).strip()]
+                if enabled_capabilities is not None
+                else None
             )
-            auto_recall = eff_config.auto_recall_memory
-            auto_record = eff_config.auto_record_episodic
-            if enabled_capabilities is not None:
-                normalized_caps = [str(c).strip().lower() for c in enabled_capabilities if str(c).strip()]
-                if "memory" not in normalized_caps:
-                    auto_recall = False
-                    auto_record = False
-            else:
-                normalized_caps = None
-            if record_memory is not None:
-                auto_record = bool(record_memory)
-            if auto_recall != eff_config.auto_recall_memory or auto_record != eff_config.auto_record_episodic:
-                eff_config = LoopConfig(
-                    max_turns=eff_config.max_turns,
-                    max_tokens=eff_config.max_tokens,
-                    max_wall_sec=eff_config.max_wall_sec,
-                    max_tool_calls_per_turn=eff_config.max_tool_calls_per_turn,
-                    max_identical_failures=eff_config.max_identical_failures,
-                    max_consecutive_error_turns=eff_config.max_consecutive_error_turns,
-                    max_history_messages=eff_config.max_history_messages,
-                    max_history_chars=eff_config.max_history_chars,
-                    max_input_tokens=eff_config.max_input_tokens,
-                    max_observation_chars=eff_config.max_observation_chars,
-                    temperature=eff_config.temperature,
-                    max_completion_tokens=eff_config.max_completion_tokens,
-                    max_adaptive_completion_tokens=eff_config.max_adaptive_completion_tokens,
-                    thinking_effort=eff_config.thinking_effort,
-                    role_preset=eff_config.role_preset,
-                    auto_recall_memory=auto_recall,
-                    auto_record_episodic=auto_record,
-                    auto_clear_working_memory=eff_config.auto_clear_working_memory,
-                )
-
             is_scheduled_run = bool(is_scheduled) or bool(trigger_run_id) or str(actor or "").strip().lower().startswith("trigger:")
             resumed_paused_ids: tuple[str, ...] = ()
             if not is_scheduled_run and not share_batch_ids and str(actor or "").strip().lower() not in {"mobile", "recovery"}:
                 paused_shares = self.shares.list_paused_for_mission(mission_id)
                 resumed_paused_ids = tuple(it.share_id for it in paused_shares)
-            auth_snapshot: dict[str, Any] = {
-                "enabled_capabilities": list(normalized_caps) if normalized_caps is not None else None,
-                "thinking_effort": eff_config.thinking_effort,
-                "role_preset": eff_config.role_preset,
-                "record_memory": auto_record,
-                "auto_recall_memory": auto_recall,
-                "is_scheduled": is_scheduled_run,
-                "share_batch_ids": list(share_batch_ids) if share_batch_ids else [],
-                "resumed_paused_share_ids": list(resumed_paused_ids) if resumed_paused_ids else [],
-            }
+            profile = SessionExecutionProfile(
+                enabled_capabilities=tuple(normalized_caps) if normalized_caps is not None else None,
+                thinking_effort=(config.thinking_effort if config is not None else thinking_effort),
+                role_preset=(config.role_preset if config is not None else role_preset),
+                record_memory=record_memory,
+                auto_recall_memory=(config.auto_recall_memory if config is not None else None),
+                is_scheduled=is_scheduled_run,
+                share_batch_ids=tuple(share_batch_ids),
+                resumed_paused_share_ids=resumed_paused_ids,
+                trigger_run_id=str(trigger_run_id or ""),
+                trigger_expected_output=str(trigger_expected_output or ""),
+                trigger_notify_mode=str(trigger_notify_mode or ""),
+                trigger_name=str(trigger_name or ""),
+                trigger_template_id=str(trigger_template_id or ""),
+                trigger_checked_sources=tuple(trigger_checked_sources),
+                trigger_missing_sources=tuple(trigger_missing_sources),
+                trigger_failed_sources=tuple(trigger_failed_sources),
+                trigger_truncated_sources=tuple(trigger_truncated_sources),
+                trigger_detected_anomalies=tuple(trigger_detected_anomalies),
+            )
+            eff_config = profile.build_loop_config(base_config=config)
+            auth_snapshot = profile.to_snapshot(eff_config)
+            clean_attached_sources = [str(s).strip()[:400] for s in (attached_sources or ()) if str(s).strip()][:32]
+            prompt_message = message
+            if clean_attached_sources:
+                ref_block = "\n".join(clean_attached_sources)
+                prompt_message = f"{message}\n\n{ref_block}" if message.strip() else ref_block
             memory_input_text = user_text if user_text is not None else message
             prior_history = self.events.conversation_history(mission_id)
 
@@ -1444,13 +1564,15 @@ class DotsRuntime:
                             actor=actor,
                         )
 
-            if message.strip():
+            if prompt_message.strip():
                 msg_payload: dict[str, Any] = {
                     "actor": actor,
-                    "message": redact_text(message.strip())[:4000],
+                    "message": redact_text(prompt_message.strip())[:4000],
                     "thinking_effort": eff_config.thinking_effort,
                     "role_preset": eff_config.role_preset,
                 }
+                if clean_attached_sources:
+                    msg_payload["attached_sources"] = clean_attached_sources
                 if normalized_caps is not None:
                     msg_payload["enabled_capabilities"] = normalized_caps
                 if saved_preference is not None:
@@ -1492,7 +1614,7 @@ class DotsRuntime:
                 )
                 result = loop.run_mission_session(
                     mission_id,
-                    user_message=message,
+                    user_message=prompt_message,
                     approved_calls=approved_calls or (),
                     conversation_history=prior_history,
                     initial_authorized_blobs=self._mission_authorized_blobs(mission_id),
@@ -1979,48 +2101,16 @@ class DotsRuntime:
             raise DotsRuntimeError(f"mission {mission_id!r} is AWAITING_APPROVAL; approve or reject pending actions first")
         if current.status not in {RunState.PAUSED, RunState.WAITING_EVENT}:
             raise DotsRuntimeError(f"mission {mission_id!r} is {current.status.value} and cannot be resumed")
-        snap = self._latest_session_auth_snapshot(mission_id)
-        snap_caps = snap.get("enabled_capabilities") if isinstance(snap.get("enabled_capabilities"), list) else None
-        snap_effort = str(snap.get("thinking_effort") or "medium")
-        snap_role = str(snap.get("role_preset") or "general")
-        snap_record = snap.get("record_memory") if "record_memory" in snap else None
-        snap_scheduled = bool(snap.get("is_scheduled", False))
-        snap_config: LoopConfig | None = None
-        if snap.get("auto_recall_memory") is False:
-            base_cfg = build_effort_loop_config(thinking_effort=snap_effort, role_preset=snap_role)
-            snap_config = LoopConfig(
-                max_turns=base_cfg.max_turns,
-                max_tokens=base_cfg.max_tokens,
-                max_wall_sec=base_cfg.max_wall_sec,
-                max_tool_calls_per_turn=base_cfg.max_tool_calls_per_turn,
-                max_consecutive_error_turns=base_cfg.max_consecutive_error_turns,
-                max_identical_failures=base_cfg.max_identical_failures,
-                max_history_chars=base_cfg.max_history_chars,
-                max_input_tokens=base_cfg.max_input_tokens,
-                max_observation_chars=base_cfg.max_observation_chars,
-                temperature=base_cfg.temperature,
-                max_completion_tokens=base_cfg.max_completion_tokens,
-                max_adaptive_completion_tokens=base_cfg.max_adaptive_completion_tokens,
-                thinking_effort=base_cfg.thinking_effort,
-                role_preset=base_cfg.role_preset,
-                auto_recall_memory=False,
-                auto_record_episodic=bool(snap_record) if snap_record is not None else base_cfg.auto_record_episodic,
-                auto_clear_working_memory=base_cfg.auto_clear_working_memory,
-            )
+        profile = SessionExecutionProfile.from_snapshot(self._latest_session_auth_snapshot(mission_id))
         prompt = instruction.strip() or "请承接上次暂停的进度继续完成任务。"
         return self.run_chat(
             mission_id,
             message=prompt,
             actor=actor,
             wait=wait,
-            config=snap_config,
-            thinking_effort=snap_effort,
-            role_preset=snap_role,
-            enabled_capabilities=snap_caps,
-            record_memory=snap_record,
-            is_scheduled=snap_scheduled,
             allow_reopen=False,
             resumed_event_payload={"actor": actor, "reason": reason, "from_status": current.status.value},
+            **profile.to_run_chat_kwargs(),
         )
 
     def clear_taint(self, mission_id: str, *, actor: str, reason: str) -> dict[str, Any]:
@@ -2179,21 +2269,7 @@ class DotsRuntime:
 
         resume_payload: dict[str, Any] | None = None
         if auto_resume and claimed.mission_id and frozen_call is not None:
-            snap_caps = auth_snapshot.get("enabled_capabilities") if isinstance(auth_snapshot, dict) else None
-            snap_effort = str(auth_snapshot.get("thinking_effort") or "medium") if isinstance(auth_snapshot, dict) else "medium"
-            snap_role = str(auth_snapshot.get("role_preset") or "general") if isinstance(auth_snapshot, dict) else "general"
-            snap_record = auth_snapshot.get("record_memory") if isinstance(auth_snapshot, dict) and "record_memory" in auth_snapshot else None
-            snap_scheduled = bool(auth_snapshot.get("is_scheduled", False)) if isinstance(auth_snapshot, dict) else False
-            raw_batch_ids = auth_snapshot.get("share_batch_ids") if isinstance(auth_snapshot, dict) else None
-            raw_resumed_ids = auth_snapshot.get("resumed_paused_share_ids") if isinstance(auth_snapshot, dict) else None
-            combined_share_ids: list[str] = []
-            for raw_list in (raw_batch_ids, raw_resumed_ids):
-                if isinstance(raw_list, (list, tuple)):
-                    for sid in raw_list:
-                        clean_sid = str(sid).strip()
-                        if clean_sid and clean_sid not in combined_share_ids:
-                            combined_share_ids.append(clean_sid)
-            snap_share_batch_ids = tuple(combined_share_ids)
+            profile = SessionExecutionProfile.from_snapshot(auth_snapshot)
             try:
                 resume_payload = self.run_chat(
                     claimed.mission_id,
@@ -2201,12 +2277,7 @@ class DotsRuntime:
                     approved_calls=[(outbox_id, frozen_call)],
                     wait=wait,
                     actor=outcome.owner_id,
-                    thinking_effort=snap_effort,
-                    role_preset=snap_role,
-                    enabled_capabilities=snap_caps,
-                    record_memory=snap_record,
-                    is_scheduled=snap_scheduled,
-                    share_batch_ids=snap_share_batch_ids,
+                    **profile.to_run_chat_kwargs(include_share_batch=True),
                 )
             except Exception as error:
                 self.outbox.release_to_awaiting(

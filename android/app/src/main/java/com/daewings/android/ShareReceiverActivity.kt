@@ -23,7 +23,7 @@ class ShareReceiverActivity : AppCompatActivity() {
         val sharedText = intent?.getStringExtra(Intent.EXTRA_TEXT) ?: ""
         val sharedSubject = intent?.getStringExtra(Intent.EXTRA_SUBJECT) ?: ""
         val callingPkg = referrer?.host ?: "Android"
-        val trimmedLen = sharedText.trim().length
+        val trimmedLen = WingsProtocol.codePointCount(sharedText.trim())
         val willTruncate = trimmedLen > WingsProtocol.MAX_SHARE_TEXT_CHARS
         val clientShareId = "andshr_" + UUID.randomUUID().toString()
 
@@ -36,7 +36,7 @@ class ShareReceiverActivity : AppCompatActivity() {
             textSize = 18f
         }
         val previewTv = TextView(this).apply {
-            val basePreview = (sharedSubject + "\n" + sharedText).trim().take(240).ifEmpty { "(已附带分享条目)" }
+            val basePreview = WingsProtocol.takeCodePoints((sharedSubject + "\n" + sharedText).trim(), 240).ifEmpty { "(已附带分享条目)" }
             text = if (willTruncate) {
                 "⚠️ 正文共 $trimmedLen 字，超出单次文本上限（${WingsProtocol.MAX_SHARE_TEXT_CHARS} 字），发送时将保留前 ${WingsProtocol.MAX_SHARE_TEXT_CHARS} 字并标注截断。\n\n$basePreview"
             } else {

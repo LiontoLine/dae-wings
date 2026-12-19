@@ -73,6 +73,7 @@ class CreateMissionRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(default="", max_length=8000)
     user_text: str | None = Field(default=None, max_length=8000)
+    attached_sources: list[str] = Field(default_factory=list, max_length=32)
     wait: bool = False
     actor: str = Field(default="user", min_length=1, max_length=80)
     thinking_effort: Literal["low", "medium", "high"] = "medium"
@@ -459,6 +460,7 @@ def dots_router(state: Any) -> APIRouter:
             mission_id,
             message=body.message,
             user_text=body.user_text,
+            attached_sources=body.attached_sources,
             wait=body.wait,
             actor=body.actor,
             thinking_effort=body.thinking_effort,

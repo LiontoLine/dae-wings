@@ -1597,6 +1597,122 @@ def test_final_stage2_structured_target_operations_and_committed_tree_verificati
         assert GitSandbox.main_commit(repo_tamper) == head_tamper
 
 
+# =============================================================================
+# Final Freeze Stage 3: Unified SessionExecutionProfile (`P1.3`) & Web/Android Input Integrity (`P2`)
+# =============================================================================
+
+
+def test_final_stage3_scheduled_resume_preserves_delivery_contract_and_chat_preserves_8000_char_message_with_attached_sources(
+    tmp_path: Path,
+) -> None:
+    """P1.3 + P2:
+    1. Pausing and resuming a scheduled run MUST inherit `trigger_expected_output` and `trigger_missing_sources`
+       (never degrading into plain-chat `REPLIED` when the expected report file was never written).
+    2. `POST /api/dots/missions/{id}/chat` accepts a full 8,000-char `message` alongside `attached_sources`
+       WITHOUT silently truncating the tail instruction.
+    """
+    from daedalus.harness.loop import LoopConfig
+
+    ws_root = tmp_path / "ws_stage3"
+    db_path = tmp_path / "stage3.db"
+    captured_prompts: list[str] = []
+
+    class _CapturingModel(ScriptedModel):
+        def complete(self, messages, **kwargs):
+            for m in messages:
+                role = m["role"] if isinstance(m, dict) else getattr(m, "role", "")
+                content = m["content"] if isinstance(m, dict) else getattr(m, "content", "")
+                if role == "user":
+                    captured_prompts.append(str(content))
+            return super().complete(messages, **kwargs)
+
+    # 1. P1.3: Scheduled run pauses on max_turns=1 -> operator calls resume_mission() -> model replies without writing expected file!
+    with EventStore(db_path) as store:
+        identity = OwnerRegistry(store=store)
+        rt = DotsRuntime(
+            store=store,
+            workspace_root=ws_root,
+            identity=identity,
+            model_factory=lambda: ScriptedModel(
+                [
+                    {
+                        "action": "tool_calls",
+                        "thought": "list files first",
+                        "tool_calls": [{"call_id": "ls-1", "tool_name": "fs_list", "arguments": {"path": "."}}],
+                    }
+                ]
+            ),
+        )
+        try:
+            mission = rt.create_mission(objective="生成每日复盘 drafts/daily.md", title="定时复盘恢复契约")
+            r_pause = rt.run_chat(
+                mission.mission_id,
+                message="开始生成每日复盘",
+                actor="trigger:daily_brief",
+                wait=True,
+                config=LoopConfig(max_turns=1, auto_recall_memory=False, auto_record_episodic=False),
+                enabled_capabilities=["workspace_read", "workspace_write"],
+                record_memory=False,
+                is_scheduled=True,
+                trigger_expected_output="drafts/daily.md",
+                trigger_template_id="daily_brief",
+                trigger_checked_sources=("radar:yesterday",),
+                trigger_missing_sources=("git:yesterday",),
+            )
+            assert r_pause["result"]["status"] == RunState.PAUSED.value
+
+            # Verify auth_snapshot persisted trigger_contract cleanly
+            snap = rt._latest_session_auth_snapshot(mission.mission_id)
+            assert snap.get("is_scheduled") is True
+            assert snap.get("trigger_contract", {}).get("trigger_expected_output") == "drafts/daily.md"
+            assert snap.get("trigger_contract", {}).get("trigger_missing_sources") == ["git:yesterday"]
+
+            # Resume: model claims done in plain text WITHOUT writing drafts/daily.md!
+            rt._model_factory = lambda: ScriptedModel(
+                [{"action": "final", "thought": "done", "answer": "今天的复盘已经整理好了。"}]
+            )
+            r_resumed = rt.resume_mission(mission.mission_id, actor="owner", wait=True)
+            delivery = r_resumed["delivery"]
+            assert delivery["grade"] != "REPLIED", f"Resumed scheduled run lost delivery contract: {delivery}"
+            assert delivery["grade"] != "VERIFIED", f"Missing output & missing source must not verify: {delivery}"
+            assert "drafts/daily.md" in delivery.get("missing_files", [])
+            assert "git:yesterday" in delivery.get("required_missing_sources", [])
+        finally:
+            rt.close()
+
+    # 2. P2: Full 8,000-char user message + structured `attached_sources` via FastAPI `/chat` -> zero silent tail truncation!
+    settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws_web_p2")))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        app.state.daedalus.dots._model_factory = lambda: _CapturingModel(
+            [{"action": "final", "thought": "ok", "answer": "已完整收到全部约束与附件。"}]
+        )
+        m_resp = client.post("/api/dots/missions", json={"objective": "长指令与附件测试", "title": "防截断测试"})
+        assert m_resp.status_code == 201
+        mid = m_resp.json()["mission"]["mission_id"]
+
+        tail_marker = "FINAL_CRITICAL_CONSTRAINT_DO_NOT_DROP"
+        full_8000_msg = ("甲" * (8000 - len(tail_marker))) + tail_marker
+        assert len(full_8000_msg) == 8000
+        attached_ref = "[已挂载只读素材: sources/spec.md @a1b2c3d4 · 小标题: 验收标准]"
+
+        chat_resp = client.post(
+            f"/api/dots/missions/{mid}/chat",
+            json={
+                "actor": "user",
+                "message": full_8000_msg,
+                "user_text": full_8000_msg,
+                "attached_sources": [attached_ref],
+                "wait": True,
+            },
+        )
+        assert chat_resp.status_code == 200, chat_resp.text
+        joined = "\n".join(captured_prompts)
+        assert tail_marker in joined, "8,000-char user message tail was silently truncated!"
+        assert attached_ref in joined, "structured attached_sources was not delivered to model!"
+
+
+
 
 
 

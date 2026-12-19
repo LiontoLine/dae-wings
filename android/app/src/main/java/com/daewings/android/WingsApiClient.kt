@@ -60,20 +60,21 @@ class WingsApiClient(private val store: PrefsStore) {
     ): Boolean {
         return try {
             val trimmedText = text.trim()
-            val boundedText = if (trimmedText.length > WingsProtocol.MAX_SHARE_TEXT_CHARS) {
-                val notice = "\n\n[已截断：原文共 ${trimmedText.length} 字，超过单次文本上限仅保留前 ${WingsProtocol.MAX_SHARE_TEXT_CHARS} 字]"
-                val keep = (WingsProtocol.MAX_SHARE_TEXT_CHARS - notice.length).coerceAtLeast(0)
-                trimmedText.take(keep) + notice
+            val textCodePoints = WingsProtocol.codePointCount(trimmedText)
+            val boundedText = if (textCodePoints > WingsProtocol.MAX_SHARE_TEXT_CHARS) {
+                val notice = "\n\n[已截断：原文共 $textCodePoints 字，超过单次文本上限仅保留前 ${WingsProtocol.MAX_SHARE_TEXT_CHARS} 字]"
+                val keep = (WingsProtocol.MAX_SHARE_TEXT_CHARS - WingsProtocol.codePointCount(notice)).coerceAtLeast(0)
+                WingsProtocol.takeCodePoints(trimmedText, keep) + notice
             } else {
                 trimmedText
             }
             val payload = JSONObject()
-                .put("title", title.trim().take(WingsProtocol.MAX_SHARE_TITLE_CHARS))
+                .put("title", WingsProtocol.takeCodePoints(title.trim(), WingsProtocol.MAX_SHARE_TITLE_CHARS))
                 .put("text", boundedText)
-                .put("url", url.trim().take(WingsProtocol.MAX_SHARE_URL_CHARS))
-                .put("source_app", sourceApp.trim().take(WingsProtocol.MAX_SHARE_SOURCE_APP_CHARS))
+                .put("url", WingsProtocol.takeCodePoints(url.trim(), WingsProtocol.MAX_SHARE_URL_CHARS))
+                .put("source_app", WingsProtocol.takeCodePoints(sourceApp.trim(), WingsProtocol.MAX_SHARE_SOURCE_APP_CHARS))
                 .put("auto_chat", autoChat)
-            val cleanShareId = clientShareId.trim().take(120)
+            val cleanShareId = WingsProtocol.takeCodePoints(clientShareId.trim(), 120)
             if (cleanShareId.isNotEmpty()) {
                 payload.put("client_share_id", cleanShareId)
             }
@@ -94,11 +95,11 @@ class WingsApiClient(private val store: PrefsStore) {
     ): Boolean {
         return try {
             val payload = JSONObject()
-                .put("device_id", store.effectiveDeviceId().trim().take(WingsProtocol.MAX_NOTIF_DEVICE_ID_CHARS))
-                .put("app_package", appPackage.trim().take(WingsProtocol.MAX_NOTIF_APP_PACKAGE_CHARS))
-                .put("app_label", appLabel.trim().take(WingsProtocol.MAX_NOTIF_APP_LABEL_CHARS))
-                .put("title", title.trim().take(WingsProtocol.MAX_NOTIF_TITLE_CHARS))
-                .put("body", body.trim().take(WingsProtocol.MAX_NOTIF_BODY_CHARS))
+                .put("device_id", WingsProtocol.takeCodePoints(store.effectiveDeviceId().trim(), WingsProtocol.MAX_NOTIF_DEVICE_ID_CHARS))
+                .put("app_package", WingsProtocol.takeCodePoints(appPackage.trim(), WingsProtocol.MAX_NOTIF_APP_PACKAGE_CHARS))
+                .put("app_label", WingsProtocol.takeCodePoints(appLabel.trim(), WingsProtocol.MAX_NOTIF_APP_LABEL_CHARS))
+                .put("title", WingsProtocol.takeCodePoints(title.trim(), WingsProtocol.MAX_NOTIF_TITLE_CHARS))
+                .put("body", WingsProtocol.takeCodePoints(body.trim(), WingsProtocol.MAX_NOTIF_BODY_CHARS))
             val req = buildRequest("/api/dots/mobile/notifications")
                 .post(payload.toString().toRequestBody(jsonType))
                 .build()
