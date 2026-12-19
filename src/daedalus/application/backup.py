@@ -17,6 +17,7 @@ history" rule that governs everything else.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -189,8 +190,32 @@ def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
     if blobs_dir.is_dir():
         blob_count = sum(1 for p in blobs_dir.rglob("*") if p.is_file())
         extra_parts.append(f"blobs:{blob_count}")
+    pending_dir = root / ".dots_pending"
+    if pending_dir.is_dir():
+        pend_entries = sorted(
+            f"{p.name}:{p.stat().st_size}:{p.stat().st_mtime_ns}"
+            for p in pending_dir.iterdir()
+            if p.is_file()
+        )
+        extra_parts.append(f"pending:{len(pend_entries)}:{','.join(pend_entries[:64])}")
     fingerprint = "|".join(extra_parts)
     return events, last_id, version, fingerprint
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _tree_checksums(root_dir: Path) -> dict[str, str]:
+    checksums: dict[str, str] = {}
+    for p in sorted(root_dir.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            checksums[p.relative_to(root_dir).as_posix()] = _sha256_file(p)
+    return checksums
 
 
 def _sqlite_backup_and_check(src_path: Path, dst_path: Path) -> str:
@@ -212,7 +237,7 @@ def _sqlite_backup_and_check(src_path: Path, dst_path: Path) -> str:
 
 
 def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict[str, object]:
-    """Snapshot companion WAL SQLite stores (`mobile.db`, `radar.db`), `mobile_devices.json`, and `blobs/`."""
+    """Snapshot companion WAL SQLite stores (`mobile.db`, `radar.db`), `mobile_devices.json`, `blobs/`, and `.dots_pending/` with SHA-256 digests."""
     root = workspace.root_path
     comp_root = target_dir / "companions"
     recorded: dict[str, object] = {}
@@ -223,9 +248,15 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
             integrity = _sqlite_backup_and_check(src, dst)
             if integrity != "ok":
                 raise BackupError(f"companion database {rel} failed integrity_check: {integrity}", path=str(dst))
-            recorded[key] = {"rel": rel, "integrity": integrity, "bytes": dst.stat().st_size}
+            recorded[key] = {"rel": rel, "integrity": integrity, "bytes": dst.stat().st_size, "sha256": _sha256_file(dst)}
     dev_file = root / ".service" / "mobile_devices.json"
     if dev_file.is_file():
+        try:
+            parsed_dev = json.loads(dev_file.read_text(encoding="utf-8") or "[]")
+            if not isinstance(parsed_dev, list):
+                raise ValueError("mobile_devices.json must be a JSON list")
+        except (OSError, ValueError) as err:
+            raise BackupError(f"mobile_devices.json is corrupted and cannot be backed up: {err}", path=str(dev_file)) from err
         dst = comp_root / ".service" / "mobile_devices.json"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(dev_file, dst)
@@ -233,18 +264,19 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
             dst.chmod(0o600)
         except OSError:
             pass
-        recorded["mobile_devices"] = {"rel": ".service/mobile_devices.json", "bytes": dst.stat().st_size}
-    blobs_src = root / "blobs"
-    if blobs_src.is_dir():
-        blobs_dst = comp_root / "blobs"
-        shutil.copytree(blobs_src, blobs_dst, dirs_exist_ok=True, symlinks=False)
-        count = sum(1 for p in blobs_dst.rglob("*") if p.is_file())
-        recorded["blobs"] = {"rel": "blobs", "files": count}
+        recorded["mobile_devices"] = {"rel": ".service/mobile_devices.json", "bytes": dst.stat().st_size, "sha256": _sha256_file(dst)}
+    for key, rel in (("blobs", "blobs"), ("dots_pending", ".dots_pending")):
+        dir_src = root / rel
+        if dir_src.is_dir():
+            dir_dst = comp_root / rel
+            shutil.copytree(dir_src, dir_dst, dirs_exist_ok=True, symlinks=False)
+            checksums = _tree_checksums(dir_dst)
+            recorded[key] = {"rel": rel, "files": len(checksums), "checksums": checksums}
     return recorded
 
 
 def _verify_companions(snapshot_dir: Path) -> None:
-    """Verify every manifest-declared companion exists and passes integrity checks BEFORE touching live files."""
+    """Verify every manifest-declared companion exists AND passes content/SHA-256/JSON/SQLite checks BEFORE touching live files (`P1.4`)."""
     comp_root = snapshot_dir / "companions"
     manifest_file = snapshot_dir / "manifest.json"
     declared: dict[str, object] = {}
@@ -263,19 +295,50 @@ def _verify_companions(snapshot_dir: Path) -> None:
         if not rel:
             continue
         expected = comp_root / rel
-        if key == "blobs":
+        if key in {"blobs", "dots_pending"}:
             if not expected.is_dir():
-                raise BackupError(f"backup companion 'blobs' declared in manifest is missing", path=str(expected))
+                raise BackupError(f"backup companion {key!r} declared in manifest is missing", path=str(expected))
+            actual_checksums = _tree_checksums(expected)
             expected_files = int(meta.get("files") or 0)
-            actual_files = sum(1 for p in expected.rglob("*") if p.is_file())
-            if actual_files < expected_files:
+            if len(actual_checksums) < expected_files:
                 raise BackupError(
-                    f"backup companion 'blobs' is incomplete ({actual_files}/{expected_files} files)",
+                    f"backup companion {key!r} is incomplete ({len(actual_checksums)}/{expected_files} files)",
                     path=str(expected),
                 )
+            declared_checksums = meta.get("checksums")
+            if isinstance(declared_checksums, dict):
+                for sub_rel, expected_sha in declared_checksums.items():
+                    actual_sha = actual_checksums.get(str(sub_rel))
+                    if actual_sha != str(expected_sha):
+                        raise BackupError(
+                            f"companion snapshot {key!r} file {sub_rel!r} content checksum mismatch",
+                            path=str(expected / str(sub_rel)),
+                        )
+            if key == "dots_pending":
+                for sub_rel in actual_checksums:
+                    if sub_rel.endswith(".json"):
+                        try:
+                            parsed = json.loads((expected / sub_rel).read_text(encoding="utf-8"))
+                            if not isinstance(parsed, dict):
+                                raise ValueError("pending envelope must be a JSON object")
+                        except (OSError, ValueError) as err:
+                            raise BackupError(
+                                f"backup companion 'dots_pending' file {sub_rel!r} is corrupted JSON: {err}",
+                                path=str(expected / sub_rel),
+                            ) from err
         else:
             if not expected.is_file():
                 raise BackupError(f"backup companion {key!r} ({rel}) declared in manifest is missing", path=str(expected))
+            expected_sha = str(meta.get("sha256") or "").strip()
+            if expected_sha and _sha256_file(expected) != expected_sha:
+                raise BackupError(f"companion snapshot {key!r} ({rel}) content checksum mismatch", path=str(expected))
+            if key == "mobile_devices":
+                try:
+                    parsed_devs = json.loads(expected.read_text(encoding="utf-8") or "[]")
+                    if not isinstance(parsed_devs, list):
+                        raise ValueError("mobile_devices.json must be a JSON list")
+                except (OSError, ValueError) as err:
+                    raise BackupError(f"backup companion 'mobile_devices' is corrupted JSON: {err}", path=str(expected)) from err
 
     if not comp_root.is_dir():
         return
@@ -294,26 +357,10 @@ def _verify_companions(snapshot_dir: Path) -> None:
             raise BackupError(f"companion snapshot {rel} failed integrity_check: {integrity}", path=str(src))
 
 
-def _load_revocation_tombstones(workspace: WorkspaceSettings) -> tuple[set[str], set[str]]:
-    rev_path = workspace.root_path / ".service" / "revoked_devices.json"
-    if not rev_path.is_file() or rev_path.is_symlink():
-        return set(), set()
-    try:
-        data = json.loads(rev_path.read_text(encoding="utf-8") or "[]")
-    except (OSError, ValueError):
-        return set(), set()
-    if not isinstance(data, list):
-        return set(), set()
-    rev_ids = {str(r.get("device_id") or "").strip() for r in data if isinstance(r, dict) and str(r.get("device_id") or "").strip()}
-    rev_shas = {str(r.get("token_sha256") or "").strip() for r in data if isinstance(r, dict) and str(r.get("token_sha256") or "").strip()}
-    return rev_ids, rev_shas
-
-
-def _fence_restored_external_actions(workspace: WorkspaceSettings) -> None:
+def _fence_restored_external_actions(*, primary_db: Path, workspace_root: Path) -> None:
     """Prevent historical backup restores from re-executing real-world external actions (`P0.1`)."""
     now_iso = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-    # 1. Fence mobile_actions in restored mobile/mobile.db: APPROVED/CLAIMED -> RECONCILE_REQUIRED.
-    mobile_db = workspace.root_path / "mobile" / "mobile.db"
+    mobile_db = workspace_root / "mobile" / "mobile.db"
     if mobile_db.is_file():
         mconn = sqlite3.connect(str(mobile_db))
         try:
@@ -337,8 +384,6 @@ def _fence_restored_external_actions(workspace: WorkspaceSettings) -> None:
                 mconn.commit()
         finally:
             mconn.close()
-    # 2. Fence in-flight PENDING tool_outbox rows in restored daedalus.db -> FAILED (outcome_unknown).
-    primary_db = workspace.database_path
     if primary_db.is_file():
         pconn = sqlite3.connect(str(primary_db))
         try:
@@ -362,64 +407,167 @@ def _fence_restored_external_actions(workspace: WorkspaceSettings) -> None:
             pconn.close()
 
 
-def _restore_companions(workspace: WorkspaceSettings, snapshot_dir: Path, stamp: str) -> None:
-    comp_root = snapshot_dir / "companions"
+def _has_companion_manifest(snapshot_dir: Path) -> bool:
+    if (snapshot_dir / "companions").is_dir():
+        return True
     manifest_file = snapshot_dir / "manifest.json"
-    has_companion_manifest = comp_root.is_dir()
-    if not has_companion_manifest and manifest_file.is_file():
+    if manifest_file.is_file():
         try:
             manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
-            has_companion_manifest = isinstance(manifest_data, dict) and "companions" in manifest_data
+            return isinstance(manifest_data, dict) and "companions" in manifest_data
         except (OSError, ValueError):
-            has_companion_manifest = False
-    if not has_companion_manifest:
-        return
-    root = workspace.root_path
-    for rel in ("mobile/mobile.db", "radar/radar.db"):
-        src = comp_root / rel
-        dst = root / rel
-        if dst.exists():
-            dst.rename(dst.with_name(f"{dst.name}.replaced-{stamp}"))
-        for suffix in ("-wal", "-shm"):
-            sidecar = dst.with_name(dst.name + suffix)
-            if sidecar.exists():
-                sidecar.rename(dst.with_name(f"{dst.name}.replaced-{stamp}{suffix}"))
-        if src.is_file():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-    dev_src = comp_root / ".service" / "mobile_devices.json"
-    dev_dst = root / ".service" / "mobile_devices.json"
-    if dev_dst.exists():
-        dev_dst.rename(dev_dst.with_name(f"{dev_dst.name}.replaced-{stamp}"))
-    if dev_src.is_file():
-        dev_dst.parent.mkdir(parents=True, exist_ok=True)
-        # Filter out any permanently revoked devices so backup restore can NEVER resurrect a revoked token (`P0.2`).
-        rev_ids, rev_shas = _load_revocation_tombstones(workspace)
-        try:
+            return False
+    return False
+
+
+def _stage_restore_bundle(
+    workspace: WorkspaceSettings,
+    *,
+    candidate: Path,
+    snapshot_dir: Path,
+    staging_root: Path,
+    has_companions: bool,
+) -> Path:
+    """Build and verify the ENTIRE restored state inside `staging_root` before touching any live file (`P0.2`)."""
+    staging_root.mkdir(parents=True, exist_ok=True)
+    staged_db = staging_root / "daedalus.db"
+    shutil.copy2(candidate, staged_db)
+
+    if has_companions:
+        comp_root = snapshot_dir / "companions"
+        for rel in ("mobile/mobile.db", "radar/radar.db"):
+            src = comp_root / rel
+            if src.is_file():
+                dst = staging_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        dev_src = comp_root / ".service" / "mobile_devices.json"
+        if dev_src.is_file():
+            from daedalus.service.access import load_revoked_device_tombstones
+
+            dev_dst = staging_root / ".service" / "mobile_devices.json"
+            dev_dst.parent.mkdir(parents=True, exist_ok=True)
+            rev_ids, rev_shas = load_revoked_device_tombstones(workspace.root_path, strict=False)
             loaded_devs = json.loads(dev_src.read_text(encoding="utf-8") or "[]")
-            if isinstance(loaded_devs, list) and (rev_ids or rev_shas):
-                filtered = [
+            if not isinstance(loaded_devs, list):
+                raise BackupError("staged mobile_devices.json is not a JSON list", path=str(dev_src))
+            if rev_ids or rev_shas:
+                loaded_devs = [
                     row
                     for row in loaded_devs
                     if isinstance(row, dict)
                     and str(row.get("device_id") or "") not in rev_ids
                     and str(row.get("token_sha256") or "") not in rev_shas
                 ]
-                dev_dst.write_text(json.dumps(filtered, ensure_ascii=False, indent=2), encoding="utf-8")
-            else:
-                shutil.copy2(dev_src, dev_dst)
-        except (OSError, ValueError):
-            shutil.copy2(dev_src, dev_dst)
-        try:
-            dev_dst.chmod(0o600)
-        except OSError:
-            pass
-    blobs_src = comp_root / "blobs"
-    blobs_dst = root / "blobs"
-    if blobs_dst.exists():
-        blobs_dst.rename(blobs_dst.with_name(f"blobs.replaced-{stamp}"))
-    if blobs_src.is_dir():
-        shutil.copytree(blobs_src, blobs_dst, dirs_exist_ok=True, symlinks=False)
+            dev_dst.write_text(json.dumps(loaded_devs, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                dev_dst.chmod(0o600)
+            except OSError:
+                pass
+        for rel in ("blobs", ".dots_pending"):
+            dir_src = comp_root / rel
+            if dir_src.is_dir():
+                shutil.copytree(dir_src, staging_root / rel, dirs_exist_ok=True, symlinks=False)
+
+    _fence_restored_external_actions(primary_db=staged_db, workspace_root=staging_root)
+    staged_check = _verify(staged_db)
+    if not staged_check.verified:
+        raise BackupError(
+            f"staged restored database failed verification before swap: integrity={staged_check.integrity} sequence_ok={staged_check.sequence_ok}",
+            path=str(staged_db),
+        )
+    for rel in ("mobile/mobile.db", "radar/radar.db"):
+        staged_comp = staging_root / rel
+        if staged_comp.is_file():
+            conn = sqlite3.connect(f"file:{staged_comp}?mode=ro", uri=True)
+            try:
+                integ = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
+            finally:
+                conn.close()
+            if integ != "ok":
+                raise BackupError(f"staged companion {rel} failed post-fence integrity_check: {integ}", path=str(staged_comp))
+    return staged_db
+
+
+def _swap_staged_into_workspace(
+    workspace: WorkspaceSettings,
+    *,
+    staging_root: Path,
+    staged_db: Path,
+    has_companions: bool,
+    stamp: str,
+) -> str:
+    """Swap staged files into the live workspace with automatic rollback if any swap step fails (`P0.2`)."""
+    root = workspace.root_path
+    target = workspace.database_path
+    aside_db = target.with_name(f"daedalus.db.replaced-{stamp}")
+    moved_pairs: list[tuple[Path, Path]] = []
+    installed_paths: list[Path] = []
+    moved = ""
+
+    def _move_aside(live: Path, aside: Path) -> None:
+        if live.exists():
+            live.rename(aside)
+            moved_pairs.append((live, aside))
+
+    def _install_path(src: Path, dst: Path) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src.rename(dst)
+        installed_paths.append(dst)
+
+    try:
+        if target.exists():
+            _move_aside(target, aside_db)
+            moved = str(aside_db)
+        for suffix in ("-wal", "-shm"):
+            sidecar = target.with_name(target.name + suffix)
+            _move_aside(sidecar, aside_db.with_name(aside_db.name + suffix))
+        _install_path(staged_db, target)
+
+        if has_companions:
+            for rel in ("mobile/mobile.db", "radar/radar.db"):
+                live_db = root / rel
+                aside_c = live_db.with_name(f"{live_db.name}.replaced-{stamp}")
+                _move_aside(live_db, aside_c)
+                for suffix in ("-wal", "-shm"):
+                    _move_aside(live_db.with_name(live_db.name + suffix), aside_c.with_name(aside_c.name + suffix))
+                staged_c = staging_root / rel
+                if staged_c.is_file():
+                    _install_path(staged_c, live_db)
+
+            dev_live = root / ".service" / "mobile_devices.json"
+            _move_aside(dev_live, dev_live.with_name(f"{dev_live.name}.replaced-{stamp}"))
+            dev_staged = staging_root / ".service" / "mobile_devices.json"
+            if dev_staged.is_file():
+                _install_path(dev_staged, dev_live)
+                try:
+                    dev_live.chmod(0o600)
+                except OSError:
+                    pass
+
+            for rel in ("blobs", ".dots_pending"):
+                dir_live = root / rel
+                _move_aside(dir_live, dir_live.with_name(f"{dir_live.name}.replaced-{stamp}"))
+                dir_staged = staging_root / rel
+                if dir_staged.is_dir():
+                    _install_path(dir_staged, dir_live)
+    except Exception as swap_err:
+        for inst in reversed(installed_paths):
+            try:
+                if inst.is_dir():
+                    shutil.rmtree(inst, ignore_errors=True)
+                elif inst.exists():
+                    inst.unlink()
+            except OSError:
+                pass
+        for orig_live, aside_path in reversed(moved_pairs):
+            try:
+                if aside_path.exists() and not orig_live.exists():
+                    aside_path.rename(orig_live)
+            except OSError:
+                pass
+        raise BackupError(f"restore swap failed and was rolled back cleanly: {swap_err}", path=str(target)) from swap_err
+    return moved
 
 
 def _prune_old_backups(root: Path, *, max_keep: int) -> int:
@@ -600,27 +748,31 @@ def restore_backup(
         _verify_companions(candidate.parent)
 
         target = workspace.database_path
-        moved = ""
+        if target.exists() and not force:
+            raise BackupError(
+                f"{target} already exists; pass --force to replace it. The current database will be moved aside, never deleted.",
+                path=str(target),
+            )
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
-        aside = target.with_name(f"daedalus.db.replaced-{stamp}")
-        if target.exists():
-            if not force:
-                raise BackupError(
-                    f"{target} already exists; pass --force to replace it. The current database will be moved aside, never deleted.",
-                    path=str(target),
-                )
-            target.rename(aside)
-            moved = str(aside)
-        # Always clear orphaned WAL/SHM sidecars even when the primary DB file was missing.
-        for suffix in ("-wal", "-shm"):
-            sidecar = target.with_name(target.name + suffix)
-            if sidecar.exists():
-                sidecar.rename(aside.with_name(aside.name + suffix))
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(candidate, target)
-        _restore_companions(workspace, candidate.parent, stamp)
-        _fence_restored_external_actions(workspace)
+        staging_root = workspace.root_path / f".restore-staging-{stamp}"
+        has_companions = _has_companion_manifest(candidate.parent)
+        try:
+            staged_db = _stage_restore_bundle(
+                workspace,
+                candidate=candidate,
+                snapshot_dir=candidate.parent,
+                staging_root=staging_root,
+                has_companions=has_companions,
+            )
+            moved = _swap_staged_into_workspace(
+                workspace,
+                staging_root=staging_root,
+                staged_db=staged_db,
+                has_companions=has_companions,
+                stamp=stamp,
+            )
+        finally:
+            shutil.rmtree(staging_root, ignore_errors=True)
         restored = _verify(target)
         if not restored.verified:
             raise BackupError(

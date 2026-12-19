@@ -7,6 +7,7 @@ import json
 import sqlite3
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,6 +21,7 @@ from daedalus.domain.identity import Role
 from daedalus.errors import DaedalusError, ModelBudgetExceeded, ModelTimeout
 from daedalus.harness.contracts import ActionRiskLevel, MissionConstraints, OutboxStatus, ToolCall, ToolResult, ToolSpec, TriggerKind
 from daedalus.harness.evidence import sha256_text, short_hash
+from daedalus.harness.outbox import ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
 from daedalus.harness.runtime import DotsRuntime, DotsRuntimeError
 from daedalus.harness.tools.coding_repo import register_coding_repo_tool
@@ -1065,6 +1067,355 @@ def test_stage3_coding_delivery_git_tree_gitignore_unauthorized_delete_and_renam
             assert not (repo / "old.py").exists() and (repo / "new.py").is_file()
         finally:
             rt.close()
+
+
+# =============================================================================
+# Final Freeze Stage 1: Atomic Dispatch vs Cancel (`P0.1`) & Staging Restore (`P0.2`/`P1.4`)
+# =============================================================================
+
+
+def test_final_stage1_concurrent_cancel_vs_tool_dispatch_is_strictly_mutually_exclusive(tmp_path: Path) -> None:
+    """P0.1: Real 2-thread race between `ToolExecutor.execute()` and `cancel_for_mission_cancellation()`
+    MUST NEVER allow BOTH `status == REJECTED` AND `handler_invocations > 0`."""
+    import threading
+    import time
+
+    with EventStore(tmp_path / "race.db") as store:
+        blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+        outbox = ToolOutbox(store, blobs)
+
+        # Part A: 20 real concurrent 2-thread races using a synchronization barrier.
+        observed_reject_wins = 0
+        observed_exec_wins = 0
+        for idx in range(20):
+            invocations = 0
+            inv_lock = threading.Lock()
+
+            def _side_effect(args: dict[str, Any], _lock: threading.Lock = inv_lock) -> ToolResult:
+                nonlocal invocations
+                with _lock:
+                    invocations += 1
+                time.sleep(0.002)
+                return ToolResult(call_id="", tool_name="ext_send", ok=True, output=f"sent:{args['msg']}")
+
+            reg = ToolRegistry()
+            spec = ToolSpec(
+                name="ext_send",
+                description="external side effect",
+                risk_level=ActionRiskLevel.PRIVILEGED_IRREVERSIBLE,
+                input_schema={"type": "object", "properties": {"msg": {"type": "string"}}, "required": ["msg"]},
+            )
+            reg.register(spec, _side_effect)
+            executor = ToolExecutor(reg, ActionPolicyEngine(), outbox=outbox, blob_store=blobs)
+
+            call = ToolCall(call_id=f"c-{idx}", tool_name="ext_send", arguments={"msg": f"hello-{idx}"})
+            prep = outbox.prepare(
+                call,
+                spec,
+                mission_id=f"m-race-{idx}",
+                session_id=f"s-race-{idx}",
+                turn=1,
+                tainted_context=False,
+                require_approval=True,
+            )
+            outbox.approve_and_claim(
+                prep.record.outbox_id,
+                approval_id=f"appr-{idx}",
+                expected_args_digest=call.args_digest(),
+            )
+
+            barrier = threading.Barrier(2)
+            exec_results: list[ToolResult] = []
+            cancel_records: list[Any] = []
+            errors: list[Exception] = []
+
+            def _run_exec(
+                _b: threading.Barrier = barrier,
+                _exec: ToolExecutor = executor,
+                _call: ToolCall = call,
+                _idx: int = idx,
+                _oid: str = prep.record.outbox_id,
+                _out: list[ToolResult] = exec_results,
+                _errs: list[Exception] = errors,
+            ) -> None:
+                try:
+                    _b.wait()
+                    res = _exec.execute(
+                        _call,
+                        constraints=MissionConstraints(allowed_tools=("ext_send",)),
+                        mission_id=f"m-race-{_idx}",
+                        session_id=f"s-race-{_idx}",
+                        turn=1,
+                        approved_outbox_id=_oid,
+                    )
+                    _out.append(res)
+                except (RuntimeError, ValueError, OSError, DaedalusError) as exc:  # pragma: no cover
+                    _errs.append(exc)
+
+            def _run_cancel(
+                _b: threading.Barrier = barrier,
+                _oid: str = prep.record.outbox_id,
+                _out: list[Any] = cancel_records,
+                _errs: list[Exception] = errors,
+            ) -> None:
+                try:
+                    _b.wait()
+                    rec = outbox.cancel_for_mission_cancellation(
+                        _oid,
+                        reason="user_cancelled_race",
+                    )
+                    _out.append(rec)
+                except (RuntimeError, ValueError, OSError, DaedalusError) as exc:  # pragma: no cover
+                    _errs.append(exc)
+
+            t1 = threading.Thread(target=_run_exec)
+            t2 = threading.Thread(target=_run_cancel)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+            assert not errors, f"Unexpected thread error in race {idx}: {errors}"
+            final_rec = outbox.get(prep.record.outbox_id)
+            assert final_rec is not None
+            # Fundamental safety invariant: NEVER both REJECTED and executed!
+            if final_rec.status is OutboxStatus.REJECTED:
+                assert invocations == 0, f"Race {idx} violated mutual exclusion: REJECTED yet handler ran {invocations}x!"
+                assert not exec_results[0].ok
+                assert "outbox_not_executable" in exec_results[0].error or "approval_not_ready" in exec_results[0].error
+                observed_reject_wins += 1
+            else:
+                assert invocations == 1, f"Race {idx}: status={final_rec.status.value} but invocations={invocations}"
+                assert final_rec.status is OutboxStatus.EXECUTED
+                assert exec_results[0].ok
+                observed_exec_wins += 1
+
+        # Part B: Deterministic in-flight cancellation while handler is blocked midway.
+        entered = threading.Event()
+        release = threading.Event()
+        in_flight_invocations = 0
+
+        def _blocking_side_effect(args: dict[str, Any]) -> ToolResult:
+            nonlocal in_flight_invocations
+            in_flight_invocations += 1
+            entered.set()
+            release.wait(timeout=5.0)
+            return ToolResult(call_id="", tool_name="ext_send", ok=True, output=f"delivered:{args['msg']}")
+
+        reg2 = ToolRegistry()
+        spec2 = ToolSpec(
+            name="ext_send",
+            description="external side effect",
+            risk_level=ActionRiskLevel.PRIVILEGED_IRREVERSIBLE,
+            input_schema={"type": "object", "properties": {"msg": {"type": "string"}}, "required": ["msg"]},
+        )
+        reg2.register(spec2, _blocking_side_effect)
+        exec2 = ToolExecutor(reg2, ActionPolicyEngine(), outbox=outbox, blob_store=blobs)
+        call2 = ToolCall(call_id="c-inflight", tool_name="ext_send", arguments={"msg": "midflight"})
+        prep2 = outbox.prepare(
+            call2,
+            spec2,
+            mission_id="m-inflight",
+            session_id="s-inflight",
+            turn=1,
+            tainted_context=False,
+            require_approval=True,
+        )
+        outbox.approve_and_claim(prep2.record.outbox_id, approval_id="appr-inflight", expected_args_digest=call2.args_digest())
+
+        worker_res: list[ToolResult] = []
+        worker_t = threading.Thread(
+            target=lambda: worker_res.append(
+                exec2.execute(
+                    call2,
+                    constraints=MissionConstraints(allowed_tools=("ext_send",)),
+                    mission_id="m-inflight",
+                    session_id="s-inflight",
+                    turn=1,
+                    approved_outbox_id=prep2.record.outbox_id,
+                )
+            )
+        )
+        worker_t.start()
+        assert entered.wait(timeout=5.0)
+        # Cancel strictly AFTER mark_execution_started() while handler is still executing:
+        mid_cancel = outbox.cancel_for_mission_cancellation(prep2.record.outbox_id, reason="cancelled_midflight")
+        assert mid_cancel.status is OutboxStatus.FAILED
+        assert "outcome_unknown:mission_cancelled_while_executing" in mid_cancel.error
+        # Let handler finish -> settles truthfully without crashing and preserves real result.
+        release.set()
+        worker_t.join(timeout=5.0)
+        assert in_flight_invocations == 1
+        assert worker_res and worker_res[0].ok
+        settled = outbox.get(prep2.record.outbox_id)
+        assert settled is not None and settled.status is OutboxStatus.EXECUTED
+        assert observed_reject_wins + observed_exec_wins == 20
+
+
+def test_final_stage1_atomic_staging_restore_rollback_corrupt_blob_and_dots_pending_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0.2 + P1.4:
+    1. Companion content corruption (1-byte flip in `blobs/` or broken JSON in `mobile_devices.json` / `.dots_pending/`)
+       MUST fail BEFORE touching live workspace files.
+    2. Mid-swap I/O failure during `_swap_staged_into_workspace()` MUST roll back automatically, leaving live
+       `daedalus.db`, `mobile.db`, `blobs/`, and `.dots_pending/` 100% intact.
+    3. Clean offline restore recovers `.dots_pending/` so an `AWAITING_APPROVAL` outbox can still be approved & executed!
+    """
+    import shutil
+
+    from daedalus.application.backup import BackupError
+    from daedalus.service.access import AccessControl
+
+    ws_root = tmp_path / "ws_stage1_backup"
+    ws = WorkspaceSettings(root=str(ws_root))
+    db_path = ws.database_path
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. Seed a realistic workspace where a real L3 mission parks in AWAITING_APPROVAL (creating `.dots_pending/` + blobs).
+    published_output = ws_root / "published_after_restore.txt"
+
+    def _reg_publish(registry: ToolRegistry, _m: Any) -> None:
+        def _do_publish(args: dict[str, Any]) -> ToolResult:
+            published_output.write_text(str(args["body"]), encoding="utf-8")
+            return ToolResult(call_id="", tool_name="publish_note", ok=True, output="published ok")
+
+        registry.register(
+            ToolSpec(
+                name="publish_note",
+                description="privileged external note publish",
+                risk_level=ActionRiskLevel.PRIVILEGED_IRREVERSIBLE,
+                input_schema={"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"]},
+            ),
+            _do_publish,
+        )
+
+    with EventStore(db_path) as store:
+        id1 = OwnerRegistry(store=store, required=True, environ={"OWNER_KEY": "owner-test-secret"})
+        id1.enroll("owner", role=Role.OWNER, secret_env="OWNER_KEY")
+        rt = DotsRuntime(
+            store=store,
+            workspace_root=ws_root,
+            identity=id1,
+            model_factory=lambda: ScriptedModel(
+                [
+                    {
+                        "action": "tool_calls",
+                        "thought": "publish external note (requires owner approval)",
+                        "tool_calls": [
+                            {
+                                "call_id": "call-pub-1",
+                                "tool_name": "publish_note",
+                                "arguments": {"body": "Approved after backup restore!\n"},
+                            }
+                        ],
+                    },
+                ]
+            ),
+        )
+        try:
+            mission = rt.create_mission(
+                objective="发布外部通知",
+                title="备份恢复审批演练",
+                constraints=MissionConstraints(allowed_tools=("publish_note", "fs_read", "fs_list")),
+            )
+            rt.register_tool_plugin(_reg_publish)
+            rt.blob_store.put_text("important evidence blob payload\n")
+            res = rt.run_chat(mission.mission_id, message="请发布外部通知", wait=True)
+            assert res["result"]["status"] == RunState.AWAITING_APPROVAL.value
+            approvals = rt.list_approvals(mission_id=mission.mission_id, status=OutboxStatus.AWAITING_APPROVAL.value)
+            assert len(approvals) == 1
+            pending_outbox_id = approvals[0]["outbox_id"]
+            assert (ws_root / ".dots_pending" / f"{pending_outbox_id}.json").is_file()
+        finally:
+            rt.close()
+
+    access = AccessControl(Settings(workspace=ws))
+    access.issue_device_token(name="My Phone")
+
+    # Create full backup including `.dots_pending/`, `blobs/`, `mobile_devices.json`, `daedalus.db`.
+    bk = create_backup(ws, label="stage1-full")
+    bk_dir = Path(bk.path)
+    manifest = json.loads((bk_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert "dots_pending" in manifest["companions"]
+    assert "blobs" in manifest["companions"]
+    assert "mobile_devices" in manifest["companions"]
+    assert manifest["companions"]["blobs"]["checksums"]
+
+    # Mutate live workspace with a sentinel file so we can verify untouched/rollback behavior.
+    live_sentinel = ws_root / "blobs" / "live_sentinel.txt"
+    live_sentinel.write_text("LIVE_SENTINEL_INTACT", encoding="utf-8")
+
+    # Test 1 (P1.4): Flip 1 byte in a backed-up blob file (same file count, corrupted content!).
+    corrupt_dir = tmp_path / "corrupt_bk_blob"
+    shutil.copytree(bk_dir, corrupt_dir)
+    blob_files = [p for p in (corrupt_dir / "companions" / "blobs").rglob("*") if p.is_file()]
+    assert blob_files
+    orig_bytes = blob_files[0].read_bytes()
+    blob_files[0].write_bytes(orig_bytes[:-1] + bytes([orig_bytes[-1] ^ 0xFF]))
+    with pytest.raises(BackupError, match="content checksum mismatch"):
+        restore_backup(ws, source=str(corrupt_dir), force=True)
+    assert live_sentinel.read_text(encoding="utf-8") == "LIVE_SENTINEL_INTACT"
+
+    # Test 1b (P1.4): Corrupt JSON inside `.dots_pending/` (with matching manifest checksum tampered -> still caught,
+    # and corrupted JSON directly caught by JSON validator even if checksums omitted in legacy manifest).
+    corrupt_json_dir = tmp_path / "corrupt_bk_json"
+    shutil.copytree(bk_dir, corrupt_json_dir)
+    pending_copy = corrupt_json_dir / "companions" / ".dots_pending" / f"{pending_outbox_id}.json"
+    pending_copy.write_text("{broken json", encoding="utf-8")
+    m_copy = json.loads((corrupt_json_dir / "manifest.json").read_text(encoding="utf-8"))
+    m_copy["companions"]["dots_pending"].pop("checksums", None)
+    (corrupt_json_dir / "manifest.json").write_text(json.dumps(m_copy), encoding="utf-8")
+    with pytest.raises(BackupError, match="corrupted JSON"):
+        restore_backup(ws, source=str(corrupt_json_dir), force=True)
+    assert live_sentinel.read_text(encoding="utf-8") == "LIVE_SENTINEL_INTACT"
+
+    # Test 2 (P0.2): Simulate a mid-swap OSError AFTER daedalus.db has already been swapped -> MUST auto-rollback!
+    real_rename = Path.rename
+
+    def _failing_rename(self_path: Path, target_path: Path) -> Path:
+        if self_path.name == ".dots_pending" and ".restore-staging-" in str(self_path):
+            raise OSError("simulated disk full during atomic swap")
+        return real_rename(self_path, target_path)
+
+    monkeypatch.setattr(Path, "rename", _failing_rename)
+    with pytest.raises(BackupError, match="rolled back cleanly"):
+        restore_backup(ws, source=str(bk_dir), force=True)
+    monkeypatch.undo()
+    # Original live workspace MUST be 100% restored with zero staging leftovers!
+    assert db_path.is_file()
+    assert live_sentinel.read_text(encoding="utf-8") == "LIVE_SENTINEL_INTACT"
+    assert (ws_root / ".dots_pending" / f"{pending_outbox_id}.json").is_file()
+    assert not list(ws_root.glob(".restore-staging-*"))
+
+    # Test 3 (P1.4): Wipe live `.dots_pending/` and `daedalus.db`, run clean restore, and approve the restored outbox!
+    shutil.rmtree(ws_root / ".dots_pending")
+    db_path.unlink()
+    res_ok = restore_backup(ws, source=str(bk_dir), force=True)
+    assert res_ok.verified
+    assert (ws_root / ".dots_pending" / f"{pending_outbox_id}.json").is_file()
+    with EventStore(db_path) as store2:
+        id2 = OwnerRegistry(store=store2, required=True, environ={"OWNER_KEY": "owner-test-secret"})
+        rt2 = DotsRuntime(
+            store=store2,
+            workspace_root=ws_root,
+            identity=id2,
+            model_factory=lambda: ScriptedModel([{"action": "final", "thought": "done", "answer": "已完成审批"}]),
+        )
+        try:
+            rt2.register_tool_plugin(_reg_publish)
+            restored_call, _restored_snap = rt2._load_pending_envelope(pending_outbox_id)
+            assert restored_call is not None and restored_call.tool_name == "publish_note"
+            pending_rows = rt2.list_approvals(mission_id=mission.mission_id, status=OutboxStatus.AWAITING_APPROVAL.value)
+            assert len(pending_rows) == 1
+            sig = id2.sign("owner", pending_rows[0]["sign_subject"])
+            appr_res = rt2.approve_outbox(pending_outbox_id, approved_by="owner", signature=sig, auto_resume=True, wait=True)
+            assert appr_res["resumed"]["result"]["status"] == RunState.COMPLETED.value
+            assert published_output.read_text(encoding="utf-8") == "Approved after backup restore!\n"
+        finally:
+            rt2.close()
+
 
 
 

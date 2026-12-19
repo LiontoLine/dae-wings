@@ -20,7 +20,7 @@ from daedalus.harness.contracts import (
     ToolResult,
     ToolSpec,
 )
-from daedalus.harness.outbox import ToolOutbox
+from daedalus.harness.outbox import OutboxError, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine, PolicyVerdict, wrap_tainted_output
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.redact import redact_text
@@ -334,7 +334,21 @@ class ToolExecutor:
                 active_outbox_id = outcome.record.outbox_id
 
         if active_outbox_id and self.outbox is not None:
-            self.outbox.mark_execution_started(active_outbox_id, session_id=session_id)
+            try:
+                self.outbox.mark_execution_started(
+                    active_outbox_id,
+                    session_id=session_id,
+                    expected_tool_name=spec.name,
+                    expected_args_digest=call.args_digest(),
+                    require_approved=bool(approved_outbox_id),
+                )
+            except OutboxError as error:
+                return ToolResult(
+                    call_id=call.call_id,
+                    tool_name=spec.name,
+                    ok=False,
+                    error=f"outbox_not_executable: {error}",
+                )
 
         try:
             raw_result = entry.handler(dict(call.arguments))
@@ -346,7 +360,10 @@ class ToolExecutor:
                 error=f"boundary_violation: {redact_text(error.message)}",
             )
             if active_outbox_id and self.outbox is not None:
-                self.outbox.record_outcome(active_outbox_id, final)
+                try:
+                    self.outbox.record_outcome(active_outbox_id, final)
+                except OutboxError:
+                    pass
             return final
         except Exception as error:  # noqa: BLE001 - tool failures must be contained, never crash harness
             final = ToolResult(
@@ -356,7 +373,10 @@ class ToolExecutor:
                 error=f"tool_error: {type(error).__name__}: {redact_text(str(error))[:400]}",
             )
             if active_outbox_id and self.outbox is not None:
-                self.outbox.record_outcome(active_outbox_id, final)
+                try:
+                    self.outbox.record_outcome(active_outbox_id, final)
+                except OutboxError:
+                    pass
             return final
 
         # Post-processing: redact -> deduplicated blob storage -> bounded truncation -> taint wrap.
@@ -393,5 +413,8 @@ class ToolExecutor:
             extra=extra,
         )
         if active_outbox_id and self.outbox is not None:
-            self.outbox.record_outcome(active_outbox_id, final_result)
+            try:
+                self.outbox.record_outcome(active_outbox_id, final_result)
+            except OutboxError:
+                pass
         return final_result

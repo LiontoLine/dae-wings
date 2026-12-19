@@ -15,7 +15,6 @@ system. On replay, crash recovery, or lease retry:
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from dataclasses import dataclass
 from typing import Any
@@ -292,14 +291,31 @@ class ToolOutbox:
         *,
         session_id: str = "",
         actor: str = "tool_executor",
+        expected_tool_name: str = "",
+        expected_args_digest: str = "",
+        require_approved: bool = False,
     ) -> OutboxRecord:
-        """Record right before tool side-effect dispatch so pre-run vs in-flight crashes stay distinct."""
+        """Atomically verify execution eligibility AND record execution start in one SQLite write transaction (`P0.1`).
+
+        Because SQLite `BEGIN IMMEDIATE` strictly serializes this against `cancel_for_mission_cancellation()`
+        and `release_to_awaiting()`, a concurrent cancellation and tool dispatch can never both succeed.
+        """
         now = utc_now()
         with self.store.transaction() as connection:
             row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             if row is None:
                 raise OutboxError(f"unknown outbox intent: {outbox_id}")
             record = OutboxRecord.from_row(row)
+            if record.status is not OutboxStatus.PENDING:
+                raise OutboxError(f"outbox intent {outbox_id} is {record.status.value}, not executable PENDING")
+            if expected_tool_name and record.tool_name != expected_tool_name:
+                raise OutboxError(f"outbox intent {outbox_id} tool mismatch: expected {expected_tool_name!r}, got {record.tool_name!r}")
+            if expected_args_digest and record.args_digest != expected_args_digest:
+                raise OutboxError(f"outbox intent {outbox_id} args_digest mismatch")
+            if require_approved and not record.approval_id:
+                raise OutboxError(f"outbox intent {outbox_id} has no active approval_id")
+            if self._has_execution_started_in_conn(connection, outbox_id, approval_id=record.approval_id):
+                raise OutboxError(f"outbox intent {outbox_id} already started execution; refusing duplicate dispatch")
             self._append_outbox_event(
                 connection,
                 outbox_id=outbox_id,
@@ -588,7 +604,11 @@ class ToolOutbox:
             if row is None:
                 raise OutboxError(f"unknown outbox intent: {outbox_id}")
             record = OutboxRecord.from_row(row)
-            if record.status is not OutboxStatus.PENDING:
+            settled_after_cancel = (
+                record.status is OutboxStatus.FAILED
+                and record.error.startswith("outcome_unknown:mission_cancelled_while_executing:")
+            )
+            if record.status is not OutboxStatus.PENDING and not settled_after_cancel:
                 raise OutboxError(f"outbox intent {outbox_id} is {record.status.value}, cannot finalize")
             self._record_blob_row(connection, blob_ref, now)
             connection.execute(
@@ -612,6 +632,7 @@ class ToolOutbox:
                     "status": final_status.value,
                     "result_blob_sha256": blob_ref.sha256,
                     "deduplicated": blob_ref.deduplicated,
+                    "settled_after_mission_cancellation": settled_after_cancel,
                     "error": safe_error,
                 },
             )

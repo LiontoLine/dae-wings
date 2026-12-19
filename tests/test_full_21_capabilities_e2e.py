@@ -83,7 +83,7 @@ def test_all_21_wings_capabilities_chain_end_to_end(tmp_path: Path) -> None:
         # 5. Proactive cards + single-shot commitment + ICS + scheduled triggers + kill-switch.
         opps = client.get(
             "/api/dots/proactive/opportunities",
-            params={"mission_id": m1, "message": "本周五下午四点前提交报名表，需要身份证复印件和一寸照片", "answer": "好的"},
+            params={"mission_id": m1, "message": "下周五下午四点前提交报名表，需要身份证复印件和一寸照片", "answer": "好的"},
         )
         assert opps.status_code == 200
         opp_items = opps.json().get("opportunities", [])

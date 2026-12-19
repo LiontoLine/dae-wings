@@ -19,6 +19,7 @@ import secrets
 import stat
 import threading
 import time
+from pathlib import Path
 from urllib.parse import parse_qs
 
 from fastapi import Request
@@ -114,6 +115,48 @@ def owner_headers(settings):
     return {"Authorization": "Bearer " + _sign(record, "cli", 60)}
 
 
+def load_revoked_device_tombstones(workspace_root: Path, *, strict: bool = False) -> tuple[set[str], set[str]]:
+    """Single source of truth for reading `.service/revoked_devices.json` tombstones across AccessControl and Backup."""
+    path = Path(workspace_root) / ".service" / "revoked_devices.json"
+    if path.parent.is_symlink() or path.is_symlink():
+        if strict:
+            raise ConfigError("设备撤销记录路径不能是符号链接")
+        return set(), set()
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return set(), set()
+    except OSError as error:
+        if strict:
+            raise ConfigError("无法安全读取设备撤销记录") from error
+        return set(), set()
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            if strict:
+                raise ConfigError("设备撤销记录必须为普通文件")
+            return set(), set()
+        if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            if strict:
+                raise ConfigError("设备撤销记录权限必须为当前用户 0600")
+            return set(), set()
+        with os.fdopen(fd, "r", encoding="utf-8") as source:
+            fd = -1
+            data = json.loads(source.read(262_144) or "[]")
+        if not isinstance(data, list):
+            return set(), set()
+        rev_ids = {str(r.get("device_id") or "").strip() for r in data if isinstance(r, dict) and str(r.get("device_id") or "").strip()}
+        rev_shas = {str(r.get("token_sha256") or "").strip() for r in data if isinstance(r, dict) and str(r.get("token_sha256") or "").strip()}
+        return rev_ids, rev_shas
+    except (ValueError, TypeError) as error:
+        if strict:
+            raise ConfigError("设备撤销记录格式无效") from error
+        return set(), set()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 class AccessControl:
     def __init__(self, settings):
         self.settings = settings
@@ -172,34 +215,7 @@ class AccessControl:
 
     def _load_revoked_locked(self) -> tuple[set[str], set[str]]:
         """Load persistent device revocation tombstones (intentionally excluded from business backup rollbacks)."""
-        path = self._revoked_devices_path()
-        if path.parent.is_symlink() or path.is_symlink():
-            raise ConfigError("设备撤销记录路径不能是符号链接")
-        try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except FileNotFoundError:
-            return set(), set()
-        except OSError as error:
-            raise ConfigError("无法安全读取设备撤销记录") from error
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise ConfigError("设备撤销记录必须为普通文件")
-            if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
-                raise ConfigError("设备撤销记录权限必须为当前用户 0600")
-            with os.fdopen(fd, "r", encoding="utf-8") as source:
-                fd = -1
-                data = json.loads(source.read(262_144) or "[]")
-            if not isinstance(data, list):
-                return set(), set()
-            rev_ids = {str(r.get("device_id") or "").strip() for r in data if isinstance(r, dict) and str(r.get("device_id") or "").strip()}
-            rev_shas = {str(r.get("token_sha256") or "").strip() for r in data if isinstance(r, dict) and str(r.get("token_sha256") or "").strip()}
-            return rev_ids, rev_shas
-        except (ValueError, TypeError) as error:
-            raise ConfigError("设备撤销记录格式无效") from error
-        finally:
-            if fd >= 0:
-                os.close(fd)
+        return load_revoked_device_tombstones(self.settings.workspace.root_path, strict=True)
 
     def _append_revoked_locked(self, device_id: str, token_sha256: str) -> None:
         path = self._revoked_devices_path()
