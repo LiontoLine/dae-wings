@@ -56,9 +56,11 @@ class MissionEventBus:
         self,
         *,
         store: EventStore | None = None,
+        blob_store: Any | None = None,
         max_events_per_mission: int = 500,
     ) -> None:
         self._store = store
+        self._blob_store = blob_store
         self._max_events = max(20, int(max_events_per_mission))
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -191,7 +193,20 @@ class MissionEventBus:
             if etype == "user_message":
                 if pending_tools:
                     _flush_pending_tools()
-                msg = str(p.get("message") or "").strip()
+                msg = ""
+                blob_sha = str(p.get("message_blob_sha256") or "").strip().lower()
+                if blob_sha and self._blob_store is not None:
+                    with suppress(Exception):
+                        loaded = self._blob_store.get_text(blob_sha)
+                        if isinstance(loaded, str) and loaded.strip():
+                            msg = loaded.strip()
+                if not msg:
+                    msg = str(p.get("message") or "").strip()
+                    attached = p.get("attached_sources")
+                    if isinstance(attached, list) and attached:
+                        missing_refs = [str(ref).strip() for ref in attached if str(ref).strip() and str(ref).strip() not in msg]
+                        if missing_refs:
+                            msg = f"{msg}\n\n" + "\n".join(missing_refs) if msg else "\n".join(missing_refs)
                 if msg:
                     turns.append(("user", msg))
             elif etype == "tool_result":
@@ -233,6 +248,10 @@ class MissionEventBus:
                 if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
                     tainted = bool(p.get("tainted", False))
                     authorized[digest] = bool(authorized.get(digest, False) or tainted)
+            elif evt.event_type == "user_message":
+                digest = str(p.get("message_blob_sha256") or "").strip().lower()
+                if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+                    authorized[digest] = bool(authorized.get(digest, False))
             elif evt.event_type == "session_finished":
                 digest = str(p.get("answer_blob_sha256") or "").strip().lower()
                 if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):

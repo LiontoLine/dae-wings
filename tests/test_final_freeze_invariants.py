@@ -573,3 +573,109 @@ def test_p11_structured_operations_full_acceptance_file_mode_and_spec_digest(
         assert not res_mode.ok and "committed blob digest mismatch (mode/content)" in res_mode.output
         assert GitSandbox.main_commit(repo_mode) == head_mode
 
+
+# =============================================================================
+# Stage 3: Cross-Session Long Instruction Fidelity (`P1.2`) & Custom LoopConfig Preservation
+# =============================================================================
+
+
+def test_p12_long_instruction_8000_chars_and_custom_loop_config_survive_pause_and_resume(
+    tmp_path: Path,
+) -> None:
+    """P1.2 + P2:
+    1. An 8,000-char user instruction with a critical tail constraint AND `attached_sources` is persisted
+       in full via content-addressed blob storage.
+    2. After pausing mid-session AND resuming in a fresh `DotsRuntime` instance (simulating restart),
+       the model in the resumed session STILL receives BOTH the opening intent, the tail constraint
+       past char 7,900, AND the attached source references!
+    3. Custom `LoopConfig` overrides (`max_turns`, `max_tokens`) survive pause/resume without resetting to defaults.
+    """
+    from daedalus.harness.loop import LoopConfig
+
+    ws_root = tmp_path / "ws_p12"
+    db_path = tmp_path / "p12.db"
+    tail_sentinel = "TAIL_CONSTRAINT_8000_MUST_SURVIVE_RESUME"
+    head_sentinel = "HEAD_OBJECTIVE_START_MARKER"
+    attached_ref = "[已挂载只读素材: sources/policy.md @99aa88bb · 小标题: 禁止自动外发]"
+    full_8000 = head_sentinel + ("中" * (8000 - len(head_sentinel) - len(tail_sentinel))) + tail_sentinel
+    assert len(full_8000) == 8000
+
+    # Session 1: Run with custom LoopConfig(max_turns=1, max_tokens=18_500) -> pauses after 1 tool turn!
+    with EventStore(db_path) as store1:
+        rt1 = DotsRuntime(
+            store=store1,
+            workspace_root=ws_root,
+            identity=OwnerRegistry(store=store1),
+            model_factory=lambda: ScriptedModel(
+                [
+                    {
+                        "action": "tool_calls",
+                        "thought": "inspect workspace before finishing",
+                        "tool_calls": [{"call_id": "ls-1", "tool_name": "fs_list", "arguments": {"path": "."}}],
+                    }
+                ]
+            ),
+        )
+        try:
+            mission = rt1.create_mission(objective="长指令跨会话保真测试", title="长指令保真")
+            r1 = rt1.run_chat(
+                mission.mission_id,
+                message=full_8000,
+                user_text=full_8000,
+                attached_sources=[attached_ref],
+                wait=True,
+                config=LoopConfig(max_turns=1, max_tokens=18_500, max_wall_sec=120.0),
+            )
+            assert r1["result"]["status"] == RunState.PAUSED.value
+            # Verify full blob was persisted while timeline summary remained bounded at 4,000 chars
+            user_evts = [e for e in rt1.events.events_after(mission.mission_id, 0) if e.event_type == "user_message"]
+            assert len(user_evts) == 1
+            assert len(user_evts[0].payload["message"]) == 4000
+            assert user_evts[0].payload.get("message_blob_sha256")
+            assert user_evts[0].payload.get("message_full_chars", 0) > 8000
+        finally:
+            rt1.close()
+
+    # Session 2: Fresh runtime instance (restart!) resumes the paused mission -> inspect exact prompt sent to model!
+    resumed_prompts: list[str] = []
+
+    class _InspectingModel(ScriptedModel):
+        def complete(self, messages, **kwargs):
+            for m in messages:
+                content = m["content"] if isinstance(m, dict) else getattr(m, "content", "")
+                resumed_prompts.append(str(content))
+            return super().complete(messages, **kwargs)
+
+    with EventStore(db_path) as store2:
+        rt2 = DotsRuntime(
+            store=store2,
+            workspace_root=ws_root,
+            identity=OwnerRegistry(store=store2),
+            model_factory=lambda: _InspectingModel(
+                [{"action": "final", "thought": "done", "answer": "已严格遵循首尾全部约束完成任务。"}]
+            ),
+        )
+        try:
+            # Verify persisted custom LoopConfig overrides survived restart
+            snap = rt2._latest_session_auth_snapshot(mission.mission_id)
+            assert snap.get("loop_overrides", {}).get("max_turns") == 1
+            assert snap.get("loop_overrides", {}).get("max_tokens") == 18_500
+
+            # Verify conversation_history() hydrates FULL prompt (> 8000 chars) from blob_store!
+            hist = rt2.events.conversation_history(mission.mission_id)
+            user_hist = "\n".join(text for role, text in hist if role == "user")
+            assert head_sentinel in user_hist
+            assert tail_sentinel in user_hist
+            assert attached_ref in user_hist
+
+            # Verify the actual model call during resume_mission() receives head, tail constraint, AND attached source!
+            r2 = rt2.resume_mission(mission.mission_id, actor="owner", wait=True)
+            assert r2["result"]["status"] == RunState.COMPLETED.value
+            all_seen = "\n".join(resumed_prompts)
+            assert head_sentinel in all_seen, "Resumed session lost opening instruction!"
+            assert tail_sentinel in all_seen, "Resumed session lost 8,000-char tail constraint!"
+            assert attached_ref in all_seen, "Resumed session lost attached_sources reference!"
+        finally:
+            rt2.close()
+
+

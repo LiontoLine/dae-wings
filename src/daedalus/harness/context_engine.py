@@ -573,11 +573,16 @@ def _build_working_state_anchor(
 
 
 def _fold_prior_history(history: Sequence[tuple[str, str]]) -> str:
-    """Fold older cross-session turns into a compact deterministic summary block."""
+    """Fold older cross-session turns into a compact deterministic summary block preserving head & tail."""
     bullets: list[str] = []
     for role, text in history:
         tag = "用户" if role == "user" else "助手"
-        bullets.append(f"- [{tag}] {_compact_one_line(text, 160)}")
+        clean = " ".join(str(text or "").split())
+        if len(clean) > 220 and role == "user":
+            snippet = f"{clean[:100]} … {clean[-100:]}"
+        else:
+            snippet = _compact_one_line(clean, 160)
+        bullets.append(f"- [{tag}] {snippet}")
     return "[PRIOR_HISTORY_SUMMARY]\n" + "\n".join(bullets[-8:])
 
 
@@ -615,20 +620,43 @@ class ContextAssembler:
                 effective_input_budget = min(effective_input_budget, tightened)
 
         # Normalize prior cross-session history (newest first within prior_history_max_tokens).
+        # Preserve head AND tail constraints on long user instructions so pause/resume never drops tail rules (`P1.2`).
         clean_prior: list[tuple[str, str]] = []
         prior_budget = pol.prior_history_max_tokens
         for role, text in reversed(list(prior_history)[-10:]):
             clean_role = "assistant" if str(role).strip().lower() == "assistant" else "user"
-            clean_text = redact_text(str(text or "").strip())[:2800]
-            if not clean_text:
+            raw_clean = redact_text(str(text or "").strip())
+            if not raw_clean:
                 continue
+            max_entry_chars = 9000 if clean_role == "user" else 2800
+            clean_text = raw_clean
+            if len(clean_text) > max_entry_chars:
+                head_n = max(400, int(max_entry_chars * 0.55))
+                tail_n = max(400, max_entry_chars - head_n - 64)
+                clean_text = (
+                    clean_text[:head_n]
+                    + "\n...[长消息中间已压缩，首尾关键约束已保留]...\n"
+                    + clean_text[-tail_n:]
+                )
             cost = estimate_tokens(clean_text) + 6
+            has_user_kept = any(r == "user" for r, _ in clean_prior)
             if clean_prior and cost > prior_budget:
-                break
+                # Never drop the most recent user instruction just because an assistant tool summary came after it (`P1.2`).
+                if not (clean_role == "user" and not has_user_kept and prior_budget >= 240):
+                    break
             if cost > prior_budget:
-                # Truncate single oversized entry proportionally
-                ratio = max(0.2, prior_budget / max(1, cost))
-                clean_text = clean_text[: max(200, int(len(clean_text) * ratio))]
+                # Fit oversized entry into remaining budget while preserving BOTH head and tail constraints!
+                ratio = max(0.15, (prior_budget - 16) / max(1, cost))
+                keep_chars = max(320, int(len(clean_text) * ratio))
+                if len(clean_text) > keep_chars:
+                    head_n = max(160, int(keep_chars * 0.55))
+                    tail_n = max(160, keep_chars - head_n - 64)
+                    clean_text = (
+                        clean_text[:head_n]
+                        + "\n...[长消息中间按预算压缩，首尾关键约束已保留]...\n"
+                        + clean_text[-tail_n:]
+                    )
+                cost = estimate_tokens(clean_text) + 6
             clean_prior.append((clean_role, clean_text))
             prior_budget = max(0, prior_budget - cost)
         clean_prior.reverse()

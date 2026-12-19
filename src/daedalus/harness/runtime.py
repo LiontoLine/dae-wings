@@ -233,6 +233,9 @@ class SessionExecutionProfile:
     record_memory: bool | None = None
     auto_recall_memory: bool | None = None
     is_scheduled: bool = False
+    custom_max_turns: int | None = None
+    custom_max_tokens: int | None = None
+    custom_max_wall_sec: float | None = None
     share_batch_ids: tuple[str, ...] = ()
     resumed_paused_share_ids: tuple[str, ...] = ()
     trigger_run_id: str = ""
@@ -258,9 +261,19 @@ class SessionExecutionProfile:
             auto_record = False
         if self.record_memory is not None:
             auto_record = bool(self.record_memory)
-        if auto_recall == cfg.auto_recall_memory and auto_record == cfg.auto_record_episodic:
-            return cfg
-        return replace(cfg, auto_recall_memory=auto_recall, auto_record_episodic=auto_record)
+        updates: dict[str, Any] = {}
+        if auto_recall != cfg.auto_recall_memory:
+            updates["auto_recall_memory"] = auto_recall
+        if auto_record != cfg.auto_record_episodic:
+            updates["auto_record_episodic"] = auto_record
+        if base_config is None:
+            if self.custom_max_turns is not None and self.custom_max_turns > 0:
+                updates["max_turns"] = int(self.custom_max_turns)
+            if self.custom_max_tokens is not None and self.custom_max_tokens > 0:
+                updates["max_tokens"] = int(self.custom_max_tokens)
+            if self.custom_max_wall_sec is not None and self.custom_max_wall_sec > 0:
+                updates["max_wall_sec"] = float(self.custom_max_wall_sec)
+        return replace(cfg, **updates) if updates else cfg
 
     def to_snapshot(self, eff_config: LoopConfig) -> dict[str, Any]:
         snap: dict[str, Any] = {
@@ -273,6 +286,15 @@ class SessionExecutionProfile:
             "share_batch_ids": list(self.share_batch_ids),
             "resumed_paused_share_ids": list(self.resumed_paused_share_ids),
         }
+        loop_overrides: dict[str, Any] = {}
+        if self.custom_max_turns is not None:
+            loop_overrides["max_turns"] = int(self.custom_max_turns)
+        if self.custom_max_tokens is not None:
+            loop_overrides["max_tokens"] = int(self.custom_max_tokens)
+        if self.custom_max_wall_sec is not None:
+            loop_overrides["max_wall_sec"] = float(self.custom_max_wall_sec)
+        if loop_overrides:
+            snap["loop_overrides"] = loop_overrides
         if self.is_scheduled or self.trigger_run_id or self.trigger_expected_output or self.trigger_template_id:
             snap["trigger_contract"] = {
                 "trigger_run_id": self.trigger_run_id,
@@ -295,6 +317,7 @@ class SessionExecutionProfile:
         raw_caps = snap.get("enabled_capabilities")
         caps = tuple(str(c).strip().lower() for c in raw_caps if str(c).strip()) if isinstance(raw_caps, list) else None
         tc = snap.get("trigger_contract") if isinstance(snap.get("trigger_contract"), dict) else {}
+        lo = snap.get("loop_overrides") if isinstance(snap.get("loop_overrides"), dict) else {}
         return cls(
             enabled_capabilities=caps,
             thinking_effort=str(snap.get("thinking_effort") or "medium"),
@@ -306,6 +329,9 @@ class SessionExecutionProfile:
                 else None
             ),
             is_scheduled=bool(snap.get("is_scheduled", False)),
+            custom_max_turns=int(lo["max_turns"]) if lo.get("max_turns") else None,
+            custom_max_tokens=int(lo["max_tokens"]) if lo.get("max_tokens") else None,
+            custom_max_wall_sec=float(lo["max_wall_sec"]) if lo.get("max_wall_sec") else None,
             share_batch_ids=_clean_str_tuple(snap.get("share_batch_ids")),
             resumed_paused_share_ids=_clean_str_tuple(snap.get("resumed_paused_share_ids")),
             trigger_run_id=str(tc.get("trigger_run_id") or ""),
@@ -321,8 +347,14 @@ class SessionExecutionProfile:
         )
 
     def to_run_chat_kwargs(self, *, include_share_batch: bool = False) -> dict[str, Any]:
+        has_custom_loop = (
+            self.auto_recall_memory is False
+            or self.custom_max_turns is not None
+            or self.custom_max_tokens is not None
+            or self.custom_max_wall_sec is not None
+        )
         kwargs: dict[str, Any] = {
-            "config": self.build_loop_config() if self.auto_recall_memory is False else None,
+            "config": self.build_loop_config() if has_custom_loop else None,
             "thinking_effort": self.thinking_effort,
             "role_preset": self.role_preset,
             "enabled_capabilities": list(self.enabled_capabilities) if self.enabled_capabilities is not None else None,
@@ -392,7 +424,7 @@ class DotsRuntime:
         self.channels = channels or _build_default_channels()
         self.connectors = connectors or ConnectorVault(dns_resolver=dns_resolver)
         self._browser_backend = browser_backend
-        self.events = MissionEventBus(store=store)
+        self.events = MissionEventBus(store=store, blob_store=self.blob_store)
         self.console_base_url = console_base_url.rstrip("/")
         if allow_loopback_egress is None:
             env_flag = os.environ.get("DAEDALUS_DOTS_ALLOW_LOOPBACK_EGRESS", "").strip().lower()
@@ -1266,6 +1298,7 @@ class DotsRuntime:
                             "record_memory",
                             "auto_recall_memory",
                             "is_scheduled",
+                            "loop_overrides",
                             "trigger_contract",
                         )
                         if k in auth_snapshot
@@ -1502,6 +1535,10 @@ class DotsRuntime:
             if not is_scheduled_run and not share_batch_ids and str(actor or "").strip().lower() not in {"mobile", "recovery"}:
                 paused_shares = self.shares.list_paused_for_mission(mission_id)
                 resumed_paused_ids = tuple(it.share_id for it in paused_shares)
+            default_effort_cfg = build_effort_loop_config(
+                thinking_effort=(config.thinking_effort if config is not None else thinking_effort),
+                role_preset=(config.role_preset if config is not None else role_preset),
+            )
             profile = SessionExecutionProfile(
                 enabled_capabilities=tuple(normalized_caps) if normalized_caps is not None else None,
                 thinking_effort=(config.thinking_effort if config is not None else thinking_effort),
@@ -1509,6 +1546,15 @@ class DotsRuntime:
                 record_memory=record_memory,
                 auto_recall_memory=(config.auto_recall_memory if config is not None else None),
                 is_scheduled=is_scheduled_run,
+                custom_max_turns=(
+                    config.max_turns if config is not None and config.max_turns != default_effort_cfg.max_turns else None
+                ),
+                custom_max_tokens=(
+                    config.max_tokens if config is not None and config.max_tokens != default_effort_cfg.max_tokens else None
+                ),
+                custom_max_wall_sec=(
+                    config.max_wall_sec if config is not None and config.max_wall_sec != default_effort_cfg.max_wall_sec else None
+                ),
                 share_batch_ids=tuple(share_batch_ids),
                 resumed_paused_share_ids=resumed_paused_ids,
                 trigger_run_id=str(trigger_run_id or ""),
@@ -1524,7 +1570,7 @@ class DotsRuntime:
             )
             eff_config = profile.build_loop_config(base_config=config)
             auth_snapshot = profile.to_snapshot(eff_config)
-            clean_attached_sources = [str(s).strip()[:400] for s in (attached_sources or ()) if str(s).strip()][:32]
+            clean_attached_sources = [str(s).strip()[:800] for s in (attached_sources or ()) if str(s).strip()][:32]
             prompt_message = message
             if clean_attached_sources:
                 ref_block = "\n".join(clean_attached_sources)
@@ -1573,12 +1619,17 @@ class DotsRuntime:
                         )
 
             if prompt_message.strip():
+                redacted_full_prompt = redact_text(prompt_message.strip())
                 msg_payload: dict[str, Any] = {
                     "actor": actor,
-                    "message": redact_text(prompt_message.strip())[:4000],
+                    "message": redacted_full_prompt[:4000],
+                    "message_full_chars": len(redacted_full_prompt),
                     "thinking_effort": eff_config.thinking_effort,
                     "role_preset": eff_config.role_preset,
                 }
+                if len(redacted_full_prompt) > 4000:
+                    full_ref = self.blob_store.put_text(redacted_full_prompt, redact_secrets=False)
+                    msg_payload["message_blob_sha256"] = full_ref.sha256
                 if clean_attached_sources:
                     msg_payload["attached_sources"] = clean_attached_sources
                 if normalized_caps is not None:

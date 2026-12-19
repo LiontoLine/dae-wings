@@ -102,13 +102,17 @@ def run_benchmark() -> dict:
             opp_blob = json.dumps(opps_list, ensure_ascii=False)
             assert {"create_reminder", "create_checklist"} <= set(opp_kinds), f"expected real deadline+checklist opportunities, got {opps_list}"
             assert ("报名表" in opp_blob) and ("身份证" in opp_blob), f"opportunity did not parse user text: {opps_list}"
+            from datetime import UTC, datetime, timedelta
+
+            future_due = (datetime.now(UTC) + timedelta(days=5)).replace(hour=8, minute=0, second=0, microsecond=0)
+            future_rem = future_due - timedelta(hours=1)
             cm = client.post(
                 "/api/dots/commitments",
                 json={
                     "title": "提交报名表",
                     "mission_id": m1,
-                    "due_at": "2026-12-18T08:00:00Z",
-                    "reminder_at": "2026-12-18T07:00:00Z",
+                    "due_at": future_due.isoformat().replace("+00:00", "Z"),
+                    "reminder_at": future_rem.isoformat().replace("+00:00", "Z"),
                     "checklist": ["身份证", "照片"],
                 },
             ).json()["commitment"]

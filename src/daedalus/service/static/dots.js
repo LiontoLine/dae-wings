@@ -2306,8 +2306,10 @@
     elMissions.addEventListener("click", function (ev) { var btn = ev.target.closest("[data-mission-id]");
       if (btn) { setMobileSidebarOpen(false);
         loadMissionDetail(btn.dataset.missionId, false); } });
+    function cpLen(s) { return Array.from(String(s || "")).length; }
     function submitComposer() { if (state.isSubmitting) return;
       var baseText = inputBox.value.trim();
+      var baseCpLen = cpLen(baseText);
       var pendingAttachments = state.attachments.slice();
       if (!baseText && !pendingAttachments.length) return;
       var oversized = pendingAttachments.find(function (a) { return a.size > 512000; });
@@ -2315,9 +2317,9 @@
         return; }
       var steerEl = document.getElementById("wings-steer-check");
       var isSteer = Boolean(steerEl && steerEl.checked && state.activeMissionId);
-      if (isSteer && baseText.length > 1000) { elComposerStatus.textContent = "方向调整指令上限为 1,000 字，当前 " + baseText.length + " 字，请精简后再发送。";
+      if (isSteer && baseCpLen > 1000) { elComposerStatus.textContent = "方向调整指令上限为 1,000 字，当前 " + baseCpLen + " 字，请精简后再发送。";
         return; }
-      if (!isSteer && baseText.length > 8000) { elComposerStatus.textContent = "当前指令共 " + baseText.length + " 字，超出单条消息上限（8,000 字）；建议存成 .md 文件通过「📎 添素材」挂载到只读区。";
+      if (!isSteer && baseCpLen > 8000) { elComposerStatus.textContent = "当前指令共 " + baseCpLen + " 字，超出单条消息上限（8,000 字）；建议存成 .md 文件通过「📎 添素材」挂载到只读区。";
         return; }
       var savePref = Boolean(elSavePrefCheck && elSavePrefCheck.checked && !isSteer);
       closeAdvancedDialog();
@@ -2331,8 +2333,8 @@
                   return ("[已挂载只读素材: " + s.path + " @" + s.short_hash + (hs ? " · 小标题: " + hs : "") + "]"); });
           var refBlock = sourceRefLines.length ? ("\n\n" + sourceRefLines.join("\n")) : "";
           var bodyText = baseText || "请使用 source_search 或 fs_read 阅读刚挂载到 sources/ 的只读素材，生成带 [来源: 文件#小标题 @短哈希] 出处的草稿写入 drafts/。";
-          if (isSteer && (bodyText + refBlock).length > 1000) {
-            throw new Error("方向调整指令连同素材引用共 " + (bodyText + refBlock).length + " 字，超过 1,000 字上限，请精简后再发送。");
+          if (isSteer && cpLen(bodyText + refBlock) > 1000) {
+            throw new Error("方向调整指令连同素材引用共 " + cpLen(bodyText + refBlock) + " 字，超过 1,000 字上限，请精简后再发送。");
           }
           var path = isSteer
             ? "/api/dots/missions/" + encodeURIComponent(mid) + "/steer"
