@@ -10,10 +10,10 @@
 [![CI](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml/badge.svg)](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-4C66FF?logo=python&logoColor=white)
 ![Local-First](https://img.shields.io/badge/local--first-zero--CDN-17B897)
-![Version v0.6.2](https://img.shields.io/badge/version-v0.6.2-5364FF)
+![Version v0.7.0](https://img.shields.io/badge/version-v0.7.0-5364FF)
 [![License: MIT](https://img.shields.io/badge/license-MIT-E69B38)](LICENSE)
 
-[🚀 最新更新亮点](#-最新更新亮点v062) · [📦 全平台独立安装包](#-安装与下载v062-全平台独立同构版) · [📸 动态演示与截图](#-动态演示与实机截图) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
+[🚀 最新更新亮点](#-最新更新亮点v070) · [📦 全平台独立安装包](#-安装与下载v070-全平台独立同构版) · [📸 动态演示与截图](#-动态演示与实机截图) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
 
 </div>
 
@@ -24,23 +24,27 @@
 
 ---
 
-## 🚀 最新更新亮点（v0.6.2）
+## 🚀 最新更新亮点（v0.7.0）
 
-### 🛠️ `main` 主干持续加固（Wave 1 – Wave 2.4.2，下一版本前置收敛）
+> 🎉 **v0.7.0 大版本正式发布**：在完整保留 Dae-Wings 全套个人助手、记忆、主动服务与四端独立同构能力的前提下，完成底层控制面可靠性全面收口、架构瘦身收敛与主动服务闭环。
 
-> 💡 当前最新稳定安装包仍为 **v0.6.2**；源码 `main` 分支已完成 **Wave 1 – Wave 2.4.2** 控制面可靠性、主动服务与跨端状态一致性收敛（正在准备真实浏览器与 Android 实机集成验证后打包发布）：
+### 🌟 v0.7.0 核心升级（可靠性封板 · 主动服务闭环 · 架构瘦身）
 
-- **💡 Chatbox 主动服务微卡片与事项/提醒闭环**：
+- **💡 Chatbox 主动服务微卡片与事项 / 提醒闭环**：
   - **Memory / Commitment / Mission 三态分离**：待办事项、截止时间与清单不再混入长期个人记忆；内置零 LLM 中英文日期/分钟/多事件解析与纯百科问答静默过滤（避免无效打扰）。
   - **多事项独立卡片与跨端状态同步**：同轮提取多个截止事项自动拆卡并支持各自修改 `due_at` / `reminder_at`、`[不用了]` 整卡冷却并严格按任务（`mission_id`）隔离；历史卡片按 `action_key -> target_id -> commitment_id` 稳定绑定并在重载后精准恢复状态；本地写入单事务原子幂等，跨存储动作支持崩溃后接管。
   - **全链路状态追踪提醒与 `.ics` 导出**：支持 `scheduled -> dispatching -> delivered | retryable | unavailable | unknown | attention | cancelled`，具备版本乐观锁防旧回执覆盖、多渠道部分失败去重重试、诚实无外部渠道提示与 RFC 5545 `VALARM` 提前提醒导出。
 - **📥 可靠分享收件箱与跨任务授权回捞**：
   - 独立 `share_items` 持久化队列，支持快速连续分享无 422 冲突批量合并整理、按不可变 `blob_sha256` 隔离同名不同内容文档，以及按每条 `share_id` 校验真实 `fs_read` 原文内容读取（拒绝 `fs_list` 与标题复述虚报完成）。
-  - 区分崩溃恢复（`startup_reconcile`）与人工暂停，确保崩溃可续跑、人工暂停不自启且人工恢复读取后完整退出 `paused`；跨任务收藏回捞先校验边界/拒绝符号链接并只读挂载至当前任务 `sources/` 再累计使用次数，异步返回不覆盖已切换会话或用户草稿。
-- **🛡️ 控制面并发安全、真实业务数据主动任务与六级核验**：
-  - 工作区单写者锁与统一启动对账、取消/暂停即时停派与 token 结算、SHA-256 完整档案分层恢复；主动任务改用系统确定性采集 Git/雷达/素材/审批五态快照（`proactive_sources.py`）与定时任务记忆写入隔离，结合六级交付真实性分级（`REPLIED / EXECUTED / GENERATED / VERIFIED / NEEDS_CONFIRMATION / PARTIAL`）；Android 动作队列与结果补报引入 `attempt_id` 幂等与 SQLite 离线重传队。
+  - 跨任务收藏回捞先校验边界/拒绝符号链接并只读挂载至当前任务 `sources/` 再累计使用次数，异步返回不覆盖已切换会话或用户草稿。
+- **🛡️ 任务级事务互斥、崩溃可恢复备份与确定性编码门禁**：
+  - **任务级取消互斥**：将 `missions.status`、会话所有权与 Outbox 状态统一纳入 SQLite `BEGIN IMMEDIATE` 派发事务，同时覆盖 L2/L3 外部工具与 L1 本地写入；Outbox 结果写回失败显式报错不静默吞掉。
+  - **原子暂存备份恢复与崩溃事务日志**：引入 `.restore-journal.json` 与启动前 `reconcile_interrupted_restore()` 自动回滚，备份校验全量伴随文件（`mobile.db`、`radar.db`、`mobile_devices.json`、`blobs/`、`.dots_pending/`）的逐文件 SHA-256 与 JSON 合法性；历史备份中的外部动作自动隔离并要求二次确认 `confirm_restored=true`，独立设备撤销清单防旧备份复权。
+  - **统一 `SessionExecutionProfile` 与长指令跨会话保真**：普通聊天、定时任务、`/resume` 与审批恢复统一承接权限、自定义 `LoopConfig` 与定时交付契约；超 4,000 字长指令完整存入内容寻址 Blob 并在跨会话压缩时首尾保真，Web 端结构化 `attached_sources` 与 Unicode 码点计数彻底消除静默截断，Android 端同步对齐 Unicode 码点截取与 `attempt_id` SQLite 离线重传队。
+  - **结构化文件操作与提交树强校验**：`coding_repo` 彻底移除自然语言删除正则，改用结构化 `target_operations`（`create`/`modify`/`delete`/`rename_from`/`rename_to`）并写入 `SpecBundle` 摘要，在 `git` 晋升前逐文件核验字节 SHA-256、Git 文件模式（`100644`/`100755`）与声明操作 1:1 一致。
+  - **架构瘦身与等价基线保障**：剥离冗余旧工程控制面代码（净瘦身超 7 万行），经 24 项确定性等价基准（对比重构前 `c97cb9c`）与隔离 Wheel 34 路由冒烟全项验证。
 
-### 📦 v0.6.2 已发布版本亮点
+### 📦 v0.6.x 里程碑能力（均完整保留）
 
 - **🦉 立体小鸮 3D 互动搭子（默认极简 · 点击弹出 · 记忆/提醒/小技巧联动）**：
   - **默认无框极简舞台**：以纯手工去背的透明 3D 立体小鸮取代静态四宫格卡片，日常保持干净留白；**仅在点击小鸮时**于其上方无位移弹出毛玻璃气泡（点击 `✕`、点空白、按 `Esc` 或在输入框打字即自动收起，不遮挡、不顶跑页面）。
@@ -59,14 +63,14 @@
     4. **审批制跨 App 无障碍操作**：所有点击/输入需经明确审批后执行，自动跳过密码框。
 - **本地/线上 Git 与本机 Agent 成果雷达 + 透明贴边泡泡 🫧 + C 端可视化重构**：精简「今日简报 / 自动跟进 / 关于你」为直观图文卡片，开发者向控制收拢至「⚙️ 高级配置中心」。
 
-## 📦 安装与下载（v0.6.2 全平台独立同构版）
+## 📦 安装与下载（v0.7.0 全平台独立同构版）
 
-前往 [GitHub Releases v0.6.2](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.2) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
+前往 [GitHub Releases v0.7.0](https://github.com/LiontoLine/dae-wings/releases/tag/v0.7.0) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
 
-- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.6.2-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
-- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.6.2-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
-- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.6.2-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
-- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.6.2-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
+- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.7.0-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
+- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.7.0-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
+- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.7.0-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
+- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.7.0-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
 
 ### 📱 （可选）跨设备与电脑联动配对
 
@@ -175,7 +179,7 @@ flowchart LR
 ## ⚡ 30 秒本地上手
 
 ### 环境要求
-- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.6.2](https://github.com/LiontoLine/dae-wings/releases/tag/v0.6.2) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
+- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.7.0](https://github.com/LiontoLine/dae-wings/releases/tag/v0.7.0) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
 
 ### 1. 克隆并安装
 
@@ -231,10 +235,11 @@ daedalus serve --config daedalus.toml --host 127.0.0.1 --port 13475
   - Android 端通过 Chaquopy 16.1 直嵌完整 Python 3.12 + `daedalus` 引擎免电脑独立运行，并彻底移除原生突兀顶栏、升级为全面屏 `WindowInsets` 沉浸适配与滑出式历史抽屉
   - 新增 Pydantic v1/v2 兼容层（`_pydantic_compat.py`）与全屏幕尺寸流体断点，保证手机/平板/宽屏零遮挡、零裁切一致体验
   - 新增立体 3D 小鸮互动迎宾搭子（7 套角色动作 + 星光三连击彩蛋 + 点击才弹出气泡 + 接入个人记忆/事项/定时/雷达提醒与操作小技巧）与仅限本机的 `/wings/mobile-preview` 安卓多屏预览工坊
-- [x] **Phase 5.4（`main` 持续演进：Wave 1 – Wave 2.4.2 主干已落地）**：
-  - 控制面可靠性收敛（工作区单写者锁、取消/暂停停派、SHA-256 归档索引、内存版本与容量降级隔离、Android `attempt_id` 与 SQLite 离线重传队）
-  - 可靠主动任务与交付核验（IANA 本地时区调度、`proactive_sources` 五态真实数据源采集、六级交付真实性核验、定时任务作用域隔离）
-  - 主动服务引擎与 Chatbox 联动（`Memory / Commitment / Mission` 分离、独立多事项卡片与重载水合、全链路提醒与 `VALARM`、可靠 `ShareInbox` 不可变版本与跨任务授权挂载、崩溃恢复与人工恢复状态闭环）；真实图形浏览器 / Android 实机集成验证待补齐后打包发版
+- [x] **v0.7.0（控制面可靠性封板 · 主动服务闭环 · 架构瘦身收敛）**：
+  - 任务级取消互斥、会话所有权事务校验、Outbox 写回失败显式报错，以及基于 `.restore-journal.json` 的崩溃可恢复原子暂存备份与历史审批二次确认
+  - 结构化 `target_operations` 与提交树 SHA-256 / Git 文件模式强校验、统一 `SessionExecutionProfile` 契约与 8,000 字长指令跨会话 Blob 首尾保真、Web/Android Unicode 码点对齐
+  - 可靠主动任务（IANA 时区 + `proactive_sources` 五态数据源 + 六级交付分级）、主动服务微卡片（`Memory / Commitment / Mission` 分离 + 独立多事项卡片 + 全链路提醒与 `VALARM`）与 `ShareInbox` 不可变版本回捞
+  - 架构瘦身（净减超 7 万行旧工程代码）并通过 24 项确定性等价基准与全平台独立打包流水线验证
 - [ ] **Phase 5.5**：单点外部交付闭环（飞书优先：绑定正文版本哈希的最小授权审批、远端 `message_id` 回执对账与长连接回调；验证后再按需扩展 Office / Notion / 企微 / 钉钉）
 
 ---

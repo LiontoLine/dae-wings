@@ -73,7 +73,7 @@ class CreateMissionRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(default="", max_length=8000)
     user_text: str | None = Field(default=None, max_length=8000)
-    attached_sources: list[str] = Field(default_factory=list, max_length=32)
+    attached_sources: list[str] = list_field(default_factory=list, max_items=32)
     wait: bool = False
     actor: str = Field(default="user", min_length=1, max_length=80)
     thinking_effort: Literal["low", "medium", "high"] = "medium"
@@ -171,7 +171,7 @@ class CreateTriggerRequest(BaseModel):
     name: str = Field(default="", max_length=100)
     timezone: str = Field(default="", max_length=64)
     task_goal: str = Field(default="", max_length=600)
-    data_sources: list[str] = Field(default_factory=list, max_length=16)
+    data_sources: list[str] = list_field(default_factory=list, max_items=16)
     output_path: str = Field(default="", max_length=240)
     completion_criteria: str = Field(default="", max_length=400)
     notify_mode: str = Field(default="", max_length=24)
@@ -228,7 +228,7 @@ class RadarIngestRequest(BaseModel):
     summary: str = Field(default="", max_length=400)
     status: Literal["running", "completed", "pending_sync", "attention"] = "completed"
     outcome: str = Field(default="", max_length=240)
-    deliverables: list[str] = Field(default_factory=list, max_length=12)
+    deliverables: list[str] = list_field(default_factory=list, max_items=12)
     source_kind: Literal["local_git", "remote_git", "local_agent", "dots_mission"] = "local_agent"
     source_label: str = Field(default="本机上报", max_length=80)
     ref_id: str = Field(default="", max_length=120)
@@ -322,7 +322,7 @@ class ProactiveActionDismissRequest(BaseModel):
 class CommitmentCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     due_at: str = Field(default="", max_length=64)
-    checklist: list[str] = Field(default_factory=list, max_length=16)
+    checklist: list[str] = list_field(default_factory=list, max_items=16)
     reminder_at: str = Field(default="", max_length=64)
     source_ref: str = Field(default="", max_length=240)
     source_excerpt: str = Field(default="", max_length=400)
@@ -331,7 +331,7 @@ class CommitmentCreateRequest(BaseModel):
 
 class CommitmentUpdateRequest(BaseModel):
     status: Literal["pending", "completed", "dismissed"] | None = None
-    checklist: list[str] | None = Field(default=None, max_length=16)
+    checklist: list[str] | None = list_field(default=None, max_items=16)
     due_at: str | None = Field(default=None, max_length=64)
     reminder_at: str | None = Field(default=None, max_length=64)
 
