@@ -369,3 +369,207 @@ def test_p02_interrupted_restore_crash_journal_auto_recovers_and_incomplete_roll
         reconcile_interrupted_restore(ws_root)
     with pytest.raises(BackupError, match="incomplete restore rollback"):
         create_app(settings)
+
+
+# =============================================================================
+# Stage 2: Full Structured Operation Acceptance, File Mode & Spec Digest (`P1.1`)
+# =============================================================================
+
+
+def test_p11_structured_operations_full_acceptance_file_mode_and_spec_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1.1:
+    1. Every structured operation (`create`/`modify`/`delete`/`rename_from`/`rename_to`) MUST match actual Git tree changes:
+       - `create` overwriting an existing file -> REJECTED!
+       - `modify` creating a brand-new file -> REJECTED!
+       - `delete` / `rename_from` leaving the old file behind -> REJECTED!
+       - `rename_to` overwriting an existing file -> REJECTED!
+    2. `target_operations` is cryptographically bound into `SpecBundle.digest()` (different ops -> different `spec_digest`).
+    3. File executable mode drift (`100644` -> `100755`) during commit is caught BEFORE `sandbox.integrate()`.
+    """
+    with EventStore(tmp_path / "stage2_ops.db") as store:
+        blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+
+        # 1a. `create` overwriting an existing file -> REJECTED
+        repo_ov = tmp_path / "projects/create_overwrite"
+        _init_git_repo(repo_ov, {"existing.py": "V = 1\n"})
+        head_ov = GitSandbox.main_commit(repo_ov)
+        reg_ov = ToolRegistry()
+        register_coding_repo_tool(
+            reg_ov,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(ops=(FileOp(op="write", path="existing.py", content="V = 2\n"),)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_ov = ToolExecutor(reg_ov, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="op-create-ov",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo_ov),
+                    "goal": "create existing.py",
+                    "target_paths": ["existing.py"],
+                    "target_operations": [{"path": "existing.py", "operation": "create"}],
+                    "max_attempts": 1,
+                },
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not res_ov.ok and "declared 'create' but overwrote existing file" in res_ov.output
+        assert GitSandbox.main_commit(repo_ov) == head_ov
+
+        # 1b. `modify` creating a brand-new file -> REJECTED
+        repo_mc = tmp_path / "projects/modify_creates"
+        _init_git_repo(repo_mc, {"kept.py": "K = 1\n"})
+        head_mc = GitSandbox.main_commit(repo_mc)
+        reg_mc = ToolRegistry()
+        register_coding_repo_tool(
+            reg_mc,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(ops=(FileOp(op="write", path="brand_new.py", content="N = 1\n"),)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_mc = ToolExecutor(reg_mc, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="op-mod-new",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo_mc),
+                    "goal": "modify brand_new.py",
+                    "target_paths": ["brand_new.py"],
+                    "target_operations": [{"path": "brand_new.py", "operation": "modify"}],
+                    "max_attempts": 1,
+                },
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not res_mc.ok and "declared 'modify' but created a brand-new file" in res_mc.output
+        assert GitSandbox.main_commit(repo_mc) == head_mc
+
+        # 1c. `rename_from` leaving old file intact while creating new file -> REJECTED
+        repo_rf = tmp_path / "projects/rename_leftover"
+        _init_git_repo(repo_rf, {"old.py": "O = 1\n"})
+        head_rf = GitSandbox.main_commit(repo_rf)
+        reg_rf = ToolRegistry()
+        register_coding_repo_tool(
+            reg_rf,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(ops=(FileOp(op="write", path="new.py", content="O = 1\n"),)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_rf = ToolExecutor(reg_rf, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="op-ren-leftover",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo_rf),
+                    "goal": "rename old.py to new.py",
+                    "target_paths": ["old.py", "new.py"],
+                    "target_operations": [
+                        {"path": "old.py", "operation": "rename_from"},
+                        {"path": "new.py", "operation": "rename_to"},
+                    ],
+                    "max_attempts": 1,
+                },
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not res_rf.ok and "declared 'rename_from' but file was not deleted" in res_rf.output
+        assert GitSandbox.main_commit(repo_rf) == head_rf
+
+        # 1d. `rename_to` overwriting an existing file -> REJECTED
+        repo_rt = tmp_path / "projects/rename_to_overwrite"
+        _init_git_repo(repo_rt, {"old.py": "O = 1\n", "existing_dst.py": "D = 1\n"})
+        head_rt = GitSandbox.main_commit(repo_rt)
+        reg_rt = ToolRegistry()
+        register_coding_repo_tool(
+            reg_rt,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(
+                ops=(FileOp(op="delete", path="old.py"), FileOp(op="write", path="existing_dst.py", content="O = 1\n"))
+            ),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        res_rt = ToolExecutor(reg_rt, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="op-ren-to-ov",
+                tool_name="coding_repo",
+                arguments={
+                    "repo_path": str(repo_rt),
+                    "goal": "rename old.py to existing_dst.py",
+                    "target_paths": ["old.py", "existing_dst.py"],
+                    "target_operations": [
+                        {"path": "old.py", "operation": "rename_from"},
+                        {"path": "existing_dst.py", "operation": "rename_to"},
+                    ],
+                    "max_attempts": 1,
+                },
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        assert not res_rt.ok and "declared 'rename_to' but overwrote existing file" in res_rt.output
+        assert GitSandbox.main_commit(repo_rt) == head_rt
+
+        # 2. `SpecBundle.digest()` MUST differ when `target_operations` differs (same goal & target_paths).
+        from daedalus.harness.tools.coding_repo import _build_bundle
+
+        b_mod = _build_bundle(
+            goal_id="g-same",
+            goal="update file",
+            target_paths=("app.py",),
+            target_operations=(("app.py", "modify"),),
+            test_command="",
+            isolation="host-process",
+        )
+        b_del = _build_bundle(
+            goal_id="g-same",
+            goal="update file",
+            target_paths=("app.py",),
+            target_operations=(("app.py", "delete"),),
+            test_command="",
+            isolation="host-process",
+        )
+        assert b_mod.digest() != b_del.digest()
+
+        # 3. File mode drift (`100644` -> `100755`) introduced during commit MUST block promotion!
+        repo_mode = tmp_path / "projects/mode_drift"
+        _init_git_repo(repo_mode, {"run.py": "print('v1')\n"})
+        head_mode = GitSandbox.main_commit(repo_mode)
+        reg_mode = ToolRegistry()
+        register_coding_repo_tool(
+            reg_mode,
+            store=store,
+            blob_store=blobs,
+            worker_provider=lambda _r, _g: ScriptedWorker(ops=(FileOp(op="write", path="run.py", content="print('v2')\n"),)),
+            allowed_repo_roots=(tmp_path / "projects",),
+            isolation="host-process",
+        )
+        real_commit = GitSandbox.commit
+
+        def _chmod_during_commit(self_sb: GitSandbox, message: str) -> str:
+            (self_sb.worktree_path / "run.py").chmod(0o755)
+            return real_commit(self_sb, message)
+
+        monkeypatch.setattr(GitSandbox, "commit", _chmod_during_commit)
+        res_mode = ToolExecutor(reg_mode, ActionPolicyEngine(), blob_store=blobs).execute(
+            ToolCall(
+                call_id="op-mode-drift",
+                tool_name="coding_repo",
+                arguments={"repo_path": str(repo_mode), "goal": "update run.py", "target_paths": ["run.py"], "max_attempts": 1},
+            ),
+            constraints=MissionConstraints(allowed_tools=("coding_repo",)),
+        )
+        monkeypatch.undo()
+        assert not res_mode.ok and "committed blob digest mismatch (mode/content)" in res_mode.output
+        assert GitSandbox.main_commit(repo_mode) == head_mode
+

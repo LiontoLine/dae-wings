@@ -71,6 +71,7 @@ def _build_bundle(
     goal_id: str,
     goal: str,
     target_paths: tuple[str, ...],
+    target_operations: tuple[tuple[str, str], ...] = (),
     test_command: str,
     isolation: str,
     max_files_changed: int = 0,
@@ -92,8 +93,14 @@ def _build_bundle(
             statement=goal,
         )
     )
+    op_invariants = tuple(f"target_op:{op}:{path}" for path, op in sorted(target_operations))
     return SpecBundle(
-        goal=GoalSpec(goal_id=goal_id, objective=goal, acceptance_criteria=(criteria,)),
+        goal=GoalSpec(
+            goal_id=goal_id,
+            objective=goal,
+            invariants=op_invariants,
+            acceptance_criteria=(criteria,),
+        ),
         plan=PlanSpec(
             plan_id=f"plan-{goal_id}",
             goal_id=goal_id,
@@ -213,11 +220,18 @@ def _check_required_artifacts(
     return missing
 
 
-def _classify_committed_tree_changes(worktree: Path, commit_sha: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """Inspect the actual committed Git tree (`--no-renames`) and fail closed if Git inspection fails (`P1.2`)."""
+def _classify_committed_tree_changes(
+    worktree: Path,
+    commit_sha: str,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], dict[str, str]]:
+    """Inspect the actual committed Git tree (`--raw --no-renames`) and fail closed on Git errors (`P1.2`).
+
+    Returns `(created, modified, deleted, committed_modes)` where `committed_modes` maps each
+    created/modified path to its 6-digit Git tree mode (e.g. `100644` or `100755`).
+    """
     res = _git(
         worktree,
-        ["-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", commit_sha],
+        ["-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--raw", "--no-renames", "-r", commit_sha],
         check=False,
     )
     if not res.ok:
@@ -225,29 +239,75 @@ def _classify_committed_tree_changes(worktree: Path, commit_sha: str) -> tuple[t
     created: list[str] = []
     modified: list[str] = []
     deleted: list[str] = []
+    modes: dict[str, str] = {}
     for line in res.stdout.splitlines():
-        parts = line.split("\t", 1)
-        if len(parts) != 2:
+        if "\t" not in line:
             continue
-        code, raw_path = parts[0].strip(), normalize_path(parts[1].strip())
+        meta_part, raw_name = line.split("\t", 1)
+        tokens = meta_part.lstrip(":").split()
+        if len(tokens) < 5:
+            continue
+        new_mode = tokens[1].strip()
+        code = tokens[4].strip()
+        raw_path = normalize_path(raw_name.strip())
         if not raw_path:
             continue
         if code == "A":
             created.append(raw_path)
+            modes[raw_path] = new_mode
         elif code == "D":
             deleted.append(raw_path)
         else:
             modified.append(raw_path)
-    return tuple(sorted(set(created))), tuple(sorted(set(modified))), tuple(sorted(set(deleted)))
+            modes[raw_path] = new_mode
+    return tuple(sorted(set(created))), tuple(sorted(set(modified))), tuple(sorted(set(deleted))), modes
+
+
+def _verify_target_operations_match_tree(
+    target_operations: tuple[tuple[str, str], ...],
+    *,
+    created: tuple[str, ...],
+    modified: tuple[str, ...],
+    deleted: tuple[str, ...],
+) -> list[str]:
+    """Enforce exact 1:1 correspondence between every declared structured operation and actual Git tree changes (`P1.1`)."""
+    created_set = set(created)
+    modified_set = set(modified)
+    deleted_set = set(deleted)
+    violations: list[str] = []
+    for path, op in target_operations:
+        if op == "create":
+            if path in modified_set:
+                violations.append(f"operation mismatch for {path}: declared 'create' but overwrote existing file")
+            elif path not in created_set:
+                violations.append(f"operation mismatch for {path}: declared 'create' but file was not created")
+        elif op == "modify":
+            if path in created_set:
+                violations.append(f"operation mismatch for {path}: declared 'modify' but created a brand-new file")
+            elif path in deleted_set:
+                violations.append(f"operation mismatch for {path}: declared 'modify' but file was deleted")
+            elif path not in modified_set:
+                violations.append(f"operation mismatch for {path}: declared 'modify' but file was not modified")
+        elif op in {"delete", "rename_from"}:
+            if path not in deleted_set:
+                violations.append(f"operation mismatch for {path}: declared '{op}' but file was not deleted")
+        elif op == "rename_to":
+            if path in modified_set:
+                violations.append(f"operation mismatch for {path}: declared 'rename_to' but overwrote existing file")
+            elif path not in created_set:
+                violations.append(f"operation mismatch for {path}: declared 'rename_to' but new file was not created")
+    return violations
 
 
 def _verify_committed_tree_matches_candidate(
     worktree: Path,
     commit_sha: str,
     expected_digests: dict[str, str],
+    *,
+    target_operations: tuple[tuple[str, str], ...] = (),
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """Verify the actual committed Git tree matches the verified candidate byte-for-byte BEFORE promotion (`P1.2`)."""
-    created, modified, deleted = _classify_committed_tree_changes(worktree, commit_sha)
+    """Verify the actual committed Git tree matches verified bytes, file modes, and declared operations BEFORE promotion (`P1.1`/`P1.2`)."""
+    created, modified, deleted, committed_modes = _classify_committed_tree_changes(worktree, commit_sha)
     committed_paths = set(created) | set(modified) | set(deleted)
     expected_paths = set(expected_digests.keys())
     if committed_paths != expected_paths:
@@ -269,10 +329,20 @@ def _verify_committed_tree_matches_candidate(
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"failed to read committed blob {commit_sha}:{rel}: {err}")
         actual_sha = hashlib.sha256(proc.stdout).hexdigest()
-        if expected_digests.get(rel) != actual_sha:
+        actual_sig = f"{committed_modes.get(rel, '100644')}:{actual_sha}"
+        if expected_digests.get(rel) != actual_sig:
             raise RuntimeError(
-                f"committed blob digest mismatch for {rel!r}: commit does not match verified candidate"
+                f"committed blob digest mismatch (mode/content) for {rel!r}: commit does not match verified candidate"
             )
+    if target_operations:
+        op_errors = _verify_target_operations_match_tree(
+            target_operations,
+            created=created,
+            modified=modified,
+            deleted=deleted,
+        )
+        if op_errors:
+            raise RuntimeError("; ".join(op_errors))
     return created, modified, deleted
 
 
@@ -297,14 +367,15 @@ def _check_basic_syntax(worktree: Path, changed_paths: tuple[str, ...]) -> list[
 
 
 def _snapshot_candidate_digests(worktree: Path, paths: tuple[str, ...]) -> dict[str, str]:
-    """Hash exact bytes (or symlink target) of every candidate path so post-test mutation cannot slip into promotion."""
+    """Hash exact bytes AND executable mode bit (`100644`/`100755`) of every candidate path."""
     digests: dict[str, str] = {}
     for rel in sorted(set(paths)):
         p = worktree / rel
         if p.is_symlink():
             digests[rel] = f"<symlink:{os.readlink(p)}>"
         elif p.is_file():
-            digests[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+            mode = "100755" if (p.stat().st_mode & 0o111) else "100644"
+            digests[rel] = f"{mode}:{hashlib.sha256(p.read_bytes()).hexdigest()}"
         else:
             digests[rel] = "<absent>"
     return digests
@@ -350,6 +421,7 @@ class LocalWorktreeCodingBackend:
             goal_id=goal_id,
             goal=request.goal,
             target_paths=safe_targets,
+            target_operations=safe_ops,
             test_command=request.test_command,
             isolation=request.isolation or self._isolation,
             max_files_changed=request.max_files_changed,
@@ -572,6 +644,7 @@ class LocalWorktreeCodingBackend:
                         sandbox.worktree_path,
                         commit_sha,
                         pre_commit_digests,
+                        target_operations=safe_ops,
                     )
                 except RuntimeError as verify_err:
                     notes.append(f"attempt {attempt}: committed tree verification blocked promotion: {verify_err}")
