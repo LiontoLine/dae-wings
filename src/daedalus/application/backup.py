@@ -402,6 +402,21 @@ def _fence_restored_external_actions(*, primary_db: Path, workspace_root: Path) 
                     """,
                     (now_iso,),
                 )
+                # P1.3: Explicitly annotate restored AWAITING_APPROVAL actions so operators must verify
+                # the external side effect did not already occur before re-approving.
+                pconn.execute(
+                    """
+                    UPDATE tool_outbox
+                    SET error = CASE
+                            WHEN error LIKE 'restored_from_backup:%' THEN error
+                            WHEN error = '' THEN 'restored_from_backup: 历史备份恢复的待审批动作，请先核对外部系统是否已执行'
+                            ELSE 'restored_from_backup: ' || error
+                        END,
+                        updated_at = ?
+                    WHERE status = 'AWAITING_APPROVAL'
+                    """,
+                    (now_iso,),
+                )
                 pconn.commit()
         finally:
             pconn.close()
@@ -489,6 +504,131 @@ def _stage_restore_bundle(
     return staged_db
 
 
+RESTORE_JOURNAL_NAME = ".restore-journal.json"
+
+
+def _write_restore_journal(journal_path: Path, payload: dict[str, object]) -> None:
+    tmp = journal_path.with_name(journal_path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(journal_path)
+
+
+def _rollback_restore_plan(
+    *,
+    installed_paths: list[Path],
+    moved_pairs: list[tuple[Path, Path]],
+) -> list[str]:
+    """Deterministically undo a partial restore swap and report EVERY rollback error (never silently swallow)."""
+    errors: list[str] = []
+    for inst in reversed(installed_paths):
+        try:
+            if inst.is_dir() and not inst.is_symlink():
+                shutil.rmtree(inst)
+            elif inst.exists() or inst.is_symlink():
+                inst.unlink()
+            # Opening an installed SQLite DB during verification may recreate `-wal`/`-shm` sidecars;
+            # remove them before restoring the original aside sidecars.
+            if inst.suffix == ".db":
+                for suffix in ("-wal", "-shm"):
+                    sidecar = inst.with_name(inst.name + suffix)
+                    if sidecar.exists() or sidecar.is_symlink():
+                        sidecar.unlink()
+        except OSError as exc:
+            errors.append(f"remove installed {inst}: {exc}")
+    for orig_live, aside_path in reversed(moved_pairs):
+        try:
+            if aside_path.exists() and not orig_live.exists():
+                orig_live.parent.mkdir(parents=True, exist_ok=True)
+                aside_path.rename(orig_live)
+            elif aside_path.exists() and orig_live.exists():
+                errors.append(f"cannot restore {orig_live}: destination still exists alongside {aside_path}")
+        except OSError as exc:
+            errors.append(f"restore aside {aside_path} -> {orig_live}: {exc}")
+    return errors
+
+
+def reconcile_interrupted_restore(workspace_root: Path) -> dict[str, object]:
+    """Detect and automatically recover an interrupted restore transaction on startup (`P0.2`).
+
+    - If no `.restore-journal.json` exists: no-op.
+    - If `phase in {'swapping', 'verifying'}` (process crashed/killed mid-restore): automatically rolls back
+      partially-installed files and restores every `.replaced-*` aside file back to its live path.
+    - If rollback fails OR the journal is unreadable / already `rollback_incomplete`: FAILS CLOSED with
+      `BackupError` so the runtime refuses to dispatch against a mixed workspace state.
+    """
+    root = Path(workspace_root).resolve()
+    journal_path = root / RESTORE_JOURNAL_NAME
+    if not journal_path.exists():
+        return {"recovered": False, "status": "clean"}
+    try:
+        raw = json.loads(journal_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("journal root must be a JSON object")
+    except (OSError, ValueError) as exc:
+        raise BackupError(
+            f"corrupted restore journal at {journal_path}; manual recovery required before starting runtime: {exc}",
+            path=str(journal_path),
+        ) from exc
+
+    phase = str(raw.get("phase") or "")
+    if phase == "rollback_incomplete":
+        prev_errs = raw.get("rollback_errors") or []
+        raise BackupError(
+            f"incomplete restore rollback recorded in {journal_path} ({prev_errs}); manual recovery required",
+            path=str(journal_path),
+        )
+    if phase not in {"swapping", "verifying"}:
+        raise BackupError(
+            f"unrecognized restore journal phase {phase!r} at {journal_path}; manual recovery required",
+            path=str(journal_path),
+        )
+
+    entries = raw.get("entries")
+    if not isinstance(entries, list):
+        raise BackupError(f"invalid restore journal entries at {journal_path}", path=str(journal_path))
+
+    # Any entry whose live path exists AND whose aside path exists (or whose staged path is already gone)
+    # was moved/installed before the crash and must be rolled back to the pre-restore state.
+    installed_paths: list[Path] = []
+    moved_pairs: list[tuple[Path, Path]] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        live = Path(str(item.get("live") or ""))
+        aside = Path(str(item.get("aside") or ""))
+        staged = str(item.get("staged") or "")
+        had_live = bool(item.get("had_live", False))
+        if aside.exists():
+            moved_pairs.append((live, aside))
+            if live.exists():
+                installed_paths.append(live)
+        elif not had_live and staged and live.exists() and not Path(staged).exists():
+            installed_paths.append(live)
+
+    rollback_errors = _rollback_restore_plan(installed_paths=installed_paths, moved_pairs=moved_pairs)
+    if rollback_errors:
+        raw["phase"] = "rollback_incomplete"
+        raw["rollback_errors"] = rollback_errors
+        _write_restore_journal(journal_path, raw)
+        raise BackupError(
+            f"interrupted restore recovery failed ({'; '.join(rollback_errors)}); journal preserved at {journal_path}",
+            path=str(journal_path),
+        )
+
+    staging_str = str(raw.get("staging_root") or "").strip()
+    if staging_str:
+        staging_p = Path(staging_str)
+        if staging_p.exists() and staging_p.parent == root and staging_p.name.startswith(".restore-staging-"):
+            shutil.rmtree(staging_p, ignore_errors=True)
+    journal_path.unlink(missing_ok=True)
+    return {
+        "recovered": True,
+        "status": "rolled_back_interrupted_restore",
+        "restored_count": len(moved_pairs),
+        "removed_installed_count": len(installed_paths),
+    }
+
+
 def _swap_staged_into_workspace(
     workspace: WorkspaceSettings,
     *,
@@ -496,78 +636,100 @@ def _swap_staged_into_workspace(
     staged_db: Path,
     has_companions: bool,
     stamp: str,
-) -> str:
-    """Swap staged files into the live workspace with automatic rollback if any swap step fails (`P0.2`)."""
+) -> tuple[str, list[Path], list[tuple[Path, Path]], Path]:
+    """Swap staged files into the live workspace with a crash-safe persistent journal and truthful rollback (`P0.2`)."""
     root = workspace.root_path
     target = workspace.database_path
     aside_db = target.with_name(f"daedalus.db.replaced-{stamp}")
+    journal_path = root / RESTORE_JOURNAL_NAME
+
+    # Build the complete deterministic swap plan BEFORE mutating any live file so a crash at any byte is recoverable.
+    plan: list[tuple[Path, Path, Path | None]] = [
+        (target, aside_db, staged_db),
+    ]
+    for suffix in ("-wal", "-shm"):
+        plan.append((target.with_name(target.name + suffix), aside_db.with_name(aside_db.name + suffix), None))
+    if has_companions:
+        for rel in ("mobile/mobile.db", "radar/radar.db"):
+            live_db = root / rel
+            aside_c = live_db.with_name(f"{live_db.name}.replaced-{stamp}")
+            staged_c = staging_root / rel
+            plan.append((live_db, aside_c, staged_c if staged_c.is_file() else None))
+            for suffix in ("-wal", "-shm"):
+                plan.append((live_db.with_name(live_db.name + suffix), aside_c.with_name(aside_c.name + suffix), None))
+        dev_live = root / ".service" / "mobile_devices.json"
+        dev_staged = staging_root / ".service" / "mobile_devices.json"
+        plan.append(
+            (
+                dev_live,
+                dev_live.with_name(f"{dev_live.name}.replaced-{stamp}"),
+                dev_staged if dev_staged.is_file() else None,
+            )
+        )
+        for rel in ("blobs", ".dots_pending"):
+            dir_live = root / rel
+            dir_staged = staging_root / rel
+            plan.append(
+                (
+                    dir_live,
+                    dir_live.with_name(f"{dir_live.name}.replaced-{stamp}"),
+                    dir_staged if dir_staged.is_dir() else None,
+                )
+            )
+
+    journal_data: dict[str, object] = {
+        "stamp": stamp,
+        "phase": "swapping",
+        "staging_root": str(staging_root),
+        "created_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "entries": [
+            {
+                "live": str(live),
+                "aside": str(aside),
+                "staged": str(staged) if staged is not None else "",
+                "had_live": live.exists(),
+            }
+            for live, aside, staged in plan
+        ],
+    }
+    _write_restore_journal(journal_path, journal_data)
+
     moved_pairs: list[tuple[Path, Path]] = []
     installed_paths: list[Path] = []
     moved = ""
 
-    def _move_aside(live: Path, aside: Path) -> None:
-        if live.exists():
-            live.rename(aside)
-            moved_pairs.append((live, aside))
-
-    def _install_path(src: Path, dst: Path) -> None:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        src.rename(dst)
-        installed_paths.append(dst)
-
     try:
-        if target.exists():
-            _move_aside(target, aside_db)
-            moved = str(aside_db)
-        for suffix in ("-wal", "-shm"):
-            sidecar = target.with_name(target.name + suffix)
-            _move_aside(sidecar, aside_db.with_name(aside_db.name + suffix))
-        _install_path(staged_db, target)
-
-        if has_companions:
-            for rel in ("mobile/mobile.db", "radar/radar.db"):
-                live_db = root / rel
-                aside_c = live_db.with_name(f"{live_db.name}.replaced-{stamp}")
-                _move_aside(live_db, aside_c)
-                for suffix in ("-wal", "-shm"):
-                    _move_aside(live_db.with_name(live_db.name + suffix), aside_c.with_name(aside_c.name + suffix))
-                staged_c = staging_root / rel
-                if staged_c.is_file():
-                    _install_path(staged_c, live_db)
-
-            dev_live = root / ".service" / "mobile_devices.json"
-            _move_aside(dev_live, dev_live.with_name(f"{dev_live.name}.replaced-{stamp}"))
-            dev_staged = staging_root / ".service" / "mobile_devices.json"
-            if dev_staged.is_file():
-                _install_path(dev_staged, dev_live)
-                try:
-                    dev_live.chmod(0o600)
-                except OSError:
-                    pass
-
-            for rel in ("blobs", ".dots_pending"):
-                dir_live = root / rel
-                _move_aside(dir_live, dir_live.with_name(f"{dir_live.name}.replaced-{stamp}"))
-                dir_staged = staging_root / rel
-                if dir_staged.is_dir():
-                    _install_path(dir_staged, dir_live)
+        for live, aside, staged in plan:
+            if live.exists():
+                live.rename(aside)
+                moved_pairs.append((live, aside))
+                if live == target:
+                    moved = str(aside)
+            if staged is not None and staged.exists():
+                live.parent.mkdir(parents=True, exist_ok=True)
+                staged.rename(live)
+                installed_paths.append(live)
+                if live.name == "mobile_devices.json":
+                    try:
+                        live.chmod(0o600)
+                    except OSError:
+                        pass
+        journal_data["phase"] = "verifying"
+        _write_restore_journal(journal_path, journal_data)
     except Exception as swap_err:
-        for inst in reversed(installed_paths):
-            try:
-                if inst.is_dir():
-                    shutil.rmtree(inst, ignore_errors=True)
-                elif inst.exists():
-                    inst.unlink()
-            except OSError:
-                pass
-        for orig_live, aside_path in reversed(moved_pairs):
-            try:
-                if aside_path.exists() and not orig_live.exists():
-                    aside_path.rename(orig_live)
-            except OSError:
-                pass
+        rollback_errors = _rollback_restore_plan(installed_paths=installed_paths, moved_pairs=moved_pairs)
+        if rollback_errors:
+            journal_data["phase"] = "rollback_incomplete"
+            journal_data["rollback_errors"] = rollback_errors
+            _write_restore_journal(journal_path, journal_data)
+            raise BackupError(
+                f"restore swap failed ({swap_err}) AND rollback was incomplete ({'; '.join(rollback_errors)}); "
+                f"manual recovery required (journal preserved at {journal_path})",
+                path=str(target),
+            ) from swap_err
+        journal_path.unlink(missing_ok=True)
         raise BackupError(f"restore swap failed and was rolled back cleanly: {swap_err}", path=str(target)) from swap_err
-    return moved
+    return moved, installed_paths, moved_pairs, journal_path
 
 
 def _prune_old_backups(root: Path, *, max_keep: int) -> int:
@@ -733,6 +895,7 @@ def restore_backup(
             path=str(workspace.root_path),
         )
     try:
+        reconcile_interrupted_restore(workspace.root_path)
         candidate = Path(source).expanduser()
         if candidate.is_dir():
             candidate = candidate / "daedalus.db"
@@ -756,6 +919,7 @@ def restore_backup(
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
         staging_root = workspace.root_path / f".restore-staging-{stamp}"
         has_companions = _has_companion_manifest(candidate.parent)
+        keep_staging = False
         try:
             staged_db = _stage_restore_bundle(
                 workspace,
@@ -764,21 +928,43 @@ def restore_backup(
                 staging_root=staging_root,
                 has_companions=has_companions,
             )
-            moved = _swap_staged_into_workspace(
+            moved, installed_paths, moved_pairs, journal_path = _swap_staged_into_workspace(
                 workspace,
                 staging_root=staging_root,
                 staged_db=staged_db,
                 has_companions=has_companions,
                 stamp=stamp,
             )
+            restored = _verify(target)
+            if not restored.verified:
+                rollback_errors = _rollback_restore_plan(installed_paths=installed_paths, moved_pairs=moved_pairs)
+                if rollback_errors:
+                    keep_staging = True
+                    try:
+                        jdata = json.loads(journal_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        jdata = {"stamp": stamp}
+                    jdata["phase"] = "rollback_incomplete"
+                    jdata["rollback_errors"] = rollback_errors
+                    _write_restore_journal(journal_path, jdata)
+                    raise BackupError(
+                        f"the restored database failed verification AND rollback was incomplete ({'; '.join(rollback_errors)}); "
+                        f"journal preserved at {journal_path}",
+                        path=str(target),
+                    )
+                journal_path.unlink(missing_ok=True)
+                raise BackupError(
+                    "the restored database failed post-swap verification and was rolled back cleanly",
+                    path=str(target),
+                )
+            journal_path.unlink(missing_ok=True)
+        except BackupError:
+            if (workspace.root_path / RESTORE_JOURNAL_NAME).exists():
+                keep_staging = True
+            raise
         finally:
-            shutil.rmtree(staging_root, ignore_errors=True)
-        restored = _verify(target)
-        if not restored.verified:
-            raise BackupError(
-                f"the restored database does not verify; the previous one is still at {moved or '<none>'}",
-                path=str(target),
-            )
+            if not keep_staging:
+                shutil.rmtree(staging_root, ignore_errors=True)
         logger.info("restored %d events from %s", restored.events, candidate)
         return RestoreResult(
             restored_from=str(candidate),

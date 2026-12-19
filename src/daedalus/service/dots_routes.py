@@ -118,6 +118,7 @@ class ApproveOutboxRequest(BaseModel):
     expected_args_digest: str = Field(default="", max_length=128)
     auto_resume: bool = True
     wait: bool = False
+    confirm_restored: bool = False
 
 
 class RejectOutboxRequest(BaseModel):
@@ -579,6 +580,7 @@ def dots_router(state: Any) -> APIRouter:
             expected_args_digest=body.expected_args_digest,
             auto_resume=body.auto_resume,
             wait=body.wait,
+            confirm_restored=body.confirm_restored,
         )
 
     @router.post("/approvals/{outbox_id}/reject")

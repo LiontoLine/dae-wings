@@ -1437,8 +1437,19 @@ def test_final_stage1_atomic_staging_restore_rollback_corrupt_blob_and_dots_pend
             assert restored_call is not None and restored_call.tool_name == "publish_note"
             pending_rows = rt2.list_approvals(mission_id=mission.mission_id, status=OutboxStatus.AWAITING_APPROVAL.value)
             assert len(pending_rows) == 1
+            assert pending_rows[0]["restored_from_backup"] is True
+            assert "历史备份恢复" in pending_rows[0]["approval_warning"]
             sig = id2.sign("owner", pending_rows[0]["sign_subject"])
-            appr_res = rt2.approve_outbox(pending_outbox_id, approved_by="owner", signature=sig, auto_resume=True, wait=True)
+            with pytest.raises(DotsRuntimeError, match="restored from a historical backup"):
+                rt2.approve_outbox(pending_outbox_id, approved_by="owner", signature=sig, auto_resume=True, wait=True)
+            appr_res = rt2.approve_outbox(
+                pending_outbox_id,
+                approved_by="owner",
+                signature=sig,
+                auto_resume=True,
+                wait=True,
+                confirm_restored=True,
+            )
             assert appr_res["resumed"]["result"]["status"] == RunState.COMPLETED.value
             assert published_output.read_text(encoding="utf-8") == "Approved after backup restore!\n"
         finally:

@@ -18,7 +18,13 @@ from pydantic import BaseModel, Field
 
 from daedalus import __version__
 from daedalus.application import model_settings
-from daedalus.application.backup import BackupError, create_backup, list_backups, restore_backup
+from daedalus.application.backup import (
+    BackupError,
+    create_backup,
+    list_backups,
+    reconcile_interrupted_restore,
+    restore_backup,
+)
 from daedalus.application.coding_worker import build_model_worker
 from daedalus.application.identity import OwnerRegistry
 from daedalus.application.observability import configure_logging, get_logger
@@ -97,6 +103,7 @@ class ServiceState:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         settings.ensure_directories()
+        reconcile_interrupted_restore(settings.workspace.root_path)
         self.store = EventStore(settings.workspace.database_path)
         self.identity = OwnerRegistry(store=self.store, required=settings.identity.required)
         self.dispatcher = _ServiceDispatcher()

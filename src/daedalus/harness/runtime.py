@@ -378,6 +378,14 @@ class DotsRuntime:
             instance_id=self.instance_id,
         )
         self.has_workspace_writer_lock = self._writer_lock.try_acquire()
+        if self.has_workspace_writer_lock:
+            from daedalus.application.backup import reconcile_interrupted_restore
+
+            try:
+                reconcile_interrupted_restore(self.workspace_root)
+            except Exception:
+                self._writer_lock.release()
+                raise
         self._reconciled_on_ownership = False
         self.missions = MissionManager(store, self.blob_store, outbox=self.outbox)
         self.memory = PersonalMemoryStore(store)
@@ -2158,6 +2166,7 @@ class DotsRuntime:
     def _describe_outbox_record(self, rec: OutboxRecord) -> dict[str, Any]:
         pending_call, auth_snapshot = self._load_pending_envelope(rec.outbox_id)
         preview = redact(pending_call.arguments) if pending_call is not None else {}
+        restored_from_backup = rec.status is OutboxStatus.AWAITING_APPROVAL and rec.error.startswith("restored_from_backup:")
         return {
             "outbox_id": rec.outbox_id,
             "idempotency_key": rec.idempotency_key,
@@ -2174,6 +2183,12 @@ class DotsRuntime:
             "arguments_preview": preview,
             "auth_snapshot": auth_snapshot,
             "error": rec.error,
+            "restored_from_backup": restored_from_backup,
+            "approval_warning": (
+                "此待审批动作来自历史备份恢复，请先核对外部系统是否已执行，确认未执行后再批准。"
+                if restored_from_backup
+                else ""
+            ),
             "created_at": rec.created_at,
             "executed_at": rec.executed_at,
             "updated_at": rec.updated_at,
@@ -2211,6 +2226,7 @@ class DotsRuntime:
         expected_args_digest: str = "",
         auto_resume: bool = True,
         wait: bool = False,
+        confirm_restored: bool = False,
     ) -> dict[str, Any]:
         self._ensure_workspace_writer_ownership()
         record = self.outbox.get(outbox_id)
@@ -2218,6 +2234,11 @@ class DotsRuntime:
             raise DotsApprovalNotFound(f"unknown outbox approval {outbox_id!r}")
         if record.status is not OutboxStatus.AWAITING_APPROVAL:
             raise OutboxError(f"outbox {outbox_id!r} is {record.status.value}, not AWAITING_APPROVAL")
+        if record.error.startswith("restored_from_backup:") and not confirm_restored:
+            raise DotsRuntimeError(
+                f"outbox {outbox_id!r} was restored from a historical backup; verify the external side effect "
+                "did not already occur and pass confirm_restored=True to approve"
+            )
         if expected_args_digest and expected_args_digest.strip() != record.args_digest:
             raise OutboxError(f"args_digest mismatch for {outbox_id!r}; refusing tampered approval")
 

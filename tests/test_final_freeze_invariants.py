@@ -1,0 +1,371 @@
+# ruff: noqa: RUF001
+"""Final pre-freeze closure invariants: mission-level cancel exclusivity, restore crash journal,
+structured Git operation acceptance, and cross-session long-instruction fidelity."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from daedalus.application.backup import (
+    RESTORE_JOURNAL_NAME,
+    BackupError,
+    create_backup,
+    reconcile_interrupted_restore,
+    restore_backup,
+)
+from daedalus.application.coding_worker import FileOp, ScriptedWorker
+from daedalus.application.identity import OwnerRegistry
+from daedalus.config import Settings, WorkspaceSettings
+from daedalus.domain.fsm import RunState
+from daedalus.errors import DaedalusError
+from daedalus.harness.contracts import (
+    ActionRiskLevel,
+    MissionConstraints,
+    OutboxStatus,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+)
+from daedalus.harness.handoff import MissionManager
+from daedalus.harness.outbox import OutboxError, ToolOutbox
+from daedalus.harness.policy import ActionPolicyEngine
+from daedalus.harness.runtime import DotsRuntime
+from daedalus.harness.tools.coding_repo import register_coding_repo_tool
+from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
+from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
+from daedalus.infrastructure.git_sandbox import GitSandbox, init_repo, initial_commit
+from daedalus.infrastructure.store.event_store import EventStore
+from daedalus.service.app import create_app
+from tests.harness.helpers import ScriptedModel
+
+
+def _init_git_repo(repo: Path, files: dict[str, str]) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    init_repo(repo)
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    initial_commit(repo, "init")
+
+
+# =============================================================================
+# Stage 1: Mission-level Cancel Exclusivity (`P0.1`) & Restore Crash Journal (`P0.2`)
+# =============================================================================
+
+
+def test_p01_mission_cancel_blocks_both_outbox_and_local_write_tools_atomically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0.1:
+    1. Cancelling a mission at `MissionManager.cancel_mission()` immediately blocks BOTH Outbox L3 tools
+       AND non-outbox local write tools (`REVERSIBLE_LOCAL`) inside the SQLite transaction — even BEFORE
+       per-row outbox cleanup runs!
+    2. A stale session that lost ownership of its mission cannot dispatch tools.
+    3. An unexpected `OutboxError` during `record_outcome()` is NEVER silently swallowed.
+    """
+    with EventStore(tmp_path / "mission_cancel_race.db") as store:
+        blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+        outbox = ToolOutbox(store, blobs)
+        missions = MissionManager(store, blobs, outbox=outbox)
+
+        # Part A: Deterministic check — cancel mission ONLY (do NOT touch outbox rows yet!).
+        # Neither an approved PENDING L3 outbox tool NOR a non-outbox L1 local write tool may execute.
+        m1 = missions.create_mission(objective="测试任务级取消", title="取消互斥")
+        s1, _ = missions.start_session(m1.mission_id, actor="owner")
+        invocations = {"l3": 0, "l1": 0}
+
+        reg = ToolRegistry()
+        l3_spec = ToolSpec(
+            name="ext_notify",
+            description="L3 external notify",
+            risk_level=ActionRiskLevel.PRIVILEGED_IRREVERSIBLE,
+            input_schema={"type": "object", "properties": {"msg": {"type": "string"}}, "required": ["msg"]},
+        )
+        l1_spec = ToolSpec(
+            name="local_write",
+            description="L1 local write",
+            risk_level=ActionRiskLevel.REVERSIBLE_LOCAL,
+            input_schema={"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+        )
+        reg.register(
+            l3_spec,
+            lambda _a: (invocations.__setitem__("l3", invocations["l3"] + 1) or ToolResult(call_id="", tool_name="ext_notify", ok=True, output="ok")),
+        )
+        reg.register(
+            l1_spec,
+            lambda _a: (invocations.__setitem__("l1", invocations["l1"] + 1) or ToolResult(call_id="", tool_name="local_write", ok=True, output="ok")),
+        )
+        executor = ToolExecutor(reg, ActionPolicyEngine(), outbox=outbox, blob_store=blobs)
+
+        l3_call = ToolCall(call_id="c-l3", tool_name="ext_notify", arguments={"msg": "should-not-send"})
+        prep = outbox.prepare(
+            l3_call,
+            l3_spec,
+            mission_id=m1.mission_id,
+            session_id=s1.session_id,
+            turn=1,
+            tainted_context=False,
+            require_approval=True,
+        )
+        outbox.approve_and_claim(
+            prep.record.outbox_id,
+            approval_id="appr-m1",
+            expected_args_digest=l3_call.args_digest(),
+        )
+
+        # Cancel ONLY the mission (simulating the window BEFORE per-row outbox cleanup runs!).
+        missions.cancel_mission(m1.mission_id, actor="owner", reason="user_stop")
+
+        res_l3 = executor.execute(
+            l3_call,
+            constraints=MissionConstraints(allowed_tools=("ext_notify", "local_write")),
+            mission_id=m1.mission_id,
+            session_id=s1.session_id,
+            turn=1,
+            approved_outbox_id=prep.record.outbox_id,
+        )
+        assert not res_l3.ok and "CANCELLED" in res_l3.error
+        assert invocations["l3"] == 0
+
+        res_l1 = executor.execute(
+            ToolCall(call_id="c-l1", tool_name="local_write", arguments={"path": "drafts/x.md"}),
+            constraints=MissionConstraints(allowed_tools=("ext_notify", "local_write")),
+            mission_id=m1.mission_id,
+            session_id=s1.session_id,
+            turn=1,
+        )
+        assert not res_l1.ok and "mission_not_executable" in res_l1.error and "CANCELLED" in res_l1.error
+        assert invocations["l1"] == 0
+
+        # Part B: Stale session ownership rejection (s_old tries to run after s_new owns the mission).
+        m2 = missions.create_mission(objective="所有权校验", title="会话所有权")
+        s_old, _ = missions.start_session(m2.mission_id, actor="owner")
+        missions.pause_mission(m2.mission_id, actor="owner", reason="pause")
+        s_new, _ = missions.start_session(m2.mission_id, actor="owner")
+        assert s_old.session_id != s_new.session_id
+        res_stale = executor.execute(
+            ToolCall(call_id="c-stale", tool_name="local_write", arguments={"path": "drafts/y.md"}),
+            constraints=MissionConstraints(allowed_tools=("local_write",)),
+            mission_id=m2.mission_id,
+            session_id=s_old.session_id,
+            turn=1,
+        )
+        assert not res_stale.ok and "no longer owns mission" in res_stale.error
+        assert invocations["l1"] == 0
+
+        # Part C: Real 2-thread race between MissionManager.cancel_mission() and local_write dispatch.
+        for idx in range(15):
+            mr = missions.create_mission(objective=f"并发取消 {idx}", title=f"并发 {idx}")
+            sr, _ = missions.start_session(mr.mission_id, actor="owner")
+            ran = {"n": 0}
+            rr = ToolRegistry()
+            rr.register(
+                l1_spec,
+                lambda _a, _ran=ran: (
+                    _ran.__setitem__("n", _ran["n"] + 1)
+                    or time.sleep(0.001)
+                    or ToolResult(call_id="", tool_name="local_write", ok=True, output="wrote")
+                ),
+            )
+            exr = ToolExecutor(rr, ActionPolicyEngine(), outbox=outbox, blob_store=blobs)
+            bar = threading.Barrier(2)
+            out_r: list[ToolResult] = []
+            errs: list[Exception] = []
+
+            def _do_tool(
+                _b: threading.Barrier = bar,
+                _ex: ToolExecutor = exr,
+                _mid: str = mr.mission_id,
+                _sid: str = sr.session_id,
+                _out: list[ToolResult] = out_r,
+                _errs: list[Exception] = errs,
+            ) -> None:
+                try:
+                    _b.wait()
+                    _out.append(
+                        _ex.execute(
+                            ToolCall(call_id="c-race", tool_name="local_write", arguments={"path": "a.md"}),
+                            constraints=MissionConstraints(allowed_tools=("local_write",)),
+                            mission_id=_mid,
+                            session_id=_sid,
+                            turn=1,
+                        )
+                    )
+                except (RuntimeError, ValueError, OSError, DaedalusError) as exc:  # pragma: no cover
+                    _errs.append(exc)
+
+            def _do_cancel(
+                _b: threading.Barrier = bar,
+                _mid: str = mr.mission_id,
+                _errs: list[Exception] = errs,
+            ) -> None:
+                try:
+                    _b.wait()
+                    missions.cancel_mission(_mid, actor="owner", reason="race_cancel")
+                except (RuntimeError, ValueError, OSError, DaedalusError) as exc:  # pragma: no cover
+                    _errs.append(exc)
+
+            t1 = threading.Thread(target=_do_tool)
+            t2 = threading.Thread(target=_do_cancel)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+            assert not errs
+            assert len(out_r) == 1
+            if not out_r[0].ok:
+                assert ran["n"] == 0
+                assert "mission_not_executable" in out_r[0].error
+            else:
+                assert ran["n"] == 1
+
+        # Part D: Unexpected OutboxError on record_outcome() MUST surface explicitly (never silent pass).
+        m3 = missions.create_mission(objective="持久化失败告警", title="Outbox持久化")
+        s3, _ = missions.start_session(m3.mission_id, actor="owner")
+        c3 = ToolCall(call_id="c-persist", tool_name="ext_notify", arguments={"msg": "persist-check"})
+        p3 = outbox.prepare(
+            c3,
+            l3_spec,
+            mission_id=m3.mission_id,
+            session_id=s3.session_id,
+            turn=1,
+            tainted_context=False,
+            require_approval=True,
+        )
+        outbox.approve_and_claim(p3.record.outbox_id, approval_id="appr-p3", expected_args_digest=c3.args_digest())
+        monkeypatch.setattr(outbox, "record_outcome", lambda *_a, **_kw: (_ for _ in ()).throw(OutboxError("simulated_db_readonly")))
+        res_p3 = executor.execute(
+            c3,
+            constraints=MissionConstraints(allowed_tools=("ext_notify",)),
+            mission_id=m3.mission_id,
+            session_id=s3.session_id,
+            turn=1,
+            approved_outbox_id=p3.record.outbox_id,
+        )
+        monkeypatch.undo()
+        assert not res_p3.ok
+        assert "outbox_persist_failed" in res_p3.error
+        assert "simulated_db_readonly" in res_p3.extra.get("outbox_persist_error", "")
+
+
+def test_p02_interrupted_restore_crash_journal_auto_recovers_and_incomplete_rollback_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0.2:
+    1. A process crash mid-swap leaving `.restore-journal.json` in `phase='swapping'` is AUTOMATICALLY rolled back
+       to the original live DB when the app/runtime starts up (`reconcile_interrupted_restore`).
+    2. A post-swap `_verify(target)` failure automatically rolls back instead of leaving a broken DB live.
+    3. If rollback itself hits an `OSError`, `restore_backup()` MUST NOT claim 'rolled back cleanly'; it preserves
+       `.restore-journal.json` with `phase='rollback_incomplete'` and blocks subsequent runtime startup (fail-closed).
+    """
+    from daedalus.application import backup as backup_mod
+
+    ws_root = tmp_path / "ws_crash_restore"
+    settings = Settings(workspace=WorkspaceSettings(root=str(ws_root)))
+    app = create_app(settings)
+    with TestClient(app) as client:
+        client.post("/api/dots/missions", json={"objective": "备份前原始任务", "title": "原始任务"})
+        bk = create_backup(settings.workspace, label="before-crash")
+        assert bk.verified
+        # Add a post-backup mission to the LIVE workspace so we can distinguish LIVE vs BACKUP bytes!
+        client.post("/api/dots/missions", json={"objective": "备份后新增活数据", "title": "活数据任务"})
+
+    live_db = settings.workspace.database_path
+    with sqlite3.connect(str(live_db)) as conn:
+        live_titles_before = {r[0] for r in conn.execute("SELECT title FROM missions").fetchall()}
+    assert {"原始任务", "活数据任务"} <= live_titles_before
+
+    # 1. Simulate a sudden process crash midway through swap: daedalus.db swapped, journal stuck at `phase="swapping"`.
+    stamp = "20261219T999999"
+    aside_db = live_db.with_name(f"daedalus.db.replaced-{stamp}")
+    staging_dir = ws_root / f".restore-staging-{stamp}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    # Move live DB to aside and put backup DB at live path (half-completed swap!)
+    live_db.rename(aside_db)
+    live_db.write_bytes((Path(bk.path) / "daedalus.db").read_bytes())
+    journal_path = ws_root / RESTORE_JOURNAL_NAME
+    journal_path.write_text(
+        json.dumps(
+            {
+                "stamp": stamp,
+                "phase": "swapping",
+                "staging_root": str(staging_dir),
+                "entries": [
+                    {"live": str(live_db), "aside": str(aside_db), "staged": str(staging_dir / "daedalus.db"), "had_live": True}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Booting the app MUST automatically detect & roll back the interrupted restore BEFORE opening EventStore!
+    app_recovered = create_app(settings)
+    with TestClient(app_recovered) as client2:
+        missions_after = {m["title"] for m in client2.get("/api/dots/missions").json().get("missions", [])}
+        assert "活数据任务" in missions_after
+    assert not journal_path.exists()
+    assert not staging_dir.exists()
+
+    # 2. Simulate post-swap `_verify(target)` failure -> MUST auto-rollback live workspace cleanly!
+    real_verify = backup_mod._verify
+    verify_calls = {"n": 0}
+
+    def _fail_final_verify(path: Path) -> Any:
+        verify_calls["n"] += 1
+        # Call 1 = candidate verify, Call 2 = staged verify, Call 3 = post-swap target verify!
+        res = real_verify(path)
+        if verify_calls["n"] == 3:
+            return backup_mod._Verification(
+                events=res.events,
+                last_event_id=res.last_event_id,
+                schema_version=res.schema_version,
+                integrity="simulated_post_swap_corruption",
+                sequence_ok=False,
+            )
+        return res
+
+    monkeypatch.setattr(backup_mod, "_verify", _fail_final_verify)
+    with pytest.raises(BackupError, match="rolled back cleanly"):
+        restore_backup(settings.workspace, source=bk.path, force=True)
+    monkeypatch.undo()
+    with sqlite3.connect(str(live_db)) as conn:
+        live_titles_after_post_verify = {r[0] for r in conn.execute("SELECT title FROM missions").fetchall()}
+    assert "活数据任务" in live_titles_after_post_verify
+    assert not journal_path.exists()
+
+    # 3. Simulate rollback ITSELF failing -> MUST NOT claim 'rolled back cleanly' AND MUST block startup (fail-closed)!
+    real_rename = Path.rename
+
+    def _fail_swap_and_rollback(self_p: Path, dst_p: Path) -> Path:
+        if ".restore-staging-" in str(self_p) and self_p.name == "blobs":
+            raise OSError("disk full during swap")
+        if ".replaced-" in self_p.name and dst_p.name == "daedalus.db":
+            raise OSError("read-only filesystem during rollback")
+        return real_rename(self_p, dst_p)
+
+    monkeypatch.setattr(Path, "rename", _fail_swap_and_rollback)
+    with pytest.raises(BackupError, match="rollback was incomplete"):
+        restore_backup(settings.workspace, source=bk.path, force=True)
+    monkeypatch.undo()
+
+    assert journal_path.is_file()
+    jdata = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert jdata["phase"] == "rollback_incomplete"
+    assert jdata["rollback_errors"]
+
+    # Runtime / app startup MUST refuse to boot until operator resolves the incomplete rollback journal!
+    with pytest.raises(BackupError, match="incomplete restore rollback"):
+        reconcile_interrupted_restore(ws_root)
+    with pytest.raises(BackupError, match="incomplete restore rollback"):
+        create_app(settings)

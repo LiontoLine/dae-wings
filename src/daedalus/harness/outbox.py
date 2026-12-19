@@ -285,20 +285,81 @@ class ToolOutbox:
             updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             return OutboxRecord.from_row(updated)
 
+    def _assert_mission_session_executable_in_conn(
+        self,
+        connection: Any,
+        *,
+        mission_id: str = "",
+        session_id: str = "",
+        require_running_mission: bool = False,
+    ) -> None:
+        """Enforce mission status & session ownership inside the SQLite write transaction (`P0.1`)."""
+        clean_mid = str(mission_id or "").strip()
+        clean_sid = str(session_id or "").strip()
+        if clean_mid:
+            m_row = connection.execute(
+                "SELECT status, active_session_id FROM missions WHERE mission_id = ?",
+                (clean_mid,),
+            ).fetchone()
+            if m_row is not None:
+                m_status = str(m_row["status"] or "")
+                active_sid = str(m_row["active_session_id"] or "")
+                if require_running_mission:
+                    if m_status != "RUNNING":
+                        raise OutboxError(f"mission {clean_mid} is {m_status}, not RUNNING")
+                elif m_status in {"CANCELLED", "PAUSED", "COMPLETED", "FAILED"}:
+                    raise OutboxError(f"mission {clean_mid} is {m_status}, refusing execution")
+                if clean_sid and active_sid and active_sid != clean_sid and (require_running_mission or m_status == "RUNNING"):
+                    raise OutboxError(
+                        f"session {clean_sid} no longer owns mission {clean_mid} (active={active_sid})"
+                    )
+        if clean_sid:
+            s_row = connection.execute(
+                "SELECT status, mission_id FROM sessions WHERE session_id = ?",
+                (clean_sid,),
+            ).fetchone()
+            if s_row is not None:
+                s_status = str(s_row["status"] or "")
+                s_mid = str(s_row["mission_id"] or "")
+                if s_status != "RUNNING":
+                    raise OutboxError(f"session {clean_sid} is {s_status}, not RUNNING")
+                if clean_mid and s_mid and s_mid != clean_mid:
+                    raise OutboxError(f"session {clean_sid} belongs to mission {s_mid}, not {clean_mid}")
+
+    def assert_mission_session_executable(
+        self,
+        *,
+        mission_id: str = "",
+        session_id: str = "",
+    ) -> None:
+        """Serialized dispatch guard for non-outbox local tools (`P0.1`) using the same SQLite write lock."""
+        if not mission_id and not session_id:
+            return
+        with self.store.transaction() as connection:
+            self._assert_mission_session_executable_in_conn(
+                connection,
+                mission_id=mission_id,
+                session_id=session_id,
+                require_running_mission=True,
+            )
+
     def mark_execution_started(
         self,
         outbox_id: str,
         *,
+        mission_id: str = "",
         session_id: str = "",
         actor: str = "tool_executor",
         expected_tool_name: str = "",
         expected_args_digest: str = "",
         require_approved: bool = False,
+        require_running_mission: bool = False,
     ) -> OutboxRecord:
-        """Atomically verify execution eligibility AND record execution start in one SQLite write transaction (`P0.1`).
+        """Atomically verify mission/session ownership AND outbox eligibility, then mark execution started (`P0.1`).
 
-        Because SQLite `BEGIN IMMEDIATE` strictly serializes this against `cancel_for_mission_cancellation()`
-        and `release_to_awaiting()`, a concurrent cancellation and tool dispatch can never both succeed.
+        Because SQLite `BEGIN IMMEDIATE` strictly serializes this against `MissionManager.cancel_mission()`,
+        `cancel_for_mission_cancellation()`, and `release_to_awaiting()`, a concurrent mission or outbox
+        cancellation can NEVER overlap with a new tool dispatch.
         """
         now = utc_now()
         with self.store.transaction() as connection:
@@ -306,6 +367,14 @@ class ToolOutbox:
             if row is None:
                 raise OutboxError(f"unknown outbox intent: {outbox_id}")
             record = OutboxRecord.from_row(row)
+            eff_mid = str(mission_id or record.mission_id or "").strip()
+            caller_sid = str(session_id or "").strip()
+            self._assert_mission_session_executable_in_conn(
+                connection,
+                mission_id=eff_mid,
+                session_id=caller_sid,
+                require_running_mission=require_running_mission,
+            )
             if record.status is not OutboxStatus.PENDING:
                 raise OutboxError(f"outbox intent {outbox_id} is {record.status.value}, not executable PENDING")
             if expected_tool_name and record.tool_name != expected_tool_name:
@@ -319,7 +388,7 @@ class ToolOutbox:
             self._append_outbox_event(
                 connection,
                 outbox_id=outbox_id,
-                session_id=session_id or record.session_id,
+                session_id=caller_sid or record.session_id,
                 event_type="AuditNote",
                 actor=actor,
                 payload={

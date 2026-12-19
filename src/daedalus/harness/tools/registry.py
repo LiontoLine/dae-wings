@@ -337,10 +337,12 @@ class ToolExecutor:
             try:
                 self.outbox.mark_execution_started(
                     active_outbox_id,
+                    mission_id=mission_id,
                     session_id=session_id,
                     expected_tool_name=spec.name,
                     expected_args_digest=call.args_digest(),
                     require_approved=bool(approved_outbox_id),
+                    require_running_mission=True,
                 )
             except OutboxError as error:
                 return ToolResult(
@@ -349,6 +351,38 @@ class ToolExecutor:
                     ok=False,
                     error=f"outbox_not_executable: {error}",
                 )
+        elif self.outbox is not None and (mission_id or session_id):
+            # Non-outbox tools (e.g. local writes / coding_repo) also check mission & session
+            # ownership inside the serialized SQLite write transaction right before handler dispatch (`P0.1`).
+            try:
+                self.outbox.assert_mission_session_executable(
+                    mission_id=mission_id,
+                    session_id=session_id,
+                )
+            except OutboxError as error:
+                return ToolResult(
+                    call_id=call.call_id,
+                    tool_name=spec.name,
+                    ok=False,
+                    error=f"mission_not_executable: {error}",
+                )
+
+        def _persist_outbox_outcome(result_to_record: ToolResult) -> ToolResult:
+            if not active_outbox_id or self.outbox is None:
+                return result_to_record
+            try:
+                self.outbox.record_outcome(active_outbox_id, result_to_record)
+                return result_to_record
+            except OutboxError as outbox_err:
+                persist_note = f"outbox_persist_failed: {outbox_err}"
+                merged_extra = dict(result_to_record.extra)
+                merged_extra["outbox_persist_error"] = persist_note
+                merged_error = (
+                    f"{result_to_record.error}; {persist_note}"
+                    if result_to_record.error
+                    else persist_note
+                )
+                return replace(result_to_record, ok=False, error=merged_error, extra=merged_extra)
 
         try:
             raw_result = entry.handler(dict(call.arguments))
@@ -359,12 +393,7 @@ class ToolExecutor:
                 ok=False,
                 error=f"boundary_violation: {redact_text(error.message)}",
             )
-            if active_outbox_id and self.outbox is not None:
-                try:
-                    self.outbox.record_outcome(active_outbox_id, final)
-                except OutboxError:
-                    pass
-            return final
+            return _persist_outbox_outcome(final)
         except Exception as error:  # noqa: BLE001 - tool failures must be contained, never crash harness
             final = ToolResult(
                 call_id=call.call_id,
@@ -372,12 +401,7 @@ class ToolExecutor:
                 ok=False,
                 error=f"tool_error: {type(error).__name__}: {redact_text(str(error))[:400]}",
             )
-            if active_outbox_id and self.outbox is not None:
-                try:
-                    self.outbox.record_outcome(active_outbox_id, final)
-                except OutboxError:
-                    pass
-            return final
+            return _persist_outbox_outcome(final)
 
         # Post-processing: redact -> deduplicated blob storage -> bounded truncation -> taint wrap.
         redacted_output = redact_text(raw_result.output)
@@ -412,9 +436,4 @@ class ToolExecutor:
             truncated=truncated,
             extra=extra,
         )
-        if active_outbox_id and self.outbox is not None:
-            try:
-                self.outbox.record_outcome(active_outbox_id, final_result)
-            except OutboxError:
-                pass
-        return final_result
+        return _persist_outbox_outcome(final_result)
