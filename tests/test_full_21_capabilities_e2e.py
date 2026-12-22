@@ -376,15 +376,26 @@ def test_web_fetch_and_browser_tools_egress_ssrf_and_allowlist_closure(tmp_path:
             def interact(self, **kwargs):
                 raise AssertionError("interact not expected in browse test")
 
+        def _fake_dns(host: str) -> list[str]:
+            if host == "docs.example.com":
+                return ["93.184.216.34"]
+            if host == "127.0.0.1":
+                return ["127.0.0.1"]
+            return ["169.254.169.254"]
+
         register_browser_tools(
             registry,
             backend=_StubBrowser(),
             allowed_domains=("docs.example.com",),
             allow_loopback=False,
-            dns_resolver=lambda host: ["93.184.216.34"] if host == "docs.example.com" else ["169.254.169.254"],
+            dns_resolver=_fake_dns,
         )
-        ex_strict = ToolExecutor(registry, ActionPolicyEngine(), blob_store=blobs)
-        ex_loopback = ToolExecutor(registry, ActionPolicyEngine(allow_loopback_egress=True), blob_store=blobs)
+        ex_strict = ToolExecutor(registry, ActionPolicyEngine(dns_resolver=_fake_dns), blob_store=blobs)
+        ex_loopback = ToolExecutor(
+            registry,
+            ActionPolicyEngine(allow_loopback_egress=True, dns_resolver=_fake_dns),
+            blob_store=blobs,
+        )
         constraints = MissionConstraints(
             allowed_tools=("web_fetch", "browser_browse"),
             allowed_egress_domains=("127.0.0.1", "docs.example.com"),
