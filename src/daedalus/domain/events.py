@@ -7,8 +7,9 @@ signal, not something to paper over (Spec §5.3).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 
 from daedalus.domain.canonical import digest_of
 from daedalus.domain.ids import new_id, utc_now

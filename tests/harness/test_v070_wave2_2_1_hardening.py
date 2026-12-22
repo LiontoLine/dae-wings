@@ -1,15 +1,17 @@
-# ruff: noqa: RUF001
 """Wave 2.2.1 regression suite covering security boundaries, global memory isolation,
 manual/auto verification parity, pause-lifecycle cleanup, writer-lock exclusivity,
 CRLF cross-platform hashes, and truncated patrol honesty.
 """
 from __future__ import annotations
+
 import json
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
 import pytest
+
 from daedalus.application.identity import OwnerRegistry
 from daedalus.domain.fsm import RunState
 from daedalus.harness.contracts import MissionConstraints, TriggerKind
@@ -22,6 +24,7 @@ from daedalus.harness.verifier import DeliveryGrade, VerificationStatus
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from tests.harness.helpers import CountingScriptedModel as _ScriptedModel
+
 
 def test_boundary_denied_paths_and_scheduled_global_memory_isolation(tmp_path: Path) -> None:
     """Proactive scanner skips ALWAYS_DENIED_PATHS; scheduled runs cannot write global memory."""
@@ -223,7 +226,7 @@ def test_standby_instance_run_chat_refused_and_fallback_reconcile_guards_rowcoun
         try:
             m = rt1.create_mission(title="ActiveM", objective="check lock")
             ses, _ = rt1.missions.start_session(m.mission_id, actor="user")
-            with pytest.raises(DotsRuntimeError, match="writer|concurrent"):
+            with pytest.raises(DotsRuntimeError, match=r"writer|concurrent"):
                 rt2.run_chat(m.mission_id, message="hi", wait=True)
             rec = rt1.missions.reconcile_orphaned_running_missions(exclude_mission_ids={m.mission_id})
             assert rec == []

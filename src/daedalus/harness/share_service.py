@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Cohesive share-inbox, activity radar, daily report, and work-brief orchestration helpers."""
 
 from __future__ import annotations
@@ -87,6 +86,7 @@ def build_work_brief(runtime: Any, *, day_iso: str = "") -> dict[str, Any]:
     evidence_gaps: list[dict[str, Any]] = []
     seen_source_keys: set[tuple[str, str]] = set()
     seen_draft_keys: set[tuple[str, str]] = set()
+    ws_scan_cache: dict[str, tuple[list[dict[str, Any]], dict[str, tuple[str, list[str]]]]] = {}
 
     for m in missions:
         mid = str(m["mission_id"])
@@ -98,8 +98,28 @@ def build_work_brief(runtime: Any, *, day_iso: str = "") -> dict[str, Any]:
         if not ws_root.is_dir():
             continue
 
-        for src in index_workspace_sources(ws_root, include_drafts=False, max_files=30)["sources"]:
-            key = (str(ws_root), src["path"])
+        ws_key = str(ws_root)
+        if ws_key not in ws_scan_cache:
+            indexed_all = index_workspace_sources(ws_root, include_drafts=True, max_files=90)["sources"]
+            preindexed: dict[str, tuple[str, list[str]]] = {}
+            for entry in indexed_all:
+                entry_path = str(entry["path"])
+                headings_lower = [str(h["text"]).strip().lower() for h in (entry.get("headings") or ())]
+                meta = (str(entry["sha256"]), headings_lower)
+                preindexed[entry_path] = meta
+                if entry_path.startswith("sources/"):
+                    preindexed.setdefault(Path(entry_path).name, meta)
+            ws_scan_cache[ws_key] = (indexed_all, preindexed)
+        indexed_all, preindexed_meta = ws_scan_cache[ws_key]
+
+        non_draft_count = 0
+        for src in indexed_all:
+            if src["role"] == "draft":
+                continue
+            if non_draft_count >= 30:
+                break
+            non_draft_count += 1
+            key = (ws_key, src["path"])
             if key not in seen_source_keys:
                 seen_source_keys.add(key)
                 changed_sources.append(
@@ -117,10 +137,10 @@ def build_work_brief(runtime: Any, *, day_iso: str = "") -> dict[str, Any]:
                     }
                 )
 
-        for item in index_workspace_sources(ws_root, include_drafts=True, max_files=60)["sources"]:
+        for item in indexed_all:
             if item["role"] != "draft":
                 continue
-            dkey = (str(ws_root), item["path"])
+            dkey = (ws_key, item["path"])
             if dkey in seen_draft_keys:
                 continue
             seen_draft_keys.add(dkey)
@@ -128,7 +148,7 @@ def build_work_brief(runtime: Any, *, day_iso: str = "") -> dict[str, Any]:
                 full_text = (ws_root / item["path"]).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            audit = audit_draft_evidence(ws_root, item["path"], full_text)
+            audit = audit_draft_evidence(ws_root, item["path"], full_text, preindexed_sources=preindexed_meta)
             recent_drafts.append(
                 {
                     "mission_id": mid,
@@ -276,7 +296,10 @@ def build_work_brief(runtime: Any, *, day_iso: str = "") -> dict[str, Any]:
 def push_work_brief(runtime: Any, *, day_iso: str = "") -> dict[str, Any]:
     brief = build_work_brief(runtime, day_iso=day_iso)
     s = brief["summary"]
-    headline = f"草稿 {s['recent_drafts_count']} 份 · 待决策 {s['pending_decisions_count']} 项 · 证据缺口 {s['evidence_gaps_count']} 项 · 素材 {s['changed_sources_count']} 份"
+    headline = (
+        f"草稿 {s['recent_drafts_count']} 份 · 待决策 {s['pending_decisions_count']} 项 · "
+        f"证据缺口 {s['evidence_gaps_count']} 项 · 素材 {s['changed_sources_count']} 份"
+    )
     top_drafts = [d["name"] for d in brief["recent_drafts"][:3]]
     if top_drafts:
         headline += "｜近期草稿：" + "、".join(top_drafts)
@@ -740,10 +763,16 @@ def drain_share_inbox_queue(runtime: Any, mission_id: str, *, actor: str = "mobi
         batch_ids = tuple(item.share_id for item in batch)
         if len(batch) == 1:
             only = batch[0]
-            prompt = f"我刚从手机（{only.source_app}）分享了一份内容，已存入只读素材 `{Path(only.rel_path).name or only.share_id}`。请帮我快速提炼核心重点、行动建议或待确认事项（标注出处）。"
+            prompt = (
+                f"我刚从手机（{only.source_app}）分享了一份内容，已存入只读素材 `{Path(only.rel_path).name or only.share_id}`。"
+                "请帮我快速提炼核心重点、行动建议或待确认事项（标注出处）。"
+            )
         else:
             listing = "\n".join(f"- [{it.source_app}] `{Path(it.rel_path).name}`（{it.title or it.topic or it.share_id}）" for it in batch)
-            prompt = f"我连续从手机分享了 {len(batch)} 份新素材，已全部存入只读 `sources/` 目录：\n{listing}\n请按主题合并梳理核心重点、行动清单或待确认事项（每条标注对应出处）。"
+            prompt = (
+                f"我连续从手机分享了 {len(batch)} 份新素材，已全部存入只读 `sources/` 目录：\n"
+                f"{listing}\n请按主题合并梳理核心重点、行动清单或待确认事项（每条标注对应出处）。"
+            )
         try:
             runtime.run_chat(mission_id, message=prompt, wait=False, actor=actor, share_batch_ids=batch_ids)
             return {"dispatched": True, "reason": "dispatched", "batch_ids": list(batch_ids)}

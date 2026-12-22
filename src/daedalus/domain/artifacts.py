@@ -49,7 +49,7 @@ class Artifact:
             "input_artifact_digest": self.input_artifact_digest,
         }
 
-    def is_reusable_for(self, other: "Artifact") -> bool:
+    def is_reusable_for(self, other: Artifact) -> bool:
         """Spec §13.2: ALL digests must match, otherwise INVALIDATE."""
         return self.reuse_key() == other.reuse_key()
 

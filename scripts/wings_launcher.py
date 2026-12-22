@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import socket
 import sys
@@ -28,7 +29,7 @@ def _ensure_stdio_streams() -> None:
         return
     log_dir = Path.home() / ".dae-wings"
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_handle = open(log_dir / "wings.log", "a", encoding="utf-8")
+    log_handle = open(log_dir / "wings.log", "a", encoding="utf-8")  # noqa: SIM115 (lives for process stdio)
     if sys.stdout is None:
         sys.stdout = log_handle
     if sys.stderr is None:
@@ -68,7 +69,7 @@ def _open_browser_when_ready(url: str, health_url: str, timeout_sec: float = 15.
     try:
         _wait_for_health(health_url, timeout_sec=timeout_sec)
         webbrowser.open(url)
-    except Exception:
+    except (OSError, RuntimeError, webbrowser.Error):
         pass
 
 
@@ -229,12 +230,10 @@ def main(argv: list[str] | None = None) -> int:
                 text_select=True,
             )
             webview.start()
-        except Exception as gui_err:
+        except (ImportError, OSError, RuntimeError) as gui_err:
             print(f"native window unavailable ({gui_err}); falling back to browser/server mode")
-            try:
+            with contextlib.suppress(OSError, webbrowser.Error):
                 webbrowser.open(console_url)
-            except Exception:
-                pass
             server_thread.join()
     finally:
         server.should_exit = True

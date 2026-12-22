@@ -1,14 +1,17 @@
-# ruff: noqa: RUF001
 """Phase 5.1 tests: Dae-Wings icon, 4-view UI, workspace files API, trigger toggle, & MD XSS."""
 from __future__ import annotations
+
 import json
 import shutil
 import subprocess
 from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.config import load_settings
 from daedalus.service.app import create_app
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC_DIR = REPO_ROOT / "src" / "daedalus" / "service" / "static"
 

@@ -39,7 +39,7 @@ def digest_of_bytes(value: bytes) -> str:
     return sha256_hex(value)
 
 
-def digest_of_files(base: "object", relative_paths: list[str]) -> str:
+def digest_of_files(base: object, relative_paths: list[str]) -> str:
     """Order-independent digest over a set of files.
 
     Used for the code-base / dependency / toolchain digests that gate artifact reuse

@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Model endpoint configuration, connectivity probing, and managed service control routes."""
 
 from __future__ import annotations
@@ -6,19 +5,15 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from daedalus.service._pydantic_compat import dump_model
-
 from daedalus.application import model_settings
 from daedalus.application.observability import get_logger
 from daedalus.errors import DaedalusError
 from daedalus.model.base import Message
-from daedalus.security.secrets import SecretBroker
 
 logger = get_logger("service")
 
@@ -180,9 +175,11 @@ def model_router(state: Any) -> APIRouter:
 
         def resolve():
             if candidate.api_key or not candidate.api_key_env:
+                if candidate.api_key:
+                    state.secret_broker.register_secret(candidate.api_key)
                 return candidate.api_key
-            broker = SecretBroker(fallback_env_names=())
-            return broker.redeem(broker.request("model.api_key", scope=candidate.api_key_env))
+            grant = state.secret_broker.request("model.api_key", scope=candidate.api_key_env)
+            return state.secret_broker.redeem(grant, allow_fallback=False)
 
         return state.observed_client(
             build_client(candidate.as_provider(), name="console-model-test", api_key_resolver=resolve),
@@ -192,6 +189,8 @@ def model_router(state: Any) -> APIRouter:
     def apply_candidates(candidates: dict[str, Any], *, persist: bool = False) -> None:
         for value in candidates.values():
             _validate_api_key_env(value.api_key_env)
+            if value.api_key:
+                state.secret_broker.register_secret(value.api_key)
         with state.model_config_lock:
             known = {"planner", "coder", "reviewer", *state.settings.providers}
             if any(role and role not in known for role in candidates):

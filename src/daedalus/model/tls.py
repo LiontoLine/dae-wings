@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Verified HTTPS trust for model transports, including Python.org macOS installs."""
 
 from __future__ import annotations

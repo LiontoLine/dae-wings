@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """End-to-end chain verification across all 21 Dae-Wings capabilities & upgraded coding_repo."""
 
 from __future__ import annotations

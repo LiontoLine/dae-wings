@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Frozen Independent End-to-End Business Acceptance Suite for Dae-Wings v0.7.0 Wave 2.2 Closure.
 Black-box business acceptance scenarios covering all 10 Wave 2.2 closure invariants:
 - P0.1: Android Kotlin test compile integrity (`InMemoryQueueStore` implementing all 6
@@ -28,6 +27,7 @@ Black-box business acceptance scenarios covering all 10 Wave 2.2 closure invaria
         600 newer rows from another trigger.
 """
 from __future__ import annotations
+
 import json
 import os
 import re
@@ -39,7 +39,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
 import pytest
+
 from daedalus.application.identity import OwnerRegistry
 from daedalus.domain.fsm import RunState
 from daedalus.harness.channels import ChannelDispatcher, MemoryChannel
@@ -56,9 +58,14 @@ from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from tests.harness.helpers import (
     init_real_git_repo as _init_real_git_repo,
+)
+from tests.harness.helpers import (
     upcoming_friday_shanghai as _upcoming_friday_shanghai,
+)
+from tests.harness.helpers import (
     wait_for_trigger_run as _wait_for_trigger_run,
 )
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def test_p0_1_android_kotlin_test_compile_integrity() -> None:
@@ -188,9 +195,14 @@ def test_p0_3_required_missing_or_failed_git_source_never_masked_by_meeting_note
         turn_state = {"wrote": False}
         class _CitedNotesWeeklyModel:
             model = f"fake-weekly-p03-{mode}"
-            def complete(self, messages: list[Message], **_kwargs: Any) -> Completion:
-                if not turn_state["wrote"]:
-                    turn_state["wrote"] = True
+            def complete(
+                self,
+                messages: list[Message],
+                _state: dict[str, bool] = turn_state,
+                **_kwargs: Any,
+            ) -> Completion:
+                if not _state["wrote"]:
+                    _state["wrote"] = True
                     report_md = (
                         f"# 本周工作周报（{friday_date}）\n\n"
                         "## 核心成果\n"

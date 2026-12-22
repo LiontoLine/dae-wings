@@ -17,9 +17,10 @@ see that it cannot, in one command, rather than inferring it from a document.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import Protocol
 
 from daedalus.domain.spec import BoundarySpec
 from daedalus.infrastructure.process import command_output_excerpt
@@ -100,7 +101,7 @@ class SandboxDriver(Protocol):
         timeout_sec: int,
         boundary: BoundarySpec,
         environment: dict[str, str] | None = None,
-    ) -> "CommandOutcome": ...
+    ) -> CommandOutcome: ...
 
     def describe(self) -> dict[str, object]: ...
 

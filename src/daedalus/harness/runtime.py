@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Dots personal agent runtime facade: mission orchestration, SSE bus, and signed approvals.
 
 Keeps HTTP routing (`service/dots_routes.py`) strictly thin by concentrating all
@@ -11,11 +10,13 @@ from __future__ import annotations
 
 import json
 import os
-import sys
+import re
 import threading
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,8 @@ from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.domain.spec import BoundarySpec, NetworkPolicy, RiskLevel
 from daedalus.errors import DaedalusError, ModelResponseIncomplete
+from daedalus.harness import share_service as _share_service
+from daedalus.harness import workspace_io as _ws_io
 from daedalus.harness.channels import (
     ChannelDispatcher,
     MacOSNotifyChannel,
@@ -47,7 +50,16 @@ from daedalus.harness.contracts import (
     TriggerKind,
     WorkspaceKind,
 )
-from daedalus.harness.evidence import sha256_text, short_hash
+from daedalus.harness.event_bus import (
+    MissionEventBus,
+)
+from daedalus.harness.event_bus import (
+    StreamEvent as StreamEvent,
+)
+from daedalus.harness.event_bus import (
+    _WorkspaceWriterLock as _WorkspaceWriterLock,
+)
+from daedalus.harness.evidence import sha256_text
 from daedalus.harness.handoff import (
     MissionAutoResumeBlockedError,
     MissionManager,
@@ -63,25 +75,17 @@ from daedalus.harness.memory_nebula import (
     clear_demo_nebula,
     seed_demo_nebula,
 )
+from daedalus.harness.mobile_bridge import MobileBridge, MobileNotFoundError
 from daedalus.harness.outbox import OutboxError, OutboxRecord, ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
-from daedalus.harness.mobile_bridge import MobileBridge, MobileBridgeError, MobileNotFoundError
-from daedalus.harness.proactive_actions import ProactiveActionEngine, ProactiveActionError
+from daedalus.harness.proactive_actions import ProactiveActionEngine
 from daedalus.harness.proactive_sources import harvest_proactive_evidence
-from daedalus.harness.radar import ActivityRadar, RadarError
+from daedalus.harness.radar import ActivityRadar
 from daedalus.harness.share_inbox import ShareInboxStore
-from daedalus.harness import share_service as _share_service
-from daedalus.harness import workspace_io as _ws_io
-from daedalus.harness.workspace_io import (
-    DotsApprovalNotFound,
-    DotsFileNotFound,
-    DotsMissionNotFound,
-    DotsRuntimeError,
-)
 from daedalus.harness.tools.blobs import register_blob_read_tool
 from daedalus.harness.tools.browser import BrowserBackend, register_browser_tools
 from daedalus.harness.tools.coding_repo import register_coding_repo_tool
-from daedalus.harness.tools.filesystem import register_filesystem_tools
+from daedalus.harness.tools.filesystem import SnapshotLedger, register_filesystem_tools
 from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
 from daedalus.harness.tools.shell import register_shell_tool
 from daedalus.harness.tools.sources import register_source_tools
@@ -102,12 +106,28 @@ from daedalus.harness.verifier import (
     VerificationStatus,
 )
 from daedalus.harness.workspace import LocalDirWorkspace
-from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
-from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.harness.workspace_io import (
+    DotsApprovalNotFound as DotsApprovalNotFound,
+)
+from daedalus.harness.workspace_io import (
+    DotsFileNotFound as DotsFileNotFound,
+)
+from daedalus.harness.workspace_io import (
+    DotsMissionNotFound as DotsMissionNotFound,
+)
+from daedalus.harness.workspace_io import (
+    DotsRuntimeError as DotsRuntimeError,
+)
+from daedalus.infrastructure.blob_store import BlobRef, ContentAddressedBlobStore
+from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.infrastructure.redact import redact, redact_text
 from daedalus.infrastructure.store.event_store import EventStore
+from daedalus.infrastructure.vector_index import FastEmbedEncoder, SQLiteVectorIndex
 from daedalus.model.base import ModelClient
 from daedalus.security.connectors import ConnectorVault
+from daedalus.security.outbound import assert_outbound_clean
+
+_SHA256_HEX_RE = re.compile(r"\b[0-9a-f]{64}\b")
 
 ModelFactory = Callable[[], ModelClient]
 ToolPluginRegistrar = Callable[[ToolRegistry, MissionRecord], None]
@@ -176,12 +196,14 @@ def resolve_capability_tools(
     return tuple(selected)
 
 
-from daedalus.harness.event_bus import MissionEventBus, StreamEvent, _WorkspaceWriterLock
-
-
 def approval_sign_subject(outbox_id: str, args_digest: str) -> str:
     """Canonical subject signed by `OwnerRegistry` for an outbox approval."""
     return f"outbox:{outbox_id}:{args_digest}"
+
+
+def mobile_action_sign_subject(action_id: str) -> str:
+    """Canonical subject signed by `OwnerRegistry` for a mobile companion action approval."""
+    return f"mobile_action:{action_id}"
 
 
 def _build_default_channels() -> ChannelDispatcher:
@@ -396,6 +418,9 @@ class DotsRuntime:
         connectors: ConnectorVault | None = None,
         browser_backend: BrowserBackend | None = None,
         weekly_token_limit: int = 0,
+        enable_vector_memory: bool | None = None,
+        vector_index: SQLiteVectorIndex | None = None,
+        memory_encoder: Any = None,
     ) -> None:
         self.store = store
         self.workspace_root = Path(workspace_root).resolve()
@@ -403,7 +428,10 @@ class DotsRuntime:
         self.instance_id = new_id("rt")
         self._model_factory = model_factory
         self._coding_worker_factory = coding_worker_factory
-        self.blob_store = ContentAddressedBlobStore(self.workspace_root / "blobs")
+        self.blob_store = ContentAddressedBlobStore(
+            self.workspace_root / "blobs",
+            on_put=self._register_blob_ref,
+        )
         self.outbox = ToolOutbox(store, self.blob_store)
         self._writer_lock = _WorkspaceWriterLock(
             self.workspace_root / ".runtime_writer.lock",
@@ -420,7 +448,33 @@ class DotsRuntime:
                 raise
         self._reconciled_on_ownership = False
         self.missions = MissionManager(store, self.blob_store, outbox=self.outbox)
-        self.memory = PersonalMemoryStore(store)
+        if vector_index is not None or memory_encoder is not None:
+            vec_enabled = True
+        elif enable_vector_memory is not None:
+            vec_enabled = bool(enable_vector_memory)
+        else:
+            vec_enabled = os.environ.get("DAEDALUS_DOTS_VECTOR_MEMORY", "1").strip().lower() not in {"0", "false", "no"}
+        resolved_vec_index = vector_index
+        if vec_enabled and resolved_vec_index is None:
+            resolved_vec_index = SQLiteVectorIndex(
+                self.workspace_root / "retrieval" / "memory_vectors.sqlite",
+                content_guard=lambda text, where: assert_outbound_clean(text, where=where),
+            )
+        encoder_factory = (
+            (lambda: FastEmbedEncoder(self.workspace_root / "retrieval" / "models", download=False))
+            if (vec_enabled and memory_encoder is None)
+            else None
+        )
+        self.memory = PersonalMemoryStore(
+            store,
+            vector_index=resolved_vec_index,
+            encoder=memory_encoder,
+            encoder_factory=encoder_factory,
+        )
+        self._snapshot_ledgers: list[SnapshotLedger] = []
+        self._blob_gc_lock = threading.RLock()
+        self._last_blob_gc_mono: float = 0.0
+        self._blob_gc_interval_sec: float = 6 * 3600.0
         self.channels = channels or _build_default_channels()
         self.connectors = connectors or ConnectorVault(dns_resolver=dns_resolver)
         self._browser_backend = browser_backend
@@ -526,10 +580,8 @@ class DotsRuntime:
             )
         queued_share_mids = self.shares.missions_with_queued_shares()
         for q_mid in queued_share_mids:
-            try:
+            with suppress(Exception):
                 self._drain_share_inbox_queue(q_mid, actor="recovery")
-            except Exception:  # noqa: BLE001
-                pass
         if start_triggers and (any(t.enabled for t in self.triggers.list_triggers()) or self.proactive.has_active_reminders()):
             self._ensure_triggers_daemon_started()
         return {
@@ -639,15 +691,13 @@ class DotsRuntime:
             payload["ics_url"] = ics_url
             payload["delivery_outcome"] = eff_outcome
             if cmt.mission_id:
-                try:
+                with suppress(Exception):
                     self.events.publish(
                         cmt.mission_id,
                         ev_type,
                         payload,
                         actor="commitment_scheduler",
                     )
-                except Exception:  # noqa: BLE001
-                    pass
             decisions.append(
                 FireDecision(
                     trigger_id=f"commitment:{cmt.commitment_id}",
@@ -659,7 +709,164 @@ class DotsRuntime:
                     run_id=cmt.commitment_id,
                 )
             )
+        self._maybe_run_background_maintenance(now_dt)
         return decisions
+
+    def _register_blob_ref(self, ref: BlobRef) -> None:
+        """Record every blob write in SQLite `blobs` metadata table safely across nested transactions."""
+        now = utc_now()
+        sql = """
+            INSERT INTO blobs (
+                blob_sha256, media_type, raw_bytes, stored_bytes, compressed,
+                created_at, last_accessed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(blob_sha256) DO UPDATE SET last_accessed_at = excluded.last_accessed_at
+        """
+        params = (
+            ref.sha256,
+            ref.media_type,
+            int(ref.raw_bytes),
+            int(ref.stored_bytes),
+            1 if ref.compressed else 0,
+            now,
+            now,
+        )
+        if getattr(self.store.connection, "in_transaction", False):
+            self.store.connection.execute(sql, params)
+        else:
+            with self.store.transaction() as conn:
+                conn.execute(sql, params)
+
+    def collect_referenced_blob_digests(self) -> set[str]:
+        """Inventory all live Blob SHA-256 references across every persisted & active source."""
+        refs: set[str] = set()
+
+        def _add_digest(val: Any) -> None:
+            clean = str(val or "").strip().lower()
+            if len(clean) == 64 and all(c in "0123456789abcdef" for c in clean):
+                refs.add(clean)
+
+        conn = self.store.connection
+        present = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+
+        # 1. Active & historical session progress blobs (+ any nested digests inside progress JSON)
+        if "sessions" in present:
+            for row in conn.execute("SELECT progress_blob_sha256 FROM sessions WHERE progress_blob_sha256 != ''").fetchall():
+                sha = str(row[0] or "").strip().lower()
+                _add_digest(sha)
+                if len(sha) == 64:
+                    with suppress(FileNotFoundError, ValueError, OSError):
+                        for nested in _SHA256_HEX_RE.findall(self.blob_store.get_text(sha).lower()):
+                            refs.add(nested)
+
+        # 2. Tool Outbox execution result blobs
+        if "tool_outbox" in present:
+            for row in conn.execute("SELECT result_blob_sha256 FROM tool_outbox WHERE result_blob_sha256 != ''").fetchall():
+                _add_digest(row[0])
+
+        # 3. Mission compacted archive index blobs
+        if "mission_archive_index" in present:
+            for row in conn.execute("SELECT blob_sha256 FROM mission_archive_index WHERE blob_sha256 != ''").fetchall():
+                _add_digest(row[0])
+
+        # 4. Share inbox source blobs
+        if "share_items" in present:
+            for row in conn.execute("SELECT blob_sha256 FROM share_items WHERE blob_sha256 != ''").fetchall():
+                _add_digest(row[0])
+
+        # 5. Event log payloads (long prompts, long answers, tool results, coding receipts, source history, undo snapshots)
+        if "events" in present:
+            for row in conn.execute("SELECT payload FROM events").fetchall():
+                payload_txt = str(row[0] or "").lower()
+                if len(payload_txt) >= 64:
+                    for match in _SHA256_HEX_RE.findall(payload_txt):
+                        refs.add(match)
+
+        # 6. Live in-memory workspace undo snapshots & pending call envelopes
+        with self._lock:
+            ledgers = list(self._snapshot_ledgers)
+        for ledger in ledgers:
+            refs.update(ledger.all_blob_digests())
+        if self._pending_calls_dir.is_dir():
+            for p in self._pending_calls_dir.glob("*.json"):
+                with suppress(OSError):
+                    for match in _SHA256_HEX_RE.findall(p.read_text(encoding="utf-8", errors="ignore").lower()):
+                        refs.add(match)
+
+        return refs
+
+    def gc_blobs(
+        self,
+        *,
+        min_age_sec: float = 0.0,
+        allow_while_active: bool = False,
+    ) -> dict[str, Any]:
+        """Safely prune unreferenced orphan blobs while preserving 100% of active references."""
+        self._ensure_workspace_writer_ownership()
+        with self._blob_gc_lock:
+            if (self.workspace_root / ".restore-journal.json").exists():
+                return {
+                    "ran": False,
+                    "reason": "restore_in_progress",
+                    "referenced_count": 0,
+                    "removed_files": 0,
+                    "reclaimed_bytes": 0,
+                    "removed_digests": [],
+                }
+            if not allow_while_active:
+                running_in_db = int(
+                    self.store.connection.execute(
+                        "SELECT COUNT(*) FROM missions WHERE status = 'RUNNING'"
+                    ).fetchone()[0]
+                )
+                if self.active_mission_ids() or running_in_db > 0:
+                    return {
+                        "ran": False,
+                        "reason": "active_missions_running",
+                        "referenced_count": 0,
+                        "removed_files": 0,
+                        "reclaimed_bytes": 0,
+                        "removed_digests": [],
+                    }
+            referenced = self.collect_referenced_blob_digests()
+            before = set(self.blob_store.list_digests())
+            pruned = self.blob_store.prune_unreferenced(referenced, min_age_sec=min_age_sec)
+            after = set(self.blob_store.list_digests())
+            removed_digests = sorted(before - after)
+            if removed_digests:
+                with self.store.transaction() as conn:
+                    conn.executemany(
+                        "DELETE FROM blobs WHERE blob_sha256 = ?",
+                        [(d,) for d in removed_digests],
+                    )
+            return {
+                "ran": True,
+                "reason": "ok",
+                "referenced_count": len(referenced),
+                "removed_files": int(pruned["removed_files"]),
+                "reclaimed_bytes": int(pruned["reclaimed_bytes"]),
+                "removed_digests": removed_digests,
+            }
+
+    def _maybe_run_background_maintenance(self, now_dt: datetime) -> None:
+        """Periodic low-frequency maintenance during trigger ticks (temperature sync + Blob GC)."""
+        del now_dt
+        if not self.has_workspace_writer_lock or self._closed:
+            return
+        with suppress(Exception):
+            self.memory.maybe_run_thermodynamic_maintenance(
+                min_interval_sec=1800.0,
+                actor="periodic_memory_gc",
+            )
+        now_mono = time.monotonic()
+        if (
+            self._last_blob_gc_mono == 0.0
+            or (now_mono - self._last_blob_gc_mono) >= self._blob_gc_interval_sec
+        ) and not self.active_mission_ids():
+            with suppress(Exception):
+                res = self.gc_blobs(min_age_sec=300.0, allow_while_active=False)
+                if res.get("ran"):
+                    self._last_blob_gc_mono = now_mono
 
     def _ensure_triggers_daemon_started(self) -> None:
         """Auto-start scheduler ONLY when this instance owns the exclusive workspace writer lock."""
@@ -1231,7 +1438,11 @@ class DotsRuntime:
         )
 
         registry = ToolRegistry()
-        register_filesystem_tools(registry, workspace)
+        ledger = register_filesystem_tools(registry, workspace)
+        with self._lock:
+            self._snapshot_ledgers.append(ledger)
+            if len(self._snapshot_ledgers) > 64:
+                del self._snapshot_ledgers[:-64]
         register_source_tools(registry, workspace)
         shell_boundary = BoundarySpec(
             boundary_id="dots-shell-boundary",
@@ -1247,6 +1458,7 @@ class DotsRuntime:
             allowed_domains=mission.constraints.allowed_egress_domains,
             allowed_methods=mission.constraints.allowed_egress_methods,
             allow_loopback=self.allow_loopback_egress,
+            resolve_dns=True,
             dns_resolver=self._dns_resolver,
         )
         register_browser_tools(
@@ -1366,6 +1578,7 @@ class DotsRuntime:
             default_scope=f"mission:{mission.mission_id}" if is_scheduled else "global",
             allow_global_write=not is_scheduled,
             allowed_write_scopes=(f"mission:{mission.mission_id}",) if is_scheduled else None,
+            tainted_fallback_scope=f"mission:{mission.mission_id}",
             taint_provider=lambda: loop.current_tainted,
         )
         register_blob_read_tool(
@@ -1887,15 +2100,13 @@ class DotsRuntime:
                 if sid:
                     current = self.missions.get_mission(mission_id)
                     if current is not None and current.status is RunState.RUNNING and current.active_session_id == sid:
-                        try:
+                        with suppress(Exception):
                             self.missions.recover_crashed_session(
                                 mission_id,
                                 actor="runtime_error_recovery",
                                 reason=f"session_error:{type(error).__name__}",
                                 expected_session_id=sid,
                             )
-                        except Exception:  # noqa: BLE001 - best-effort recovery
-                            pass
                 if trigger_run_id:
                     if isinstance(error, MissionAutoResumeBlockedError):
                         self.triggers.record_run_outcome(
@@ -1951,10 +2162,8 @@ class DotsRuntime:
                 with self._lock:
                     self._reserved_missions.discard(mission_id)
                 if result.status is RunState.COMPLETED and self.shares.count_queued_for_mission(mission_id) > 0:
-                    try:
+                    with suppress(Exception):
                         self._drain_share_inbox_queue(mission_id, actor="mobile")
-                    except Exception:  # noqa: BLE001
-                        pass
                 out: dict[str, Any] = {
                     "accepted": True,
                     "completed": True,
@@ -1980,15 +2189,13 @@ class DotsRuntime:
                     return None
                 finally:
                     if share_batch_ids or resumed_paused_ids:
-                        try:
+                        with suppress(Exception):
                             self._finalize_share_batch(
                                 share_batch_ids,
                                 resumed_paused_ids=resumed_paused_ids,
                                 result=bg_result,
                                 error=bg_err,
                             )
-                        except Exception:  # noqa: BLE001
-                            pass
                     with self._lock:
                         self._reserved_missions.discard(mission_id)
 
@@ -2008,10 +2215,8 @@ class DotsRuntime:
                 except Exception:  # noqa: BLE001
                     bg_res = None
                 if bg_res is not None and bg_res.status is RunState.COMPLETED and self.shares.count_queued_for_mission(mission_id) > 0:
-                    try:
+                    with suppress(Exception):
                         self._drain_share_inbox_queue(mission_id, actor="mobile")
-                    except Exception:  # noqa: BLE001
-                        pass
 
             future.add_done_callback(_on_bg_session_done)
             submitted_bg = True
@@ -2462,10 +2667,91 @@ class DotsRuntime:
             include_tainted=include_tainted,
         )
 
+    def save_memory(
+        self,
+        *,
+        layer: MemoryLayer,
+        content: str,
+        scope: str = "global",
+        memory_key: str = "",
+        importance: float | None = None,
+        pinned: bool = False,
+        confirmed_by: str = "",
+        tainted: bool = False,
+        source_ref: str = "console",
+    ) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
+        outcome = self.memory.remember(
+            layer=layer,
+            content=content,
+            scope=scope,
+            memory_key=memory_key,
+            importance=importance,
+            pinned=pinned,
+            confirmed_by=confirmed_by,
+            tainted=tainted,
+            source_ref=source_ref,
+        )
+        return {
+            "memory": outcome.record.to_dict(),
+            "created": outcome.created,
+            "deduplicated": outcome.deduplicated,
+            "requires_confirmation": outcome.requires_confirmation,
+        }
+
+    def reinforce_memory(self, memory_id: str, *, actor: str = "owner") -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
+        return self.memory.reinforce_memory(memory_id, actor=actor).to_dict()
+
+    def evolve_memory(
+        self,
+        memory_id: str,
+        *,
+        new_content: str,
+        actor: str = "owner",
+        confirmed_by: str = "",
+        source_ref: str = "console_evolve",
+    ) -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
+        old_rec, new_rec = self.memory.evolve_memory(
+            memory_id,
+            new_content=new_content,
+            actor=actor,
+            confirmed_by=confirmed_by,
+            source_ref=source_ref,
+        )
+        return {"superseded": old_rec.to_dict(), "evolved": new_rec.to_dict()}
+
+    def delete_memory(self, memory_id: str, *, actor: str = "owner") -> bool:
+        self._ensure_workspace_writer_ownership()
+        return self.memory.forget(memory_id, actor=actor)
+
+    def prune_memories(
+        self,
+        *,
+        scopes: tuple[str, ...] = (),
+        threshold: float = 0.15,
+        dry_run: bool = True,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        if not dry_run:
+            self._ensure_workspace_writer_ownership()
+        r = self.memory.forget_cold_memories(scopes=scopes, threshold=threshold, dry_run=dry_run, actor=actor)
+        return {
+            "evaluated": r.evaluated,
+            "forgotten_ids": list(r.forgotten_ids),
+            "forgotten_count": len(r.forgotten_ids),
+            "protected_count": r.protected_count,
+            "threshold": r.threshold,
+            "dry_run": r.dry_run,
+        }
+
     def seed_demo_nebula(self, *, reset: bool = False, actor: str = "owner") -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
         return seed_demo_nebula(self.memory, reset=reset, actor=actor)
 
     def clear_demo_nebula(self, *, actor: str = "owner") -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
         return clear_demo_nebula(self.memory, actor=actor)
 
     # -------------------------------------------------------- delegated workspace / share / radar I/O
@@ -2572,3 +2858,60 @@ class DotsRuntime:
 
     def get_mobile_status(self) -> dict[str, Any]:
         return _share_service.get_mobile_status(self)
+
+    def approve_mobile_action(
+        self,
+        action_id: str,
+        *,
+        approved_by: str = "owner",
+        signature: str = "",
+    ) -> dict[str, Any]:
+        """Approve a pending mobile companion action, enforcing OwnerRegistry role & signature."""
+        self._ensure_workspace_writer_ownership()
+        existing = self.mobile.get_action(action_id)
+        if existing is None:
+            raise MobileNotFoundError(f"未找到跨 App 动作：{action_id!r}")
+        risk = _RISK_MAP.get(str(existing.get("risk_level") or ""), RiskLevel.HIGH)
+        subject = mobile_action_sign_subject(action_id)
+        outcome: ApprovalOutcome = self.identity.authorise(
+            approved_by=approved_by,
+            risk=risk,
+            spec_digest=subject,
+            signature=signature,
+        )
+        return self.mobile.approve_action(action_id, approved_by=outcome.owner_id)
+
+    def reconcile_mobile_action(
+        self,
+        action_id: str,
+        *,
+        outcome: str,
+        actor: str = "owner",
+        note: str = "",
+        expected_claim_token: str = "",
+        signature: str = "",
+    ) -> dict[str, Any]:
+        """Reconcile a RECONCILE_REQUIRED mobile action; REAPPROVE enforces OwnerRegistry auth."""
+        self._ensure_workspace_writer_ownership()
+        clean_outcome = str(outcome or "").strip().upper()
+        effective_actor = actor
+        if clean_outcome == "REAPPROVE":
+            existing = self.mobile.get_action(action_id)
+            if existing is None:
+                raise MobileNotFoundError(f"未找到跨 App 动作：{action_id!r}")
+            risk = _RISK_MAP.get(str(existing.get("risk_level") or ""), RiskLevel.HIGH)
+            subject = mobile_action_sign_subject(action_id)
+            auth_outcome: ApprovalOutcome = self.identity.authorise(
+                approved_by=actor,
+                risk=risk,
+                spec_digest=subject,
+                signature=signature,
+            )
+            effective_actor = auth_outcome.owner_id
+        return self.mobile.resolve_reconcile_action(
+            action_id,
+            outcome=clean_outcome,
+            actor=effective_actor,
+            note=note,
+            expected_claim_token=expected_claim_token,
+        )

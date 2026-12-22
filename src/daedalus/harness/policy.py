@@ -137,6 +137,19 @@ class ActionPolicyEngine:
             )
 
         if risk is ActionRiskLevel.REVERSIBLE_LOCAL:
+            if session_tainted and spec.name == "memory_save":
+                raw_scope = str(call.arguments.get("scope") or "").strip().lower()
+                if raw_scope and not raw_scope.startswith("mission:"):
+                    return PolicyDecision(
+                        verdict=PolicyVerdict.DENY,
+                        reason=(
+                            "tainted_global_memory_write_denied: tainted session context cannot write "
+                            "to global memory scope; use a mission-isolated scope (mission:<id>)"
+                        ),
+                        risk_level=risk,
+                        tainted_context=True,
+                        requires_outbox=False,
+                    )
             if session_tainted and spec.name in {"safe_shell", "coding_repo"}:
                 return PolicyDecision(
                     verdict=PolicyVerdict.REQUIRE_APPROVAL,

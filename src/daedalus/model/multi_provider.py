@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Text-generation HTTP adapters, using only the standard library.
 
 All protocols return the same Completion contract. Native thinking/tool blocks

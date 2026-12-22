@@ -14,7 +14,9 @@ import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Iterable
+import threading
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -55,12 +57,16 @@ class ContentAddressedBlobStore:
         root: Path | str,
         *,
         compress_threshold: int = DEFAULT_COMPRESS_THRESHOLD_BYTES,
+        on_put: Callable[[BlobRef], None] | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.compress_threshold = max(0, int(compress_threshold))
+        self._on_put = on_put
+        self._lock = threading.RLock()
         self.root.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            os.chmod(self.root, 0o700)
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.chmod(self.root, 0o700)
 
     def _blob_paths(self, digest: str) -> tuple[Path, Path]:
         if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
@@ -78,51 +84,58 @@ class ContentAddressedBlobStore:
 
     def put_bytes(self, data: bytes, *, media_type: str = "application/octet-stream") -> BlobRef:
         digest = hashlib.sha256(data).hexdigest()
-        existing, is_gz = self._existing_path(digest)
-        if existing is not None:
-            return BlobRef(
-                sha256=digest,
-                media_type=media_type,
-                raw_bytes=len(data),
-                stored_bytes=existing.stat().st_size,
-                compressed=is_gz,
-                deduplicated=True,
-            )
+        with self._lock:
+            existing, is_gz = self._existing_path(digest)
+            if existing is not None:
+                ref = BlobRef(
+                    sha256=digest,
+                    media_type=media_type,
+                    raw_bytes=len(data),
+                    stored_bytes=existing.stat().st_size,
+                    compressed=is_gz,
+                    deduplicated=True,
+                )
+            else:
+                raw_path, gz_path = self._blob_paths(digest)
+                raw_path.parent.mkdir(parents=True, exist_ok=True)
 
-        raw_path, gz_path = self._blob_paths(digest)
-        raw_path.parent.mkdir(parents=True, exist_ok=True)
+                compressed = False
+                payload = data
+                target = raw_path
+                if len(data) >= self.compress_threshold:
+                    candidate = gzip.compress(data, compresslevel=6, mtime=0)
+                    if len(candidate) < len(data):
+                        payload = candidate
+                        compressed = True
+                        target = gz_path
 
-        compressed = False
-        payload = data
-        target = raw_path
-        if len(data) >= self.compress_threshold:
-            candidate = gzip.compress(data, compresslevel=6, mtime=0)
-            if len(candidate) < len(data):
-                payload = candidate
-                compressed = True
-                target = gz_path
+                fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".blob-", suffix=".tmp")
+                tmp_path = Path(tmp_name)
+                try:
+                    if os.name == "posix":
+                        with contextlib.suppress(OSError):
+                            os.chmod(tmp_path, 0o600)
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(payload)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(tmp_path, target)
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
 
-        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".blob-", suffix=".tmp")
-        tmp_path = Path(tmp_name)
-        try:
-            os.chmod(tmp_path, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp_path, target)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-        return BlobRef(
-            sha256=digest,
-            media_type=media_type,
-            raw_bytes=len(data),
-            stored_bytes=len(payload),
-            compressed=compressed,
-            deduplicated=False,
-        )
+                ref = BlobRef(
+                    sha256=digest,
+                    media_type=media_type,
+                    raw_bytes=len(data),
+                    stored_bytes=len(payload),
+                    compressed=compressed,
+                    deduplicated=False,
+                )
+        if self._on_put is not None:
+            with contextlib.suppress(Exception):
+                self._on_put(ref)
+        return ref
 
     def put_text(
         self,
@@ -181,20 +194,37 @@ class ContentAddressedBlobStore:
                 total += path.stat().st_size
         return total
 
-    def prune_unreferenced(self, referenced_digests: Iterable[str]) -> dict[str, int]:
-        """Remove blobs no longer referenced by any live session, outbox, or memory row."""
-        keep = set(referenced_digests)
+    def prune_unreferenced(
+        self,
+        referenced_digests: Iterable[str],
+        *,
+        min_age_sec: float = 0.0,
+    ) -> dict[str, int]:
+        """Remove blobs no longer referenced by any live session, outbox, event, or snapshot."""
+        keep = {str(d).strip().lower() for d in referenced_digests if str(d).strip()}
+        age_guard = max(0.0, float(min_age_sec))
+        now_ts = time.time()
         removed_files = 0
         reclaimed_bytes = 0
-        for path in list(self.root.rglob("*")):
-            if not path.is_file() or path.suffix not in {".raw", ".gz"}:
-                continue
-            if path.stem not in keep:
-                size = path.stat().st_size
+        with self._lock:
+            for path in list(self.root.rglob("*")):
+                if not path.is_file() or path.suffix not in {".raw", ".gz"}:
+                    continue
+                if path.stem.lower() in keep:
+                    continue
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                if age_guard > 0.0 and (now_ts - st.st_mtime) < age_guard:
+                    continue
+                size = st.st_size
                 path.unlink(missing_ok=True)
                 removed_files += 1
                 reclaimed_bytes += size
-        for shard in list(self.root.iterdir()):
-            if shard.is_dir() and not any(shard.iterdir()):
-                shard.rmdir()
+            for shard in list(self.root.iterdir()):
+                if shard.is_dir():
+                    with contextlib.suppress(OSError):
+                        if not any(shard.iterdir()):
+                            shard.rmdir()
         return {"removed_files": removed_files, "reclaimed_bytes": reclaimed_bytes}

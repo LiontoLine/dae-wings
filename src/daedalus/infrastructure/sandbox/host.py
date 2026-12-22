@@ -9,9 +9,9 @@ the package is judged against it.
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 
 from daedalus.domain.spec import BoundarySpec
 from daedalus.infrastructure.git_sandbox import GitSandbox
@@ -41,7 +41,7 @@ class HostProcessDriver:
         isolation instead of overstating it. A capability probe that is wrong in either
         direction is useless, so this checks the real thing.
         """
-        rlimit_available, rlimit_evidence = _probe_rlimits()
+        _rlimit_available, rlimit_evidence = _probe_rlimits()
         return IsolationReport(
             driver=self.name,
             available=True,

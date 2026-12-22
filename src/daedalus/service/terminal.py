@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """The single `daedalus` terminal entry; startup reminders never resume work."""
 
 from __future__ import annotations

@@ -1,6 +1,8 @@
 """Phase 4 tests: independent PeriodicVerifier drift detection and daily operational digest."""
 from __future__ import annotations
+
 from pathlib import Path
+
 from daedalus.domain.fsm import RunState
 from daedalus.harness.channels import ChannelDispatcher, MemoryChannel, NotificationSeverity
 from daedalus.harness.contracts import (
@@ -17,6 +19,7 @@ from daedalus.harness.outbox import ToolOutbox
 from daedalus.harness.verifier import PeriodicVerifier, VerificationStatus
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
+
 
 def test_periodic_verifier_detects_false_completion_claim_and_auto_pauses(tmp_path: Path) -> None:
     """False completion claim (missing file or pending outbox) yields DRIFT_DETECTED & auto-pause."""

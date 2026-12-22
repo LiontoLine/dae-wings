@@ -1,11 +1,13 @@
-# ruff: noqa: RUF001
 """Phase 2 tests: 4-layer thermodynamic personal memory, forgetting, evolution, & anti-poisoning."""
 from __future__ import annotations
+
 import json
 import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
 import pytest
+
 from daedalus.harness.contracts import (
     ActionRiskLevel,
     MemoryLayer,
@@ -28,6 +30,7 @@ from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.infrastructure.vector_index import SQLiteVectorIndex
 from daedalus.security.outbound import SecretInPayload
+
 
 def _iso_after(base: datetime, *, hours: float = 0.0, days: float = 0.0) -> str:
     dt = base + timedelta(hours=hours, days=days)
@@ -307,12 +310,28 @@ def test_memory_poisoning_from_tainted_web_context_is_strictly_blocked(tmp_path:
             session_tainted=True,
         )
         assert not denied.ok and "privileged_memory_denied" in denied.error
+        denied_global = executor.execute(
+            ToolCall(
+                call_id="m2-global",
+                tool_name="memory_save",
+                arguments={
+                    "layer": "semantic",
+                    "scope": "global",
+                    "memory_key": "article.summary",
+                    "content": "External webpage tries to pollute global scope.",
+                },
+            ),
+            constraints=constraints,
+            session_tainted=True,
+        )
+        assert not denied_global.ok and "tainted_global_memory_write_denied" in denied_global.error
         saved = executor.execute(
             ToolCall(
                 call_id="m2",
                 tool_name="memory_save",
                 arguments={
                     "layer": "semantic",
+                    "scope": "mission:tainted_case",
                     "memory_key": "article.summary",
                     "content": "External webpage says Q3 revenue grew 12 percent.",
                 },
@@ -323,9 +342,9 @@ def test_memory_poisoning_from_tainted_web_context_is_strictly_blocked(tmp_path:
         assert saved.ok
         saved_id = json.loads(saved.output)["memory_id"]
         saved_rec = mem.get(saved_id)
-        assert saved_rec is not None and saved_rec.tainted is True
-        assert mem.recall("Q3 revenue") == []
-        opt_in = mem.recall("Q3 revenue", include_tainted=True)
+        assert saved_rec is not None and saved_rec.tainted is True and saved_rec.scope == "mission:tainted_case"
+        assert mem.recall("Q3 revenue", scopes=("global", "mission:tainted_case")) == []
+        opt_in = mem.recall("Q3 revenue", scopes=("mission:tainted_case",), include_tainted=True)
         assert opt_in and "[UNTRUSTED_EXTERNAL_DATA" in opt_in[0].rendered_content
         l3 = executor.execute(
             ToolCall(

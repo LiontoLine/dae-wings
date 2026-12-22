@@ -22,6 +22,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -76,7 +77,6 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         store = PrefsStore(this)
-        handlePairIntent(intent)
 
         rootView = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
@@ -102,7 +102,11 @@ class MainActivity : AppCompatActivity() {
             )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
-            settings.allowFileAccess = true
+            settings.allowFileAccess = false
+            @Suppress("DEPRECATION")
+            settings.allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            settings.allowUniversalAccessFromFileURLs = false
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             addJavascriptInterface(WingsNativeBridge(), "DaeWingsNative")
@@ -128,6 +132,9 @@ class MainActivity : AppCompatActivity() {
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val u = request?.url ?: return false
+                    if (u.scheme.equals("file", ignoreCase = true)) {
+                        return true
+                    }
                     if (u.scheme == "daewings") {
                         handlePairUri(u)
                         return true
@@ -178,6 +185,7 @@ class MainActivity : AppCompatActivity() {
 
         val openPath = intent?.getStringExtra("open_path") ?: "/wings"
         openWorkbenchPath(openPath)
+        rootView.post { handlePairIntent(intent) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -213,20 +221,42 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handlePairUri(uri: Uri) {
-        val parsed = WingsProtocol.parsePairUri(uri.toString()) ?: return
-        if (!WingsProtocol.isAllowedServerUrl(parsed.serverUrl)) {
-            Toast.makeText(this, "拒绝非内网/HTTPS 地址", Toast.LENGTH_LONG).show()
+        val validation = WingsProtocol.validatePairUri(uri.toString())
+        if (!validation.allowed || validation.info == null) {
+            val msg = if (validation.reason == "disallowed_server_url") {
+                "拒绝非内网/HTTPS 地址"
+            } else {
+                "配对链接格式无效，已忽略"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             return
         }
-        store.standaloneMode = false
-        store.serverUrl = parsed.serverUrl
-        store.deviceToken = parsed.token
-        store.deviceName = parsed.deviceName
-        if (parsed.deviceId.isNotBlank()) {
-            store.pairedDeviceId = parsed.deviceId
+        val parsed = validation.info
+        val details = buildString {
+            append("目标主机：${parsed.serverUrl}\n")
+            append("设备名称：${parsed.deviceName}")
+            if (parsed.deviceId.isNotBlank()) {
+                append("\n设备标识：${parsed.deviceId}")
+            }
+            append("\n\n确认后将切换为远程联动模式，并更新服务端地址与伴侣设备令牌；控制台交互仍需操作员口令登录。若非本人发起，请点击取消。")
         }
-        Toast.makeText(this, "已切换为远程联动：${parsed.serverUrl}", Toast.LENGTH_SHORT).show()
-        if (::webView.isInitialized) openWorkbenchPath("/wings")
+        AlertDialog.Builder(this)
+            .setTitle("确认远程配对切换")
+            .setMessage(details)
+            .setCancelable(true)
+            .setNegativeButton("取消") { dialog, _ -> dialog.dismiss() }
+            .setPositiveButton("确认切换") { _, _ ->
+                WingsProtocol.applyPairingDecision(confirmed = true, info = parsed) { approved ->
+                    store.standaloneMode = false
+                    store.serverUrl = approved.serverUrl
+                    store.deviceToken = approved.token
+                    store.deviceName = approved.deviceName
+                    store.pairedDeviceId = approved.deviceId
+                }
+                Toast.makeText(this, "已切换为远程联动：${parsed.serverUrl}", Toast.LENGTH_SHORT).show()
+                if (::webView.isInitialized) openWorkbenchPath("/wings")
+            }
+            .show()
     }
 
     private fun openWorkbenchPath(path: String) {
@@ -241,10 +271,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         overlayBox.visibility = View.GONE
+        // Dual-track auth: WebView relies on operator password session cookie (`/auth/login`),
+        // while background companion sync (`WingsApiClient`) uses the scoped `dwdev_` token.
         val target = store.activeBaseUrl() + pendingPath
-        val tok = store.activeToken()
-        val headers = if (tok.isNotBlank()) mapOf("Authorization" to "Bearer $tok") else emptyMap()
-        webView.loadUrl(target, headers)
+        webView.loadUrl(target)
     }
 
     private fun awaitEmbeddedKernelAndLoad(attemptsLeft: Int) {

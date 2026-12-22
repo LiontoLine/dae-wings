@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from typing import Any
 
 Responder = Callable[[dict[str, Any]], "Reply"]
 
@@ -71,23 +72,23 @@ class FakeGateway:
     headers: list[dict[str, str]] = field(default_factory=list, init=False)
 
     # ------------------------------------------------------------------ lifecycle
-    def __enter__(self) -> "FakeGateway":
+    def __enter__(self) -> FakeGateway:
         self.start()
         return self
 
     def __exit__(self, *exc: object) -> None:
         self.stop()
 
-    def start(self) -> "FakeGateway":
+    def start(self) -> FakeGateway:
         gateway = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def log_message(self, *args: Any) -> None:  # noqa: ANN002 - silence the default
+            def log_message(self, *args: Any) -> None:
                 return
 
-            def do_POST(self) -> None:  # noqa: N802 - the name is fixed by the base class
+            def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or 0)
                 raw = self.rfile.read(length).decode("utf-8") if length else "{}"
                 try:

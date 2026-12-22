@@ -26,13 +26,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
 
 from daedalus.domain.spec import BoundarySpec, NetworkPolicy
+from daedalus.infrastructure.process import resource_enforcement, resource_preexec, run_command
 from daedalus.infrastructure.redact import redact_text
-from daedalus.infrastructure.process import run_command, resource_preexec, resource_enforcement
 from daedalus.infrastructure.sandbox.base import (
     Capability,
     CommandOutcome,
@@ -155,13 +156,7 @@ class SeatbeltDriver:
         except (OSError, subprocess.SubprocessError) as error:
             result = (False, f"{type(error).__name__}: {error}")
         else:
-            if completed.returncode == 0:
-                result = (True, "ok")
-            else:
-                result = (
-                    False,
-                    (completed.stderr or completed.stdout or "unknown").strip()[:200],
-                )
+            result = (True, "ok") if completed.returncode == 0 else (False, (completed.stderr or completed.stdout or "unknown").strip()[:200])
         self._probe_cache["trivial"] = result
         return result
 
@@ -278,11 +273,11 @@ class SeatbeltDriver:
             env["DAEDALUS_NETWORK"] = "deny"
         env.update(environment or {})
 
-        handle = tempfile.NamedTemporaryFile("w", suffix=".sb", delete=False)
-        try:
+        with tempfile.NamedTemporaryFile("w", suffix=".sb", delete=False) as handle:
             handle.write(profile)
-            handle.close()
-            argv = [self.executable, "-f", handle.name, *command]
+            profile_path = handle.name
+        try:
+            argv = [self.executable, "-f", profile_path, *command]
             started = time.monotonic()
             try:
                 completed = run_command(
@@ -320,10 +315,8 @@ class SeatbeltDriver:
                     isolation={"network": boundary.network_policy.value},
                 )
         finally:
-            try:
-                os.unlink(handle.name)
-            except OSError:
-                pass
+            with suppress(OSError):
+                os.unlink(profile_path)
 
     def describe(self) -> dict[str, object]:
         return {

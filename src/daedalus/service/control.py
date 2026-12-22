@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Local, persistent service supervisor. Only signals a child it started itself."""
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ from pathlib import Path
 
 from daedalus.config import load_settings
 from daedalus.errors import DaedalusError
-from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.infrastructure.fs_atomic import atomic_json
 
 
 def default_config() -> Path:

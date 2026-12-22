@@ -30,6 +30,7 @@ from daedalus.infrastructure.redact import (
     _PATTERNS,
     is_symbolic_secret_reference,
     json_objects,
+    registered_secret_values,
 )
 
 
@@ -71,6 +72,30 @@ def scan_text(text: str) -> tuple[SecretFinding, ...]:
         if matches:
             line = text.count("\n", 0, matches[0].start()) + 1
             findings[name] = SecretFinding(kind=name, count=len(matches), sample_line=line)
+    dynamic_secrets = registered_secret_values()
+    if dynamic_secrets:
+        dyn_count = 0
+        dyn_line = 0
+        for secret in sorted(dynamic_secrets, key=len, reverse=True):
+            if secret not in text:
+                continue
+            pos = 0
+            while True:
+                idx = text.find(secret, pos)
+                if idx < 0:
+                    break
+                pos = idx + len(secret)
+                if any(start <= idx < end for start, end, _ in objects):
+                    continue
+                dyn_count += 1
+                line = text.count("\n", 0, idx) + 1
+                dyn_line = min(dyn_line, line) if dyn_line else line
+        if dyn_count:
+            findings["registered_secret"] = SecretFinding(
+                kind="registered_secret",
+                count=dyn_count,
+                sample_line=dyn_line,
+            )
     for start, _, value in objects:
         line = text.count("\n", 0, start) + 1
         pending = [value]
@@ -89,7 +114,10 @@ def scan_text(text: str) -> tuple[SecretFinding, ...]:
                         count=finding.count + (previous.count if previous else 0),
                         sample_line=min(line, previous.sample_line) if previous else line,
                     )
-    return tuple(findings[name] for name, _ in _PATTERNS if name in findings)
+    ordered = [findings[name] for name, _ in _PATTERNS if name in findings]
+    if "registered_secret" in findings:
+        ordered.append(findings["registered_secret"])
+    return tuple(ordered)
 
 
 def scan_added_lines(patch: str) -> tuple[SecretFinding, ...]:

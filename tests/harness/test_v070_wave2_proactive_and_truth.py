@@ -1,14 +1,16 @@
-# ruff: noqa: RUF001
 """P2 (Active Task Plans, Local Timezone, Receipts, Async Backoff) &
 P3 (6-Level Graded Delivery Truthfulness, Chinese/Space Paths, Radar Status) invariant tests.
 """
 from __future__ import annotations
+
 import json
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
+
 from fastapi.testclient import TestClient
+
 from daedalus.application.identity import OwnerRegistry
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
@@ -28,6 +30,7 @@ from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from daedalus.service.app import create_app
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def test_p2_1_local_timezone_cron_scheduling_asia_shanghai(tmp_path: Path) -> None:

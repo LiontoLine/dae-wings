@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Wave 2.3 closure & C-end proactive product acceptance suite.
 Validates every fix & capability requested from the Wave 2.2.1 deep audit:
 1. Scheduled mission memory allowlist isolation + approval auto-resume inheritance.
@@ -10,6 +9,7 @@ Validates every fix & capability requested from the Wave 2.2.1 deep audit:
 6. Single-pass lightweight `get_mobile_status()` without duplicate radar mission aggregation.
 """
 from __future__ import annotations
+
 import json
 import subprocess
 import threading
@@ -17,7 +17,9 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
 from fastapi.testclient import TestClient
+
 from daedalus.application.identity import OwnerRegistry
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
@@ -42,6 +44,7 @@ from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from daedalus.service.app import create_app
 from tests.harness.helpers import CountingScriptedModel as _ScriptedModel
+
 
 def _git_init_with_commits(repo: Path, count: int) -> None:
     repo.mkdir(parents=True, exist_ok=True)

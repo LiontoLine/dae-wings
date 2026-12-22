@@ -44,7 +44,7 @@ def command(runtime, code, *, timeout=15, boundary=None):
 
 
 def test_confinement_can_write_mount_but_cannot_read_host_canary(runtime):
-    driver, box, boundary = runtime
+    _driver, box, _boundary = runtime
     canary = box.parent / "outside-canary.txt"
     canary.write_text("synthetic isolation marker")
     result = command(
@@ -106,7 +106,7 @@ def test_confinement_pid_limit_refuses_additional_children(runtime):
 def test_confinement_timeout_removes_only_its_container(runtime):
     import subprocess
 
-    driver, box, boundary = runtime
+    driver, _box, _boundary = runtime
     result = command(runtime, "import time; time.sleep(30)", timeout=1)
     assert result.timed_out and result.exit_code == 124
     name = result.isolation["container_name"]

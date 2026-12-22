@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Final pre-freeze closure invariants: mission-level cancel exclusivity, restore crash journal,
 structured Git operation acceptance, and cross-session long-instruction fidelity."""
 

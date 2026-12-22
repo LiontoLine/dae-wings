@@ -21,7 +21,9 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from daedalus.domain.fsm import RunState
@@ -33,7 +35,6 @@ from daedalus.harness.context_engine import (
     EvidenceLedger,
     WorkingTurnRecord,
 )
-from pathlib import Path
 from daedalus.harness.contracts import MemoryLayer, MissionConstraints, PauseReason, ProgressArtifact, ToolCall
 from daedalus.harness.handoff import (
     ColdStartBundle,
@@ -508,7 +509,8 @@ class AgentLoop:
                 "- `working`: short-lived scratch notes for this session only.\n"
                 "- `episodic`: one-off task outcomes (auto-recorded on finish; naturally decays).\n"
                 "- `semantic`: durable personal/work facts (team, role, projects, tools); save via `memory_save`.\n"
-                "- `procedural`: standing user habits/rules (e.g. report format); propose via `memory_propose_preference` for 1-click user confirmation."
+                "- `procedural`: standing user habits/rules (e.g. report format); "
+                "propose via `memory_propose_preference` for 1-click user confirmation."
             )
 
         core_ids: set[str] = set()
@@ -824,20 +826,19 @@ class AgentLoop:
                     externally_stopped = True
                     break
                 latest_mission = self.missions.get_mission(mission_id)
-                if latest_mission is not None:
-                    if latest_mission.constraints_version > seen_steering_version:
-                        new_directives = [d for d in latest_mission.steering_history if d.version > seen_steering_version]
-                        active_constraints = latest_mission.constraints
-                        seen_steering_version = latest_mission.constraints_version
-                        current_progress = _apply_progress_patch(
-                            current_progress,
-                            None,
-                            constraints_digest=active_constraints.digest(),
-                        )
-                        for directive in new_directives:
-                            steering_directives.append(f"[v{directive.version} by {directive.actor}] {directive.instruction}")
-                        self._emit(
-                            "steering_applied",
+                if latest_mission is not None and latest_mission.constraints_version > seen_steering_version:
+                    new_directives = [d for d in latest_mission.steering_history if d.version > seen_steering_version]
+                    active_constraints = latest_mission.constraints
+                    seen_steering_version = latest_mission.constraints_version
+                    current_progress = _apply_progress_patch(
+                        current_progress,
+                        None,
+                        constraints_digest=active_constraints.digest(),
+                    )
+                    for directive in new_directives:
+                        steering_directives.append(f"[v{directive.version} by {directive.actor}] {directive.instruction}")
+                    self._emit(
+                        "steering_applied",
                             mission_id=mission_id,
                             session_id=session.session_id,
                             version=seen_steering_version,
@@ -1200,14 +1201,12 @@ class AgentLoop:
                         stopped_post_park, ext_st_park, ext_rs_park = _check_external_stop()
                         if stopped_post_park and ext_st_park is RunState.CANCELLED:
                             if outbox_id and self.executor.outbox is not None:
-                                try:
+                                with suppress(Exception):
                                     self.executor.outbox.cancel_for_mission_cancellation(
                                         outbox_id,
                                         reason=f"mission_cancelled_during_park:{ext_rs_park}",
                                         actor="agent_loop",
                                     )
-                                except Exception:  # noqa: BLE001
-                                    pass
                             externally_stopped = True
                             target_status = RunState.CANCELLED
                             stop_reason = ext_rs_park
@@ -1381,10 +1380,8 @@ class AgentLoop:
         # Memory persistence enhances chat and must NEVER fail an already-completed reply.
         if self.memory is not None:
             if self.config.auto_clear_working_memory:
-                try:
+                with suppress(Exception):
                     self.memory.clear_working(f"session:{session.session_id}", actor=actor)
-                except Exception:  # noqa: BLE001 - non-fatal scratchpad cleanup
-                    pass
             if self.config.auto_record_episodic and (target_status is RunState.COMPLETED or current_progress.completed_items):
                 summary_text = redact_text(
                     f"Mission {bundle.mission.title or mission_id} session {session.session_id} "

@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Wave 2.4 End-to-End Proactive Closure & Audit Verification Suite.
 Validates every P0/P1 finding from the Wave 2.3 deep audit without mocking away real flows:
 1. Auto-start TriggerDaemon on active one-shot reminders (NO manual `tick()` call) & across restart.
@@ -12,14 +11,17 @@ Validates every P0/P1 finding from the Wave 2.3 deep audit without mocking away 
 6. End-to-end HTTP Chatbox -> `proactive_opportunities` -> accept reminder -> `.ics` -> complete.
 """
 from __future__ import annotations
+
 import json
 import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.application.identity import OwnerNotRegistered, OwnerRegistry
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.identity import Role
@@ -33,6 +35,7 @@ from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from daedalus.service.app import create_app
 from tests.harness.helpers import CountingScriptedModel as _ScriptedModel
+
 
 class _FlakyChannel:
     def __init__(self) -> None:

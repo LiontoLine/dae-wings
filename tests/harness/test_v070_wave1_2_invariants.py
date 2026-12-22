@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """System-invariant verification suite for the 7 v0.7.0 Phase-1 closing items.
 Tests core architectural invariants rather than enumerating endless micro-cases:
 1. Workspace writer lock prevents cross-instance reconciliation stomping; legacy v0.6.2
@@ -16,12 +15,15 @@ Tests core architectural invariants rather than enumerating endless micro-cases:
    never overwrites personal facts.
 """
 from __future__ import annotations
+
 import json
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
 from daedalus.harness.context_engine import EvidenceLedger
@@ -50,6 +52,7 @@ from daedalus.harness.verifier import PeriodicVerifier, VerificationStatus
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.service.app import create_app
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def test_invariant_1_workspace_writer_lock_and_legacy_v062_unknown_pending(tmp_path: Path) -> None:

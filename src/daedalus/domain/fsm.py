@@ -12,15 +12,14 @@ than an accident of a missing dict entry.
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 
 from daedalus.errors import IllegalTransition
 
+_TERMINAL: frozenset[StepState] = frozenset()
 
-_TERMINAL: frozenset["StepState"] = frozenset()
 
-
-class StepState(str, Enum):
+class StepState(StrEnum):
     """Lifecycle of one DAG node execution (Spec §4.1)."""
 
     # Nominal path
@@ -110,7 +109,7 @@ def execution_counters(states) -> dict[str, int]:
     }
 
 
-class RunState(str, Enum):
+class RunState(StrEnum):
     """Lifecycle of one DAG run or long-running personal agent mission."""
 
     PENDING = "PENDING"

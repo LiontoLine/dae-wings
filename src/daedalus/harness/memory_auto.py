@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Self-organizing thermodynamic memory automation for Dae-Wings.
 
 Automatically:
@@ -109,7 +108,8 @@ _SEMANTIC_PROFILE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "profile.role",
         re.compile(
-            r"(?:我(?:现在|目前|已经|刚)?(?:主要)?负责|我的角色是|我的岗位是|我(?:现在|目前)?主要做|my role is|i am (?:now |currently )?responsible for)\s*[\u4e00-\u9fffA-Za-z0-9_\-、，, ]{2,45}",
+            r"(?:我(?:现在|目前|已经|刚)?(?:主要)?负责|我的角色是|我的岗位是|我(?:现在|目前)?主要做"
+            r"|my role is|i am (?:now |currently )?responsible for)\s*[\u4e00-\u9fffA-Za-z0-9_\-、，, ]{2,45}",
             re.IGNORECASE,
         ),
     ),
@@ -284,6 +284,8 @@ def run_auto_memory_maintenance(
     mission_id: str,
     session_tainted: bool,
     actor: str = "user",
+    maintenance_interval_sec: float = 300.0,
+    force_maintenance: bool = False,
 ) -> dict[str, Any]:
     """Run post-session auto-classification, conflict evolution, temperature sync, and cold GC."""
     learned: list[dict[str, Any]] = []
@@ -369,11 +371,11 @@ def run_auto_memory_maintenance(
             except Exception:  # noqa: BLE001 - auto memory is best-effort and never breaks chat
                 continue
 
-    # Automatic background thermodynamic refresh & silent cold-memory forgetting.
-    memory.evaluate_temperatures()
-    prune_report = memory.forget_cold_memories(
+    # Throttled incremental thermodynamic refresh & silent cold-memory forgetting.
+    maint = memory.maybe_run_thermodynamic_maintenance(
+        min_interval_sec=maintenance_interval_sec,
         threshold=DEFAULT_FORGET_THRESHOLD,
-        dry_run=False,
+        force=force_maintenance,
         actor="auto_memory_gc",
     )
     promo = memory.promotion_candidates(
@@ -385,7 +387,9 @@ def run_auto_memory_maintenance(
         "learned": learned,
         "evolved": evolved,
         "proposed": proposed,
-        "auto_pruned_count": len(prune_report.forgotten_ids),
+        "auto_pruned_count": int(maint["auto_pruned_count"]),
+        "temperature_updates": int(maint["updated"]),
+        "maintenance_throttled": bool(maint["throttled"]),
         "promotion_candidates": [
             {
                 "memory_id": rec.memory_id,

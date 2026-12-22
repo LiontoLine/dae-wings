@@ -1,11 +1,14 @@
 """Audit v3 Wave C runtime, trigger, approval, evidence, memory, and context regression suite."""
 from __future__ import annotations
+
 import json
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
 import pytest
+
 from daedalus.application.identity import OwnerNotRegistered, OwnerRegistry, Role
 from daedalus.domain.fsm import RunState
 from daedalus.harness.channels import ChannelDispatcher, MemoryChannel, NotificationSeverity
@@ -35,6 +38,7 @@ from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message, ModelClient
 from tests.harness.helpers import CountingScriptedModel as _ScriptedModel
+
 
 def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_support_tz(
     tmp_path: Path,
@@ -68,7 +72,7 @@ def test_triggers_reopen_completed_missions_stop_blocked_storm_prevent_race_and_
             r1 = runtime.run_chat(mission.mission_id, message="initial run", wait=True)
             assert r1["result"]["status"] == "COMPLETED"
             assert runtime.missions.get_mission(mission.mission_id).status is RunState.COMPLETED
-            trg = runtime.triggers.register_trigger(
+            runtime.triggers.register_trigger(
                 mission_id=mission.mission_id,
                 kind=TriggerKind.INTERVAL,
                 schedule_or_pattern="60s",

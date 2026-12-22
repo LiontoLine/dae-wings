@@ -6,10 +6,10 @@ decide automatically whether it is retryable without inspecting a message string
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 
 
-class ErrorClass(str, Enum):
+class ErrorClass(StrEnum):
     """Whether an error may be retried automatically."""
 
     RETRYABLE = "retryable"

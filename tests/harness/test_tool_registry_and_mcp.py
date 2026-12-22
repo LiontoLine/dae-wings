@@ -1,11 +1,14 @@
 """Phase 1 verification: ToolRegistry schema validation, truncation, and stdio/HTTP MCP clients."""
 from __future__ import annotations
+
 import json
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
 import pytest
+
 from daedalus.harness.contracts import (
     ActionRiskLevel,
     MissionConstraints,
@@ -30,6 +33,7 @@ from daedalus.harness.tools.registry import (
 )
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
+
 _MOCK_STDIO_MCP_SERVER = r"""
 import json, sys
 for line in sys.stdin:

@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Zero-LLM Chinese/ISO deadline, checklist & multi-event parser for Dae-Wings Commitments."""
 
 from __future__ import annotations
@@ -126,9 +125,7 @@ def _resolve_hm(match: re.Match[str]) -> tuple[int, int, bool]:
     if hr is None:
         hr = 9
         ambiguous = True
-    if period in {"下午", "傍晚", "晚上"} and 1 <= hr <= 11:
-        hr += 12
-    elif period == "中午" and 1 <= hr <= 10:
+    if (period in {"下午", "傍晚", "晚上"} and 1 <= hr <= 11) or (period == "中午" and 1 <= hr <= 10):
         hr += 12
     hr = max(0, min(23, hr))
 
@@ -158,9 +155,7 @@ def _extract_matches_in_clause(
         prefix = m_wd.group("prefix") or ""
         monday = local_now.date() - timedelta(days=local_now.date().weekday())
         target_date = monday + timedelta(days=wd_idx)
-        if prefix == "下":
-            target_date += timedelta(days=7)
-        elif not prefix and target_date < local_now.date():
+        if prefix == "下" or (not prefix and target_date < local_now.date()):
             target_date += timedelta(days=7)
         hr, mn, ambig = _resolve_hm(m_wd)
         dt_utc = datetime(target_date.year, target_date.month, target_date.day, hr, mn, 0, tzinfo=tz).astimezone(UTC)

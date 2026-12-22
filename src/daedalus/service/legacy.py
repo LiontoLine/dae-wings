@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Explicit same-port shutdown of a verified older Daedalus instance."""
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ from pathlib import Path
 
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import DaedalusError
-from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.infrastructure.fs_atomic import atomic_json
 
 
 def _process_read(arguments):

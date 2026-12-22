@@ -1,7 +1,10 @@
 """Phase 0 verification: Dots FSM extensions, harness contracts, and ExecutionWorkspace boundaries."""
 from __future__ import annotations
+
 from pathlib import Path
+
 import pytest
+
 from daedalus.domain.fsm import RUN_PARKED, RunState, resolve_run_transition
 from daedalus.errors import BoundaryViolation, IllegalTransition
 from daedalus.harness.contracts import (
@@ -14,6 +17,7 @@ from daedalus.harness.contracts import (
 from daedalus.harness.workspace import ExecutionWorkspace, GitWorkspace, LocalDirWorkspace
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.git_sandbox import GitSandbox, init_repo, initial_commit
+
 
 def test_run_state_pause_and_waiting_event_transitions() -> None:
     """Dots long-running missions support explicit pause/event-wait without breaking FSM safety."""

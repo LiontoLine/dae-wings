@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Source provenance, Obsidian URI resolution, and draft evidence auditing for Dae-Wings.
 
 Separates dated, cited project facts (`sources/` & authorized read-only Markdown notes)
@@ -522,6 +521,8 @@ def audit_draft_evidence(
     workspace_root: Path,
     draft_rel_path: str,
     draft_text: str,
+    *,
+    preindexed_sources: dict[str, tuple[str, list[str]]] | None = None,
 ) -> dict[str, Any]:
     """Deterministically inspect citation validity (version + heading), tables, prose & gaps.
 
@@ -542,18 +543,48 @@ def audit_draft_evidence(
     conflicts: list[dict[str, Any]] = []
     unresolved_items: list[dict[str, Any]] = []
 
-    file_meta_cache: dict[str, tuple[str, list[str]] | None] = {}
+    file_meta_cache: dict[str, tuple[str, list[str]] | None] = (
+        dict(preindexed_sources) if preindexed_sources is not None else {}
+    )
 
     def _resolve_file_meta(path_str: str) -> tuple[str, list[str]] | None:
+        clean_key = normalize_path(path_str)
         if path_str in file_meta_cache:
             return file_meta_cache[path_str]
+        if clean_key and clean_key in file_meta_cache:
+            return file_meta_cache[clean_key]
+        if clean_key and "/" not in clean_key and f"sources/{clean_key}" in file_meta_cache:
+            return file_meta_cache[f"sources/{clean_key}"]
         try:
-            info = extract_source_snippet(root, path_str, max_chars=64)
-            resolved = (root / info["path"]).resolve()
+            parts = [p for p in str(path_str or "").strip().replace("\\", "/").split("/") if p]
+            if not parts or any(p in {".", ".."} for p in parts) or not clean_key or matches_any(ALWAYS_DENIED_PATHS, clean_key):
+                file_meta_cache[path_str] = None
+                return None
+            candidate = root.joinpath(*parts)
+            if not candidate.exists() and len(parts) == 1:
+                alt = root / "sources" / parts[0]
+                if alt.is_file() and not alt.is_symlink():
+                    candidate = alt
+            if candidate.is_symlink():
+                file_meta_cache[path_str] = None
+                return None
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(root) or not resolved.is_file():
+                file_meta_cache[path_str] = None
+                return None
+            norm_rel = normalize_path(resolved.relative_to(root).as_posix())
+            if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
+                file_meta_cache[path_str] = None
+                return None
+            if norm_rel in file_meta_cache:
+                file_meta_cache[path_str] = file_meta_cache[norm_rel]
+                return file_meta_cache[norm_rel]
             full_text = read_utf8_exact(resolved)
             parsed_doc = parse_markdown_document(full_text)
             headings = [str(h["text"]).strip().lower() for h in parsed_doc["headings"]]
-            file_meta_cache[path_str] = (str(info["sha256"]), headings)
+            meta = (sha256_text(full_text), headings)
+            file_meta_cache[path_str] = meta
+            file_meta_cache[norm_rel] = meta
         except Exception:  # noqa: BLE001
             file_meta_cache[path_str] = None
         return file_meta_cache[path_str]
@@ -646,9 +677,7 @@ def audit_draft_evidence(
             claim_text = bullet_match.group(1).strip()
             if line_valid_cites > 0:
                 cited_claim_count += 1
-            elif is_fact_section and len(claim_text) >= 6:
-                uncited_claims.append({"line": line_no, "heading": current_heading, "text": claim_text[:200]})
-            elif line_cites and line_valid_cites == 0 and len(claim_text) >= 6:
+            elif (is_fact_section and len(claim_text) >= 6) or (line_cites and line_valid_cites == 0 and len(claim_text) >= 6):
                 uncited_claims.append({"line": line_no, "heading": current_heading, "text": claim_text[:200]})
         elif is_table_row:
             cells = [c.strip() for c in stripped.strip("|").split("|") if c.strip()]

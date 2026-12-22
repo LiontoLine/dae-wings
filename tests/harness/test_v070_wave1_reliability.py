@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Independent regression suite for Dae-Wings v0.7.0 Wave 1 (P0 + P1 reliability fixes).
 Verifies all 7 high-priority audit defects against real SQLite stores, AgentLoop,
 ToolExecutor, OutboxStore, MissionStore, PersonalMemoryStore, and MobileBridge:
@@ -11,12 +10,15 @@ ToolExecutor, OutboxStore, MissionStore, PersonalMemoryStore, and MobileBridge:
   P1.3: Memory capacity exhaustion evicts cold/superseded inline and never breaks completed chat turns
 """
 from __future__ import annotations
+
 import json
 import sqlite3
 import time
 from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
 from daedalus.harness.contracts import (
@@ -45,6 +47,7 @@ from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from daedalus.service.app import create_app
+
 
 def test_p0_1_mobile_action_atomic_claim_lease_reconcile_and_idempotent_retry(tmp_path: Path) -> None:
     ws = tmp_path / "ws_mobile"

@@ -1,7 +1,10 @@
 """Phase 1 adversarial security suite: egress, SSRF, taint prompt-injection defense, and Meta-Spec."""
 from __future__ import annotations
+
 from pathlib import Path
+
 import pytest
+
 from daedalus.harness.contracts import (
     ActionRiskLevel,
     MissionConstraints,
@@ -17,6 +20,8 @@ from daedalus.harness.workspace import LocalDirWorkspace
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.security.egress import check_egress
+
+
 @pytest.mark.parametrize(
     "url,method,domains,methods,expect_allowed",
     [
@@ -51,6 +56,7 @@ def test_egress_policy_blocks_ssrf_schemes_methods_and_unlisted_domains(
         allowed_domains=domains,
         allowed_methods=methods,
         allow_loopback=False,
+        resolver=lambda _host: ["93.184.216.34"],
     )
     assert decision.allowed is expect_allowed, decision.reason
 
@@ -95,7 +101,7 @@ def test_tainted_session_blocks_auto_approved_external_mutation_against_prompt_i
     blobs = ContentAddressedBlobStore(tmp_path / "blobs")
     with EventStore(tmp_path / "events.db") as store:
         outbox = ToolOutbox(store, blobs)
-        policy = ActionPolicyEngine()
+        policy = ActionPolicyEngine(dns_resolver=lambda _host: ["93.184.216.34"])
         executor = ToolExecutor(registry, policy, outbox=outbox, blob_store=blobs)
         constraints = MissionConstraints(
             allowed_tools=("send_webhook",),

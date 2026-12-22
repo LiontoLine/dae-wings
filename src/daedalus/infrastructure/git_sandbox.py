@@ -19,13 +19,13 @@ import os
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from daedalus.domain.pathglob import normalize_path
 from daedalus.errors import CommitConflict, DaedalusError
+from daedalus.infrastructure.process import command_output_excerpt, resource_preexec, run_command
 from daedalus.infrastructure.redact import redact_text
-from daedalus.infrastructure.process import command_output_excerpt, run_command, resource_preexec
 
 DEFAULT_GIT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -105,7 +105,7 @@ class GitSandbox:
         run_root: str | Path,
         name: str,
         base_ref: str = "HEAD",
-    ) -> "GitSandbox":
+    ) -> GitSandbox:
         repo = Path(repo_path).resolve()
         return GitSandbox.create_from(repo_path=repo, run_root=run_root, name=name, base_commit=GitSandbox.main_commit(repo, base_ref))
 
@@ -116,7 +116,7 @@ class GitSandbox:
         run_root: str | Path,
         name: str,
         base_commit: str,
-    ) -> "GitSandbox":
+    ) -> GitSandbox:
         """Create a worktree pinned to an exact commit.
 
         Pinning to a commit rather than a ref is what makes a parallel DAG run possible:
@@ -165,7 +165,7 @@ class GitSandbox:
         worktree_path: str | Path,
         base_commit: str,
         branch: str = "",
-    ) -> "GitSandbox":
+    ) -> GitSandbox:
         """Re-attach to an existing worktree WITHOUT touching its contents.
 
         `create_from` deliberately deletes and recreates; that is right for a fresh step and

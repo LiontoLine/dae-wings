@@ -19,9 +19,9 @@ import shutil
 import subprocess
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
 
 from daedalus.domain.spec import BoundarySpec, NetworkPolicy
 from daedalus.infrastructure.redact import redact_text
@@ -90,10 +90,52 @@ class ContainerDriver:
 
     # ------------------------------------------------------------------- probe
     def probe(self) -> IsolationReport:
+        return self.probe_for_network(NetworkPolicy.DENY)
+
+    def probe_for_network(self, policy: NetworkPolicy) -> IsolationReport:
+        """Probe container runtime readiness and whether `policy` can be honoured honestly."""
         runtime = self.resolve_runtime()
         if runtime is None:
             return self._unavailable(
-                "no working container runtime found. Probed: " + ", ".join(CANDIDATE_BINARIES) + ". A CLI without a running daemon is not a runtime."
+                "no working container runtime found. Probed: "
+                + ", ".join(CANDIDATE_BINARIES)
+                + ". A CLI without a running daemon is not a runtime."
+            )
+        if policy is NetworkPolicy.ALLOWLIST:
+            return IsolationReport(
+                driver=self.name,
+                available=False,
+                code_isolation=Capability("worktree", True, "Git worktree per step"),
+                process_isolation=Capability(
+                    "container",
+                    True,
+                    f"{runtime.kind} {runtime.version or 'unknown'} is running; pid/ipc/uts namespaces isolate the command",
+                ),
+                filesystem=Capability(
+                    "bind mount + read-only base",
+                    True,
+                    "the worktree is the only writable mount; the base image is read-only",
+                ),
+                network=Capability(
+                    "none only",
+                    False,
+                    "ContainerDriver currently enforces `--network none` and cannot express a domain allowlist",
+                ),
+                resource_limits=Capability(
+                    "cgroup + timeout",
+                    False,
+                    "CPU/memory/pids flags and wall-clock timeout; bind-mounted total disk quota is not enforced",
+                ),
+                identity=Capability(
+                    "non-root",
+                    True,
+                    "uses the service user's non-root UID/GID where available, otherwise nobody; all capabilities dropped and no-new-privileges",
+                ),
+                detail=(
+                    f"container runtime ({runtime.binary}) is running, but network_policy=allowlist "
+                    "cannot be enforced without a dedicated allowlist proxy; refusing rather than silently denying all network."
+                ),
+                missing_prerequisites=("a network allowlist proxy or network_policy=deny",),
             )
         return IsolationReport(
             driver=self.name,
@@ -219,9 +261,9 @@ class ContainerDriver:
             if root == protected or root.is_relative_to(protected) or protected.is_relative_to(root):
                 raise ContainerUnavailable(f"refusing sensitive host mount: {root}")
 
-        network = "none" if boundary.network_policy is NetworkPolicy.DENY else "none"
-        # A domain allowlist cannot be expressed by `--network`; probe() marks such a boundary
-        # unavailable. If one reaches here anyway, `none` is the fail-closed choice.
+        # A domain allowlist cannot be expressed by `--network`; probe_for_network() marks
+        # allowlist boundaries unavailable. Fail closed to `--network none` if reached anyway.
+        network = "none"
         # Match the bind mount's normal service-user access without making private
         # worktrees world-readable or ever executing as container root.
         uid, gid = (os.getuid(), os.getgid()) if os.name == "posix" else (65534, 65534)

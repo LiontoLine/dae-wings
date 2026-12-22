@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from example_project.textstats import average_word_length, summarize
 
 

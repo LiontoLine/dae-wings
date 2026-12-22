@@ -1,10 +1,62 @@
 package com.daewings.android
 
 import android.content.Context
+import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import java.util.UUID
 
 class PrefsStore(context: Context) {
-    private val prefs = context.getSharedPreferences("dae_wings_companion", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext ?: context
+    private val prefs: SharedPreferences =
+        appContext.getSharedPreferences(PLAIN_PREFS_NAME, Context.MODE_PRIVATE)
+    private val securePrefs: SharedPreferences? = openEncryptedPrefs(appContext)
+    @Volatile
+    private var memoryFallbackToken: String = ""
+
+    init {
+        migrateLegacyPlaintextToken()
+    }
+
+    private fun openEncryptedPrefs(ctx: Context): SharedPreferences? {
+        fun build(): SharedPreferences {
+            val masterKey = MasterKey.Builder(ctx)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                ctx,
+                SECURE_PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+        }
+        return try {
+            build()
+        } catch (_: Exception) {
+            // Smoothly recover from corrupted keystore/backup artifacts by resetting encrypted store once.
+            try {
+                ctx.deleteSharedPreferences(SECURE_PREFS_NAME)
+                build()
+            } catch (_: Exception) {
+                // Fail closed on disk: never fall back to persisting plaintext tokens in plain prefs.
+                null
+            }
+        }
+    }
+
+    private fun migrateLegacyPlaintextToken() {
+        val plainBackend = SharedPrefsTokenBackend(prefs)
+        val secureBackend = securePrefs?.let { SharedPrefsTokenBackend(it) }
+        val result = WingsProtocol.migratePlaintextToken(
+            plainStore = plainBackend,
+            secureStore = secureBackend,
+            key = KEY_DEVICE_TOKEN,
+        )
+        if (result.inMemoryFallback.isNotEmpty() && securePrefs == null) {
+            memoryFallbackToken = result.inMemoryFallback
+        }
+    }
 
     /** Standalone isomorphic mode (default true): runs full daedalus runtime on-device with no PC required. */
     var standaloneMode: Boolean
@@ -15,9 +67,43 @@ class PrefsStore(context: Context) {
         get() = prefs.getString("server_url", "") ?: ""
         set(value) = prefs.edit().putString("server_url", value.trim().trimEnd('/')).apply()
 
+    /** Companion device bearer token persisted exclusively in EncryptedSharedPreferences (never plaintext prefs). */
     var deviceToken: String
-        get() = prefs.getString("device_token", "") ?: ""
-        set(value) = prefs.edit().putString("device_token", value.trim()).apply()
+        get() {
+            val sec = securePrefs
+            if (sec != null) {
+                return try {
+                    sec.getString(KEY_DEVICE_TOKEN, "") ?: ""
+                } catch (_: Exception) {
+                    ""
+                }
+            }
+            return memoryFallbackToken
+        }
+        set(value) {
+            val clean = value.trim()
+            if (prefs.contains(KEY_DEVICE_TOKEN)) {
+                prefs.edit().remove(KEY_DEVICE_TOKEN).apply()
+            }
+            val sec = securePrefs
+            if (sec != null) {
+                try {
+                    if (clean.isEmpty()) {
+                        sec.edit().remove(KEY_DEVICE_TOKEN).apply()
+                    } else {
+                        sec.edit().putString(KEY_DEVICE_TOKEN, clean).apply()
+                    }
+                    memoryFallbackToken = ""
+                    return
+                } catch (_: Exception) {
+                    // Do not write plaintext on encrypted store error; degrade smoothly to re-pair.
+                }
+            }
+            memoryFallbackToken = clean
+        }
+
+    val isSecureTokenStorageAvailable: Boolean
+        get() = securePrefs != null
 
     var deviceName: String
         get() = prefs.getString("device_name", "我的安卓手机") ?: "我的安卓手机"
@@ -71,4 +157,20 @@ class PrefsStore(context: Context) {
         if (!standaloneMode && pairedDeviceId.isNotBlank()) pairedDeviceId else installationId
 
     fun isConfigured(): Boolean = standaloneMode || (serverUrl.isNotBlank() && WingsProtocol.isAllowedServerUrl(serverUrl))
+
+    private class SharedPrefsTokenBackend(private val sp: SharedPreferences) : TokenKeyValueBackend {
+        override fun get(key: String): String = sp.getString(key, "") ?: ""
+        override fun put(key: String, value: String) {
+            sp.edit().putString(key, value).apply()
+        }
+        override fun remove(key: String) {
+            sp.edit().remove(key).apply()
+        }
+    }
+
+    companion object {
+        const val PLAIN_PREFS_NAME = "dae_wings_companion"
+        const val SECURE_PREFS_NAME = "dae_wings_companion_secure"
+        const val KEY_DEVICE_TOKEN = "device_token"
+    }
 }

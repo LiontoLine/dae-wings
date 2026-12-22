@@ -10,6 +10,24 @@ data class PairingInfo(
     val deviceId: String = "",
 )
 
+data class PairValidationResult(
+    val allowed: Boolean,
+    val info: PairingInfo? = null,
+    val reason: String = "",
+)
+
+interface TokenKeyValueBackend {
+    fun get(key: String): String
+    fun put(key: String, value: String)
+    fun remove(key: String)
+}
+
+data class TokenMigrationResult(
+    val migratedToSecure: Boolean,
+    val clearedPlaintext: Boolean,
+    val inMemoryFallback: String = "",
+)
+
 /** Frozen per-cycle transport & identity context so mid-cycle server switches cannot cross-deliver results. */
 data class RequestTarget(
     val serverUrl: String,
@@ -126,6 +144,68 @@ object WingsProtocol {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /** Validate a `daewings://pair` deep link before prompting the user for explicit confirmation. */
+    fun validatePairUri(rawUri: String): PairValidationResult {
+        val parsed = parsePairUri(rawUri)
+            ?: return PairValidationResult(allowed = false, info = null, reason = "invalid_pair_uri")
+        if (!isAllowedServerUrl(parsed.serverUrl)) {
+            return PairValidationResult(allowed = false, info = null, reason = "disallowed_server_url")
+        }
+        return PairValidationResult(allowed = true, info = parsed, reason = "ok")
+    }
+
+    /** Apply a validated pairing update strictly when the user explicitly confirms; cancel leaves state untouched. */
+    fun applyPairingDecision(
+        confirmed: Boolean,
+        info: PairingInfo,
+        applyFn: (PairingInfo) -> Unit,
+    ): Boolean {
+        if (!confirmed || !isAllowedServerUrl(info.serverUrl)) return false
+        applyFn(info)
+        return true
+    }
+
+    /** Migrate legacy plaintext token into encrypted storage and always remove plaintext residue. */
+    fun migratePlaintextToken(
+        plainStore: TokenKeyValueBackend,
+        secureStore: TokenKeyValueBackend?,
+        key: String = "device_token",
+    ): TokenMigrationResult {
+        val legacy = try {
+            plainStore.get(key).trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (legacy.isEmpty()) {
+            return TokenMigrationResult(migratedToSecure = false, clearedPlaintext = false)
+        }
+        var migrated = false
+        var fallback = ""
+        if (secureStore != null) {
+            try {
+                if (secureStore.get(key).trim().isEmpty()) {
+                    secureStore.put(key, legacy)
+                }
+                migrated = true
+            } catch (_: Exception) {
+                // Smoothly degrade without crashing or retaining plaintext on disk.
+                fallback = ""
+            }
+        }
+        var cleared = false
+        try {
+            plainStore.remove(key)
+            cleared = true
+        } catch (_: Exception) {
+            cleared = false
+        }
+        return TokenMigrationResult(
+            migratedToSecure = migrated,
+            clearedPlaintext = cleared,
+            inMemoryFallback = fallback,
+        )
     }
 
     /** Allow cleartext HTTP strictly for loopback, RFC1918 LAN, or Tailscale 100.64.0.0/10 mesh. */

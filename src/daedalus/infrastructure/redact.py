@@ -9,9 +9,38 @@ from __future__ import annotations
 import ast
 import json
 import re
+import threading
+from contextlib import suppress
 from typing import Any
 
 REDACTED = "***REDACTED***"
+
+_DYNAMIC_SECRETS_LOCK = threading.RLock()
+_DYNAMIC_SECRETS: set[str] = set()
+_MIN_DYNAMIC_SECRET_LEN = 8
+
+
+def register_secret_value(value: str) -> None:
+    """Register a runtime-resolved secret so redaction and outbound guards mask/refuse it."""
+    clean = str(value or "").strip()
+    if len(clean) < _MIN_DYNAMIC_SECRET_LEN or clean == REDACTED:
+        return
+    with _DYNAMIC_SECRETS_LOCK:
+        _DYNAMIC_SECRETS.add(clean)
+
+
+def unregister_secret_value(value: str) -> None:
+    clean = str(value or "").strip()
+    if not clean:
+        return
+    with _DYNAMIC_SECRETS_LOCK:
+        _DYNAMIC_SECRETS.discard(clean)
+
+
+def registered_secret_values() -> frozenset[str]:
+    """Snapshot of all dynamically registered runtime secret values."""
+    with _DYNAMIC_SECRETS_LOCK:
+        return frozenset(_DYNAMIC_SECRETS)
 
 # A key name is secret when it *ends with* one of these, or contains one of the
 # unambiguous multi-word markers below. Suffix matching rather than substring matching is
@@ -95,6 +124,13 @@ NON_SECRET_NAMES = frozenset(
 
 # Value-shaped patterns, applied even when the key name looks innocent.
 _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "pem_private_key",
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:\r?\n[A-Za-z0-9+/=]{16,})+)"
+        ),
+    ),
+    ("device_token", re.compile(r"\bdwdev_[A-Za-z0-9_\-]{12,}\b")),
     ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b")),
     ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{16,}\b")),
     ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b")),
@@ -148,10 +184,8 @@ def json_objects(text: str):
     for line in text.splitlines(keepends=True):
         value = line.rstrip("\r\n")
         if value.lstrip().startswith(("{", "[")) and len(value) <= 131072:
-            try:
+            with suppress(ValueError, RecursionError):
                 yield offset, offset + len(value), json.loads(value)
-            except (ValueError, RecursionError):
-                pass
         offset += len(line)
 
 
@@ -221,6 +255,11 @@ def redact_text(text: str) -> str:
             )
         else:
             result = pattern.sub(REDACTED, result)
+    dynamic_secrets = registered_secret_values()
+    if dynamic_secrets:
+        for secret in sorted(dynamic_secrets, key=len, reverse=True):
+            if secret in result:
+                result = result.replace(secret, REDACTED)
     return result
 
 

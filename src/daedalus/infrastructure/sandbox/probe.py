@@ -68,7 +68,7 @@ class DriverRegistry:
     drivers: dict[str, SandboxDriver] = field(default_factory=dict)
 
     @staticmethod
-    def default(image: str = "") -> "DriverRegistry":
+    def default(image: str = "") -> DriverRegistry:
         image = image or os.environ.get("DAEDALUS_SANDBOX_IMAGE", "")
         container = ContainerDriver(**({"image": image} if image else {}))
         return DriverRegistry(

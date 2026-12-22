@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Wave 2.4.2 Consistency Convergence & State-Integrity Acceptance Suite.
 Validates every P0 & P1 finding from the Wave 2.4.1 audit:
 - P0.1: Real subprocess `os._exit(1)` share crash recovery (`RUNNING -> PAUSED` with
@@ -17,6 +16,7 @@ Validates every P0 & P1 finding from the Wave 2.4.1 audit:
   `dots.js`; cross-mission recommendation/cooldown isolation; stale-version reminder suppression.
 """
 from __future__ import annotations
+
 import json
 import os
 import subprocess
@@ -27,8 +27,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.application.identity import OwnerRegistry
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
@@ -40,6 +42,7 @@ from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from daedalus.service.app import create_app
 from tests.harness.helpers import CountingScriptedModel as _ScriptedModel
+
 
 def test_p0_1_real_subprocess_crash_share_recovery_vs_human_pause_and_race_guard(
     tmp_path: Path,
@@ -72,7 +75,7 @@ os._exit(1)
 """
     proc = subprocess.run([sys.executable, "-c", child_code], capture_output=True, text=True)
     assert proc.returncode == 1
-    mid, sid = (ws / "crash_ids.txt").read_text(encoding="utf-8").splitlines()
+    _mid, sid = (ws / "crash_ids.txt").read_text(encoding="utf-8").splitlines()
     with EventStore(ws / "events.db") as store2:
         rt2 = DotsRuntime(
             store=store2,

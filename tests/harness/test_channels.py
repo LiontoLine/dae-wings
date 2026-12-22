@@ -1,9 +1,11 @@
 """Phase 3 tests: async notification channels (macOS notify, signed webhook, fault isolation)."""
 from __future__ import annotations
+
 import json
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
 from daedalus.harness.channels import (
     ChannelDispatcher,
     DeliveryReceipt,
@@ -14,6 +16,7 @@ from daedalus.harness.channels import (
     WebhookChannel,
 )
 from daedalus.harness.channels.webhook import compute_webhook_signature
+
 
 def test_notification_message_sanitizes_secrets_and_caps_length() -> None:
     """Credentials and giant raw bodies must never leak into OS banners or webhooks."""

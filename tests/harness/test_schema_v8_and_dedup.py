@@ -1,13 +1,17 @@
 """Phase 0 verification: SQLite Schema v8 migration, blob deduplication, and backup rotation."""
 from __future__ import annotations
+
 import sqlite3
 from pathlib import Path
+
 import pytest
+
 from daedalus.application.backup import create_backup, list_backups
 from daedalus.config import WorkspaceSettings
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.infrastructure.store.schema import SCHEMA_VERSION
+
 
 def test_v7_database_migrates_losslessly_to_v8_with_all_dots_tables(tmp_path: Path) -> None:
     """An existing v7 workspace migrates cleanly to v8 while preserving every prior event."""
@@ -31,12 +35,27 @@ def test_v7_database_migrates_losslessly_to_v8_with_all_dots_tables(tmp_path: Pa
         raw.close()
     with EventStore(db_path) as migrated:
         version = int(migrated.connection.execute("PRAGMA user_version").fetchone()[0])
-        assert version == SCHEMA_VERSION == 8
+        assert version == SCHEMA_VERSION == 9
         assert migrated.verify_sequences() == []
         events = migrated.events_for("run_legacy_1")
         assert len(events) == 1 and events[0].event_type == "RunCreated"
         tables = {str(r[0]) for r in migrated.connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-        assert {"blobs", "missions", "sessions", "tool_outbox", "memories", "triggers"} <= tables
+        assert {
+            "blobs",
+            "missions",
+            "sessions",
+            "tool_outbox",
+            "memories",
+            "triggers",
+            "harness_meta",
+            "mission_archive_index",
+            "trigger_plans",
+            "trigger_runs",
+            "commitments",
+            "action_feedback",
+            "action_executions",
+            "share_items",
+        } <= tables
         migrated.connection.execute(
             """
             INSERT INTO tool_outbox (

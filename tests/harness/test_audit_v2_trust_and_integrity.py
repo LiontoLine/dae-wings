@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Adversarial regression suite for Audit v2 trust, boundary, integrity, and governance fixes.
 Explicitly locks down every counterexample and invariant identified in the static audit:
 1. Demo nebula memories strictly isolated in `scope="demo_nebula"` (never entering real chat/panel).
@@ -16,6 +15,7 @@ Explicitly locks down every counterexample and invariant identified in the stati
    work-brief export/push receipts, model role/env preservation, and version/manifest sync.
 """
 from __future__ import annotations
+
 import json
 import shutil
 import subprocess
@@ -23,8 +23,10 @@ import threading
 import tomllib
 from pathlib import Path
 from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+
 import daedalus
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
@@ -52,8 +54,9 @@ from daedalus.service.startup_manifest import (
     CORE_SOURCE_FILES,
     collect_startup_source_sha256,
 )
-from tests.harness.helpers import run_node as _run_node
 from tests.harness.helpers import DictScriptedModel as _ScriptedModel
+from tests.harness.helpers import run_node as _run_node
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC_DIR = REPO_ROOT / "src" / "daedalus" / "service" / "static"
 

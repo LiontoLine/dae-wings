@@ -1,9 +1,9 @@
-# ruff: noqa: RUF001
 """End-to-end tests for Route A Android Companion Bridge, Tailscale auth,
 Share intake, Notification Radar, Floating Bubble status, Accessibility gating,
 and Multi-Platform Release packaging structure.
 """
 from __future__ import annotations
+
 import base64
 import json
 import shutil
@@ -12,12 +12,15 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.config import ServiceSettings, Settings, WorkspaceSettings
 from daedalus.harness.radar import local_day_iso
-from daedalus.service.access import AccessControl, _allowed_peer
+from daedalus.service.access import AccessControl, _allowed_peer, owner_headers
 from daedalus.service.app import create_app
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def _make_settings(tmp_path: Path, *, host: str = "127.0.0.1", auth_required: bool = False) -> Settings:
@@ -89,7 +92,7 @@ def test_mobile_companion_end_to_end_flows(tmp_path: Path) -> None:
         dev_id = pair_data["device"]["device_id"]
         listed = client.get("/api/dots/mobile/devices").json()["devices"]
         assert any(d["device_id"] == dev_id and "token" not in d for d in listed)
-        note_b64 = base64.b64encode("架构评审纪要：重点确认权限边界。".encode("utf-8")).decode("ascii")
+        note_b64 = base64.b64encode("架构评审纪要：重点确认权限边界。".encode()).decode("ascii")
         share_res = client.post(
             "/api/dots/mobile/share",
             json={
@@ -325,10 +328,16 @@ def test_mobile_preview_studio_loopback_framing_and_security(tmp_path: Path) -> 
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert res_studio.status_code == 403
-        res_wings = remote_client.get(
+        res_wings_dev = remote_client.get(
             "/wings",
             params={"android_preview": 1},
             headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert res_wings_dev.status_code == 403
+        res_wings = remote_client.get(
+            "/wings",
+            params={"android_preview": 1},
+            headers=owner_headers(remote_settings),
         )
         assert res_wings.status_code == 200
         assert res_wings.headers.get("x-frame-options") == "DENY"

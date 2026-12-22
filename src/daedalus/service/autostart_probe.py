@@ -10,7 +10,7 @@ import time
 import urllib.request
 
 from daedalus.domain.ids import new_id, utc_now
-from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.service import autostart
 
 

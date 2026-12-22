@@ -26,8 +26,8 @@ the check rather than configuring it.
 from __future__ import annotations
 
 import os
-from typing import Any
 from dataclasses import dataclass, field
+from typing import Any
 
 from daedalus.domain.identity import (
     SIGNATURE_SCHEME,
@@ -48,7 +48,6 @@ from daedalus.domain.identity import (
 from daedalus.domain.ids import utc_now
 from daedalus.domain.spec import RiskLevel
 from daedalus.errors import DaedalusError
-
 
 #: Recorded as the scheme of an approval whose signature could not be checked. Naming a
 #: real primitive here would claim a check that never ran.
@@ -119,7 +118,7 @@ class OwnerRegistry:
     _seen_secrets: set[str] = field(default_factory=set, repr=False)
 
     @classmethod
-    def for_store(cls, store: Any, *, required: bool = False) -> "OwnerRegistry":
+    def for_store(cls, store: Any, *, required: bool = False) -> OwnerRegistry:
         """The registry for a workspace, with enforcement derived from its enrolment.
 
         Callers that forget to inject a registry used to disable verification silently, so
@@ -429,44 +428,6 @@ class OwnerRegistry:
         secret = self._secret_for(owner)
         self._seen_secrets.add(secret)
         return compute_step_signature(secret, run_id, step_id, decision, artifact_digest, attempt)
-
-    def _validation_principal(self, owner_id: str):
-        owner = self.get(owner_id)
-        if owner is None:
-            raise OwnerNotRegistered("independent validator must be a registered principal")
-        if owner.revoked:
-            raise OwnerRevoked("independent validator has been revoked")
-        if owner.role not in {Role.REVIEWER, Role.OWNER}:
-            raise InsufficientAuthority("independent validation requires reviewer or owner role")
-        return owner
-
-    def sign_validation(self, owner_id: str, claim_digest: str) -> str:
-        from daedalus.domain.validation import compute_validation_signature
-
-        owner = self._validation_principal(owner_id)
-        secret = self._secret_for(owner)
-        self._seen_secrets.add(secret)
-        return compute_validation_signature(secret, claim_digest)
-
-    def authorise_validation(self, owner_id: str, claim_digest: str, signature: str, *, risk: str):
-        from daedalus.domain.validation import (
-            VALIDATION_SIGNATURE_SCHEME,
-            verify_validation_signature,
-        )
-
-        owner = self._validation_principal(owner_id)
-        secret = self._secret_for(owner, verifier=True)
-        self._seen_secrets.add(secret)
-        verify_validation_signature(secret, claim_digest, signature)
-        return ApprovalOutcome(
-            owner_id=owner.owner_id,
-            role=owner.role.value,
-            risk_level=risk,
-            verified=True,
-            scheme=VALIDATION_SIGNATURE_SCHEME,
-            fingerprint=owner.key_fingerprint,
-            signature=signature.strip().lower(),
-        )
 
     # ------------------------------------------------------------------ secrets
     def _env(self) -> dict[str, str]:

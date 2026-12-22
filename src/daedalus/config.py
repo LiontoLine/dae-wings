@@ -13,6 +13,7 @@ variable that holds its key, and the key is resolved at call time through the Se
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import tomllib
@@ -312,6 +313,9 @@ class Settings:
             self.workspace.logs_path,
         ):
             path.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.chmod(path, 0o700)
 
     def describe(self) -> dict[str, Any]:
         return {

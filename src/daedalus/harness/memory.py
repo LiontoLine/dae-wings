@@ -43,6 +43,8 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -57,7 +59,7 @@ from daedalus.harness.policy import wrap_tainted_output
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.infrastructure.redact import redact_text
 from daedalus.infrastructure.store.event_store import EventStore
-from daedalus.infrastructure.vector_index import SQLiteVectorIndex
+from daedalus.infrastructure.vector_index import EmbeddingUnavailable, SQLiteVectorIndex
 from daedalus.security.outbound import assert_outbound_clean
 
 #: Key prefixes treated as high-privilege preferences/rules even inside `semantic` layer.
@@ -366,15 +368,65 @@ class PersonalMemoryStore:
         *,
         vector_index: SQLiteVectorIndex | None = None,
         encoder: Any = None,
+        encoder_factory: Callable[[], Any] | None = None,
         max_content_chars: int = 16_000,
         max_records_per_scope: int = 500,
     ) -> None:
         self.store = store
         self.vector_index = vector_index
         self.encoder = encoder
+        self._encoder_factory = encoder_factory
+        self._encoder_unavailable = False
         self.max_content_chars = max(256, int(max_content_chars))
         self.max_records_per_scope = max(10, int(max_records_per_scope))
+        self._state_lock = threading.RLock()
+        self._mutation_version: int = 0
+        self._last_thermo_maintenance_mono: float = 0.0
+        self._nebula_cache: dict[tuple[bool, bool, str], tuple[tuple[Any, ...], dict[str, Any]]] = {}
         self._ensure_thermodynamic_columns()
+
+    def _resolve_encoder(self) -> Any:
+        """Lazily load optional offline vector encoder; latch unavailable cleanly on failure."""
+        if self.encoder is not None:
+            return self.encoder
+        if self._encoder_factory is None or self._encoder_unavailable:
+            return None
+        with self._state_lock:
+            if self.encoder is not None:
+                return self.encoder
+            if self._encoder_unavailable:
+                return None
+            try:
+                self.encoder = self._encoder_factory()
+            except Exception:  # noqa: BLE001 - optional offline encoder degrades silently to lexical recall
+                self._encoder_unavailable = True
+                return None
+            return self.encoder
+
+    def retrieval_status(self) -> dict[str, Any]:
+        """Honest readiness summary of hybrid vector vs offline lexical memory recall."""
+        vector_configured = self.vector_index is not None and (self.encoder is not None or self._encoder_factory is not None)
+        mode = (
+            "hybrid_vector"
+            if (self.vector_index is not None and self.encoder is not None and not self._encoder_unavailable)
+            else "lexical_offline"
+        )
+        return {
+            "mode": mode,
+            "vector_configured": vector_configured,
+            "encoder_loaded": self.encoder is not None,
+            "degraded_to_lexical": bool(vector_configured and self._encoder_unavailable),
+        }
+
+    @property
+    def mutation_version(self) -> int:
+        with self._state_lock:
+            return self._mutation_version
+
+    def _bump_mutation(self) -> None:
+        with self._state_lock:
+            self._mutation_version += 1
+            self._nebula_cache.clear()
 
     def _ensure_thermodynamic_columns(self) -> None:
         """Ensure pre-existing Phase 0 v8 databases seamlessly receive thermodynamic columns."""
@@ -487,7 +539,7 @@ class PersonalMemoryStore:
         now = now_iso or utc_now()
 
         with self.store.transaction() as conn:
-            return self._remember_in_tx(
+            outcome = self._remember_in_tx(
                 conn,
                 layer=layer,
                 clean_scope=clean_scope,
@@ -509,6 +561,8 @@ class PersonalMemoryStore:
                 execution_id=execution_id,
                 now=now,
             )
+        self._bump_mutation()
+        return outcome
 
     def _remember_in_tx(
         self,
@@ -889,7 +943,7 @@ class PersonalMemoryStore:
                 continue
             live_t = rec.live_temperature(now_iso=now)
             if rec.superseded_by or live_t < DEFAULT_FORGET_THRESHOLD:
-                priority = 0 if rec.superseded_by else 1
+                priority = 0 if rec.superseded_by else (1 if rec.tainted else 2)
                 reclaimable.append((priority, live_t, rec.updated_at, rec.memory_id))
 
         reclaimable.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
@@ -1014,12 +1068,14 @@ class PersonalMemoryStore:
                 "SELECT * FROM memories WHERE memory_id = ?",
                 (memory_id,),
             ).fetchone()
-            return MemoryWriteOutcome(
+            outcome = MemoryWriteOutcome(
                 record=MemoryRecord.from_row(row),
                 created=True,
                 deduplicated=False,
                 requires_confirmation=True,
             )
+        self._bump_mutation()
+        return outcome
 
     def confirm_memory(
         self,
@@ -1113,7 +1169,9 @@ class PersonalMemoryStore:
                 "SELECT * FROM memories WHERE memory_id = ?",
                 (memory_id,),
             ).fetchone()
-            return MemoryRecord.from_row(updated)
+            confirmed = MemoryRecord.from_row(updated)
+        self._bump_mutation()
+        return confirmed
 
     def reinforce_memory(
         self,
@@ -1181,7 +1239,9 @@ class PersonalMemoryStore:
                 "SELECT * FROM memories WHERE memory_id = ?",
                 (memory_id,),
             ).fetchone()
-            return MemoryRecord.from_row(updated)
+            reinforced = MemoryRecord.from_row(updated)
+        self._bump_mutation()
+        return reinforced
 
     def evolve_memory(
         self,
@@ -1322,7 +1382,8 @@ class PersonalMemoryStore:
                     (new_record.memory_id,),
                 ).fetchone()
             )
-            return old_updated, new_refreshed
+        self._bump_mutation()
+        return old_updated, new_refreshed
 
     def reject_memory(
         self,
@@ -1355,7 +1416,8 @@ class PersonalMemoryStore:
                     "reason": reason[:240],
                 },
             )
-            return True
+        self._bump_mutation()
+        return True
 
     def forget(self, memory_id: str, *, actor: str = "user", execution_id: str = "") -> bool:
         """Delete a memory record, restoring ONLY the single most recent predecessor cleanly."""
@@ -1449,7 +1511,8 @@ class PersonalMemoryStore:
                     "restored_predecessor_ids": restored_ids,
                 },
             )
-            return True
+        self._bump_mutation()
+        return True
 
     def clear_working(self, scope: str, *, actor: str = "harness") -> int:
         """Remove all ephemeral working-layer scratchpad notes for a finished session."""
@@ -1466,7 +1529,9 @@ class PersonalMemoryStore:
                     actor=actor,
                     payload={"layer": MemoryLayer.WORKING.value, "deleted_count": deleted},
                 )
-            return deleted
+        if deleted:
+            self._bump_mutation()
+        return deleted
 
     def list_memories(
         self,
@@ -1560,9 +1625,11 @@ class PersonalMemoryStore:
         now_iso: str = "",
         forget_threshold: float = DEFAULT_FORGET_THRESHOLD,
         persist: bool = True,
+        min_delta: float = 0.01,
     ) -> dict[str, Any]:
-        """Recompute live temperatures across stored memories (optionally read-only)."""
+        """Recompute live temperatures across stored memories with delta-threshold incremental writes."""
         now = now_iso or utc_now()
+        delta_floor = max(0.0, float(min_delta))
         records = self.list_memories(
             scopes=scopes,
             include_unverified=True,
@@ -1578,15 +1645,65 @@ class PersonalMemoryStore:
             counts[band.value] += 1
             if live < forget_threshold and not rec.is_protected_from_forgetting:
                 counts["forgetting_candidates"] += 1
-            updates.append((live, rec.memory_id))
+            if abs(live - rec.temperature) >= delta_floor:
+                updates.append((live, rec.memory_id))
         if persist and updates:
             with self.store.transaction() as conn:
-                for live, mid in updates:
-                    conn.execute(
-                        "UPDATE memories SET temperature = ? WHERE memory_id = ?",
-                        (live, mid),
-                    )
-        return {"evaluated": len(records), "now": now, **counts}
+                conn.executemany(
+                    "UPDATE memories SET temperature = ? WHERE memory_id = ?",
+                    updates,
+                )
+            self._bump_mutation()
+        return {"evaluated": len(records), "updated": len(updates), "now": now, **counts}
+
+    def maybe_run_thermodynamic_maintenance(
+        self,
+        *,
+        min_interval_sec: float = 300.0,
+        threshold: float = DEFAULT_FORGET_THRESHOLD,
+        now_iso: str = "",
+        force: bool = False,
+        min_delta: float = 0.01,
+        actor: str = "auto_memory_gc",
+    ) -> dict[str, Any]:
+        """Throttled thermodynamic temperature refresh + cold-memory forgetting."""
+        interval = max(0.0, float(min_interval_sec))
+        now_mono = time.monotonic()
+        with self._state_lock:
+            if (
+                not force
+                and not now_iso
+                and interval > 0.0
+                and self._last_thermo_maintenance_mono > 0.0
+                and (now_mono - self._last_thermo_maintenance_mono) < interval
+            ):
+                return {
+                    "throttled": True,
+                    "evaluated": 0,
+                    "updated": 0,
+                    "auto_pruned_count": 0,
+                    "forgotten_ids": (),
+                }
+            self._last_thermo_maintenance_mono = now_mono
+        eval_res = self.evaluate_temperatures(
+            now_iso=now_iso,
+            forget_threshold=threshold,
+            persist=True,
+            min_delta=min_delta,
+        )
+        prune_report = self.forget_cold_memories(
+            threshold=threshold,
+            now_iso=now_iso,
+            dry_run=False,
+            actor=actor,
+        )
+        return {
+            "throttled": False,
+            "evaluated": int(eval_res["evaluated"]),
+            "updated": int(eval_res["updated"]),
+            "auto_pruned_count": len(prune_report.forgotten_ids),
+            "forgotten_ids": prune_report.forgotten_ids,
+        }
 
     def forget_cold_memories(
         self,
@@ -1635,6 +1752,7 @@ class PersonalMemoryStore:
                             "pruned_ids": ids[:50],
                         },
                     )
+            self._bump_mutation()
         return ForgettingReport(
             evaluated=len(records),
             forgotten_ids=forgotten_ids,
@@ -1682,7 +1800,8 @@ class PersonalMemoryStore:
             return []
 
         vector_scores: dict[str, float] = {}
-        if self.vector_index is not None and self.encoder is not None and len(eligible) <= 1000:
+        active_encoder = self._resolve_encoder() if self.vector_index is not None else None
+        if self.vector_index is not None and active_encoder is not None and len(eligible) <= 1000:
             corpus = [
                 {
                     "id": rec.memory_id,
@@ -1693,15 +1812,19 @@ class PersonalMemoryStore:
                 for rec in eligible
             ]
             scope_key = "|".join(sorted(set(scopes))) or "global"
-            vec_hits, _meta = self.vector_index.retrieve(
-                f"memory://{scope_key}",
-                corpus,
-                clean_query,
-                self.encoder,
-                limit=len(eligible),
-            )
-            for hit in vec_hits:
-                vector_scores[str(hit["id"])] = max(0.0, float(hit.get("vector_score", 0.0)))
+            try:
+                vec_hits, _meta = self.vector_index.retrieve(
+                    f"memory://{scope_key}",
+                    corpus,
+                    clean_query,
+                    active_encoder,
+                    limit=len(eligible),
+                )
+                for hit in vec_hits:
+                    vector_scores[str(hit["id"])] = max(0.0, float(hit.get("vector_score", 0.0)))
+            except (EmbeddingUnavailable, OSError, RuntimeError):
+                # Optional vector recall never breaks offline retrieval; degrade cleanly to lexical scoring.
+                vector_scores = {}
 
         query_tokens = _tokenize(clean_query)
         query_lower = clean_query.lower()
@@ -1770,6 +1893,7 @@ class PersonalMemoryStore:
                             """,
                             (next_hits, heated, now, rec.memory_id),
                         )
+                self._bump_mutation()
 
         return top_hits
 
@@ -1781,6 +1905,7 @@ def register_memory_tools(
     default_scope: str = "global",
     allow_global_write: bool = True,
     allowed_write_scopes: tuple[str, ...] | None = None,
+    tainted_fallback_scope: str = "",
     taint_provider: Callable[[], bool] | None = None,
 ) -> None:
     """Register controlled memory tools onto a `ToolRegistry`."""
@@ -1840,10 +1965,8 @@ def register_memory_tools(
     def _save(args: dict[str, Any]) -> ToolResult:
         layer = MemoryLayer(str(args.get("layer", MemoryLayer.SEMANTIC.value)))
         key = str(args.get("memory_key", ""))
-        scope = _canonical_scope(args.get("scope"), eff_default_scope)
-        denied = _scope_write_denied(scope, tool_name="memory_save")
-        if denied is not None:
-            return denied
+        explicit_scope = str(args.get("scope") or "").strip()
+        scope = _canonical_scope(explicit_scope, eff_default_scope)
         content = str(args["content"])
         importance = args.get("importance")
         tainted = bool(args.get("tainted", False)) or (bool(taint_provider()) if taint_provider is not None else False)
@@ -1854,6 +1977,23 @@ def register_memory_tools(
                 ok=False,
                 error=("privileged_memory_denied: use memory_propose_preference with human approval for procedural/preference memories"),
             )
+        if tainted and not scope.lower().startswith("mission:"):
+            clean_fallback = str(tainted_fallback_scope or "").strip()
+            if not explicit_scope and clean_fallback.lower().startswith("mission:"):
+                scope = clean_fallback
+            else:
+                return ToolResult(
+                    call_id="",
+                    tool_name="memory_save",
+                    ok=False,
+                    error=(
+                        "tainted_global_memory_write_denied: tainted sessions cannot write to global "
+                        "or non-mission memory scope; use a mission-isolated scope (mission:<id>)"
+                    ),
+                )
+        denied = _scope_write_denied(scope, tool_name="memory_save")
+        if denied is not None:
+            return denied
         outcome = memory_store.remember(
             layer=layer,
             content=content,

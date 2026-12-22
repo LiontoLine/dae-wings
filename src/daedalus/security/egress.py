@@ -47,6 +47,17 @@ def _domain_matches(pattern: str, host: str) -> bool:
 #: map here on machines using local Fake-IP TUN proxies (not RFC1918, loopback, or cloud metadata).
 _FAKE_IP_TUN_NET = ipaddress.ip_network("198.18.0.0/15")
 
+#: RFC 6598 Shared Address Space (CGNAT / Tailscale mesh) — never a public internet target.
+_SHARED_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
 
 def _is_forbidden_ip(
     ip_str: str,
@@ -68,6 +79,8 @@ def _is_forbidden_ip(
         return None if allow_loopback else f"loopback address blocked: {ip}"
     if allow_fake_ip_tun and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_TUN_NET:
         return None
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _SHARED_CGNAT_NET:
+        return f"shared/CGNAT address blocked: {ip}"
     if ip.is_private:
         return f"private network address blocked: {ip}"
     if ip.is_link_local:
@@ -78,10 +91,7 @@ def _is_forbidden_ip(
 
 
 def _default_resolve(host: str) -> list[str]:
-    try:
-        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    except OSError:
-        return []
+    infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
     ips: list[str] = []
     for _family, _type, _proto, _canon, sockaddr in infos:
         if sockaddr and isinstance(sockaddr[0], str):
@@ -180,9 +190,39 @@ def check_egress(
             scheme=scheme,
         )
 
-    if resolve_dns or resolver is not None:
+    # IP literals were already validated above; only resolve DNS when a custom
+    # resolver was supplied or the target host is a non-literal hostname.
+    if (resolve_dns or resolver is not None) and (resolver is not None or not _is_ip_literal(host)):
         fn = resolver or _default_resolve
-        for resolved_ip in fn(host):
+        try:
+            resolved_ips = list(fn(host))
+        except Exception as error:  # noqa: BLE001 - DNS failures must always fail closed
+            return EgressDecision(
+                allowed=False,
+                reason=f"DNS resolution failed for {host!r}: {error}",
+                host=host,
+                method=clean_method,
+                scheme=scheme,
+            )
+        if not resolved_ips:
+            return EgressDecision(
+                allowed=False,
+                reason=f"DNS resolution returned no addresses for {host!r}",
+                host=host,
+                method=clean_method,
+                scheme=scheme,
+            )
+        for resolved_ip in resolved_ips:
+            try:
+                ipaddress.ip_address(resolved_ip)
+            except ValueError:
+                return EgressDecision(
+                    allowed=False,
+                    reason=f"DNS resolution for {host!r} returned invalid IP address: {resolved_ip!r}",
+                    host=host,
+                    method=clean_method,
+                    scheme=scheme,
+                )
             resolved_violation = _is_forbidden_ip(
                 resolved_ip,
                 allow_loopback=allow_loopback,

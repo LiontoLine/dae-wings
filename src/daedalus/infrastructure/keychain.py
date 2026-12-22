@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """macOS generic-password items through Security.framework; no secret in argv or files."""
 
 from __future__ import annotations

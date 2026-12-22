@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Restart-safe model profiles, with secrets and endpoint bindings in the OS keychain."""
 
 from __future__ import annotations
@@ -13,8 +12,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from daedalus.application.model_settings import build
+from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.infrastructure.keychain import MacOSKeychain, SecureCredentialError
-from daedalus.infrastructure.knowledge import atomic_json
 
 FIELDS = (
     "base_url",

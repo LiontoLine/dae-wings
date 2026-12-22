@@ -474,9 +474,8 @@ def compact_progress_artifact(
 
     # Stage 3: if completed_items alone still blow max_bytes, shorten/evict oldest completed items
     # (full pre-compaction completed list is safely archived in `archive_ref`).
-    if _artifact_json_size(_build()) > max_bytes:
-        if _clip_list(completed, 180):
-            completed_trimmed = True
+    if _artifact_json_size(_build()) > max_bytes and _clip_list(completed, 180):
+        completed_trimmed = True
     while _artifact_json_size(_build()) > max_bytes and len(completed) > 1:
         completed.pop(0)
         completed_trimmed = True

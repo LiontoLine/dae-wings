@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Reliable Share Inbox (`ShareItem`) persisted in `EventStore` SQLite.
 
 Separates durable share ingestion from asynchronous LLM summarization:

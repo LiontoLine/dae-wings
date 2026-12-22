@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """The console's packaged, public provider presets; never includes credentials."""
 
 import json

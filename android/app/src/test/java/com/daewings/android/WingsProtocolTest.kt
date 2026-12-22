@@ -260,4 +260,72 @@ class WingsProtocolTest {
         val sanitizedEmoji = WingsProtocol.sanitizeActionResult(true, emoji.repeat(510), "")
         assertEquals(500, WingsProtocol.codePointCount(sanitizedEmoji.resultSummary))
     }
+
+    private class MapTokenBackend(
+        initial: Map<String, String> = emptyMap(),
+        private val failOnPut: Boolean = false,
+    ) : TokenKeyValueBackend {
+        val data = initial.toMutableMap()
+        override fun get(key: String): String = data[key] ?: ""
+        override fun put(key: String, value: String) {
+            if (failOnPut) throw IllegalStateException("keystore unavailable")
+            data[key] = value
+        }
+        override fun remove(key: String) {
+            data.remove(key)
+        }
+    }
+
+    @Test
+    fun deepLinkPairingRequiresExplicitConfirmationAndRejectsDisallowedTargets() {
+        val bad = WingsProtocol.validatePairUri(
+            "daewings://pair?server=http%3A%2F%2F93.184.216.34%3A13475&token=dwdev_evil&name=Evil"
+        )
+        assertFalse(bad.allowed)
+        assertNull(bad.info)
+        assertEquals("disallowed_server_url", bad.reason)
+
+        val good = WingsProtocol.validatePairUri(
+            "daewings://pair?server=https%3A%2F%2Fwings.tailnet.ts.net&token=dwdev_valid123&name=Pixel&device_id=dev_1"
+        )
+        assertTrue(good.allowed)
+        assertNotNull(good.info)
+
+        var appliedServer = "http://127.0.0.1:13475"
+        var appliedToken = ""
+        val cancelled = WingsProtocol.applyPairingDecision(confirmed = false, info = good.info!!) { info ->
+            appliedServer = info.serverUrl
+            appliedToken = info.token
+        }
+        assertFalse(cancelled)
+        assertEquals("http://127.0.0.1:13475", appliedServer)
+        assertEquals("", appliedToken)
+
+        val confirmed = WingsProtocol.applyPairingDecision(confirmed = true, info = good.info!!) { info ->
+            appliedServer = info.serverUrl
+            appliedToken = info.token
+        }
+        assertTrue(confirmed)
+        assertEquals("https://wings.tailnet.ts.net", appliedServer)
+        assertEquals("dwdev_valid123", appliedToken)
+    }
+
+    @Test
+    fun legacyPlaintextTokenMigratesToEncryptedStoreAndNeverRemainsInPlainPrefs() {
+        val plain = MapTokenBackend(mapOf("device_token" to "dwdev_legacy_secret"))
+        val secure = MapTokenBackend()
+        val ok = WingsProtocol.migratePlaintextToken(plainStore = plain, secureStore = secure)
+        assertTrue(ok.migratedToSecure)
+        assertTrue(ok.clearedPlaintext)
+        assertEquals("", plain.get("device_token"))
+        assertEquals("dwdev_legacy_secret", secure.get("device_token"))
+
+        // Degraded/corrupted encrypted store: must not crash and must erase plaintext residue
+        val plain2 = MapTokenBackend(mapOf("device_token" to "dwdev_legacy_2"))
+        val broken = MapTokenBackend(failOnPut = true)
+        val degraded = WingsProtocol.migratePlaintextToken(plainStore = plain2, secureStore = broken)
+        assertFalse(degraded.migratedToSecure)
+        assertTrue(degraded.clearedPlaintext)
+        assertEquals("", plain2.get("device_token"))
+    }
 }

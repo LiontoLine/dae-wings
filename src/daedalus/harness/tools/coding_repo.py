@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import tomllib
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -711,10 +711,8 @@ class LocalWorktreeCodingBackend:
             )
         finally:
             if sandbox is not None:
-                try:
+                with suppress(Exception):
                     sandbox.remove()
-                except Exception:  # noqa: BLE001
-                    pass
             shutil.rmtree(ephemeral_wt_root, ignore_errors=True)
 
 

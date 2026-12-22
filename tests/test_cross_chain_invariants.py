@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Realistic, non-redundant cross-chain integration invariants covering Chains A, B, C, and D."""
 
 from __future__ import annotations

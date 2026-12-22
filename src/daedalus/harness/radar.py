@@ -1,8 +1,7 @@
-# ruff: noqa: RUF001
 """Task- and deliverable-oriented Local/Remote Git & Local Agent Activity Radar.
 
 Maintains its own SQLite WAL store at `<workspace_root>/radar/radar.db` (never touching
-the core schema v8 tables) to capture concise, outcome-focused work signals:
+the core schema v9 tables) to capture concise, outcome-focused work signals:
 - Local Git working-tree WIP (`running`), commits (`completed`), and unpushed heads (`pending_sync`).
 - Remote Git unpulled commits (`attention`) and remote branch updates (`completed`).
 - Local AI agent session task summaries, status, and produced/edited deliverables (`local_agent`).
@@ -11,6 +10,7 @@ the core schema v8 tables) to capture concise, outcome-focused work signals:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -313,12 +313,10 @@ def _extract_tool_events_and_deliverables(
         sub = entry.get(key)
         if isinstance(sub, list):
             for item in sub[:24]:
-                if isinstance(item, dict):
-                    if _extract_tool_events_and_deliverables(item, deliverables, max_depth=max_depth - 1):
-                        has_tool = True
-        elif isinstance(sub, dict):
-            if _extract_tool_events_and_deliverables(sub, deliverables, max_depth=max_depth - 1):
-                has_tool = True
+                if isinstance(item, dict) and _extract_tool_events_and_deliverables(item, deliverables, max_depth=max_depth - 1):
+                    has_tool = True
+        elif isinstance(sub, dict) and _extract_tool_events_and_deliverables(sub, deliverables, max_depth=max_depth - 1):
+            has_tool = True
     return has_tool
 
 
@@ -453,13 +451,26 @@ class ActivityRadar:
         self._scrub = scrubber or (lambda s: s)
         self._radar_dir = self.workspace_root / "radar"
         self._radar_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.chmod(self._radar_dir, 0o700)
         self._db_path = self._radar_dir / "radar.db"
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self._db_path), timeout=5.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
         self._init_schema()
+        if os.name == "posix":
+            for target in (
+                self._db_path,
+                self._db_path.with_name(self._db_path.name + "-wal"),
+                self._db_path.with_name(self._db_path.name + "-shm"),
+            ):
+                if target.is_file():
+                    with contextlib.suppress(OSError):
+                        os.chmod(target, 0o600)
 
     def _init_schema(self) -> None:
         with self._lock, self._conn:

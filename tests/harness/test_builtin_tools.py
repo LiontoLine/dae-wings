@@ -1,11 +1,13 @@
 """Phase 1 verification: built-in filesystem, safe_shell, web_fetch, and coding_repo tools."""
 from __future__ import annotations
+
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+
 from daedalus.application.coding_worker import FileOp, ScriptedWorker
 from daedalus.domain.spec import BoundarySpec, NetworkPolicy
 from daedalus.harness.contracts import MissionConstraints, ToolCall
@@ -21,6 +23,7 @@ from daedalus.infrastructure.git_sandbox import GitSandbox, init_repo, initial_c
 from daedalus.infrastructure.sandbox.host import HostProcessDriver
 from daedalus.infrastructure.sandbox.probe import DriverRegistry
 from daedalus.infrastructure.store.event_store import EventStore
+
 
 def test_builtin_filesystem_tools_read_list_write_delete_and_rollback(tmp_path: Path) -> None:
     blobs = ContentAddressedBlobStore(tmp_path / "blobs")

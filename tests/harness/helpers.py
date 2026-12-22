@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Shared deterministic fixtures & helpers for `tests/harness/`."""
 
 from __future__ import annotations

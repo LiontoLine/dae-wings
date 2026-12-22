@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """User LaunchAgent registration and graceful supervisor handoff on macOS."""
 
 from __future__ import annotations

@@ -47,7 +47,7 @@ def start_embedded_server(workspace_dir: str, preferred_port: int = 13475) -> in
             ca_path = certifi.where()
             os.environ.setdefault("SSL_CERT_FILE", ca_path)
             os.environ.setdefault("REQUESTS_CA_BUNDLE", ca_path)
-        except Exception:
+        except (ImportError, OSError):
             pass
 
         import uvicorn

@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Deterministic Context Governance Engine for Dae-Wings AgentLoop.
 
 Solves five core long-horizon agent reliability problems deterministically:
@@ -578,10 +577,7 @@ def _fold_prior_history(history: Sequence[tuple[str, str]]) -> str:
     for role, text in history:
         tag = "用户" if role == "user" else "助手"
         clean = " ".join(str(text or "").split())
-        if len(clean) > 220 and role == "user":
-            snippet = f"{clean[:100]} … {clean[-100:]}"
-        else:
-            snippet = _compact_one_line(clean, 160)
+        snippet = f"{clean[:100]} … {clean[-100:]}" if len(clean) > 220 and role == "user" else _compact_one_line(clean, 160)
         bullets.append(f"- [{tag}] {snippet}")
     return "[PRIOR_HISTORY_SUMMARY]\n" + "\n".join(bullets[-8:])
 
@@ -640,10 +636,9 @@ class ContextAssembler:
                 )
             cost = estimate_tokens(clean_text) + 6
             has_user_kept = any(r == "user" for r, _ in clean_prior)
-            if clean_prior and cost > prior_budget:
-                # Never drop the most recent user instruction just because an assistant tool summary came after it (`P1.2`).
-                if not (clean_role == "user" and not has_user_kept and prior_budget >= 240):
-                    break
+            # Never drop the most recent user instruction just because an assistant tool summary came after it (`P1.2`).
+            if clean_prior and cost > prior_budget and not (clean_role == "user" and not has_user_kept and prior_budget >= 240):
+                break
             if cost > prior_budget:
                 # Fit oversized entry into remaining budget while preserving BOTH head and tail constraints!
                 ratio = max(0.15, (prior_budget - 16) / max(1, cost))
@@ -820,9 +815,7 @@ class ContextAssembler:
                 return False
             if sum(len(m.content) for m in msgs) > pol.max_history_chars:
                 return False
-            if estimate_messages_tokens(msgs) > effective_input_budget:
-                return False
-            return True
+            return estimate_messages_tokens(msgs) <= effective_input_budget
 
         sys_text = system_prompt
         prior_items = list(clean_prior)

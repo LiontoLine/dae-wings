@@ -9,8 +9,8 @@ that the Gatekeeper refuses to be modified by the task it is currently judging.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable
 
 from daedalus.domain.pathglob import matches_any, normalize_path
 from daedalus.domain.spec import BoundarySpec, MetaSpec

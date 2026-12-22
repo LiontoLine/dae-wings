@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Frozen independent black-box adversarial acceptance suite for Dae-Wings v0.7.0 Wave 1.1.
 Strictly tests all 8 Wave 1.1 reliability & behavioral invariants from public APIs:
   1. P0-A: Atomic Mobile Action State Transitions & Offline Reconcile Surface
@@ -13,6 +12,7 @@ Strictly tests all 8 Wave 1.1 reliability & behavioral invariants from public AP
   8. P1-C: Full Memory Fault Isolation & Live-Temperature Capacity Reclamation
 """
 from __future__ import annotations
+
 import json
 import os
 import re
@@ -24,8 +24,10 @@ import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.application.identity import OwnerRegistry
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
@@ -63,6 +65,7 @@ from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from daedalus.service.app import create_app
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ANDROID_SRC_DIR = REPO_ROOT / "android" / "app" / "src" / "main" / "java" / "com" / "daewings" / "android"
 ANDROID_TEST_DIR = REPO_ROOT / "android" / "app" / "src" / "test" / "java" / "com" / "daewings" / "android"
@@ -889,7 +892,7 @@ def test_p0d_archive_blob_retrievable_by_owner_and_denied_cross_mission(tmp_path
         mission_a = rt.create_mission(title="ArchiveOwnerA", objective="Compact and retrieve archive")
         mission_b = rt.create_mission(title="UnrelatedMissionB", objective="Attempt unauthorized read")
         sentinel_fact = "SENTINEL_EVICTED_FACT_ALPHA_999：历史核心核验编号=ZX-8841"
-        facts_64 = (sentinel_fact,) + tuple(f"常规长事实_{i:02d}：" + ("系统运行详细核查记录证据文本" * 30) for i in range(1, 64))
+        facts_64 = (sentinel_fact, *(f"常规长事实_{i:02d}：" + ("系统运行详细核查记录证据文本" * 30) for i in range(1, 64)))
         s1, _ = rt.missions.start_session(mission_a.mission_id)
         huge_art = ProgressArtifact(
             mission_id=mission_a.mission_id,

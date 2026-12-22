@@ -17,7 +17,6 @@ from daedalus.harness.workspace import ExecutionWorkspace
 from daedalus.infrastructure.sandbox.probe import DriverRegistry
 from daedalus.security.boundary import BoundaryGuard
 
-
 _MAX_SOURCE_SNAPSHOT_BYTES = 2_000_000
 
 

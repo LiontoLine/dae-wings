@@ -6,8 +6,8 @@ import base64
 import csv
 import hashlib
 import io
-from pathlib import Path
 import zipfile
+from pathlib import Path
 
 
 def make_wheel(root: Path, name="demo-dep", version="1.0", *, requires=(), extra_files=None) -> Path:

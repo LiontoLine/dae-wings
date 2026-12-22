@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Memory Nebula graph builder, automatic clustering, and reversible demo seeder.
 
 Projects Dae-Wings' 4-layer thermodynamic memory store into a relational starfield graph:
@@ -16,6 +15,7 @@ Projects Dae-Wings' 4-layer thermodynamic memory store into a relational starfie
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 from collections import Counter
@@ -274,6 +274,44 @@ def _key_domain_prefix(memory_key: str) -> str:
     return head
 
 
+def _nebula_data_fingerprint(
+    memory: PersonalMemoryStore,
+    store: EventStore,
+    *,
+    now_iso: str,
+) -> tuple[Any, ...]:
+    """Compute a fast SQLite + in-memory change fingerprint to safely cache Nebula graphs."""
+    mem_sig: tuple[Any, ...] = (0, "", 0, 0, 0, 0, 0.0)
+    mission_sig: tuple[Any, ...] = (0, "")
+    try:
+        row = store.connection.execute(
+            """
+            SELECT COUNT(*),
+                   COALESCE(MAX(updated_at), ''),
+                   COALESCE(SUM(access_count), 0),
+                   COALESCE(SUM(CASE WHEN superseded_by != '' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN verified != 0 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN pinned != 0 THEN 1 ELSE 0 END), 0),
+                   COALESCE(ROUND(SUM(temperature), 4), 0.0)
+            FROM memories
+            """
+        ).fetchone()
+        if row is not None:
+            mem_sig = (int(row[0]), str(row[1]), int(row[2]), int(row[3]), int(row[4]), int(row[5]), float(row[6]))
+    except Exception:  # noqa: BLE001 - resilient if table absent
+        pass
+    try:
+        mrow = store.connection.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM missions"
+        ).fetchone()
+        if mrow is not None:
+            mission_sig = (int(mrow[0]), str(mrow[1]))
+    except Exception:  # noqa: BLE001 - resilient if table absent
+        pass
+    time_bucket = now_iso if now_iso else utc_now()[:16]  # 1-minute bucket for live temperature decay
+    return (memory.mutation_version, mem_sig, mission_sig, time_bucket)
+
+
 def build_memory_nebula(
     memory: PersonalMemoryStore,
     store: EventStore,
@@ -283,6 +321,15 @@ def build_memory_nebula(
     now_iso: str = "",
 ) -> dict[str, Any]:
     """Build the full relational Memory Nebula graph (nodes, edges, clusters, summary)."""
+    cache_key = (bool(include_superseded), bool(include_tainted), str(now_iso or ""))
+    fingerprint = _nebula_data_fingerprint(memory, store, now_iso=now_iso)
+    cache_store = getattr(memory, "_nebula_cache", None)
+    cache_lock = getattr(memory, "_state_lock", None)
+    if isinstance(cache_store, dict) and cache_lock is not None:
+        with cache_lock:
+            cached = cache_store.get(cache_key)
+            if cached is not None and cached[0] == fingerprint:
+                return copy.deepcopy(cached[1])
     now = now_iso or utc_now()
     records = memory.list_memories(
         scopes=(),
@@ -548,7 +595,7 @@ def build_memory_nebula(
     sem_edges = sum(1 for e in edges if e["kind"] == "semantic")
     dom_edges = sum(1 for e in edges if e["kind"] == "co_domain")
 
-    return {
+    result = {
         "generated_at": now,
         "summary": {
             "cluster_count": len(clusters),
@@ -570,6 +617,12 @@ def build_memory_nebula(
         "nodes": nodes,
         "edges": edges,
     }
+    if isinstance(cache_store, dict) and cache_lock is not None:
+        with cache_lock:
+            if len(cache_store) >= 8:
+                cache_store.clear()
+            cache_store[cache_key] = (fingerprint, copy.deepcopy(result))
+    return result
 
 
 def clear_demo_nebula(memory: PersonalMemoryStore, *, actor: str = "owner") -> dict[str, Any]:
@@ -583,9 +636,10 @@ def clear_demo_nebula(memory: PersonalMemoryStore, *, actor: str = "owner") -> d
     )
     removed_ids: list[str] = []
     for rec in records:
-        if rec.scope == DEMO_MEMORY_SCOPE or str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX):
-            if memory.forget(rec.memory_id, actor=actor):
-                removed_ids.append(rec.memory_id)
+        if (rec.scope == DEMO_MEMORY_SCOPE or str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX)) and memory.forget(
+            rec.memory_id, actor=actor
+        ):
+            removed_ids.append(rec.memory_id)
     return {"cleared": True, "removed_count": len(removed_ids), "removed_ids": removed_ids}
 
 

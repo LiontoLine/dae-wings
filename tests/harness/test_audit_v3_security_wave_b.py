@@ -13,13 +13,16 @@ Verifies:
   `ingest_sources` symlink protection, and `extract_source_snippet` size cap.
 """
 from __future__ import annotations
+
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.application.backup import BackupError, create_backup
 from daedalus.application.identity import OwnerRegistry
 from daedalus.config import Settings, WorkspaceSettings
@@ -51,6 +54,7 @@ from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any
 from daedalus.security.egress import check_egress
 from daedalus.service.app import create_app
 
+
 class _DummyModel(ModelClient):
     def __init__(self) -> None:
         self.model = "dummy"
@@ -59,11 +63,11 @@ class _DummyModel(ModelClient):
         return Completion(text="ok", model="dummy", total_tokens=4)
 
 class _RedirectHandler(BaseHTTPRequestHandler):
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         self.send_response(302)
         self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
         self.end_headers()
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: Any) -> None:
         return
 
 def _start_redirect_server() -> tuple[HTTPServer, str]:

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# ruff: noqa: RUF001
 """Deterministic equivalence benchmark comparing a Git baseline (e.g. `c97cb9c`) vs current HEAD."""
 
 from __future__ import annotations

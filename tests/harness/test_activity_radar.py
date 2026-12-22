@@ -1,8 +1,8 @@
-# ruff: noqa: RUF001
 """End-to-end tests for Local/Remote Git + Local Agent Activity Radar,
 Floating Observer Orb UI contracts, and Yesterday Full Daily Review Report.
 """
 from __future__ import annotations
+
 import json
 import os
 import shutil
@@ -10,11 +10,14 @@ import subprocess
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.harness.radar import ActivityRadar, local_day_iso
 from daedalus.service.app import create_app
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC_DIR = REPO_ROOT / "src" / "daedalus" / "service" / "static"
 

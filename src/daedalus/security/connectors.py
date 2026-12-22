@@ -22,7 +22,7 @@ from typing import Any
 
 from daedalus.errors import DaedalusError
 from daedalus.infrastructure.keychain import MacOSKeychain, SecureCredentialError
-from daedalus.infrastructure.redact import REDACTED, redact, redact_text
+from daedalus.infrastructure.redact import REDACTED, redact, redact_text, register_secret_value
 from daedalus.security.egress import check_egress
 
 
@@ -104,7 +104,7 @@ class ConnectorVault:
     def _read_secret_raw(self, spec: ConnectorSpec) -> str:
         if spec.keychain_account and getattr(self._keychain, "supported", False):
             try:
-                value = self._keychain.load(spec.keychain_account)
+                value = self._keychain.get(spec.keychain_account)
                 if value:
                     return str(value)
             except SecureCredentialError:
@@ -124,6 +124,7 @@ class ConnectorVault:
         if secret:
             with self._lock:
                 self._seen_secrets.add(secret)
+            register_secret_value(secret)
             return True
         return False
 
@@ -161,6 +162,7 @@ class ConnectorVault:
             raise ConnectorCredentialUnavailable(f"credential for connector {connector_id!r} is not configured")
         with self._lock:
             self._seen_secrets.add(secret)
+        register_secret_value(secret)
         return secret
 
     def build_auth_headers(

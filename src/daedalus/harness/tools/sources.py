@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """L0 read-only source discovery, Obsidian/Markdown search, and citation snippet tool."""
 
 from __future__ import annotations

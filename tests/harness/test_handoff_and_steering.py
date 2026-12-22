@@ -1,7 +1,10 @@
 """Phase 2 tests: cross-session Artifact handoff, crash recovery, taint carry, & Live Steering."""
 from __future__ import annotations
+
 from pathlib import Path
+
 import pytest
+
 from daedalus.domain.fsm import RunState
 from daedalus.harness.contracts import MissionConstraints, ProgressArtifact, WorkspaceKind
 from daedalus.harness.handoff import (
@@ -15,6 +18,7 @@ from daedalus.harness.handoff import (
 from daedalus.harness.outbox import ToolOutbox
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
+
 
 def test_three_session_restart_continuity_and_anti_drift_guards(tmp_path: Path) -> None:
     """Reopening DB/blobs across 3 sessions preserves completed work and rejects silent drift."""

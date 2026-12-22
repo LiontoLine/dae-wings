@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Validated model connections, editable from the console (Spec §8).
 
 Temporary connections live in memory. With explicit safe-save enabled, SavedModelProfiles

@@ -17,8 +17,10 @@ history" rule that governs everything else.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -29,6 +31,11 @@ from pathlib import Path
 from daedalus.application.observability import get_logger
 from daedalus.config import WorkspaceSettings
 from daedalus.errors import DaedalusError
+from daedalus.infrastructure.fs_atomic import (
+    TombstoneError,
+    WorkspaceWriterLock,
+    load_revoked_device_tombstones,
+)
 from daedalus.infrastructure.store.schema import SCHEMA_VERSION
 
 logger = get_logger("backup")
@@ -36,6 +43,12 @@ logger = get_logger("backup")
 
 class BackupError(DaedalusError):
     code = "backup_error"
+
+
+def _chmod_private(path: Path, mode: int = 0o600) -> None:
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            path.chmod(mode)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,8 +123,9 @@ def _verify(path: Path) -> _Verification:
     verification result would.
     """
     try:
-        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 5000")
     except sqlite3.Error as error:
         return _Verification(integrity=f"unreadable: {error}", sequence_ok=False)
     try:
@@ -146,22 +160,26 @@ def _verify(path: Path) -> _Verification:
 def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
     """Return `(event_count, last_event_id, schema_version, state_fingerprint)` of the live workspace."""
     path = workspace.database_path
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
     connection.row_factory = sqlite3.Row
     try:
+        connection.execute("PRAGMA busy_timeout = 5000")
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         events = int(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
         last_row = connection.execute("SELECT event_id FROM events ORDER BY rowid DESC LIMIT 1").fetchone()
         last_id = str(last_row["event_id"]) if last_row else ""
-        # Include non-event tables (commitments, share_items, action_feedback, action_executions)
-        # so skip_if_unchanged never drops mutations outside the `events` table.
+        # Include all Schema v9 non-event tables so skip_if_unchanged never drops mutations
+        # outside the `events` table.
         extra_parts: list[str] = []
         present = {str(r[0]) for r in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         for tbl, ts_col in (
             ("commitments", "updated_at"),
             ("action_feedback", "updated_at"),
-            ("action_executions", "updated_at"),
+            ("action_executions", "created_at"),
             ("share_items", "received_at"),
+            ("trigger_plans", "updated_at"),
+            ("trigger_runs", "started_at"),
+            ("mission_archive_index", "created_at"),
         ):
             if tbl in present:
                 try:
@@ -172,8 +190,32 @@ def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
                             "SELECT processing_status, COUNT(*) FROM share_items GROUP BY processing_status ORDER BY processing_status"
                         ).fetchall()
                         extra_parts.append("share_status:" + ",".join(f"{r[0]}={int(r[1])}" for r in st_rows))
+                        used_row = connection.execute(
+                            "SELECT COALESCE(MAX(last_used_at), ''), COALESCE(SUM(used_count), 0) FROM share_items"
+                        ).fetchone()
+                        extra_parts.append(f"share_used:{used_row[0]}:{int(used_row[1])}")
+                    elif tbl == "trigger_runs":
+                        fin_row = connection.execute(
+                            "SELECT COALESCE(MAX(finished_at), '') FROM trigger_runs"
+                        ).fetchone()
+                        tr_rows = connection.execute(
+                            "SELECT status, execution_status, COUNT(*) FROM trigger_runs "
+                            "GROUP BY status, execution_status ORDER BY status, execution_status"
+                        ).fetchall()
+                        extra_parts.append(
+                            f"trigger_runs_fin:{fin_row[0]}:" + ",".join(f"{r[0]}/{r[1]}={int(r[2])}" for r in tr_rows)
+                        )
                 except sqlite3.DatabaseError:
                     pass
+        if "harness_meta" in present:
+            try:
+                meta_rows = connection.execute("SELECT key, value FROM harness_meta ORDER BY key").fetchall()
+                meta_digest = hashlib.sha256(
+                    json.dumps([[str(r[0]), str(r[1])] for r in meta_rows], ensure_ascii=False).encode("utf-8")
+                ).hexdigest()[:16]
+                extra_parts.append(f"harness_meta:{len(meta_rows)}:{meta_digest}")
+            except sqlite3.DatabaseError:
+                pass
     finally:
         connection.close()
     root = workspace.root_path
@@ -220,17 +262,21 @@ def _tree_checksums(root_dir: Path) -> dict[str, str]:
 
 def _sqlite_backup_and_check(src_path: Path, dst_path: Path) -> str:
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    src = sqlite3.connect(str(src_path))
+    src = sqlite3.connect(str(src_path), timeout=5.0)
     try:
-        dst = sqlite3.connect(str(dst_path))
+        src.execute("PRAGMA busy_timeout = 5000")
+        dst = sqlite3.connect(str(dst_path), timeout=5.0)
         try:
+            dst.execute("PRAGMA busy_timeout = 5000")
             src.backup(dst)
         finally:
             dst.close()
     finally:
         src.close()
-    check_conn = sqlite3.connect(f"file:{dst_path}?mode=ro", uri=True)
+    _chmod_private(dst_path, 0o600)
+    check_conn = sqlite3.connect(f"file:{dst_path}?mode=ro", uri=True, timeout=5.0)
     try:
+        check_conn.execute("PRAGMA busy_timeout = 5000")
         return str(check_conn.execute("PRAGMA integrity_check").fetchone()[0])
     finally:
         check_conn.close()
@@ -260,10 +306,7 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
         dst = comp_root / ".service" / "mobile_devices.json"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(dev_file, dst)
-        try:
-            dst.chmod(0o600)
-        except OSError:
-            pass
+        _chmod_private(dst, 0o600)
         recorded["mobile_devices"] = {"rel": ".service/mobile_devices.json", "bytes": dst.stat().st_size, "sha256": _sha256_file(dst)}
     for key, rel in (("blobs", "blobs"), ("dots_pending", ".dots_pending")):
         dir_src = root / rel
@@ -346,8 +389,9 @@ def _verify_companions(snapshot_dir: Path) -> None:
         src = comp_root / rel
         if not src.is_file():
             continue
-        conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=5.0)
         try:
+            conn.execute("PRAGMA busy_timeout = 5000")
             integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
         except sqlite3.DatabaseError as err:
             raise BackupError(f"companion snapshot {rel} is unreadable: {err}", path=str(src)) from err
@@ -362,8 +406,9 @@ def _fence_restored_external_actions(*, primary_db: Path, workspace_root: Path) 
     now_iso = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     mobile_db = workspace_root / "mobile" / "mobile.db"
     if mobile_db.is_file():
-        mconn = sqlite3.connect(str(mobile_db))
+        mconn = sqlite3.connect(str(mobile_db), timeout=5.0)
         try:
+            mconn.execute("PRAGMA busy_timeout = 5000")
             tables = {str(r[0]) for r in mconn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             if "mobile_actions" in tables:
                 mconn.execute(
@@ -385,8 +430,9 @@ def _fence_restored_external_actions(*, primary_db: Path, workspace_root: Path) 
         finally:
             mconn.close()
     if primary_db.is_file():
-        pconn = sqlite3.connect(str(primary_db))
+        pconn = sqlite3.connect(str(primary_db), timeout=5.0)
         try:
+            pconn.execute("PRAGMA busy_timeout = 5000")
             tables = {str(r[0]) for r in pconn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             if "tool_outbox" in tables:
                 pconn.execute(
@@ -445,8 +491,19 @@ def _stage_restore_bundle(
 ) -> Path:
     """Build and verify the ENTIRE restored state inside `staging_root` before touching any live file (`P0.2`)."""
     staging_root.mkdir(parents=True, exist_ok=True)
+    # Fail-closed check on live revocation tombstones before staging ANY restore bundle so a
+    # corrupted/tampered tombstone file can never be silently ignored on restore.
+    try:
+        rev_ids, rev_shas = load_revoked_device_tombstones(workspace.root_path, strict=True)
+    except TombstoneError as err:
+        raise BackupError(
+            f"device revocation tombstones are corrupted or unsafe; refusing restore fail-closed: {err.message}",
+            path=str(workspace.root_path / ".service" / "revoked_devices.json"),
+        ) from err
+
     staged_db = staging_root / "daedalus.db"
     shutil.copy2(candidate, staged_db)
+    _chmod_private(staged_db, 0o600)
 
     if has_companions:
         comp_root = snapshot_dir / "companions"
@@ -456,13 +513,11 @@ def _stage_restore_bundle(
                 dst = staging_root / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
+                _chmod_private(dst, 0o600)
         dev_src = comp_root / ".service" / "mobile_devices.json"
         if dev_src.is_file():
-            from daedalus.service.access import load_revoked_device_tombstones
-
             dev_dst = staging_root / ".service" / "mobile_devices.json"
             dev_dst.parent.mkdir(parents=True, exist_ok=True)
-            rev_ids, rev_shas = load_revoked_device_tombstones(workspace.root_path, strict=False)
             loaded_devs = json.loads(dev_src.read_text(encoding="utf-8") or "[]")
             if not isinstance(loaded_devs, list):
                 raise BackupError("staged mobile_devices.json is not a JSON list", path=str(dev_src))
@@ -475,10 +530,7 @@ def _stage_restore_bundle(
                     and str(row.get("token_sha256") or "") not in rev_shas
                 ]
             dev_dst.write_text(json.dumps(loaded_devs, ensure_ascii=False, indent=2), encoding="utf-8")
-            try:
-                dev_dst.chmod(0o600)
-            except OSError:
-                pass
+            _chmod_private(dev_dst, 0o600)
         for rel in ("blobs", ".dots_pending"):
             dir_src = comp_root / rel
             if dir_src.is_dir():
@@ -494,8 +546,9 @@ def _stage_restore_bundle(
     for rel in ("mobile/mobile.db", "radar/radar.db"):
         staged_comp = staging_root / rel
         if staged_comp.is_file():
-            conn = sqlite3.connect(f"file:{staged_comp}?mode=ro", uri=True)
+            conn = sqlite3.connect(f"file:{staged_comp}?mode=ro", uri=True, timeout=5.0)
             try:
+                conn.execute("PRAGMA busy_timeout = 5000")
                 integ = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
             finally:
                 conn.close()
@@ -709,11 +762,8 @@ def _swap_staged_into_workspace(
                 live.parent.mkdir(parents=True, exist_ok=True)
                 staged.rename(live)
                 installed_paths.append(live)
-                if live.name == "mobile_devices.json":
-                    try:
-                        live.chmod(0o600)
-                    except OSError:
-                        pass
+                if live.name == "mobile_devices.json" or live.suffix == ".db":
+                    _chmod_private(live, 0o600)
         journal_data["phase"] = "verifying"
         _write_restore_journal(journal_path, journal_data)
     except Exception as swap_err:
@@ -804,18 +854,22 @@ def create_backup(
     if not target_dir.is_relative_to(backups_root) or target_dir == backups_root:
         raise BackupError(f"backup target escapes backups directory: {label!r}")
     target_dir.mkdir(parents=True, exist_ok=True)
+    _chmod_private(target_dir, 0o700)
     target = target_dir / "daedalus.db"
 
     # The backup API, not a file copy: a live WAL database copied byte-for-byte can be torn.
-    src = sqlite3.connect(str(source))
+    src = sqlite3.connect(str(source), timeout=5.0)
     try:
-        dst = sqlite3.connect(str(target))
+        src.execute("PRAGMA busy_timeout = 5000")
+        dst = sqlite3.connect(str(target), timeout=5.0)
         try:
+            dst.execute("PRAGMA busy_timeout = 5000")
             src.backup(dst)
         finally:
             dst.close()
     finally:
         src.close()
+    _chmod_private(target, 0o600)
 
     verification = _verify(target)
     companions = _snapshot_companions(workspace, target_dir)
@@ -886,9 +940,7 @@ def restore_backup(
     `.runtime_writer.lock`), verifies all manifest-declared companions, fences restored
     external actions to `RECONCILE_REQUIRED`/`outcome_unknown`, and preserves device revocations.
     """
-    from daedalus.harness.event_bus import _WorkspaceWriterLock
-
-    writer_lock = _WorkspaceWriterLock(workspace.root_path / ".runtime_writer.lock", instance_id="cli-restore")
+    writer_lock = WorkspaceWriterLock(workspace.root_path / ".runtime_writer.lock", instance_id="cli-restore")
     if not writer_lock.try_acquire():
         raise BackupError(
             "工作区正被运行中的服务持有写锁（.runtime_writer.lock）；请先停止服务再执行恢复。",

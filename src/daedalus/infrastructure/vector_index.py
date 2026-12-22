@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """A rebuildable, repository-scoped vector index; never an authority for task state.
 
 The bounded local corpus uses exact cosine search over persisted float32 vectors.
@@ -20,8 +19,8 @@ from pathlib import Path
 from daedalus.domain.canonical import digest_of
 from daedalus.domain.ids import utc_now
 from daedalus.errors import DaedalusError
-from daedalus.infrastructure.knowledge import atomic_json
-from daedalus.security.outbound import assert_outbound_clean
+from daedalus.infrastructure.fs_atomic import atomic_json
+from daedalus.infrastructure.redact import assert_clean
 
 DEFAULT_EMBEDDING = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
@@ -69,9 +68,16 @@ class FastEmbedEncoder:
 class SQLiteVectorIndex:
     """Atomic snapshot replacement plus incremental embedding reuse, at <=1000 chunks."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, content_guard=None):
         self.path = path
+        self._content_guard = content_guard
         self._lock = threading.RLock()
+
+    def _assert_clean_content(self, text: str, *, where: str) -> None:
+        if self._content_guard is not None:
+            self._content_guard(text, where=where)
+            return
+        assert_clean(text, where=where)
 
     def _connect(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,12 +115,12 @@ class SQLiteVectorIndex:
     ) -> tuple[list[dict], dict]:
         if len(corpus) > 1000:
             raise ValueError("local vector corpus exceeds 1000 chunks")
-        assert_outbound_clean(query, where="embedding query")
+        self._assert_clean_content(query, where="embedding query")
         scope = digest_of(str(Path(repo).resolve()))
         documents = {}
         for row in corpus:
             text = row["title"] + "\n" + row["text"]
-            assert_outbound_clean(text, where="embedding source")
+            self._assert_clean_content(text, where="embedding source")
             documents[row["id"]] = (digest_of(text), text)
         snapshot = digest_of(sorted((key, value[0]) for key, value in documents.items()))
         with self._lock, closing(self._connect()) as connection:

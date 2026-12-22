@@ -2,18 +2,22 @@
 Obsidian URI linking, revision preference split, and business-oriented Work Brief.
 """
 from __future__ import annotations
+
 import json
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.model.base import Completion, Message, ModelClient
 from daedalus.service.app import create_app
-from tests.harness.helpers import run_node as _run_node
 from tests.harness.helpers import DictScriptedModel as _ScriptedModel
+from tests.harness.helpers import run_node as _run_node
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC_DIR = REPO_ROOT / "src" / "daedalus" / "service" / "static"
 

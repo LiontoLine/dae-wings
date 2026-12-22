@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """End-to-end tests for the Dae-Wings Memory Nebula observatory:
 1. Relational graph building (mission origins, evolution chains, semantic & co-domain edges).
 2. Automatic thematic + thermodynamic nebula cloud clustering.
@@ -7,18 +6,22 @@
 5. Node verification of `nebula.js` physics layout, constellation tracing & XSS-safe inspector.
 """
 from __future__ import annotations
+
 import json
 import re
 import shutil
 import subprocess
 from html.parser import HTMLParser
 from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.harness.contracts import MemoryLayer
 from daedalus.service.app import create_app
 from tests.harness.helpers import run_node as _run_node
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SERVICE_DIR = REPO_ROOT / "src" / "daedalus" / "service"
 STATIC_DIR = SERVICE_DIR / "static"

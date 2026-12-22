@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Behavioral contract tests for Dae-Wings editor-grade workbench UX & Nebula on-demand motion.
 Verifies:
 1. Smart scroll-pin (`isNearBottom`) & selection protection (never hijacks user scroll).
@@ -13,12 +12,16 @@ Verifies:
    `prefers-reduced-motion` immediate snap with zero idle rAF drain.
 """
 from __future__ import annotations
+
 import json
 import shutil
 import subprocess
 from pathlib import Path
+
 import pytest
+
 from tests.harness.helpers import run_node as _run_node
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC_DIR = REPO_ROOT / "src" / "daedalus" / "service" / "static"
 TEMPLATES_DIR = REPO_ROOT / "src" / "daedalus" / "service" / "templates"
@@ -209,6 +212,7 @@ def test_wave_a_no_orphan_task_card_protocol_relative_link_and_readonly_brief(
 ) -> None:
     """Wave A regression guards: zero orphan task card, no //evil links, zero DB write on GET brief."""
     from fastapi.testclient import TestClient
+
     from daedalus.config import Settings, WorkspaceSettings
     from daedalus.harness.contracts import MemoryLayer
     from daedalus.service.app import create_app

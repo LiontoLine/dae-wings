@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Independent Periodic Verifier (drift detector) and Daily Operational/Security Digest.
 
 Never trusts an LLM's self-reported completion claims: independently verifies
@@ -917,7 +916,7 @@ class PeriodicVerifier:
                 is_source_ref_only = rel.startswith("sources/") and rel not in expected_norm and rel not in written_set
                 if is_source_ref_only:
                     continue
-                status_flag, detail, audit = _inspect_deliverable_once(ws_root, rel)
+                status_flag, _detail, audit = _inspect_deliverable_once(ws_root, rel)
                 if status_flag == "missing":
                     missing_files.append(rel)
                     continue

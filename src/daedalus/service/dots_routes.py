@@ -244,6 +244,13 @@ class MobilePairDeviceRequest(BaseModel):
     name: str = Field(default="Android 手机", max_length=60)
     platform: str = Field(default="android", max_length=24)
     capabilities: list[str] = Field(default_factory=lambda: ["share", "notifications", "bubble", "accessibility"])
+    ttl_days: int | None = Field(default=None, ge=1, le=365)
+    expires_in_sec: int | None = Field(default=None, ge=1, le=31_536_000)
+
+
+class MobileRotateDeviceRequest(BaseModel):
+    ttl_days: int | None = Field(default=None, ge=1, le=365)
+    expires_in_sec: int | None = Field(default=None, ge=1, le=31_536_000)
 
 
 class MobileShareRequest(BaseModel):
@@ -260,7 +267,7 @@ class MobileShareRequest(BaseModel):
 
 
 class MobileNotificationRequest(BaseModel):
-    device_id: str = Field(default="android-default", max_length=64)
+    device_id: str = Field(default="", max_length=64)
     app_package: str = Field(min_length=1, max_length=120)
     app_label: str = Field(default="", max_length=48)
     title: str = Field(default="", max_length=160)
@@ -278,6 +285,7 @@ class MobileActionCreateRequest(BaseModel):
 
 class MobileActionApproveRequest(BaseModel):
     approved_by: str = Field(default="owner", min_length=1, max_length=60)
+    signature: str = Field(default="", max_length=256)
 
 
 class MobileActionRejectRequest(BaseModel):
@@ -305,6 +313,7 @@ class MobileActionReconcileRequest(BaseModel):
     actor: str = Field(default="owner", min_length=1, max_length=60)
     note: str = Field(default="", max_length=200)
     expected_claim_token: str = Field(default="", max_length=80)
+    signature: str = Field(default="", max_length=256)
 
 
 class ProactiveActionAcceptRequest(BaseModel):
@@ -610,10 +619,12 @@ def dots_router(state: Any) -> APIRouter:
         return _dots().memory_nebula(include_superseded=include_superseded, include_tainted=include_tainted)
 
     @router.post("/memories/nebula/seed-demo")
+    @_guarded
     def post_seed_demo_nebula(reset: bool = Query(default=False), actor: str = Query(default="owner")) -> dict[str, Any]:
         return {**_dots().seed_demo_nebula(reset=reset, actor=actor), "nebula": _dots().memory_nebula()}
 
     @router.delete("/memories/nebula/seed-demo")
+    @_guarded
     def delete_seed_demo_nebula(actor: str = Query(default="owner")) -> dict[str, Any]:
         return {**_dots().clear_demo_nebula(actor=actor), "nebula": _dots().memory_nebula()}
 
@@ -630,7 +641,7 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/memories", status_code=201)
     @_guarded
     def save_memory(body: SaveMemoryRequest) -> dict[str, Any]:
-        outcome = _dots().memory.remember(
+        return _dots().save_memory(
             layer=body.layer,
             content=body.content,
             scope=body.scope,
@@ -641,12 +652,6 @@ def dots_router(state: Any) -> APIRouter:
             tainted=body.tainted,
             source_ref=body.source_ref,
         )
-        return {
-            "memory": outcome.record.to_dict(),
-            "created": outcome.created,
-            "deduplicated": outcome.deduplicated,
-            "requires_confirmation": outcome.requires_confirmation,
-        }
 
     @router.post("/memories/{memory_id}/confirm")
     @_guarded
@@ -663,37 +668,35 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/memories/{memory_id}/reinforce")
     @_guarded
     def reinforce_memory(memory_id: str, body: LifecycleActionRequest) -> dict[str, Any]:
-        return {"memory": _dots().memory.reinforce_memory(memory_id, actor=body.actor).to_dict()}
+        return {"memory": _dots().reinforce_memory(memory_id, actor=body.actor)}
 
     @router.post("/memories/{memory_id}/evolve")
     @_guarded
     def evolve_memory(memory_id: str, body: EvolveMemoryRequest) -> dict[str, Any]:
-        old_rec, new_rec = _dots().memory.evolve_memory(
+        return _dots().evolve_memory(
             memory_id,
             new_content=body.new_content,
             actor=body.actor,
             confirmed_by=body.confirmed_by,
             source_ref=body.source_ref,
         )
-        return {"superseded": old_rec.to_dict(), "evolved": new_rec.to_dict()}
 
     @router.delete("/memories/{memory_id}")
+    @_guarded
     def delete_memory(memory_id: str, actor: str = Query(default="owner")) -> dict[str, Any]:
-        if not _dots().memory.forget(memory_id, actor=actor):
+        if not _dots().delete_memory(memory_id, actor=actor):
             raise HTTPException(status_code=404, detail=f"unknown memory {memory_id!r}")
         return {"deleted": True, "memory_id": memory_id}
 
     @router.post("/memories/prune")
+    @_guarded
     def prune_cold_memories(body: PruneMemoriesRequest) -> dict[str, Any]:
-        r = _dots().memory.forget_cold_memories(scopes=tuple(body.scopes), threshold=body.threshold, dry_run=body.dry_run, actor=body.actor)
-        return {
-            "evaluated": r.evaluated,
-            "forgotten_ids": list(r.forgotten_ids),
-            "forgotten_count": len(r.forgotten_ids),
-            "protected_count": r.protected_count,
-            "threshold": r.threshold,
-            "dry_run": r.dry_run,
-        }
+        return _dots().prune_memories(
+            scopes=tuple(body.scopes),
+            threshold=body.threshold,
+            dry_run=body.dry_run,
+            actor=body.actor,
+        )
 
     @router.get("/channels")
     def list_channels() -> dict[str, Any]:
@@ -917,7 +920,13 @@ def dots_router(state: Any) -> APIRouter:
         guard = getattr(request.app.state, "access", None)
         if guard is None:
             raise HTTPException(status_code=503, detail="access_control_unavailable")
-        issued = guard.issue_device_token(name=body.name, platform=body.platform, capabilities=body.capabilities)
+        issued = guard.issue_device_token(
+            name=body.name,
+            platform=body.platform,
+            capabilities=body.capabilities,
+            ttl_days=body.ttl_days,
+            expires_in_sec=body.expires_in_sec,
+        )
         base_url = str(request.base_url).rstrip("/")
         pair_uri = (
             f"daewings://pair?server={quote(base_url, safe='')}"
@@ -926,6 +935,31 @@ def dots_router(state: Any) -> APIRouter:
             f"&device_id={quote(issued['device']['device_id'], safe='')}"
         )
         return {**issued, "server_url": base_url, "pair_uri": pair_uri}
+
+    @router.post("/mobile/devices/{device_id}/rotate")
+    def rotate_mobile_device(
+        device_id: str,
+        request: Request,
+        body: MobileRotateDeviceRequest | None = None,
+    ) -> dict[str, Any]:
+        guard = getattr(request.app.state, "access", None)
+        if guard is None:
+            raise HTTPException(status_code=503, detail="access_control_unavailable")
+        rotated = guard.rotate_device_token(
+            device_id,
+            ttl_days=body.ttl_days if body else None,
+            expires_in_sec=body.expires_in_sec if body else None,
+        )
+        if rotated is None:
+            raise HTTPException(status_code=404, detail=f"未找到设备：{device_id!r}")
+        base_url = str(request.base_url).rstrip("/")
+        pair_uri = (
+            f"daewings://pair?server={quote(base_url, safe='')}"
+            f"&token={quote(rotated['token'], safe='')}"
+            f"&name={quote(rotated['device']['name'], safe='')}"
+            f"&device_id={quote(rotated['device']['device_id'], safe='')}"
+        )
+        return {**rotated, "server_url": base_url, "pair_uri": pair_uri}
 
     @router.delete("/mobile/devices/{device_id}")
     def revoke_mobile_device(device_id: str, request: Request) -> dict[str, Any]:
@@ -1038,10 +1072,19 @@ def dots_router(state: Any) -> APIRouter:
 
     @router.post("/mobile/notifications", status_code=201)
     @_guarded
-    def ingest_mobile_notification(body: MobileNotificationRequest) -> dict[str, Any]:
+    def ingest_mobile_notification(body: MobileNotificationRequest, request: Request) -> dict[str, Any]:
         rt = _dots()
+        principal = getattr(request.state, "principal", None)
+        effective_device_id = body.device_id.strip()
+        if principal is not None and getattr(principal, "kind", "") == "device":
+            bound_id = str(principal.subject_id or "").strip()
+            if effective_device_id and effective_device_id != bound_id:
+                raise HTTPException(status_code=403, detail="device_identity_mismatch")
+            effective_device_id = bound_id
+        else:
+            effective_device_id = effective_device_id or "android-default"
         return rt.mobile.ingest_notification(
-            device_id=body.device_id,
+            device_id=effective_device_id,
             app_package=body.app_package,
             app_label=body.app_label,
             title=body.title,
@@ -1053,7 +1096,10 @@ def dots_router(state: Any) -> APIRouter:
     @router.get("/mobile/actions")
     @_guarded
     def list_mobile_actions(status: str = Query(default=""), limit: int = Query(default=40, ge=1, le=200)) -> dict[str, Any]:
-        return {"actions": _dots().mobile.list_actions(status=status, limit=limit)}
+        return {
+            "actions": _dots().mobile.list_actions(status=status, limit=limit),
+            "signature_enforced": _dots().identity.enforced,
+        }
 
     @router.post("/mobile/actions", status_code=201)
     @_guarded
@@ -1071,7 +1117,13 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/mobile/actions/{action_id}/approve")
     @_guarded
     def approve_mobile_action(action_id: str, body: MobileActionApproveRequest) -> dict[str, Any]:
-        return {"action": _dots().mobile.approve_action(action_id, approved_by=body.approved_by)}
+        return {
+            "action": _dots().approve_mobile_action(
+                action_id,
+                approved_by=body.approved_by,
+                signature=body.signature,
+            )
+        }
 
     @router.post("/mobile/actions/{action_id}/reject")
     @_guarded
@@ -1080,13 +1132,41 @@ def dots_router(state: Any) -> APIRouter:
 
     @router.post("/mobile/actions/claim")
     @_guarded
-    def claim_mobile_actions(body: MobileActionClaimRequest) -> dict[str, Any]:
-        return {"actions": _dots().mobile.claim_next_actions(device_id=body.device_id, limit=body.limit, lease_sec=body.lease_sec)}
+    def claim_mobile_actions(body: MobileActionClaimRequest, request: Request) -> dict[str, Any]:
+        principal = getattr(request.state, "principal", None)
+        effective_device_id = body.device_id.strip()
+        if principal is not None and getattr(principal, "kind", "") == "device":
+            bound_id = str(principal.subject_id or "").strip()
+            if effective_device_id != bound_id:
+                raise HTTPException(status_code=403, detail="device_identity_mismatch")
+            effective_device_id = bound_id
+        return {
+            "actions": _dots().mobile.claim_next_actions(
+                device_id=effective_device_id,
+                limit=body.limit,
+                lease_sec=body.lease_sec,
+            )
+        }
 
     @router.post("/mobile/actions/{action_id}/result")
     @_guarded
-    def report_mobile_action_result(action_id: str, body: MobileActionResultRequest) -> dict[str, Any]:
+    def report_mobile_action_result(action_id: str, body: MobileActionResultRequest, request: Request) -> dict[str, Any]:
         rt = _dots()
+        principal = getattr(request.state, "principal", None)
+        effective_device_id = body.device_id.strip()
+        if principal is not None and getattr(principal, "kind", "") == "device":
+            bound_id = str(principal.subject_id or "").strip()
+            if effective_device_id and effective_device_id != bound_id:
+                raise HTTPException(status_code=403, detail="device_identity_mismatch")
+            existing = rt.mobile.get_action(action_id)
+            if existing is not None:
+                claimed_by = str(existing.get("claimed_by_device_id") or "").strip()
+                target_dev = str(existing.get("device_id") or "").strip()
+                if claimed_by and claimed_by != bound_id:
+                    raise HTTPException(status_code=403, detail="device_identity_mismatch")
+                if not claimed_by and target_dev not in {"", "android-default"} and target_dev != bound_id:
+                    raise HTTPException(status_code=403, detail="device_identity_mismatch")
+            effective_device_id = bound_id
         return {
             "action": rt.mobile.report_action_result(
                 action_id,
@@ -1094,7 +1174,7 @@ def dots_router(state: Any) -> APIRouter:
                 result_summary=body.result_summary,
                 error=body.error,
                 claim_token=body.claim_token,
-                device_id=body.device_id,
+                device_id=effective_device_id,
                 attempt_id=body.attempt_id,
                 radar=rt.radar,
             )
@@ -1104,12 +1184,13 @@ def dots_router(state: Any) -> APIRouter:
     @_guarded
     def reconcile_mobile_action(action_id: str, body: MobileActionReconcileRequest) -> dict[str, Any]:
         return {
-            "action": _dots().mobile.resolve_reconcile_action(
+            "action": _dots().reconcile_mobile_action(
                 action_id,
                 outcome=body.outcome,
                 actor=body.actor,
                 note=body.note,
                 expected_claim_token=body.expected_claim_token,
+                signature=body.signature,
             )
         }
 

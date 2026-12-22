@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Cooperative stops and lightweight local service session lifecycle."""
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ from pathlib import Path
 
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import DaedalusError
-from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.infrastructure.redact import redact_text
 
 _STOP: ContextVar[threading.Event | None] = ContextVar("service_stop", default=None)

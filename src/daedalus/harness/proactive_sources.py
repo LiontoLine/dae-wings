@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Proactive data-source harvester for Dae-Wings scheduled task plans.
 
 Deterministically collects real, time-scoped business facts BEFORE invoking the model:
@@ -442,9 +441,12 @@ def harvest_proactive_evidence(
                 if mission_ws is not None and mission_ws.is_dir():
                     scan_targets.append(("本任务素材", mission_ws))
                 # Only scan a dedicated `<workspace_root>/sources/` folder (NEVER sibling `dots_missions/*`!)
-                if runtime_ws is not None and (runtime_ws / "sources").is_dir():
-                    if mission_ws is None or runtime_ws != mission_ws.resolve():
-                        scan_targets.append(("共享素材", runtime_ws))
+                if (
+                    runtime_ws is not None
+                    and (runtime_ws / "sources").is_dir()
+                    and (mission_ws is None or runtime_ws != mission_ws.resolve())
+                ):
+                    scan_targets.append(("共享素材", runtime_ws))
                 for lbl, base_dir in scan_targets:
                     ok, entries, trunc, err = _scan_scoped_subdir(
                         base_dir,
@@ -841,7 +843,8 @@ def harvest_proactive_evidence(
     ]
     if snapshot_total_chars > snapshot_injected_chars:
         ctx_parts.append(
-            f"快照篇幅说明：完整证据共 {snapshot_total_chars} 字符，本轮直接注入前 {snapshot_injected_chars} 字符（未完整展示部分需通过 `fs_read` 读取 `{snapshot_rel or 'sources/'}`）。"
+            f"快照篇幅说明：完整证据共 {snapshot_total_chars} 字符，本轮直接注入前 {snapshot_injected_chars} 字符"
+            f"（未完整展示部分需通过 `fs_read` 读取 `{snapshot_rel or 'sources/'}`）。"
         )
     if snapshot_rel and snapshot_hash:
         ctx_parts.append(

@@ -5,12 +5,23 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from daedalus.domain.pathglob import normalize_path
+from daedalus.domain.pathglob import matches_any, normalize_path
 from daedalus.domain.spec import MetaSpec
 from daedalus.errors import BoundaryViolation
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.harness.workspace import ExecutionWorkspace, SnapshotRecord
+from daedalus.security.boundary import ALWAYS_DENIED_PATHS
+
+
+def _is_sensitive_path(relative_path: str, *, is_dir: bool = False) -> bool:
+    """True when `relative_path` or a sensitive directory subtree matches `ALWAYS_DENIED_PATHS`."""
+    norm = normalize_path(relative_path)
+    if not norm:
+        return False
+    if matches_any(ALWAYS_DENIED_PATHS, norm):
+        return True
+    return bool(is_dir and matches_any(ALWAYS_DENIED_PATHS, f"{norm}/_"))
 
 
 class SnapshotLedger:
@@ -27,6 +38,14 @@ class SnapshotLedger:
 
     def list_ids(self) -> list[str]:
         return list(self._records)
+
+    def all_blob_digests(self) -> set[str]:
+        """Return all SHA-256 blob digests currently pinned by live undo snapshots."""
+        return {
+            rec.previous_blob_sha256.strip().lower()
+            for rec in self._records.values()
+            if rec.previous_blob_sha256 and len(rec.previous_blob_sha256.strip()) == 64
+        }
 
 
 def register_filesystem_tools(
@@ -59,7 +78,15 @@ def register_filesystem_tools(
         if rel_dir in ("", "."):
             base = workspace.root
         else:
+            if _is_sensitive_path(rel_dir, is_dir=True):
+                raise BoundaryViolation(f"path denied by platform policy: {normalize_path(rel_dir)}")
             base = workspace.resolve_path(rel_dir, for_write=False)
+            try:
+                base_rel = base.relative_to(workspace.root).as_posix()
+            except ValueError:
+                raise BoundaryViolation(f"resolved path escapes workspace root: {rel_dir!r}") from None
+            if _is_sensitive_path(base_rel, is_dir=True):
+                raise BoundaryViolation(f"resolved path denied by platform policy: {base_rel}")
         if not base.is_dir():
             return ToolResult(
                 call_id="",
@@ -68,14 +95,35 @@ def register_filesystem_tools(
                 error=f"directory not found: {rel_dir or '.'}",
             )
         entries: list[str] = []
+        root_resolved = workspace.root.resolve()
         for candidate in sorted(base.rglob("*")):
             if candidate.is_symlink():
                 continue
             try:
-                rel = candidate.resolve().relative_to(workspace.root).as_posix()
+                raw_rel_path = candidate.relative_to(workspace.root)
             except ValueError:
                 continue
-            if candidate.is_dir():
+            # Skip anything beneath a symlinked intermediate directory as well.
+            has_symlink_ancestor = False
+            cur = workspace.root
+            for part in raw_rel_path.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    has_symlink_ancestor = True
+                    break
+            if has_symlink_ancestor:
+                continue
+            raw_rel = raw_rel_path.as_posix()
+            is_dir = candidate.is_dir()
+            if _is_sensitive_path(raw_rel, is_dir=is_dir):
+                continue
+            try:
+                rel = candidate.resolve().relative_to(root_resolved).as_posix()
+            except ValueError:
+                continue
+            if _is_sensitive_path(rel, is_dir=is_dir):
+                continue
+            if is_dir:
                 rel += "/"
             entries.append(rel)
             if len(entries) >= max_entries:
@@ -107,6 +155,7 @@ def register_filesystem_tools(
                 ensure_ascii=False,
             ),
             snapshot_id=snap.snapshot_id,
+            extra={"previous_blob_sha256": snap.previous_blob_sha256} if snap.previous_blob_sha256 else {},
         )
 
     def _handle_delete(args: dict[str, Any]) -> ToolResult:
@@ -127,6 +176,7 @@ def register_filesystem_tools(
                 ensure_ascii=False,
             ),
             snapshot_id=snap.snapshot_id,
+            extra={"previous_blob_sha256": snap.previous_blob_sha256} if snap.previous_blob_sha256 else {},
         )
 
     def _handle_rollback(args: dict[str, Any]) -> ToolResult:

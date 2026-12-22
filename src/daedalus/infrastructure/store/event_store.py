@@ -19,18 +19,20 @@ claim and the write.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from daedalus.domain.events import Event, append_event_factory
 from daedalus.domain.identity import Owner, Role
 from daedalus.domain.ids import utc_now
 from daedalus.errors import SequenceConflict
 from daedalus.infrastructure.redact import assert_clean, redact
-from daedalus.infrastructure.store.schema import SCHEMA_VERSION, initialize_schema
+from daedalus.infrastructure.store.schema import initialize_schema
 
 
 def idempotency_key(execution_id: str, step_id: str, operation_type: str) -> str:
@@ -61,7 +63,7 @@ class _BufferedCursor:
     by a run or a step.
     """
 
-    __slots__ = ("_rows", "_index", "description", "lastrowid", "rowcount")
+    __slots__ = ("_index", "_rows", "description", "lastrowid", "rowcount")
 
     def __init__(
         self,
@@ -180,7 +182,12 @@ class EventStore:
         self._lock = threading.RLock()
         # `check_same_thread=False` is required because the connection outlives the thread
         # that opened it; `_SerializedConnection` is what makes that safe.
-        self._raw = sqlite3.connect(str(self.path), isolation_level=None, check_same_thread=False)
+        self._raw = sqlite3.connect(
+            str(self.path),
+            timeout=5.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         self._raw.row_factory = sqlite3.Row
         self._connection = _SerializedConnection(self._raw, self._lock)
         for pragma in (
@@ -192,6 +199,15 @@ class EventStore:
             with self._lock:
                 self._raw.execute(pragma)
         initialize_schema(self._raw)
+        if os.name == "posix":
+            for target in (
+                self.path,
+                self.path.with_name(self.path.name + "-wal"),
+                self.path.with_name(self.path.name + "-shm"),
+            ):
+                if target.is_file():
+                    with suppress(OSError):
+                        os.chmod(target, 0o600)
 
     # ------------------------------------------------------------------ basics
     @property
@@ -201,7 +217,7 @@ class EventStore:
     def close(self) -> None:
         self._connection.close()
 
-    def __enter__(self) -> "EventStore":
+    def __enter__(self) -> EventStore:
         return self
 
     def __exit__(self, *exc: object) -> None:

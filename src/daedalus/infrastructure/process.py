@@ -9,11 +9,13 @@ from __future__ import annotations
 import math
 import os
 import re
-from pathlib import Path
 import signal
 import subprocess
 import sys
-from typing import Any, Sequence
+from collections.abc import Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
 
 
 def command_output_excerpt(text: str, limit: int) -> str:
@@ -91,10 +93,8 @@ def _terminate(process: subprocess.Popen[str]) -> None:
             except ProcessLookupError:
                 break
             if sig == signal.SIGTERM:
-                try:
+                with suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=0.3)
-                except subprocess.TimeoutExpired:
-                    pass
     elif process.poll() is None:
         process.kill()
     process.wait(timeout=2)

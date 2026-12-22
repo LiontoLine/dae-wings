@@ -1,20 +1,19 @@
-# ruff: noqa: RUF001
 """SQLite-backed mission event bus (`StreamEvent`, `MissionEventBus`) and cross-process writer lock."""
 
 from __future__ import annotations
 
 import json
-import os
-import sys
 import threading
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from daedalus.domain.ids import utc_now
+from daedalus.infrastructure.fs_atomic import WorkspaceWriterLock, _WorkspaceWriterLock
 from daedalus.infrastructure.redact import redact
 from daedalus.infrastructure.store.event_store import EventStore
+
+__all__ = ["MissionEventBus", "StreamEvent", "WorkspaceWriterLock", "_WorkspaceWriterLock"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,75 +257,3 @@ class MissionEventBus:
                     tainted = bool(p.get("tainted", False))
                     authorized[digest] = bool(authorized.get(digest, False) or tainted)
         return authorized
-
-
-class _WorkspaceWriterLock:
-    """Cross-platform non-blocking advisory OS lock establishing single-writer ownership per workspace."""
-
-    def __init__(self, lock_path: Path, *, instance_id: str) -> None:
-        self.lock_path = lock_path
-        self.instance_id = instance_id
-        self._fp: Any | None = None
-        self.acquired = False
-
-    def try_acquire(self) -> bool:
-        if self.acquired:
-            return True
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fp = self.lock_path.open("a+", encoding="utf-8")
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                fp.seek(0)
-                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            fp.close()
-            return False
-        self._fp = fp
-        self.acquired = True
-        with suppress(OSError):
-            fp.seek(0)
-            fp.truncate()
-            fp.write(
-                json.dumps(
-                    {
-                        "instance_id": self.instance_id,
-                        "pid": os.getpid(),
-                        "started_at": utc_now(),
-                    },
-                    ensure_ascii=False,
-                )
-            )
-            fp.flush()
-        return True
-
-    def release(self) -> None:
-        fp = self._fp
-        self._fp = None
-        was_acquired = self.acquired
-        self.acquired = False
-        if fp is None:
-            return
-        try:
-            if was_acquired:
-                with suppress(OSError):
-                    if sys.platform == "win32":
-                        import msvcrt
-
-                        fp.seek(0)
-                        msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
-        finally:
-            with suppress(OSError):
-                fp.close()
-
-    def __del__(self) -> None:
-        self.release()

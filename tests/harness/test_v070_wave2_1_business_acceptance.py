@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Frozen Independent End-to-End Business Acceptance Suite for Dae-Wings v0.7.0 Wave 2.1.
 Black-box business acceptance scenarios covering real workflows and failure modes:
 1. Weekly Report generated from real Git commits + meeting notes + todos with
@@ -18,6 +17,7 @@ Black-box business acceptance scenarios covering real workflows and failure mode
    Kotlin protocol/client contract (`resolveReportDeviceId`), and batched `GET /api/dots/triggers`.
 """
 from __future__ import annotations
+
 import json
 import os
 import re
@@ -29,8 +29,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.application.identity import OwnerRegistry
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
@@ -53,10 +55,17 @@ from daedalus.model.base import Completion, Message
 from daedalus.service.app import create_app
 from tests.harness.helpers import (
     init_real_git_repo as _init_real_git_repo,
+)
+from tests.harness.helpers import (
     register_privileged_tool as _register_privileged_tool,
+)
+from tests.harness.helpers import (
     upcoming_friday_shanghai as _upcoming_friday_shanghai,
+)
+from tests.harness.helpers import (
     wait_for_trigger_run as _wait_for_trigger_run,
 )
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def test_scenario_1_weekly_report_real_git_meeting_notes_todos_and_auto_mission_isolation(
@@ -1327,7 +1336,7 @@ def test_scenario_7_android_offline_re_pairing_non_duplicate_and_batched_trigger
         assert last_run is not None
         assert "dispatch_status" in last_run and last_run["dispatch_status"] == "DISPATCHED"
         assert "execution_status" in last_run and last_run["execution_status"] == "COMPLETED"
-        assert "delivery_grade" in last_run and last_run["delivery_grade"]
+        assert last_run.get("delivery_grade")
         assert "status" in last_run
     android_main = REPO_ROOT / "android/app/src/main/java/com/daewings/android"
     android_test = REPO_ROOT / "android/app/src/test/java/com/daewings/android"

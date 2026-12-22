@@ -1,7 +1,10 @@
 """Phase 1 verification: transactional side-effect outbox idempotency and crash safety."""
 from __future__ import annotations
+
 from pathlib import Path
+
 import pytest
+
 from daedalus.harness.contracts import (
     ActionRiskLevel,
     MissionConstraints,
@@ -15,6 +18,7 @@ from daedalus.harness.policy import ActionPolicyEngine
 from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
+
 
 def _make_email_tool(counter: list[dict[str, object]], payload_text: str = "queued ok"):
     spec = ToolSpec(

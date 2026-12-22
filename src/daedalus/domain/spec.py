@@ -15,7 +15,7 @@ separate layer.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from daedalus.domain.canonical import digest_of
@@ -26,7 +26,7 @@ from daedalus.errors import PlanGraphError, SpecError
 SPEC_SCHEMA_VERSION = 1
 
 
-class RiskLevel(str, Enum):
+class RiskLevel(StrEnum):
     LOW = "low"
     NORMAL = "normal"
     HIGH = "high"
@@ -57,7 +57,7 @@ HIGH_RISK_PATH_HINTS = (
 )
 
 
-class AssertionKind(str, Enum):
+class AssertionKind(StrEnum):
     """Acceptance criteria must be executable, not prose (Spec §2.1)."""
 
     EXIT_CODE = "exit_code"
@@ -97,7 +97,7 @@ class AcceptanceCriterion:
     weight: float = 1.0
 
     @staticmethod
-    def from_dict(raw: dict[str, Any]) -> "AcceptanceCriterion":
+    def from_dict(raw: dict[str, Any]) -> AcceptanceCriterion:
         try:
             kind = AssertionKind(raw["kind"])
         except (KeyError, ValueError) as error:
@@ -186,7 +186,7 @@ class GoalSpec:
         return payload
 
     @staticmethod
-    def from_dict(raw: dict[str, Any]) -> "GoalSpec":
+    def from_dict(raw: dict[str, Any]) -> GoalSpec:
         spec = GoalSpec(
             goal_id=str(raw.get("goal_id", "")),
             objective=str(raw.get("objective", "")),
@@ -210,7 +210,7 @@ class RetryPolicy:
     backoff_factor: float = 2.0
 
     @staticmethod
-    def from_dict(raw: dict[str, Any] | None) -> "RetryPolicy":
+    def from_dict(raw: dict[str, Any] | None) -> RetryPolicy:
         data = raw or {}
         policy = RetryPolicy(
             max_attempts=int(data.get("max_attempts", 3)),
@@ -245,7 +245,7 @@ class PlanNode:
     extra: dict[str, Any] = field(default_factory=dict)
 
     @staticmethod
-    def from_dict(raw: dict[str, Any]) -> "PlanNode":
+    def from_dict(raw: dict[str, Any]) -> PlanNode:
         return PlanNode(
             node_id=str(raw.get("node_id", "")),
             objective=str(raw.get("objective", "")),
@@ -388,7 +388,7 @@ class PlanSpec:
         }
 
     @staticmethod
-    def from_dict(raw: dict[str, Any]) -> "PlanSpec":
+    def from_dict(raw: dict[str, Any]) -> PlanSpec:
         spec = PlanSpec(
             plan_id=str(raw.get("plan_id", "")),
             goal_id=str(raw.get("goal_id", "")),
@@ -402,7 +402,7 @@ class PlanSpec:
         return spec
 
 
-class NetworkPolicy(str, Enum):
+class NetworkPolicy(StrEnum):
     DENY = "deny"
     ALLOWLIST = "allowlist"
 
@@ -509,7 +509,7 @@ class BoundarySpec:
         }
 
     @staticmethod
-    def from_dict(raw: dict[str, Any]) -> "BoundarySpec":
+    def from_dict(raw: dict[str, Any]) -> BoundarySpec:
         spec = BoundarySpec(
             boundary_id=str(raw.get("boundary_id", "")),
             goal_id=str(raw.get("goal_id", "")),
@@ -611,7 +611,7 @@ class MetaSpec:
         }
 
     @staticmethod
-    def from_dict(raw: dict[str, Any]) -> "MetaSpec":
+    def from_dict(raw: dict[str, Any]) -> MetaSpec:
         spec = MetaSpec(
             meta_id=str(raw.get("meta_id", "META-001")),
             agent_writable_paths=tuple(str(item) for item in raw.get("agent_writable_paths", ())),
@@ -629,7 +629,7 @@ class MetaSpec:
         return spec
 
     @staticmethod
-    def default() -> "MetaSpec":
+    def default() -> MetaSpec:
         """The shipped Meta-Spec: the regulator that guards the regulators."""
         return MetaSpec(
             protected_paths=(
@@ -765,7 +765,7 @@ class SpecBundle:
         }
 
     @staticmethod
-    def from_dict(raw: dict[str, Any]) -> "SpecBundle":
+    def from_dict(raw: dict[str, Any]) -> SpecBundle:
         bundle = SpecBundle(
             goal=GoalSpec.from_dict(raw["spec_01_goal"]),
             plan=PlanSpec.from_dict(raw["spec_02_plan"]),

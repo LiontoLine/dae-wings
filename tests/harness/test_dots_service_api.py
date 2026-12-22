@@ -1,12 +1,14 @@
-# ruff: noqa: RUF001
 """Phase 3 tests: Dots HTTP/SSE API, LAN auth enforcement, signed approvals, & memory endpoints."""
 from __future__ import annotations
+
 import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.config import load_settings
 from daedalus.domain.identity import Role, compute_signature
 from daedalus.harness.channels import MemoryChannel
@@ -15,8 +17,9 @@ from daedalus.harness.runtime import approval_sign_subject
 from daedalus.model.base import Completion, Message
 from daedalus.service.access import AccessControl
 from daedalus.service.app import create_app
-from tests.harness.helpers import parse_sse_frames as _parse_sse_frames
 from tests.harness.helpers import ScriptedModel as _QueuedModel
+from tests.harness.helpers import parse_sse_frames as _parse_sse_frames
+
 
 def test_dots_console_pages_zero_cdn_and_lan_auth_protection(tmp_path: Path) -> None:
     """`/dots` renders zero-CDN workbench hooks; LAN auth blocks unauthenticated API requests."""

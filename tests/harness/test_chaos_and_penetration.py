@@ -9,10 +9,13 @@ Simulates 4 combined adversarial / fault scenarios over the full FastAPI + DotsR
   4. Operational daily digest `/api/dots/digest` accurately reflects all live security signals.
 """
 from __future__ import annotations
+
 import json
 from pathlib import Path
 from typing import Any
+
 from fastapi.testclient import TestClient
+
 from daedalus.config import load_settings
 from daedalus.harness.contracts import (
     ActionRiskLevel,
@@ -26,6 +29,7 @@ from daedalus.harness.verifier import VerificationStatus
 from daedalus.model.base import Completion, Message
 from daedalus.security.connectors import ConnectorSpec
 from daedalus.service.app import create_app
+
 
 class _AdversarialModel:
     name = "chaos-model"

@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Android Companion Bridge: notification capture, share intake tracking, and
 approval-gated cross-app accessibility action queue.
 
@@ -9,10 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -71,13 +72,26 @@ class MobileBridge:
         self._scrub = scrubber or (lambda s: s)
         self._mobile_dir = self.workspace_root / "mobile"
         self._mobile_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            with suppress(OSError):
+                os.chmod(self._mobile_dir, 0o700)
         self._db_path = self._mobile_dir / "mobile.db"
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self._db_path), timeout=5.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
         self._init_schema()
+        if os.name == "posix":
+            for target in (
+                self._db_path,
+                self._db_path.with_name(self._db_path.name + "-wal"),
+                self._db_path.with_name(self._db_path.name + "-shm"),
+            ):
+                if target.is_file():
+                    with suppress(OSError):
+                        os.chmod(target, 0o600)
 
     def _init_schema(self) -> None:
         with self._lock, self._conn:
@@ -194,7 +208,7 @@ class MobileBridge:
                 payload = {}
         except json.JSONDecodeError:
             payload = {}
-        attempt_no = max(1, int(row["attempt_no"] or 1)) if "attempt_no" in row.keys() else 1
+        attempt_no = max(1, int(row["attempt_no"] or 1)) if "attempt_no" in set(row.keys()) else 1
         action_id = str(row["action_id"])
         return {
             "action_id": action_id,
@@ -469,7 +483,7 @@ class MobileBridge:
         try:
             now_dt = datetime.fromisoformat(now_str.replace("Z", "+00:00"))
         except ValueError:
-            now_dt = datetime.now(timezone.utc)
+            now_dt = datetime.now(UTC)
             now_str = utc_now()
         bounded_lease = max(10, min(600, int(lease_sec)))
         lease_until = (now_dt + timedelta(seconds=bounded_lease)).isoformat().replace("+00:00", "Z")

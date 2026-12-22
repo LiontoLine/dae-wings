@@ -34,7 +34,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
 from daedalus.domain.spec import RiskLevel
 from daedalus.errors import DaedalusError
@@ -84,7 +84,7 @@ class SigningKeyUnavailable(IdentityError):
 
 
 # ---------------------------------------------------------------------------- roles
-class Role(str, Enum):
+class Role(StrEnum):
     """What an owner is allowed to do.
 
     Ordered by authority, and the ceiling is per role rather than per boolean because the

@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Wave 2.4.1 Strict P0 Closure & Supporting Hardening Acceptance Suite.
 Verifies every P0 vulnerability and supporting fix from the Wave 2.4 audit:
 - P0.1: Real Node.js execution of `dots.js` (`DOMContentLoaded` + click delegation) confirms zero
@@ -18,6 +17,7 @@ Verifies every P0 vulnerability and supporting fix from the Wave 2.4 audit:
   reload hydration in `dots.js`.
 """
 from __future__ import annotations
+
 import json
 import subprocess
 import threading
@@ -26,8 +26,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.application.identity import OwnerRegistry
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.domain.fsm import RunState
@@ -40,6 +42,7 @@ from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from daedalus.service.app import create_app
 from tests.harness.helpers import CountingScriptedModel as _ScriptedModel
+
 
 def test_p0_1_real_dots_js_node_execution_multi_card_dismiss_all_and_reload_hydration(
     tmp_path: Path,

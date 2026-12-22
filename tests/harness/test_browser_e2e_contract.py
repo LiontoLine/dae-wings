@@ -6,20 +6,25 @@ conversations, swallow background exceptions, or misreport HTTP 200 `ok:false`
 model probes as success.
 """
 from __future__ import annotations
+
 import json
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+
 from daedalus.config import Settings, WorkspaceSettings
 from daedalus.errors import DaedalusError
 from daedalus.model.base import Completion, Message, ModelClient
 from daedalus.service.app import create_app
-from tests.harness.helpers import parse_sse_frames as _parse_sse_frames, run_node as _run_node
 from tests.harness.helpers import DictScriptedModel as _ScriptedModel
+from tests.harness.helpers import parse_sse_frames as _parse_sse_frames
+from tests.harness.helpers import run_node as _run_node
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC_DIR = REPO_ROOT / "src" / "daedalus" / "service" / "static"
 
@@ -374,7 +379,7 @@ def test_writable_paths_split_capabilities_honest_memory_and_daemon_status(
         assert "fs_write" in tool_names
         assert "fs_delete" not in tool_names
         tool_obs = json.loads(model.calls[1][-1]["content"].split("TOOL_RESULTS:\n", 1)[1])
-        overwrite_obs = [o for o in tool_obs if o["tool_name"] == "fs_write"][0]
+        overwrite_obs = next(o for o in tool_obs if o["tool_name"] == "fs_write")
         assert overwrite_obs["ok"] is False
         assert "writable scope" in overwrite_obs["error"]
         mems = client.get("/api/dots/memories").json()["memories"]

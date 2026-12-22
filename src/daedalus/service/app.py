@@ -23,7 +23,6 @@ from daedalus.application.backup import (
     create_backup,
     list_backups,
     reconcile_interrupted_restore,
-    restore_backup,
 )
 from daedalus.application.coding_worker import build_model_worker
 from daedalus.application.identity import OwnerRegistry
@@ -106,6 +105,7 @@ class ServiceState:
         reconcile_interrupted_restore(settings.workspace.root_path)
         self.store = EventStore(settings.workspace.database_path)
         self.identity = OwnerRegistry(store=self.store, required=settings.identity.required)
+        self.secret_broker = SecretBroker()
         self.dispatcher = _ServiceDispatcher()
         self.startup_findings: list[dict[str, Any]] = []
         self.model_override: model_settings.ModelOverride | None = None
@@ -192,14 +192,21 @@ class ServiceState:
         override = self.model_overrides.get(wanted) or self.model_override
         if override is not None and override.applies_to(wanted):
             stored_key = self.saved_models.resolve(override) if override.credential_ref else None
+            if stored_key:
+                self.secret_broker.register_secret(stored_key)
+            elif override.api_key:
+                self.secret_broker.register_secret(override.api_key)
 
             def resolve_override() -> str:
                 if stored_key:
+                    self.secret_broker.register_secret(stored_key)
                     return stored_key
                 if override.api_key or not override.api_key_env:
+                    if override.api_key:
+                        self.secret_broker.register_secret(override.api_key)
                     return override.api_key
-                broker = SecretBroker(fallback_env_names=())
-                return broker.redeem(broker.request("model.api_key", scope=override.api_key_env))
+                grant = self.secret_broker.request("model.api_key", scope=override.api_key_env)
+                return self.secret_broker.redeem(grant, allow_fallback=False)
 
             return self.observed_client(
                 build_client(override.as_provider(), name=f"console-{wanted}", api_key_resolver=resolve_override),
@@ -209,14 +216,14 @@ class ServiceState:
         if self.saved_models.restore_error:
             raise DaedalusError(self.saved_models.restore_error)
         provider = self.settings.provider(wanted)
-        broker = SecretBroker() if provider.api_format == "openai_chat" and provider.provider == "custom" else SecretBroker(fallback_env_names=())
+        allow_fallback = provider.api_format == "openai_chat" and provider.provider == "custom"
 
         def resolve() -> str:
             if not provider.api_key_env:
                 return ""
-            grant = broker.request("model.api_key", scope=provider.api_key_env)
+            grant = self.secret_broker.request("model.api_key", scope=provider.api_key_env)
             try:
-                return broker.redeem(grant)
+                return self.secret_broker.redeem(grant, allow_fallback=allow_fallback)
             except CapabilityDenied as error:
                 raise DaedalusError(
                     f"no credential available for role {provider.name!r}: set "
@@ -421,6 +428,7 @@ def create_app(settings: Settings | None = None, *, config_path: str = "") -> Fa
 
 def main() -> None:  # pragma: no cover - exercised through the console
     import argparse
+
     import uvicorn
 
     parser = argparse.ArgumentParser(prog="daedalus serve")

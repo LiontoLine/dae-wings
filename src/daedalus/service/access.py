@@ -1,4 +1,4 @@
-# ruff: noqa: RUF001, E501
+# ruff: noqa: E501
 """Single-operator LAN authentication. Owner approvals remain separate.
 
 Passwords are salted PBKDF2 hashes. Only the session signing key is stored as a
@@ -19,7 +19,11 @@ import secrets
 import stat
 import threading
 import time
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from urllib.parse import parse_qs
 
 from fastapi import Request
@@ -28,11 +32,63 @@ from starlette.concurrency import run_in_threadpool
 
 from daedalus.config import ConfigError
 from daedalus.domain.ids import new_id, utc_now
-from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.infrastructure.fs_atomic import (
+    TombstoneError,
+    atomic_json,
+)
+from daedalus.infrastructure.fs_atomic import (
+    load_revoked_device_tombstones as _load_revoked_device_tombstones,
+)
 
 COOKIE = "daedalus_session"
 ROUNDS = 600_000
 TTL = 8 * 3600
+DEFAULT_DEVICE_TOKEN_TTL_DAYS = 90
+_MOBILE_ACTION_RESULT_PATH_RE = re.compile(r"^/api/dots/mobile/actions/[^/]+/result$")
+
+
+@dataclass(frozen=True, slots=True)
+class AuthPrincipal:
+    """Resolved request identity separating full operators from scoped companion devices."""
+
+    kind: Literal["operator", "device"]
+    subject_id: str = ""
+    capabilities: frozenset[str] = frozenset()
+    device_name: str = ""
+    expires_at: str = ""
+
+
+def _device_endpoint_capability(method: str, path: str) -> tuple[bool, str]:
+    """Return `(allowed_for_device, required_capability)` for companion `dwdev_` tokens.
+
+    Companion devices are strictly confined to mobile intake/claim/report endpoints;
+    all management, configuration, approval, and full console routes remain operator-only.
+    """
+    verb = method.upper()
+    if verb == "GET" and path == "/api/dots/mobile/status":
+        return True, ""
+    if verb == "POST" and path == "/api/dots/mobile/share":
+        return True, "share"
+    if verb == "POST" and path == "/api/dots/mobile/notifications":
+        return True, "notifications"
+    if verb == "POST" and path == "/api/dots/mobile/actions/claim":
+        return True, "accessibility"
+    if verb == "POST" and _MOBILE_ACTION_RESULT_PATH_RE.match(path):
+        return True, "accessibility"
+    return False, ""
+
+
+def _is_iso_expired(expires_at: str) -> bool:
+    raw = str(expires_at or "").strip()
+    if not raw:
+        return False
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt <= datetime.now(UTC)
 LAN = tuple(
     ipaddress.ip_network(n)
     for n in (
@@ -116,45 +172,11 @@ def owner_headers(settings):
 
 
 def load_revoked_device_tombstones(workspace_root: Path, *, strict: bool = False) -> tuple[set[str], set[str]]:
-    """Single source of truth for reading `.service/revoked_devices.json` tombstones across AccessControl and Backup."""
-    path = Path(workspace_root) / ".service" / "revoked_devices.json"
-    if path.parent.is_symlink() or path.is_symlink():
-        if strict:
-            raise ConfigError("设备撤销记录路径不能是符号链接")
-        return set(), set()
+    """Read `.service/revoked_devices.json` tombstones, translating strict failures to `ConfigError`."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except FileNotFoundError:
-        return set(), set()
-    except OSError as error:
-        if strict:
-            raise ConfigError("无法安全读取设备撤销记录") from error
-        return set(), set()
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            if strict:
-                raise ConfigError("设备撤销记录必须为普通文件")
-            return set(), set()
-        if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
-            if strict:
-                raise ConfigError("设备撤销记录权限必须为当前用户 0600")
-            return set(), set()
-        with os.fdopen(fd, "r", encoding="utf-8") as source:
-            fd = -1
-            data = json.loads(source.read(262_144) or "[]")
-        if not isinstance(data, list):
-            return set(), set()
-        rev_ids = {str(r.get("device_id") or "").strip() for r in data if isinstance(r, dict) and str(r.get("device_id") or "").strip()}
-        rev_shas = {str(r.get("token_sha256") or "").strip() for r in data if isinstance(r, dict) and str(r.get("token_sha256") or "").strip()}
-        return rev_ids, rev_shas
-    except (ValueError, TypeError) as error:
-        if strict:
-            raise ConfigError("设备撤销记录格式无效") from error
-        return set(), set()
-    finally:
-        if fd >= 0:
-            os.close(fd)
+        return _load_revoked_device_tombstones(workspace_root, strict=strict)
+    except TombstoneError as error:
+        raise ConfigError(error.message) from error
 
 
 class AccessControl:
@@ -199,12 +221,33 @@ class AccessControl:
         except (ValueError, KeyError):
             return False
 
+    def resolve_principal(self, request) -> AuthPrincipal | None:
+        """Resolve the authenticated principal, distinguishing operators from companion devices."""
+        header = (request.headers.get("authorization") or "").strip()
+        if header.lower().startswith("bearer "):
+            tok = header[7:].strip()
+            if self.valid(tok):
+                return AuthPrincipal(kind="operator", subject_id="operator")
+            dev = self.resolve_device(tok, touch_last_seen=True)
+            if dev is not None:
+                return AuthPrincipal(
+                    kind="device",
+                    subject_id=str(dev["device_id"]),
+                    capabilities=frozenset(str(c) for c in (dev.get("capabilities") or ()) if str(c)),
+                    device_name=str(dev.get("name") or ""),
+                    expires_at=str(dev.get("expires_at") or ""),
+                )
+            return None
+        if self.valid(request.cookies.get(COOKIE)):
+            return AuthPrincipal(kind="operator", subject_id="operator")
+        return None
+
+    def is_operator(self, request) -> bool:
+        principal = self.resolve_principal(request)
+        return principal is not None and principal.kind == "operator"
+
     def authenticated(self, request):
-        header = request.headers.get("authorization", "")
-        if header.startswith("Bearer "):
-            tok = header[7:]
-            return self.valid(tok) or self.valid_device_token(tok)
-        return self.valid(request.cookies.get(COOKIE))
+        return self.resolve_principal(request) is not None
 
     # ------------------------------------------------- Mobile / Companion device bearer tokens
     def _devices_path(self):
@@ -284,6 +327,8 @@ class AccessControl:
                 "capabilities": list(r.get("capabilities") or ()),
                 "token_prefix": str(r.get("token_prefix") or ""),
                 "created_at": str(r.get("created_at") or ""),
+                "expires_at": str(r.get("expires_at") or ""),
+                "expired": _is_iso_expired(str(r.get("expires_at") or "")),
                 "last_seen_at": str(r.get("last_seen_at") or ""),
                 "revoked": bool(r.get("revoked")),
             }
@@ -298,13 +343,24 @@ class AccessControl:
         name: str = "Android 手机",
         platform: str = "android",
         capabilities: list[str] | None = None,
+        *,
+        ttl_days: int | None = None,
+        expires_in_sec: int | None = None,
     ) -> dict:
         clean_name = (name or "").strip()[:60] or "Android 手机"
         clean_plat = (platform or "android").strip().lower()[:24]
-        caps = [str(c).strip() for c in (capabilities or ["share", "notifications", "bubble", "accessibility"]) if str(c).strip()][:12]
+        raw_caps = ["share", "notifications", "bubble", "accessibility"] if capabilities is None else capabilities
+        caps = [str(c).strip() for c in raw_caps if str(c).strip()][:12]
         raw_token = "dwdev_" + secrets.token_hex(24)
         tok_sha = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-        now = utc_now()
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        if expires_in_sec is not None:
+            lifetime = max(1, int(expires_in_sec))
+        else:
+            days = DEFAULT_DEVICE_TOKEN_TTL_DAYS if ttl_days is None else max(1, min(365, int(ttl_days)))
+            lifetime = days * 86400
+        expires_at = (now_dt + timedelta(seconds=lifetime)).isoformat(timespec="seconds").replace("+00:00", "Z")
         device_id = new_id("dev")
         record = {
             "device_id": device_id,
@@ -314,6 +370,7 @@ class AccessControl:
             "token_sha256": tok_sha,
             "token_prefix": raw_token[:12] + "…",
             "created_at": now,
+            "expires_at": expires_at,
             "last_seen_at": "",
             "revoked": False,
         }
@@ -323,6 +380,56 @@ class AccessControl:
             self._save_devices_locked(rows)
         public_device = {k: v for k, v in record.items() if k != "token_sha256"}
         return {"device": public_device, "token": raw_token}
+
+    def rotate_device_token(
+        self,
+        device_id: str,
+        *,
+        ttl_days: int | None = None,
+        expires_in_sec: int | None = None,
+    ) -> dict | None:
+        """Rotate a paired device's bearer token, tombstoning the superseded token hash."""
+        target = str(device_id or "").strip()
+        if not target:
+            return None
+        raw_token = "dwdev_" + secrets.token_hex(24)
+        new_sha = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        if expires_in_sec is not None:
+            lifetime = max(1, int(expires_in_sec))
+        else:
+            days = DEFAULT_DEVICE_TOKEN_TTL_DAYS if ttl_days is None else max(1, min(365, int(ttl_days)))
+            lifetime = days * 86400
+        expires_at = (now_dt + timedelta(seconds=lifetime)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        with self._lock:
+            rows = self._load_devices_locked()
+            rev_ids, rev_shas = self._load_revoked_locked()
+            if target in rev_ids:
+                return None
+            matched_idx = -1
+            for idx, row in enumerate(rows):
+                if (
+                    str(row.get("device_id") or "") == target
+                    and not row.get("revoked")
+                    and str(row.get("token_sha256") or "") not in rev_shas
+                ):
+                    matched_idx = idx
+                    break
+            if matched_idx < 0:
+                return None
+            old_sha = str(rows[matched_idx].get("token_sha256") or "")
+            if old_sha:
+                # Tombstone ONLY the superseded token hash so the device_id remains usable
+                # with its new rotated token even after a historical backup restore.
+                self._append_revoked_locked("", old_sha)
+            rows[matched_idx]["token_sha256"] = new_sha
+            rows[matched_idx]["token_prefix"] = raw_token[:12] + "…"
+            rows[matched_idx]["expires_at"] = expires_at
+            rows[matched_idx]["rotated_at"] = now
+            self._save_devices_locked(rows)
+            public_device = {k: v for k, v in rows[matched_idx].items() if k != "token_sha256"}
+            return {"device": public_device, "token": raw_token}
 
     def revoke_device(self, device_id: str) -> bool:
         target = str(device_id or "").strip()
@@ -344,18 +451,19 @@ class AccessControl:
                 self._save_devices_locked(kept)
             return found
 
-    def valid_device_token(self, token: str) -> bool:
+    def resolve_device(self, token: str, *, touch_last_seen: bool = False) -> dict | None:
+        """Return sanitized active device record for a valid, non-revoked, unexpired `dwdev_` token."""
         if not isinstance(token, str) or not token.startswith("dwdev_") or len(token) > 128:
-            return False
+            return None
         cand_sha = hashlib.sha256(token.encode("utf-8")).hexdigest()
         with self._lock:
             try:
                 rows = self._load_devices_locked()
                 rev_ids, rev_shas = self._load_revoked_locked()
             except ConfigError:
-                return False
+                return None
             if cand_sha in rev_shas:
-                return False
+                return None
             matched_idx = -1
             for idx, row in enumerate(rows):
                 if row.get("revoked") or str(row.get("device_id") or "") in rev_ids:
@@ -365,37 +473,26 @@ class AccessControl:
                     matched_idx = idx
                     break
             if matched_idx < 0:
-                return False
-            last_seen = str(rows[matched_idx].get("last_seen_at") or "")
-            now_iso = utc_now()
-            if last_seen[:16] != now_iso[:16]:
-                rows[matched_idx]["last_seen_at"] = now_iso
-                try:
-                    self._save_devices_locked(rows)
-                except ConfigError:
-                    pass
-            return True
+                return None
+            matched = rows[matched_idx]
+            if _is_iso_expired(str(matched.get("expires_at") or "")):
+                return None
+            if touch_last_seen:
+                last_seen = str(matched.get("last_seen_at") or "")
+                now_iso = utc_now()
+                if last_seen[:16] != now_iso[:16]:
+                    matched["last_seen_at"] = now_iso
+                    with suppress(ConfigError):
+                        self._save_devices_locked(rows)
+            return {k: v for k, v in matched.items() if k != "token_sha256"}
+
+    def valid_device_token(self, token: str) -> bool:
+        return self.resolve_device(token, touch_last_seen=True) is not None
 
     def resolve_device_id(self, token: str) -> str:
-        """Return the registered `device_id` matching a valid non-revoked mobile device token, or empty string."""
-        if not isinstance(token, str) or not token.startswith("dwdev_") or len(token) > 128:
-            return ""
-        cand_sha = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        with self._lock:
-            try:
-                rows = self._load_devices_locked()
-                rev_ids, rev_shas = self._load_revoked_locked()
-            except ConfigError:
-                return ""
-            if cand_sha in rev_shas:
-                return ""
-            for row in rows:
-                if row.get("revoked") or str(row.get("device_id") or "") in rev_ids:
-                    continue
-                stored = str(row.get("token_sha256") or "")
-                if len(stored) == 64 and hmac.compare_digest(cand_sha, stored):
-                    return str(row.get("device_id") or "")
-        return ""
+        """Return the registered `device_id` matching a valid non-revoked, unexpired mobile device token, or empty string."""
+        dev = self.resolve_device(token, touch_last_seen=False)
+        return str(dev.get("device_id") or "") if dev is not None else ""
 
     @staticmethod
     def local(request):
@@ -480,18 +577,33 @@ def install_access(app, settings):
                     {"detail": "拒绝非本机 Host 头访问（DNS Rebinding 防护）"},
                     status_code=403,
                 )
+        public = request.url.path in {
+            "/healthz",
+            "/auth/login",
+            "/auth/setup",
+        } or request.url.path.startswith("/static/")
+        principal = guard.resolve_principal(request)
+        if not settings.service.auth_required and principal is None:
+            auth_hdr = (request.headers.get("authorization") or "").strip()
+            if not (auth_hdr.lower().startswith("bearer ") and auth_hdr[7:].strip().startswith("dwdev_")):
+                principal = AuthPrincipal(kind="operator", subject_id="local_operator")
+        request.state.principal = principal
         if settings.service.auth_required:
             if not request.client or not _allowed_peer(request.client.host):
                 return JSONResponse({"detail": "当前仅允许本机和私有局域网访问"}, status_code=403)
-            public = request.url.path in {
-                "/healthz",
-                "/auth/login",
-                "/auth/setup",
-            } or request.url.path.startswith("/static/")
-            if not public and not guard.authenticated(request):
+            if not public and principal is None:
                 if request.method == "GET" and "text/html" in request.headers.get("accept", ""):
                     return RedirectResponse("/auth/login", status_code=303)
                 return JSONResponse({"detail": "authentication_required"}, status_code=401)
+        if principal is not None and principal.kind == "device" and request.url.path != "/healthz" and not request.url.path.startswith("/static/"):
+            allowed_ep, req_cap = _device_endpoint_capability(request.method, request.url.path)
+            if not allowed_ep:
+                return JSONResponse({"detail": "device_token_scope_denied"}, status_code=403)
+            if req_cap and req_cap not in principal.capabilities:
+                return JSONResponse(
+                    {"detail": f"device_capability_denied: missing capability {req_cap!r}"},
+                    status_code=403,
+                )
         if request.method not in {"GET", "HEAD", "OPTIONS"} and not guard.same_origin(request):
             return JSONResponse({"detail": "拒绝跨站操作"}, status_code=403)
         response = await call_next(request)
@@ -546,7 +658,7 @@ def install_access(app, settings):
     def setup(request: Request):
         if not guard.local(request):
             return _page("仅限本机配置", "请在运行 Daedalus 的电脑上打开此页面。", 403)
-        if guard.configured() and not guard.authenticated(request):
+        if guard.configured() and not guard.is_operator(request):
             return RedirectResponse("/auth/login", status_code=303)
         from daedalus.service.autostart import status
 
@@ -580,7 +692,7 @@ def install_access(app, settings):
     async def save(request: Request):
         if not guard.local(request) or not guard.same_origin(request):
             return _page("配置被拒绝", "需要来自本机工作台的操作。", 403)
-        if guard.configured() and not guard.authenticated(request):
+        if guard.configured() and not guard.is_operator(request):
             return _page("需要登录", '<a href="/auth/login">先登录再修改口令</a>', 401)
         data = await form(request)
         if not data or not hmac.compare_digest(data.get("csrf", ""), csrf()):
@@ -652,7 +764,7 @@ def install_access(app, settings):
     async def authorised_operation(request):
         if not guard.local(request) or not guard.same_origin(request):
             return None
-        if guard.configured() and not guard.authenticated(request):
+        if guard.configured() and not guard.is_operator(request):
             return None
         data = await form(request)
         if not data or not hmac.compare_digest(data.get("csrf", ""), csrf()):
@@ -706,7 +818,7 @@ def install_access(app, settings):
     @app.post("/auth/enable")
     async def enable_login(request: Request):
         data = await authorised_operation(request)
-        if data is None or not guard.configured() or not guard.authenticated(request):
+        if data is None or not guard.configured() or not guard.is_operator(request):
             return _page("操作被拒绝", "请先在本机配置并验证访问口令。", 403)
         if data.get("scope") not in {"local", "lan"}:
             return _page("范围无效", "请选择本机或私有局域网。", 422)

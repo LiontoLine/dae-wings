@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Parse explicitly supplied JSON/TOML/env model configs, without persisting keys."""
 
 from __future__ import annotations

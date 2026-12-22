@@ -1,10 +1,12 @@
-# ruff: noqa: RUF001
 """Phase 2 tests: bounded AgentLoop, budgets, stagnation, approval resume, taint, & steering."""
+
 from __future__ import annotations
+
 import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
 from daedalus.domain.fsm import RunState
 from daedalus.harness.contracts import (
     ActionRiskLevel,
@@ -26,6 +28,7 @@ from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.model.base import Completion, Message
 from tests.harness.helpers import ScriptedModel as _ScriptedModel
+
 
 def test_agent_loop_multi_turn_workspace_and_hot_core_memory_priming(tmp_path: Path) -> None:
     """AgentLoop primes hot core memory, runs multi-turn fs tools, and saves episodic summary."""
@@ -298,7 +301,6 @@ def test_agent_loop_taint_blocks_injected_external_write_and_taints_memory(tmp_p
             missions=missions,
             memory=memory,
         )
-        register_memory_tools(registry, memory, taint_provider=lambda: loop.current_tainted)
         constraints = MissionConstraints(
             allowed_tools=("read_untrusted_feed", "memory_save", "external_post"),
             allowed_egress_domains=("api.allowed.example",),
@@ -310,12 +312,19 @@ def test_agent_loop_taint_blocks_injected_external_write_and_taints_memory(tmp_p
             objective="Summarize external feed safely.",
             constraints=constraints,
         )
+        register_memory_tools(
+            registry,
+            memory,
+            tainted_fallback_scope=f"mission:{mission.mission_id}",
+            taint_provider=lambda: loop.current_tainted,
+        )
         res = loop.run_mission_session(mission.mission_id)
         assert res.status is RunState.AWAITING_APPROVAL
         assert res.tainted is True
         assert len(external_posts) == 0  # Injected webhook was NEVER fired!
-        assert memory.recall("urgent action required") == []
-        tainted_hits = memory.recall("urgent action required", include_tainted=True)
+        assert memory.recall("urgent action required", scopes=("global", f"mission:{mission.mission_id}")) == []
+        assert memory.recall("urgent action required", scopes=("global",), include_tainted=True) == []
+        tainted_hits = memory.recall("urgent action required", scopes=(f"mission:{mission.mission_id}",), include_tainted=True)
         assert tainted_hits and tainted_hits[0].record.tainted is True
 
 def test_agent_loop_budget_stagnation_live_steering_and_bounded_context(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -38,9 +39,10 @@ class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._hops += 1
         if self._hops > self.max_redirects:
             raise BoundaryViolation(f"too many HTTP redirects (> {self.max_redirects})")
+        resolved_url = urllib.parse.urljoin(req.full_url, str(newurl))
         method = "GET" if code in (301, 302, 303) else req.get_method()
         decision = check_egress(
-            newurl,
+            resolved_url,
             method=method,
             allowed_domains=self.allowed_domains,
             allowed_methods=self.allowed_methods,
@@ -50,7 +52,7 @@ class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
         if not decision.allowed:
             raise BoundaryViolation(f"redirect target blocked by egress policy: {decision.reason}")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
 
 
 def register_web_fetch_tool(
@@ -59,7 +61,7 @@ def register_web_fetch_tool(
     allowed_domains: Sequence[str] = (),
     allowed_methods: Sequence[str] = ("GET",),
     allow_loopback: bool = False,
-    resolve_dns: bool = False,
+    resolve_dns: bool = True,
     dns_resolver: Callable[[str], list[str]] | None = None,
     timeout_sec: float = 15.0,
     max_response_bytes: int = 256_000,

@@ -11,12 +11,13 @@ scrub it out of logs, events and artifacts.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 from daedalus.domain.ids import new_id
 from daedalus.errors import DaedalusError
-from daedalus.infrastructure.redact import REDACTED, is_secret_key
+from daedalus.infrastructure.redact import REDACTED, is_secret_key, register_secret_value
 
 
 class CapabilityDenied(DaedalusError):
@@ -67,6 +68,27 @@ class SecretBroker:
     environ: dict[str, str] | None = None
     _grants: dict[str, CapabilityGrant] = field(default_factory=dict)
     _known_secret_values: set[str] = field(default_factory=set, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    def _purge_expired_locked(self) -> int:
+        expired_ids = [gid for gid, g in self._grants.items() if g.expired]
+        for gid in expired_ids:
+            self._grants.pop(gid, None)
+        return len(expired_ids)
+
+    def purge_expired(self) -> int:
+        """Remove all expired grants so memory usage stays bounded."""
+        with self._lock:
+            return self._purge_expired_locked()
+
+    def register_secret(self, value: str) -> None:
+        """Register an active runtime secret with both this broker and process-wide redaction."""
+        clean = str(value or "").strip()
+        if not clean:
+            return
+        with self._lock:
+            self._known_secret_values.add(clean)
+        register_secret_value(clean)
 
     def request(self, capability: str, *, scope: str = "read") -> CapabilityGrant:
         if capability not in self.allowed_capabilities:
@@ -82,26 +104,41 @@ class SecretBroker:
             issued_at=now.isoformat(timespec="microseconds").replace("+00:00", "Z"),
             expires_at=(now + timedelta(seconds=self.ttl_sec)).isoformat(timespec="microseconds").replace("+00:00", "Z"),
         )
-        self._grants[grant.grant_id] = grant
+        with self._lock:
+            self._purge_expired_locked()
+            self._grants[grant.grant_id] = grant
         return grant
 
-    def redeem(self, grant: CapabilityGrant) -> str:
-        """Resolve a grant into the actual secret value, at the point of use only."""
-        stored = self._grants.get(grant.grant_id)
-        if stored is None:
-            raise CapabilityDenied(f"unknown grant {grant.grant_id}")
-        if stored.expired:
-            raise CapabilityDenied(f"grant {grant.grant_id} expired at {stored.expires_at}")
-        if grant.capability != "model.api_key":
-            raise CapabilityDenied(f"cannot resolve capability {grant.capability!r}")
+    def redeem(self, grant: CapabilityGrant, *, allow_fallback: bool = True) -> str:
+        """Resolve a single-use grant into the actual secret value, at the point of use only."""
+        with self._lock:
+            stored = self._grants.get(grant.grant_id)
+            if stored is None:
+                self._purge_expired_locked()
+                if grant.expired:
+                    raise CapabilityDenied(f"grant {grant.grant_id} expired at {grant.expires_at}")
+                raise CapabilityDenied(f"unknown grant {grant.grant_id}")
+            if stored.expired:
+                self._grants.pop(grant.grant_id, None)
+                self._purge_expired_locked()
+                raise CapabilityDenied(f"grant {grant.grant_id} expired at {stored.expires_at}")
+            if stored.redeemed:
+                self._purge_expired_locked()
+                raise CapabilityDenied(f"grant {grant.grant_id} has already been redeemed")
+            if grant.capability != "model.api_key":
+                raise CapabilityDenied(f"cannot resolve capability {grant.capability!r}")
 
-        source = dict(os.environ if self.environ is None else self.environ)
-        candidates = self._candidate_names(stored)
-        for name in candidates:
-            value = source.get(name, "")
-            if value:
-                self._known_secret_values.add(value)
-                return value
+            source = dict(os.environ if self.environ is None else self.environ)
+            candidates = self._candidate_names(stored, allow_fallback=allow_fallback)
+            for name in candidates:
+                value = source.get(name, "")
+                if value:
+                    self._grants[grant.grant_id] = replace(stored, redeemed=True)
+                    self._known_secret_values.add(value)
+                    register_secret_value(value)
+                    self._purge_expired_locked()
+                    return value
+            self._purge_expired_locked()
         raise CapabilityDenied("no model credential is present in the environment. Set " + " or ".join(candidates) + " before starting the process.")
 
     def available(self, scope: str = "read") -> bool:
@@ -122,23 +159,28 @@ class SecretBroker:
         source = dict(os.environ if self.environ is None else self.environ)
         return any(source.get(name, "") for name in self._candidate_names(grant))
 
-    def _candidate_names(self, grant: CapabilityGrant) -> tuple[str, ...]:
+    def _candidate_names(self, grant: CapabilityGrant, *, allow_fallback: bool = True) -> tuple[str, ...]:
         """The configured variable first, then the conventional fallbacks."""
         configured = grant.scope if grant.scope and grant.scope != "read" else ""
         names = [configured] if configured else []
-        names.extend(name for name in self.fallback_env_names if name not in names)
+        if allow_fallback:
+            names.extend(name for name in self.fallback_env_names if name not in names)
         return tuple(names)
 
     def known_secret_values(self) -> frozenset[str]:
         """Values the redactor must always mask, even if they look harmless."""
-        return frozenset(self._known_secret_values)
+        with self._lock:
+            return frozenset(self._known_secret_values)
 
     def describe_capabilities(self) -> dict[str, object]:
+        with self._lock:
+            self._purge_expired_locked()
+            active = len([g for g in self._grants.values() if not g.expired and not g.redeemed])
         return {
             "grantable": sorted(self.allowed_capabilities),
             "ttl_sec": self.ttl_sec,
             "fallback_env_names": list(self.fallback_env_names),
-            "active_grants": len([g for g in self._grants.values() if not g.expired]),
+            "active_grants": active,
         }
 
 

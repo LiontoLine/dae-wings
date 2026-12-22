@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """High-cohesion workspace I/O, read-only source ingestion, and authorized blob/share helpers."""
 
 from __future__ import annotations
@@ -17,13 +16,15 @@ from daedalus.harness.evidence import (
     build_obsidian_uri,
     extract_source_snippet,
     find_obsidian_vault,
-    index_workspace_sources,
     parse_markdown_document,
     read_utf8_exact,
     sanitize_source_filename,
     sha256_text,
     short_hash,
     validate_source_content,
+)
+from daedalus.harness.evidence import (
+    index_workspace_sources as index_workspace_sources,
 )
 from daedalus.harness.proactive_actions import ProactiveActionError
 from daedalus.harness.workspace import LocalDirWorkspace

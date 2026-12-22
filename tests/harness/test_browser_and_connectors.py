@@ -1,9 +1,12 @@
 """Phase 4 tests: isolated browser tools (tainted browse + L3 interact) & ConnectorVault scoping."""
 from __future__ import annotations
+
 import json
 from pathlib import Path
 from typing import Any
+
 import pytest
+
 from daedalus.harness.contracts import MissionConstraints, ToolCall
 from daedalus.harness.outbox import ToolOutbox
 from daedalus.harness.policy import ActionPolicyEngine
@@ -16,6 +19,7 @@ from daedalus.security.connectors import (
     ConnectorSpec,
     ConnectorVault,
 )
+
 
 class _MockBrowserBackend:
     """Offline browser backend recording headers and simulating echoed secrets/DOM text."""

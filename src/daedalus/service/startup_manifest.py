@@ -11,15 +11,31 @@ from typing import Any
 CORE_SOURCE_FILES: tuple[str, ...] = (
     "config.py",
     "cli.py",
+    "errors.py",
+    "domain/canonical.py",
     "domain/events.py",
     "domain/fsm.py",
+    "domain/identity.py",
+    "domain/ids.py",
+    "domain/pathglob.py",
+    "domain/spec.py",
     "model/base.py",
     "model/observed.py",
     "model/multi_provider.py",
+    "infrastructure/fs_atomic.py",
+    "infrastructure/git_sandbox.py",
     "infrastructure/vector_index.py",
     "infrastructure/keychain.py",
-    "infrastructure/knowledge.py",
+    "infrastructure/process.py",
+    "infrastructure/redact.py",
     "infrastructure/blob_store.py",
+    "infrastructure/store/event_store.py",
+    "infrastructure/store/schema.py",
+    "infrastructure/sandbox/base.py",
+    "infrastructure/sandbox/container.py",
+    "infrastructure/sandbox/host.py",
+    "infrastructure/sandbox/probe.py",
+    "infrastructure/sandbox/seatbelt.py",
     "application/backup.py",
     "application/identity.py",
     "application/model_profiles.py",
@@ -32,6 +48,8 @@ CORE_SOURCE_FILES: tuple[str, ...] = (
     "security/boundary.py",
     "security/egress.py",
     "security/connectors.py",
+    "security/outbound.py",
+    "security/secrets.py",
     "harness/commitment_parser.py",
     "harness/contracts.py",
     "harness/workspace.py",
@@ -130,10 +148,7 @@ def collect_startup_source_sha256(
     digests: dict[str, str] = {}
     embedded = bool(getattr(sys, "frozen", False)) or os.environ.get("DAEDALUS_ANDROID_EMBEDDED") == "1"
     for rel in dict.fromkeys(names):
-        if rel.startswith(("service/static/", "service/templates/")):
-            path = asset_root / rel.removeprefix("service/")
-        else:
-            path = package_root / rel
+        path = asset_root / rel.removeprefix("service/") if rel.startswith(("service/static/", "service/templates/")) else package_root / rel
         if not path.is_file():
             if embedded and rel.endswith(".py"):
                 pyc_rel = rel[:-3] + f".cpython-{sys.version_info.major}{sys.version_info.minor}.pyc"

@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Unified backend Proactive Action Engine, Commitment Tracker & Delivery-Verified Reminders.
 
 Implements:
@@ -403,10 +402,7 @@ class ProactiveActionEngine:
                 if parsed is None:
                     raise ProactiveActionError(f"invalid reminder_at timestamp: {reminder_at!r}")
                 next_rem_at = format_utc(parsed)
-                if next_status in {"completed", "dismissed"}:
-                    next_rem_status = "cancelled"
-                else:
-                    next_rem_status = "scheduled"
+                next_rem_status = "cancelled" if next_status in {"completed", "dismissed"} else "scheduled"
                 next_attempts = 0
                 next_error = ""
                 next_retry = ""
@@ -678,7 +674,7 @@ class ProactiveActionEngine:
             f"DESCRIPTION:{_ics_escape(' | '.join(desc_parts) or rec.title)}",
         ]
         if due_dt is not None and rem_dt is not None and rem_dt < due_dt:
-            lead_minutes = max(1, int(round((due_dt - rem_dt).total_seconds() / 60.0)))
+            lead_minutes = max(1, round((due_dt - rem_dt).total_seconds() / 60.0))
             lines.extend(
                 [
                     "BEGIN:VALARM",
@@ -721,7 +717,7 @@ class ProactiveActionEngine:
                 "status": str(r["status"]),
                 "dismiss_count": int(r["dismiss_count"] or 0),
                 "cooldown_until": str(r["cooldown_until"] or ""),
-                "target_id": str(r["target_id"] or "") if "target_id" in r.keys() else "",
+                "target_id": str(r["target_id"] or "") if "target_id" in set(r.keys()) else "",
                 "updated_at": str(r["updated_at"] or ""),
             }
             for r in rows
@@ -1219,7 +1215,7 @@ class ProactiveActionEngine:
                     if existing_exec is not None:
                         ex_digest = str(existing_exec["payload_digest"])
                         ex_json = str(existing_exec["result_json"])
-                        ex_owner = str(existing_exec["owner_instance_id"] or "") if "owner_instance_id" in existing_exec.keys() else ""
+                        ex_owner = str(existing_exec["owner_instance_id"] or "") if "owner_instance_id" in set(existing_exec.keys()) else ""
                         if ex_json == "__IN_PROGRESS__":
                             # Previous owner crashed before losing lock -> take over immediately instead of wedging!
                             stale_foreign = bool(owner_id and ex_owner != owner_id)
@@ -1360,12 +1356,12 @@ class ProactiveActionEngine:
 __all__ = [
     "ACTION_TYPES",
     "COMMITMENT_STATUSES",
-    "CommitmentRecord",
     "PURE_QA_RE",
-    "ProactiveActionEngine",
-    "ProactiveActionError",
     "REMINDER_OUTCOMES",
     "REMINDER_STATUSES",
+    "CommitmentRecord",
+    "ProactiveActionEngine",
+    "ProactiveActionError",
     "extract_commitment_candidate",
     "extract_commitment_candidates",
 ]

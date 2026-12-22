@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """Proactive Trigger Daemon (Cron / Interval / Webhook / FileWatch) with anti-storm & Kill Switch.
 
 Persisted in SQLite Schema v8 `triggers` table with immutable audit events in `EventStore`:
@@ -43,7 +42,7 @@ from daedalus.harness.channels import (
 )
 from daedalus.harness.contracts import TriggerKind, json_loads_safe, parse_iso_utc, record_to_dict
 from daedalus.harness.handoff import MissionManager
-from daedalus.infrastructure.knowledge import atomic_json
+from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.infrastructure.store.event_store import EventStore
 
 TriggerCallback = Callable[["TriggerRecord", str, dict[str, Any]], Any]
@@ -906,13 +905,12 @@ class TriggerDaemon:
         eff_max_fires = int(max_fires_per_day) if max_fires_per_day is not None else (int(tpl["max_fires_per_day"]) if tpl is not None else 24)
 
         eff_tz_name = str(timezone or "").strip()
-        if eff_tz_name:
-            # Validate explicit timezone name early (allow 'UTC' and 'local')
-            if eff_tz_name.upper() != "UTC" and eff_tz_name.lower() != "local":
-                try:
-                    ZoneInfo(eff_tz_name)
-                except ZoneInfoNotFoundError as exc:
-                    raise TriggerError(f"unknown timezone: {eff_tz_name!r}") from exc
+        # Validate explicit timezone name early (allow 'UTC' and 'local')
+        if eff_tz_name and eff_tz_name.upper() != "UTC" and eff_tz_name.lower() != "local":
+            try:
+                ZoneInfo(eff_tz_name)
+            except ZoneInfoNotFoundError as exc:
+                raise TriggerError(f"unknown timezone: {eff_tz_name!r}") from exc
 
         eff_tpl_id = str(template_id or "").strip() or ("custom" if (name or task_goal or output_path) else "")
         eff_name = str(name or (tpl["name"] if tpl is not None else "")).strip()[:100]
@@ -1602,7 +1600,7 @@ class TriggerDaemon:
                     if not self.kill_switch_active:
                         try:
                             self.tick()
-                        except Exception:  # noqa: BLE001 - background daemon must survive transient tick errors
+                        except Exception:
                             log.exception("trigger daemon tick failed")
 
             self._thread = threading.Thread(

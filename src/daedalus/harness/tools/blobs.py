@@ -1,4 +1,3 @@
-# ruff: noqa: RUF001
 """L0 read-only mission-scoped `blob_read` tool for inspecting truncated tool outputs."""
 
 from __future__ import annotations
