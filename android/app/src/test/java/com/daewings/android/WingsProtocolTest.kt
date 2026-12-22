@@ -78,8 +78,18 @@ class WingsProtocolTest {
         assertTrue(WingsProtocol.isAllowedServerUrl("http://100.64.12.34:13475"))
         assertTrue(WingsProtocol.isAllowedServerUrl("http://192.168.1.20:13475"))
         assertTrue(WingsProtocol.isAllowedServerUrl("http://127.0.0.1:13475"))
+        assertTrue(WingsProtocol.isAllowedServerUrl("http://localhost:13475"))
+        assertTrue(WingsProtocol.isAllowedServerUrl("http://[::1]:13475"))
+        assertTrue(WingsProtocol.isAllowedServerUrl("http://mac.local:13475"))
+        assertTrue(WingsProtocol.isAllowedServerUrl("http://box.tailnet.ts.net:13475"))
         assertTrue(WingsProtocol.isAllowedServerUrl("https://wings.tailnet.ts.net"))
         assertFalse(WingsProtocol.isAllowedServerUrl("http://93.184.216.34:13475"))
+        assertFalse(WingsProtocol.isAllowedServerUrl("http://example.com:13475"))
+        assertFalse(WingsProtocol.isAllowedServerUrl("http://169.254.169.254/latest/meta-data"))
+        assertFalse(WingsProtocol.isAllowedServerUrl("http://0.0.0.0:13475"))
+        assertFalse(WingsProtocol.isAllowedServerUrl("file:///etc/passwd"))
+        assertFalse(WingsProtocol.isAllowedServerUrl("javascript:alert(1)"))
+        assertFalse(WingsProtocol.isAllowedServerUrl("https://user:pass@wings.tailnet.ts.net"))
     }
 
     @Test
@@ -285,6 +295,13 @@ class WingsProtocolTest {
         assertNull(bad.info)
         assertEquals("disallowed_server_url", bad.reason)
 
+        val badScheme = WingsProtocol.validatePairUri(
+            "daewings://pair?server=file%3A%2F%2F%2Fetc%2Fpasswd&token=dwdev_evil&name=Evil"
+        )
+        assertFalse(badScheme.allowed)
+        assertNull(badScheme.info)
+        assertEquals("disallowed_server_url", badScheme.reason)
+
         val good = WingsProtocol.validatePairUri(
             "daewings://pair?server=https%3A%2F%2Fwings.tailnet.ts.net&token=dwdev_valid123&name=Pixel&device_id=dev_1"
         )
@@ -298,6 +315,17 @@ class WingsProtocolTest {
             appliedToken = info.token
         }
         assertFalse(cancelled)
+        assertEquals("http://127.0.0.1:13475", appliedServer)
+        assertEquals("", appliedToken)
+
+        val disallowedConfirmed = WingsProtocol.applyPairingDecision(
+            confirmed = true,
+            info = PairingInfo(serverUrl = "http://93.184.216.34:13475", token = "dwdev_evil", deviceName = "Evil"),
+        ) { info ->
+            appliedServer = info.serverUrl
+            appliedToken = info.token
+        }
+        assertFalse(disallowedConfirmed)
         assertEquals("http://127.0.0.1:13475", appliedServer)
         assertEquals("", appliedToken)
 
@@ -317,15 +345,25 @@ class WingsProtocolTest {
         val ok = WingsProtocol.migratePlaintextToken(plainStore = plain, secureStore = secure)
         assertTrue(ok.migratedToSecure)
         assertTrue(ok.clearedPlaintext)
+        assertFalse(ok.requiresRepair)
         assertEquals("", plain.get("device_token"))
         assertEquals("dwdev_legacy_secret", secure.get("device_token"))
 
-        // Degraded/corrupted encrypted store: must not crash and must erase plaintext residue
+        // Degraded/corrupted encrypted store: must not crash, must erase plaintext residue, and require re-pair
         val plain2 = MapTokenBackend(mapOf("device_token" to "dwdev_legacy_2"))
         val broken = MapTokenBackend(failOnPut = true)
         val degraded = WingsProtocol.migratePlaintextToken(plainStore = plain2, secureStore = broken)
         assertFalse(degraded.migratedToSecure)
         assertTrue(degraded.clearedPlaintext)
+        assertTrue(degraded.requiresRepair)
         assertEquals("", plain2.get("device_token"))
+
+        // Unavailable keystore (null secureStore): must erase plaintext and degrade to re-pair
+        val plain3 = MapTokenBackend(mapOf("device_token" to "dwdev_legacy_3"))
+        val unavailable = WingsProtocol.migratePlaintextToken(plainStore = plain3, secureStore = null)
+        assertFalse(unavailable.migratedToSecure)
+        assertTrue(unavailable.clearedPlaintext)
+        assertTrue(unavailable.requiresRepair)
+        assertEquals("", plain3.get("device_token"))
     }
 }

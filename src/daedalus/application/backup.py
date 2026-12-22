@@ -157,6 +157,81 @@ def _verify(path: Path) -> _Verification:
         connection.close()
 
 
+_MANAGED_STATE_TABLES: tuple[str, ...] = (
+    "runs",
+    "specs",
+    "steps",
+    "leases",
+    "artifacts",
+    "gate_results",
+    "idempotency",
+    "approvals",
+    "workers",
+    "timeline",
+    "metrics",
+    "owners",
+    "executions",
+    "intakes",
+    "blobs",
+    "missions",
+    "sessions",
+    "tool_outbox",
+    "memories",
+    "triggers",
+    "harness_meta",
+    "mission_archive_index",
+    "trigger_plans",
+    "trigger_runs",
+    "commitments",
+    "action_feedback",
+    "action_executions",
+    "share_items",
+)
+
+
+def _canonical_sql_cell(value: object) -> object:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {"__bytes__": bytes(value).hex()}
+    return value
+
+
+def _sqlite_tables_fingerprint(connection: sqlite3.Connection, tables: tuple[str, ...] | None = None) -> list[str]:
+    """Deterministically hash row contents across managed tables so any insert/update/delete is detected."""
+    present = {
+        str(r[0])
+        for r in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    target_tables = tables if tables is not None else tuple(sorted(present))
+    parts: list[str] = []
+    for tbl in target_tables:
+        if tbl not in present:
+            continue
+        try:
+            info_rows = connection.execute(f"PRAGMA table_info({tbl})").fetchall()
+            col_names = [str(r[1]) for r in info_rows]
+            pk_cols = [str(r[1]) for r in sorted((r for r in info_rows if int(r[5]) > 0), key=lambda r: int(r[5]))]
+            order_by = ", ".join(pk_cols) if pk_cols else "rowid"
+            hasher = hashlib.sha256()
+            hasher.update(",".join(col_names).encode("utf-8"))
+            hasher.update(b"\n")
+            count = 0
+            for row in connection.execute(f"SELECT * FROM {tbl} ORDER BY {order_by}"):
+                count += 1
+                encoded = json.dumps(
+                    [_canonical_sql_cell(cell) for cell in row],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                hasher.update(encoded.encode("utf-8"))
+                hasher.update(b"\n")
+            parts.append(f"{tbl}:{count}:{hasher.hexdigest()[:16]}")
+        except sqlite3.DatabaseError:
+            parts.append(f"{tbl}:unreadable")
+    return parts
+
+
 def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
     """Return `(event_count, last_event_id, schema_version, state_fingerprint)` of the live workspace."""
     path = workspace.database_path
@@ -168,78 +243,47 @@ def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
         events = int(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
         last_row = connection.execute("SELECT event_id FROM events ORDER BY rowid DESC LIMIT 1").fetchone()
         last_id = str(last_row["event_id"]) if last_row else ""
-        # Include all Schema v9 non-event tables so skip_if_unchanged never drops mutations
-        # outside the `events` table.
-        extra_parts: list[str] = []
-        present = {str(r[0]) for r in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        for tbl, ts_col in (
-            ("commitments", "updated_at"),
-            ("action_feedback", "updated_at"),
-            ("action_executions", "created_at"),
-            ("share_items", "received_at"),
-            ("trigger_plans", "updated_at"),
-            ("trigger_runs", "started_at"),
-            ("mission_archive_index", "created_at"),
-        ):
-            if tbl in present:
-                try:
-                    row = connection.execute(f"SELECT COUNT(*), COALESCE(MAX({ts_col}), '') FROM {tbl}").fetchone()
-                    extra_parts.append(f"{tbl}:{int(row[0])}:{row[1]}")
-                    if tbl == "share_items":
-                        st_rows = connection.execute(
-                            "SELECT processing_status, COUNT(*) FROM share_items GROUP BY processing_status ORDER BY processing_status"
-                        ).fetchall()
-                        extra_parts.append("share_status:" + ",".join(f"{r[0]}={int(r[1])}" for r in st_rows))
-                        used_row = connection.execute(
-                            "SELECT COALESCE(MAX(last_used_at), ''), COALESCE(SUM(used_count), 0) FROM share_items"
-                        ).fetchone()
-                        extra_parts.append(f"share_used:{used_row[0]}:{int(used_row[1])}")
-                    elif tbl == "trigger_runs":
-                        fin_row = connection.execute(
-                            "SELECT COALESCE(MAX(finished_at), '') FROM trigger_runs"
-                        ).fetchone()
-                        tr_rows = connection.execute(
-                            "SELECT status, execution_status, COUNT(*) FROM trigger_runs "
-                            "GROUP BY status, execution_status ORDER BY status, execution_status"
-                        ).fetchall()
-                        extra_parts.append(
-                            f"trigger_runs_fin:{fin_row[0]}:" + ",".join(f"{r[0]}/{r[1]}={int(r[2])}" for r in tr_rows)
-                        )
-                except sqlite3.DatabaseError:
-                    pass
-        if "harness_meta" in present:
-            try:
-                meta_rows = connection.execute("SELECT key, value FROM harness_meta ORDER BY key").fetchall()
-                meta_digest = hashlib.sha256(
-                    json.dumps([[str(r[0]), str(r[1])] for r in meta_rows], ensure_ascii=False).encode("utf-8")
-                ).hexdigest()[:16]
-                extra_parts.append(f"harness_meta:{len(meta_rows)}:{meta_digest}")
-            except sqlite3.DatabaseError:
-                pass
+        # Deterministically digest all managed non-event tables (including all 8 Schema v9
+        # harness tables) so skip_if_unchanged detects every insert, in-place update, and delete.
+        extra_parts = _sqlite_tables_fingerprint(connection, _MANAGED_STATE_TABLES)
     finally:
         connection.close()
     root = workspace.root_path
-    for rel in ("mobile/mobile.db", "radar/radar.db", ".service/mobile_devices.json"):
+    for rel in ("mobile/mobile.db", "radar/radar.db"):
         fp = root / rel
         if fp.is_file():
-            st = fp.stat()
-            extra_parts.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
-            wal = fp.with_name(fp.name + "-wal")
-            if wal.is_file():
-                wst = wal.stat()
-                extra_parts.append(f"{rel}-wal:{wst.st_size}:{wst.st_mtime_ns}")
+            try:
+                comp_conn = sqlite3.connect(f"file:{fp}?mode=ro", uri=True, timeout=5.0)
+                try:
+                    comp_conn.execute("PRAGMA busy_timeout = 5000")
+                    comp_parts = _sqlite_tables_fingerprint(comp_conn)
+                    extra_parts.append(f"{rel}:" + ";".join(comp_parts))
+                finally:
+                    comp_conn.close()
+            except sqlite3.Error:
+                st = fp.stat()
+                extra_parts.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
+    dev_fp = root / ".service" / "mobile_devices.json"
+    if dev_fp.is_file():
+        extra_parts.append(f".service/mobile_devices.json:{_sha256_file(dev_fp)[:16]}")
     blobs_dir = root / "blobs"
     if blobs_dir.is_dir():
-        blob_count = sum(1 for p in blobs_dir.rglob("*") if p.is_file())
-        extra_parts.append(f"blobs:{blob_count}")
+        blob_hasher = hashlib.sha256()
+        blob_count = 0
+        for p in sorted(blobs_dir.rglob("*")):
+            if p.is_file() and not p.is_symlink():
+                blob_count += 1
+                blob_hasher.update(f"{p.relative_to(blobs_dir).as_posix()}:{p.stat().st_size}\n".encode())
+        extra_parts.append(f"blobs:{blob_count}:{blob_hasher.hexdigest()[:16]}")
     pending_dir = root / ".dots_pending"
     if pending_dir.is_dir():
-        pend_entries = sorted(
-            f"{p.name}:{p.stat().st_size}:{p.stat().st_mtime_ns}"
-            for p in pending_dir.iterdir()
-            if p.is_file()
-        )
-        extra_parts.append(f"pending:{len(pend_entries)}:{','.join(pend_entries[:64])}")
+        pend_hasher = hashlib.sha256()
+        pend_count = 0
+        for p in sorted(pending_dir.iterdir()):
+            if p.is_file() and not p.is_symlink():
+                pend_count += 1
+                pend_hasher.update(f"{p.name}:{_sha256_file(p)}\n".encode())
+        extra_parts.append(f"pending:{pend_count}:{pend_hasher.hexdigest()[:16]}")
     fingerprint = "|".join(extra_parts)
     return events, last_id, version, fingerprint
 

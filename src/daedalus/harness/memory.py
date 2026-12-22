@@ -373,6 +373,11 @@ class PersonalMemoryStore:
         max_records_per_scope: int = 500,
     ) -> None:
         self.store = store
+        if vector_index is None and (encoder is not None or encoder_factory is not None) and str(store.path) != ":memory:":
+            vector_index = SQLiteVectorIndex(
+                store.path.parent / "retrieval" / "memory_vectors.sqlite",
+                content_guard=lambda text, where: assert_outbound_clean(text, where=where),
+            )
         self.vector_index = vector_index
         self.encoder = encoder
         self._encoder_factory = encoder_factory
@@ -406,16 +411,12 @@ class PersonalMemoryStore:
     def retrieval_status(self) -> dict[str, Any]:
         """Honest readiness summary of hybrid vector vs offline lexical memory recall."""
         vector_configured = self.vector_index is not None and (self.encoder is not None or self._encoder_factory is not None)
-        mode = (
-            "hybrid_vector"
-            if (self.vector_index is not None and self.encoder is not None and not self._encoder_unavailable)
-            else "lexical_offline"
-        )
+        mode = "hybrid_vector" if (self.vector_index is not None and self.encoder is not None) else "lexical_offline"
         return {
             "mode": mode,
             "vector_configured": vector_configured,
             "encoder_loaded": self.encoder is not None,
-            "degraded_to_lexical": bool(vector_configured and self._encoder_unavailable),
+            "degraded_to_lexical": bool(vector_configured and self.encoder is None and self._encoder_unavailable),
         }
 
     @property
@@ -1812,9 +1813,10 @@ class PersonalMemoryStore:
                 for rec in eligible
             ]
             scope_key = "|".join(sorted(set(scopes))) or "global"
+            scope_uri = f"memory://{self.store.path.resolve()}::{scope_key}"
             try:
                 vec_hits, _meta = self.vector_index.retrieve(
-                    f"memory://{scope_key}",
+                    scope_uri,
                     corpus,
                     clean_query,
                     active_encoder,
@@ -1828,6 +1830,7 @@ class PersonalMemoryStore:
 
         query_tokens = _tokenize(clean_query)
         query_lower = clean_query.lower()
+        has_vec_signal = any(score > 0.0 for score in vector_scores.values())
 
         scored: list[MemoryRecallHit] = []
         for rec in eligible:
@@ -1840,7 +1843,7 @@ class PersonalMemoryStore:
                 lex = min(1.0, lex + 0.25)
 
             vec = vector_scores.get(rec.memory_id, 0.0)
-            base = (0.65 * vec + 0.35 * lex) if vector_scores else lex
+            base = max(0.65 * vec + 0.35 * lex, 0.50 * lex) if has_vec_signal else lex
             if base < min_score:
                 continue
 

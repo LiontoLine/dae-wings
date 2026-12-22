@@ -118,6 +118,7 @@ from daedalus.harness.workspace_io import (
 from daedalus.harness.workspace_io import (
     DotsRuntimeError as DotsRuntimeError,
 )
+from daedalus.infrastructure import vector_index as _vector_index_mod
 from daedalus.infrastructure.blob_store import BlobRef, ContentAddressedBlobStore
 from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.infrastructure.redact import redact, redact_text
@@ -126,6 +127,9 @@ from daedalus.infrastructure.vector_index import FastEmbedEncoder, SQLiteVectorI
 from daedalus.model.base import ModelClient
 from daedalus.security.connectors import ConnectorVault
 from daedalus.security.outbound import assert_outbound_clean
+
+_ORIG_FAST_EMBED_ENCODER = FastEmbedEncoder
+_ORIG_SQLITE_VECTOR_INDEX = SQLiteVectorIndex
 
 _SHA256_HEX_RE = re.compile(r"\b[0-9a-f]{64}\b")
 
@@ -456,15 +460,25 @@ class DotsRuntime:
             vec_enabled = os.environ.get("DAEDALUS_DOTS_VECTOR_MEMORY", "1").strip().lower() not in {"0", "false", "no"}
         resolved_vec_index = vector_index
         if vec_enabled and resolved_vec_index is None:
-            resolved_vec_index = SQLiteVectorIndex(
+            vec_cls = (
+                SQLiteVectorIndex
+                if SQLiteVectorIndex is not _ORIG_SQLITE_VECTOR_INDEX
+                else _vector_index_mod.SQLiteVectorIndex
+            )
+            resolved_vec_index = vec_cls(
                 self.workspace_root / "retrieval" / "memory_vectors.sqlite",
                 content_guard=lambda text, where: assert_outbound_clean(text, where=where),
             )
-        encoder_factory = (
-            (lambda: FastEmbedEncoder(self.workspace_root / "retrieval" / "models", download=False))
-            if (vec_enabled and memory_encoder is None)
-            else None
-        )
+
+        def _default_encoder_factory() -> Any:
+            enc_cls = (
+                FastEmbedEncoder
+                if FastEmbedEncoder is not _ORIG_FAST_EMBED_ENCODER
+                else _vector_index_mod.FastEmbedEncoder
+            )
+            return enc_cls(self.workspace_root / "retrieval" / "models", download=False)
+
+        encoder_factory = _default_encoder_factory if (vec_enabled and memory_encoder is None) else None
         self.memory = PersonalMemoryStore(
             store,
             vector_index=resolved_vec_index,

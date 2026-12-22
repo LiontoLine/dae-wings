@@ -1180,3 +1180,342 @@ def test_imp10_foundational_security_modules_unit_coverage(tmp_path: Path) -> No
         assert pf.identity.get("enforced") is True
         register_secret_value("test-cleanup-noop")
         unregister_secret_value("test-cleanup-noop")
+
+
+# ---------------------------------------------------------------------------
+# Targeted remediation regressions for AC-03.2, AC-03.4, AC-07.4, AC-08.2,
+# AC-09.1, and AC-10.1
+# ---------------------------------------------------------------------------
+
+
+def test_remediation_imp03_android_pairing_and_encrypted_prefs_contracts() -> None:
+    root = Path(__file__).resolve().parents[1]
+    android_dir = root / "android" / "app" / "src" / "main" / "java" / "com" / "daewings" / "android"
+    main_kt = (android_dir / "MainActivity.kt").read_text(encoding="utf-8")
+    protocol_kt = (android_dir / "WingsProtocol.kt").read_text(encoding="utf-8")
+    prefs_kt = (android_dir / "PrefsStore.kt").read_text(encoding="utf-8")
+
+    # AC-03.2: MainActivity directly validates parsePairUri + isAllowedServerUrl BEFORE AlertDialog
+    # and guards positive confirmation with applyPairingDecision.
+    assert "WingsProtocol.parsePairUri(" in main_kt
+    assert "WingsProtocol.isAllowedServerUrl(" in main_kt
+    assert "AlertDialog.Builder(" in main_kt
+    assert "WingsProtocol.applyPairingDecision(" in main_kt
+    assert main_kt.index("WingsProtocol.isAllowedServerUrl(") < main_kt.index("AlertDialog.Builder(")
+    assert "uri.userInfo != null" in protocol_kt
+    assert "isControlledLocalDomain(" in protocol_kt
+
+    # AC-03.4: PrefsStore uses EncryptedSharedPreferences exclusively, never falls back to memory/plain prefs.
+    assert "EncryptedSharedPreferences.create(" in prefs_kt
+    assert "memoryFallbackToken" not in prefs_kt
+    assert "Plaintext device_token writes to plain SharedPreferences are forbidden" in prefs_kt
+    assert "purgePlaintextTokenResidue()" in prefs_kt
+
+
+def test_remediation_imp07_active_docs_links_and_paths_valid() -> None:
+    import re
+
+    root = Path(__file__).resolve().parents[1]
+    link_re = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+    path_re = re.compile(r"`((?:src|tests|scripts|docs|android)/[A-Za-z0-9_./-]+)`")
+    active_docs = (
+        "PROJECT_INDEX.md",
+        "AGENTS.md",
+        "CONTRIBUTING.md",
+        "README.md",
+        "docs/README.md",
+        "docs/architecture.md",
+        "docs/roadmap.md",
+        "docs/design-decisions.md",
+        "docs/agentic-rag.md",
+    )
+    stale_tokens = (
+        "fsm_service.py",
+        "scheduler.py",
+        "orchestrator.py",
+        "gatekeeper/pipeline.py",
+        "goal_audit.py",
+        "infrastructure/knowledge.py",
+        "domain/validation.py",
+        "daedalus demo",
+        "--select E9,F63,F7,F82",
+    )
+    for rel in active_docs:
+        doc = root / rel
+        text = doc.read_text(encoding="utf-8")
+        for _label, target in link_re.findall(text):
+            if target.startswith(("http://", "https://", "#", "mailto:", "obsidian:")):
+                continue
+            clean = target.split("#", 1)[0]
+            if clean:
+                assert (doc.parent / clean).resolve().exists(), f"Broken link in {rel}: {target}"
+        for code_ref in sorted(set(path_re.findall(text))):
+            assert (root / code_ref).exists(), f"Missing path in {rel}: {code_ref}"
+        for token in stale_tokens:
+            assert token not in text, f"Stale reference {token!r} in {rel}"
+
+
+def test_remediation_imp08_composite_index_query_plans(tmp_path: Path) -> None:
+    with EventStore(tmp_path / "plans.db") as store:
+        conn = store.connection
+        for i in range(60):
+            conn.execute(
+                """
+                INSERT INTO memories (
+                    memory_id, scope, layer, memory_key, content, content_sha256,
+                    source_ref, confidence, importance, temperature, stability_hours,
+                    access_count, pinned, superseded_by, last_accessed_at,
+                    verified, tainted, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, '', 1.0, 0.5, 0.5, 168.0, 0, 0, ?, ?, 0, 0, ?, ?)
+                """,
+                (
+                    f"m{i}",
+                    "global",
+                    "semantic",
+                    f"k{i % 20}",
+                    f"fact {i}",
+                    f"sha{i}",
+                    "" if i % 3 else f"m{i + 1}",
+                    "2026-12-01T00:00:00Z",
+                    "2026-12-01T00:00:00Z",
+                    f"2026-12-01T00:{i % 60:02d}:00Z",
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO tool_outbox (
+                    outbox_id, idempotency_key, mission_id, session_id, tool_name,
+                    risk_level, args_digest, tainted_context, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'web_fetch', 'read_only', ?, 0, ?, ?, ?)
+                """,
+                (
+                    f"o{i}",
+                    f"ik{i}",
+                    f"mis{i % 8}",
+                    f"ses{i % 8}",
+                    f"ad{i}",
+                    ("PENDING", "AWAITING_APPROVAL", "EXECUTED", "FAILED")[i % 4],
+                    f"2026-12-01T00:{i % 60:02d}:00Z",
+                    "2026-12-01T00:00:00Z",
+                ),
+            )
+
+        queries = (
+            "SELECT * FROM memories WHERE scope = 'global' AND layer = 'semantic' AND memory_key = 'k1' AND memory_id != 'm1' AND superseded_by = ''",
+            "SELECT memory_id FROM memories WHERE scope = 'global' AND layer = 'semantic' AND memory_key = 'k1' AND superseded_by = '' ORDER BY updated_at DESC LIMIT 1",
+            "SELECT * FROM memories WHERE scope = 'global' AND memory_key = 'k1' AND superseded_by = ''",
+            "SELECT * FROM memories WHERE memory_key = 'k1' AND superseded_by = ''",
+            "SELECT * FROM memories WHERE superseded_by = 'm1' ORDER BY updated_at DESC",
+            "SELECT * FROM tool_outbox WHERE mission_id = 'mis1' AND status = 'PENDING'",
+            "SELECT * FROM tool_outbox WHERE status = 'PENDING' AND mission_id = 'mis1' ORDER BY created_at ASC",
+            "SELECT * FROM tool_outbox WHERE mission_id = 'mis1' AND status IN ('PENDING', 'AWAITING_APPROVAL') ORDER BY created_at ASC",
+        )
+        for run_analyze in (False, True):
+            if run_analyze:
+                conn.execute("ANALYZE")
+            for sql in queries:
+                plans = [dict(r)["detail"] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()]
+                assert all("SCAN " not in p for p in plans), f"Unexpected SCAN (analyze={run_analyze}): {sql} -> {plans}"
+                assert any("USING INDEX" in p for p in plans), f"No index hit: {sql} -> {plans}"
+
+
+def test_remediation_imp09_hybrid_vector_recall_via_monkeypatch_and_fastembed_stub(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from daedalus.infrastructure import vector_index as vi_mod
+
+    class _NoopModel:
+        pass
+
+    class _FakeTextEmbedding:
+        def __init__(self, **kwargs: Any) -> None:
+            assert kwargs.get("local_files_only") is True
+
+        def _embed_one(self, text: str) -> list[float]:
+            low = text.lower()
+            if any(w in low for w in ("concise", "bullet", "brief", "executive")):
+                return [1.0, 0.0, 0.0]
+            if any(w in low for w in ("budget", "finance", "invoice")):
+                return [0.0, 1.0, 0.0]
+            return [0.0, 0.0, 1.0]
+
+        def passage_embed(self, texts: list[str], batch_size: int = 16) -> list[list[float]]:
+            del batch_size
+            return [self._embed_one(t) for t in texts]
+
+        def query_embed(self, text: str) -> list[list[float]]:
+            # Intentionally return a plain list (not generator) to verify robustness.
+            return [self._embed_one(text)]
+
+    fake_mod = types.ModuleType("fastembed")
+    fake_mod.TextEmbedding = _FakeTextEmbedding  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fastembed", fake_mod)
+
+    ws_a = tmp_path / "ws_fastembed_stub"
+    with EventStore(ws_a / "daedalus.db") as store_a:
+        rt_a = DotsRuntime(
+            store=store_a,
+            workspace_root=ws_a,
+            identity=OwnerRegistry(store=store_a),
+            model_factory=lambda: _NoopModel(),
+        )
+        try:
+            rt_a.memory.remember(layer=MemoryLayer.SEMANTIC, content="Prefer concise bullet summaries", memory_key="style.notes")
+            rt_a.memory.remember(layer=MemoryLayer.SEMANTIC, content="Tainted concise bullet spam", memory_key="spam", tainted=True)
+            rt_a.memory.propose_preference(memory_key="pref.exec", content="Always format executive brief")
+            hits = rt_a.memory.recall("executive brief")
+            assert len(hits) == 1
+            assert hits[0].record.memory_key == "style.notes"
+            assert hits[0].lexical_score == 0.0
+            assert hits[0].vector_score > 0.99
+            assert rt_a.memory.retrieval_status()["mode"] == "hybrid_vector"
+        finally:
+            rt_a.close()
+
+    # Also verify monkeypatching daedalus.infrastructure.vector_index.FastEmbedEncoder directly works on DotsRuntime.
+    monkeypatch.delitem(sys.modules, "fastembed", raising=False)
+
+    class _PatchedEncoder:
+        def __init__(self, cache: Path, *, download: bool = False) -> None:
+            del cache
+            assert download is False
+
+        def documents(self, texts: list[str]):
+            for t in texts:
+                yield [1.0, 0.0] if "kubernetes" in t.lower() else [0.0, 1.0]
+
+        def query(self, text: str) -> list[float]:
+            return [1.0, 0.0] if "orchestration" in text.lower() else [0.0, 1.0]
+
+    monkeypatch.setattr(vi_mod, "FastEmbedEncoder", _PatchedEncoder)
+    ws_b = tmp_path / "ws_monkeypatch_encoder"
+    with EventStore(ws_b / "daedalus.db") as store_b:
+        rt_b = DotsRuntime(
+            store=store_b,
+            workspace_root=ws_b,
+            identity=OwnerRegistry(store=store_b),
+            model_factory=lambda: _NoopModel(),
+        )
+        try:
+            rt_b.memory.remember(layer=MemoryLayer.SEMANTIC, content="Deploy workloads on Kubernetes cluster", memory_key="infra.k8s")
+            hits_b = rt_b.memory.recall("container orchestration")
+            assert len(hits_b) == 1
+            assert hits_b[0].record.memory_key == "infra.k8s"
+            assert hits_b[0].lexical_score == 0.0
+            assert hits_b[0].vector_score > 0.99
+        finally:
+            rt_b.close()
+
+
+def test_remediation_imp10_schema_v4_to_v8_migrations_and_full_backup_fingerprint(tmp_path: Path) -> None:
+    from daedalus.infrastructure.store.schema import initialize_schema
+
+    v9_tables = {
+        "harness_meta",
+        "mission_archive_index",
+        "trigger_plans",
+        "trigger_runs",
+        "commitments",
+        "action_feedback",
+        "action_executions",
+        "share_items",
+    }
+
+    # Verify v4, v5, v6, v7, v8 historical DBs migrate idempotently and losslessly to v9.
+    for ver in (4, 5, 6, 7, 8):
+        db = tmp_path / f"hist_v{ver}.db"
+        raw = sqlite3.connect(str(db))
+        try:
+            initialize_schema(raw)
+            raw.commit()
+            raw.execute(
+                """
+                INSERT INTO events (
+                    event_id, aggregate_id, execution_id, sequence, event_type,
+                    schema_version, actor, timestamp, payload, body_digest
+                ) VALUES ('ev1', 'agg1', 'ex1', 1, 'RunCreated', 1, 'test', '2026-01-01T00:00:00Z', '{}', 'dig1')
+                """
+            )
+            if ver < 7:
+                raw.execute("DROP TABLE IF EXISTS intakes")
+            if ver < 8:
+                for tbl in ("blobs", "missions", "sessions", "tool_outbox", "memories", "triggers"):
+                    raw.execute(f"DROP TABLE IF EXISTS {tbl}")
+            for tbl in v9_tables:
+                raw.execute(f"DROP TABLE IF EXISTS {tbl}")
+            if ver == 8:
+                # Simulate pre-v9 legacy dynamic tables with older column sets and existing data
+                raw.execute(
+                    """
+                    CREATE TABLE action_executions (
+                        action_key TEXT PRIMARY KEY, action_type TEXT NOT NULL,
+                        payload_digest TEXT NOT NULL, result_json TEXT NOT NULL, created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                raw.execute("INSERT INTO action_executions VALUES ('ak_old', 'cmt', 'pd', '{\"v\":1}', '2026-01-01T00:00:00Z')")
+                raw.execute(
+                    """
+                    CREATE TABLE trigger_runs (
+                        run_id TEXT PRIMARY KEY, trigger_id TEXT NOT NULL, dedup_key TEXT NOT NULL,
+                        mission_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'DISPATCHED', started_at TEXT NOT NULL
+                    )
+                    """
+                )
+                raw.execute("INSERT INTO trigger_runs VALUES ('tr_old', 't1', 'd1', 'm1', 's1', 'SUCCEEDED', '2026-01-01T00:00:00Z')")
+            raw.execute(f"PRAGMA user_version = {ver}")
+            raw.commit()
+        finally:
+            raw.close()
+
+        # First open migrates to v9; second open verifies idempotency.
+        for _ in range(2):
+            with EventStore(db) as store:
+                assert int(store.connection.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 9
+                tables = {str(r[0]) for r in store.connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+                assert v9_tables <= tables
+                assert store.connection.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+                if ver == 8:
+                    assert store.connection.execute("SELECT result_json FROM action_executions WHERE action_key = 'ak_old'").fetchone()[0] == '{"v":1}'
+                    assert store.connection.execute("SELECT execution_status FROM trigger_runs WHERE run_id = 'tr_old'").fetchone()[0] == "COMPLETED"
+
+    # Verify backup change fingerprint catches in-place updates (same row count & timestamps) across v9 & v8 tables.
+    ws_dir = tmp_path / "ws_fp"
+    ws_cfg = WorkspaceSettings(root=str(ws_dir))
+    with EventStore(ws_cfg.database_path) as store, store.transaction() as conn:
+        conn.execute(
+            "INSERT INTO action_executions (action_key, action_type, payload_digest, result_json, owner_instance_id, created_at) "
+            "VALUES ('ak1', 'cmt', 'pd1', '{\"step\":1}', 'i1', '2026-12-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO mission_archive_index (mission_id, session_id, blob_sha256, archive_type, tainted, created_at, source_event_id) "
+            "VALUES ('m1', 's1', 'b1', 'progress_compaction', 0, '2026-12-01T00:00:00Z', 'ev1')"
+        )
+    b1 = create_backup(ws_cfg, label="fp1", skip_if_unchanged=True)
+    assert b1.verified and not b1.reused
+    assert create_backup(ws_cfg, label="fp2", skip_if_unchanged=True).reused is True
+
+    # In-place update on action_executions (unchanged count & created_at) must invalidate reuse!
+    with EventStore(ws_cfg.database_path) as store, store.transaction() as conn:
+        conn.execute("UPDATE action_executions SET result_json = '{\"step\":2}' WHERE action_key = 'ak1'")
+    b3 = create_backup(ws_cfg, label="fp3", skip_if_unchanged=True)
+    assert b3.verified and not b3.reused
+
+    # In-place update on mission_archive_index (unchanged count & created_at) must invalidate reuse!
+    with EventStore(ws_cfg.database_path) as store, store.transaction() as conn:
+        conn.execute("UPDATE mission_archive_index SET tainted = 1 WHERE mission_id = 'm1' AND blob_sha256 = 'b1'")
+    b4 = create_backup(ws_cfg, label="fp4", skip_if_unchanged=True)
+    assert b4.verified and not b4.reused
+
+    # Restore b3 and verify exact point-in-time state.
+    restored = restore_backup(ws_cfg, source=b3.path, force=True)
+    assert restored.verified
+    with EventStore(ws_cfg.database_path) as store:
+        assert store.connection.execute("SELECT result_json FROM action_executions WHERE action_key = 'ak1'").fetchone()[0] == '{"step":2}'
+        assert store.connection.execute("SELECT tainted FROM mission_archive_index WHERE mission_id = 'm1'").fetchone()[0] == 0
+

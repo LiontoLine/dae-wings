@@ -34,15 +34,15 @@ python -m pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple -e '.
 - **隔离声明要真实**：worktree 不等于容器，主机进程限制不等于完整沙箱。新功能必须说明实际边界。
 - 改动公开行为时同步更新相关文档；不要把未实现功能描述为已有能力。
 
-代理维护约定见 [AGENTS.md](AGENTS.md)。涉及 FSM、调度器、门禁、事件库及安全边界的改动，应同时补充正常路径、拒绝路径和恢复回归测试。
+代理维护约定见 [AGENTS.md](AGENTS.md)。涉及 FSM、策略门禁、事务 Outbox、事件库、备份恢复及安全边界的改动，应同时补充正常路径、拒绝路径和恢复回归测试。
 
 ## 离线验证
 
 ```bash
-python -m pytest
-python -m ruff check src tests
-python -m build
-daedalus demo
+python3 -m pytest
+python3 -m ruff check .
+python3 scripts/benchmark_equivalence.py
+python3 -m build
 ```
 
 在 PR 中记录实际执行的命令及结果；未执行、跳过或因环境受限失败的检查必须明确说明，不能写成全部通过。部分离线测试使用本机假 HTTP 网关，需要允许绑定回环地址；隔离测试还依赖容器或 Seatbelt 的实际能力。它们不使用真实模型，但不意味着任何受限环境均可运行。

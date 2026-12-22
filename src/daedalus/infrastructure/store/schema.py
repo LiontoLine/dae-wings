@@ -333,7 +333,18 @@ _V9_SHARE_ITEMS_QUEUE_IDX = (
 )
 
 _V9_MEMORIES_CONFLICT_IDX = (
-    "CREATE INDEX IF NOT EXISTS memories_scope_layer_key_idx ON memories (scope, layer, memory_key, superseded_by)"
+    "CREATE INDEX IF NOT EXISTS memories_scope_layer_key_idx "
+    "ON memories (scope, layer, memory_key, superseded_by, updated_at)"
+)
+_V9_MEMORIES_SCOPE_KEY_IDX = (
+    "CREATE INDEX IF NOT EXISTS memories_scope_key_idx "
+    "ON memories (scope, memory_key, superseded_by, updated_at)"
+)
+_V9_MEMORIES_KEY_SUPERSEDED_IDX = (
+    "CREATE INDEX IF NOT EXISTS memories_key_superseded_idx ON memories (memory_key, superseded_by)"
+)
+_V9_MEMORIES_SUPERSEDED_IDX = (
+    "CREATE INDEX IF NOT EXISTS memories_superseded_idx ON memories (superseded_by, updated_at)"
 )
 _V9_OUTBOX_MISSION_STATUS_IDX = (
     "CREATE INDEX IF NOT EXISTS tool_outbox_mission_status_idx ON tool_outbox (mission_id, status, created_at)"
@@ -359,39 +370,99 @@ _V9_TABLES_AND_INDEXES: tuple[str, ...] = (
     _V9_SHARE_ITEMS_CLIENT_IDX,
     _V9_SHARE_ITEMS_QUEUE_IDX,
     _V9_MEMORIES_CONFLICT_IDX,
+    _V9_MEMORIES_SCOPE_KEY_IDX,
+    _V9_MEMORIES_KEY_SUPERSEDED_IDX,
+    _V9_MEMORIES_SUPERSEDED_IDX,
     _V9_OUTBOX_MISSION_STATUS_IDX,
     _V9_OUTBOX_STATUS_CREATED_IDX,
 )
 
+_V9_TRIGGER_RUNS_LEGACY_BACKFILL = """
+    UPDATE trigger_runs
+    SET dispatch_status = CASE
+            WHEN status = 'FAILED' AND session_id = '' THEN 'DISPATCH_FAILED'
+            ELSE 'DISPATCHED'
+        END,
+        execution_status = CASE status
+            WHEN 'SUCCEEDED' THEN 'COMPLETED'
+            WHEN 'NEEDS_CONFIRMATION' THEN 'COMPLETED'
+            WHEN 'PARTIAL' THEN 'COMPLETED'
+            WHEN 'FAILED' THEN 'FAILED'
+            WHEN 'RECONCILE_REQUIRED' THEN 'INTERRUPTED'
+            WHEN 'SKIPPED' THEN 'SKIPPED'
+            ELSE execution_status
+        END
+    WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING'
+"""
+
 _V9_MIGRATION_STATEMENTS: tuple[str, ...] = (
-    # Idempotently create any of the 8 harness tables missing on a v8 database
+    # Idempotently create or upgrade all 8 harness tables that were previously created ad hoc on v8
     _V9_HARNESS_META_TABLE,
     _V9_MISSION_ARCHIVE_INDEX_TABLE,
+    "ALTER TABLE mission_archive_index ADD COLUMN archive_type TEXT NOT NULL DEFAULT 'progress_compaction'",
+    "ALTER TABLE mission_archive_index ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE mission_archive_index ADD COLUMN source_event_id TEXT NOT NULL DEFAULT ''",
     _V9_MISSION_ARCHIVE_IDX,
     _V9_TRIGGER_PLANS_TABLE,
+    "ALTER TABLE trigger_plans ADD COLUMN template_id TEXT NOT NULL DEFAULT 'custom'",
+    "ALTER TABLE trigger_plans ADD COLUMN name TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE trigger_plans ADD COLUMN timezone TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE trigger_plans ADD COLUMN task_goal TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE trigger_plans ADD COLUMN data_sources_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE trigger_plans ADD COLUMN output_path TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE trigger_plans ADD COLUMN completion_criteria TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE trigger_plans ADD COLUMN notify_mode TEXT NOT NULL DEFAULT 'attention_only'",
+    "ALTER TABLE trigger_plans ADD COLUMN token_budget INTEGER NOT NULL DEFAULT 0",
     _V9_TRIGGER_RUNS_TABLE,
+    "ALTER TABLE trigger_runs ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE trigger_runs ADD COLUMN dispatch_status TEXT NOT NULL DEFAULT 'DISPATCHED'",
     "ALTER TABLE trigger_runs ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'RUNNING'",
+    "ALTER TABLE trigger_runs ADD COLUMN delivery_grade TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE trigger_runs ADD COLUMN output_paths_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE trigger_runs ADD COLUMN summary TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE trigger_runs ADD COLUMN error TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE trigger_runs ADD COLUMN finished_at TEXT NOT NULL DEFAULT ''",
+    _V9_TRIGGER_RUNS_LEGACY_BACKFILL,
     _V9_TRIGGER_RUNS_IDX,
     _V9_COMMITMENTS_TABLE,
+    "ALTER TABLE commitments ADD COLUMN due_at TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE commitments ADD COLUMN checklist_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE commitments ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'",
+    "ALTER TABLE commitments ADD COLUMN reminder_at TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE commitments ADD COLUMN reminder_status TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE commitments ADD COLUMN reminder_fired_at TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE commitments ADD COLUMN reminder_attempt_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE commitments ADD COLUMN reminder_last_error TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE commitments ADD COLUMN reminder_next_retry_at TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE commitments ADD COLUMN reminder_version INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE commitments ADD COLUMN reminder_delivered_channels_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE commitments ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE commitments ADD COLUMN source_excerpt TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE commitments ADD COLUMN mission_id TEXT NOT NULL DEFAULT ''",
     _V9_COMMITMENTS_STATUS_IDX,
     _V9_COMMITMENTS_REMINDER_IDX,
     _V9_ACTION_FEEDBACK_TABLE,
+    "ALTER TABLE action_feedback ADD COLUMN dismiss_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE action_feedback ADD COLUMN cooldown_until TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE action_feedback ADD COLUMN target_id TEXT NOT NULL DEFAULT ''",
     _V9_ACTION_EXECUTIONS_TABLE,
     "ALTER TABLE action_executions ADD COLUMN owner_instance_id TEXT NOT NULL DEFAULT ''",
     _V9_SHARE_ITEMS_TABLE,
+    "ALTER TABLE share_items ADD COLUMN client_share_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE share_items ADD COLUMN rel_path TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE share_items ADD COLUMN topic TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE share_items ADD COLUMN processing_status TEXT NOT NULL DEFAULT 'saved'",
+    "ALTER TABLE share_items ADD COLUMN last_used_at TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE share_items ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE share_items ADD COLUMN original_filename TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE share_items ADD COLUMN blob_sha256 TEXT NOT NULL DEFAULT ''",
     _V9_SHARE_ITEMS_HASH_IDX,
     _V9_SHARE_ITEMS_CLIENT_IDX,
     _V9_SHARE_ITEMS_QUEUE_IDX,
-    # Ensure pre-thermodynamic v8 memories tables carry all thermodynamic columns before indexing
+    # Ensure pre-thermodynamic v8 memories tables carry all columns before creating composite indexes
+    "ALTER TABLE memories ADD COLUMN memory_key TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE memories ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0",
     "ALTER TABLE memories ADD COLUMN importance REAL NOT NULL DEFAULT 0.5",
     "ALTER TABLE memories ADD COLUMN temperature REAL NOT NULL DEFAULT 0.5",
     "ALTER TABLE memories ADD COLUMN stability_hours REAL NOT NULL DEFAULT 168.0",
@@ -399,7 +470,12 @@ _V9_MIGRATION_STATEMENTS: tuple[str, ...] = (
     "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE memories ADD COLUMN superseded_by TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE memories ADD COLUMN last_accessed_at TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE memories ADD COLUMN verified INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE memories ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0",
     _V9_MEMORIES_CONFLICT_IDX,
+    _V9_MEMORIES_SCOPE_KEY_IDX,
+    _V9_MEMORIES_KEY_SUPERSEDED_IDX,
+    _V9_MEMORIES_SUPERSEDED_IDX,
     _V9_OUTBOX_MISSION_STATUS_IDX,
     _V9_OUTBOX_STATUS_CREATED_IDX,
 )
@@ -802,7 +878,11 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
                 "Daedalus. Restore a backup (`daedalus restore`) or recreate the workspace; "
                 "migrating a database whose shape is unknown would guess at the contents."
             )
-        connection.execute("BEGIN IMMEDIATE")
+        use_savepoint = bool(getattr(connection, "in_transaction", False))
+        if use_savepoint:
+            connection.execute("SAVEPOINT _daedalus_schema_migrate")
+        else:
+            connection.execute("BEGIN IMMEDIATE")
         try:
             for statement in statements:
                 if _column_already_present(connection, statement):
@@ -810,10 +890,17 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
                 connection.execute(statement)
             connection.execute(f"PRAGMA user_version = {version + 1}")
         except Exception:
-            connection.execute("ROLLBACK")
+            if use_savepoint:
+                connection.execute("ROLLBACK TO SAVEPOINT _daedalus_schema_migrate")
+                connection.execute("RELEASE SAVEPOINT _daedalus_schema_migrate")
+            else:
+                connection.execute("ROLLBACK")
             raise
         else:
-            connection.execute("COMMIT")
+            if use_savepoint:
+                connection.execute("RELEASE SAVEPOINT _daedalus_schema_migrate")
+            else:
+                connection.execute("COMMIT")
         version += 1
 
 

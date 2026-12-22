@@ -12,7 +12,7 @@ class PrefsStore(context: Context) {
         appContext.getSharedPreferences(PLAIN_PREFS_NAME, Context.MODE_PRIVATE)
     private val securePrefs: SharedPreferences? = openEncryptedPrefs(appContext)
     @Volatile
-    private var memoryFallbackToken: String = ""
+    private var credentialDegradedToRepair: Boolean = securePrefs == null
 
     init {
         migrateLegacyPlaintextToken()
@@ -45,16 +45,27 @@ class PrefsStore(context: Context) {
         }
     }
 
+    private fun purgePlaintextTokenResidue() {
+        try {
+            if (prefs.contains(KEY_DEVICE_TOKEN)) {
+                prefs.edit().remove(KEY_DEVICE_TOKEN).commit()
+            }
+        } catch (_: Exception) {
+            // Never crash startup or token updates when wiping legacy plaintext residue.
+        }
+    }
+
     private fun migrateLegacyPlaintextToken() {
-        val plainBackend = SharedPrefsTokenBackend(prefs)
-        val secureBackend = securePrefs?.let { SharedPrefsTokenBackend(it) }
+        val plainBackend = ReadAndErasePlaintextBackend(prefs)
+        val secureBackend = securePrefs?.let { EncryptedTokenBackend(it) }
         val result = WingsProtocol.migratePlaintextToken(
             plainStore = plainBackend,
             secureStore = secureBackend,
             key = KEY_DEVICE_TOKEN,
         )
-        if (result.inMemoryFallback.isNotEmpty() && securePrefs == null) {
-            memoryFallbackToken = result.inMemoryFallback
+        purgePlaintextTokenResidue()
+        if (result.requiresRepair) {
+            credentialDegradedToRepair = true
         }
     }
 
@@ -70,40 +81,44 @@ class PrefsStore(context: Context) {
     /** Companion device bearer token persisted exclusively in EncryptedSharedPreferences (never plaintext prefs). */
     var deviceToken: String
         get() {
-            val sec = securePrefs
-            if (sec != null) {
-                return try {
-                    sec.getString(KEY_DEVICE_TOKEN, "") ?: ""
-                } catch (_: Exception) {
-                    ""
-                }
+            val sec = securePrefs ?: return ""
+            return try {
+                sec.getString(KEY_DEVICE_TOKEN, "") ?: ""
+            } catch (_: Exception) {
+                // Smoothly degrade to re-pair instead of crashing or reading plaintext prefs.
+                credentialDegradedToRepair = true
+                ""
             }
-            return memoryFallbackToken
         }
         set(value) {
             val clean = value.trim()
-            if (prefs.contains(KEY_DEVICE_TOKEN)) {
-                prefs.edit().remove(KEY_DEVICE_TOKEN).apply()
-            }
+            purgePlaintextTokenResidue()
             val sec = securePrefs
-            if (sec != null) {
+            if (sec == null) {
+                // Keystore unavailable: fail closed by clearing credential state and requiring re-pair.
+                credentialDegradedToRepair = true
+                return
+            }
+            try {
+                if (clean.isEmpty()) {
+                    sec.edit().remove(KEY_DEVICE_TOKEN).commit()
+                } else {
+                    sec.edit().putString(KEY_DEVICE_TOKEN, clean).commit()
+                }
+                credentialDegradedToRepair = false
+            } catch (_: Exception) {
+                // Never fall back to plaintext prefs; clear encrypted entry if possible and degrade to re-pair.
+                credentialDegradedToRepair = true
                 try {
-                    if (clean.isEmpty()) {
-                        sec.edit().remove(KEY_DEVICE_TOKEN).apply()
-                    } else {
-                        sec.edit().putString(KEY_DEVICE_TOKEN, clean).apply()
-                    }
-                    memoryFallbackToken = ""
-                    return
+                    sec.edit().remove(KEY_DEVICE_TOKEN).commit()
                 } catch (_: Exception) {
-                    // Do not write plaintext on encrypted store error; degrade smoothly to re-pair.
+                    // Ignore secondary keystore error during degraded cleanup.
                 }
             }
-            memoryFallbackToken = clean
         }
 
     val isSecureTokenStorageAvailable: Boolean
-        get() = securePrefs != null
+        get() = securePrefs != null && !credentialDegradedToRepair
 
     var deviceName: String
         get() = prefs.getString("device_name", "我的安卓手机") ?: "我的安卓手机"
@@ -156,15 +171,28 @@ class PrefsStore(context: Context) {
     fun effectiveDeviceId(): String =
         if (!standaloneMode && pairedDeviceId.isNotBlank()) pairedDeviceId else installationId
 
-    fun isConfigured(): Boolean = standaloneMode || (serverUrl.isNotBlank() && WingsProtocol.isAllowedServerUrl(serverUrl))
+    fun isConfigured(): Boolean =
+        standaloneMode || (isSecureTokenStorageAvailable && serverUrl.isNotBlank() && WingsProtocol.isAllowedServerUrl(serverUrl))
 
-    private class SharedPrefsTokenBackend(private val sp: SharedPreferences) : TokenKeyValueBackend {
+    /** Read-and-erase-only adapter for legacy plain SharedPreferences: plaintext token writes are forbidden. */
+    private class ReadAndErasePlaintextBackend(private val sp: SharedPreferences) : TokenKeyValueBackend {
         override fun get(key: String): String = sp.getString(key, "") ?: ""
         override fun put(key: String, value: String) {
-            sp.edit().putString(key, value).apply()
+            throw UnsupportedOperationException("Plaintext device_token writes to plain SharedPreferences are forbidden")
         }
         override fun remove(key: String) {
-            sp.edit().remove(key).apply()
+            sp.edit().remove(key).commit()
+        }
+    }
+
+    /** Encrypted SharedPreferences adapter used exclusively for `SECURE_PREFS_NAME`. */
+    private class EncryptedTokenBackend(private val sp: SharedPreferences) : TokenKeyValueBackend {
+        override fun get(key: String): String = sp.getString(key, "") ?: ""
+        override fun put(key: String, value: String) {
+            sp.edit().putString(key, value).commit()
+        }
+        override fun remove(key: String) {
+            sp.edit().remove(key).commit()
         }
     }
 

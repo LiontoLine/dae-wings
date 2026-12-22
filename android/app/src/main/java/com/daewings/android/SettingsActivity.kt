@@ -80,6 +80,14 @@ class SettingsActivity : AppCompatActivity() {
                     ).show()
                     return@setOnClickListener
                 }
+                if (!useStandalone && tok.isNotEmpty() && !store.isSecureTokenStorageAvailable) {
+                    Toast.makeText(
+                        this@SettingsActivity,
+                        "设备安全密钥库不可用，无法保存令牌，请重新配对或切换本机独立运行",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setOnClickListener
+                }
                 val prevUrl = store.serverUrl
                 val prevToken = store.deviceToken
                 store.standaloneMode = useStandalone

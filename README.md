@@ -249,11 +249,12 @@ daedalus serve --config daedalus.toml --host 127.0.0.1 --port 13475
 无需联网、无需真实 API Key，即可在本地跑通全量行为、安全对抗与实机联调：
 
 ```bash
-python -m ruff check src tests --select E9,F63,F7,F82   # 阻塞级静态检查
-python -m pytest tests/harness -v                       # Dae-Wings 核心与安全对抗测试
-python -m pytest -q                                     # 全仓行为与控制面回归
-python scripts/dots_live_check.py                       # Dae-Wings 端到端实机联调
-python scripts/check_installed_console.py               # 全路由与静态资源体检
+python3 -m ruff check .                                 # 全量阻断级静态检查
+python3 -m pytest tests/harness -v                      # Dae-Wings 核心与安全对抗测试
+python3 -m pytest -q                                    # 全仓行为与控制面回归
+python3 scripts/benchmark_equivalence.py                # 确定性等价性基准验证
+python3 scripts/dots_live_check.py                      # Dae-Wings 端到端实机联调
+python3 scripts/check_installed_console.py              # 全路由与静态资源体检
 ```
 
 ---

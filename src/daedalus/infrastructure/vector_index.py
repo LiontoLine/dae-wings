@@ -11,9 +11,10 @@ import math
 import os
 import sqlite3
 import struct
+import sys
 import threading
 from contextlib import closing
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from daedalus.domain.canonical import digest_of
@@ -47,7 +48,11 @@ class FastEmbedEncoder:
             from fastembed import TextEmbedding
         except ImportError:
             raise EmbeddingUnavailable("缺少本地 embedding 依赖，请先安装项目的 retrieval 可选依赖") from None
-        self.model_id = f"fastembed:{version('fastembed')}:{DEFAULT_EMBEDDING}"
+        try:
+            pkg_version = version("fastembed")
+        except PackageNotFoundError:
+            pkg_version = str(getattr(sys.modules.get("fastembed"), "__version__", "local"))
+        self.model_id = f"fastembed:{pkg_version}:{DEFAULT_EMBEDDING}"
         try:
             self.model = TextEmbedding(
                 model_name=DEFAULT_EMBEDDING,
@@ -59,10 +64,26 @@ class FastEmbedEncoder:
             raise EmbeddingUnavailable("本地语义模型尚未准备好，请先准备模型文件") from None
 
     def documents(self, texts: list[str]) -> list[list[float]]:
-        return [normalized(vector) for vector in self.model.passage_embed(texts, batch_size=16)]
+        if hasattr(self.model, "passage_embed"):
+            try:
+                raw = self.model.passage_embed(texts, batch_size=16)
+            except TypeError:
+                raw = self.model.passage_embed(texts)
+        else:
+            raw = self.model.embed(texts)
+        return [normalized(vector) for vector in raw]
 
     def query(self, text: str) -> list[float]:
-        return normalized(next(self.model.query_embed(text)))
+        raw = self.model.query_embed(text) if hasattr(self.model, "query_embed") else self.model.embed([text])
+        if isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], (int, float)):
+            return normalized(raw)
+        return normalized(next(iter(raw)))
+
+
+def _scope_digest(repo: str) -> str:
+    if "://" in repo:
+        return digest_of(repo)
+    return digest_of(str(Path(repo).resolve()))
 
 
 class SQLiteVectorIndex:
@@ -116,7 +137,8 @@ class SQLiteVectorIndex:
         if len(corpus) > 1000:
             raise ValueError("local vector corpus exceeds 1000 chunks")
         self._assert_clean_content(query, where="embedding query")
-        scope = digest_of(str(Path(repo).resolve()))
+        scope = _scope_digest(repo)
+        model_id = str(getattr(encoder, "model_id", "") or f"custom:{type(encoder).__name__}")
         documents = {}
         for row in corpus:
             text = row["title"] + "\n" + row["text"]
@@ -132,12 +154,12 @@ class SQLiteVectorIndex:
                 row[0]: (row[1], row[2])
                 for row in connection.execute(
                     "SELECT content_digest,dimension,vector FROM embeddings WHERE scope=? AND model=?",
-                    (scope, encoder.model_id),
+                    (scope, model_id),
                 )
             }
             unique = dict(value for value in documents.values())
             missing = {key: text for key, text in unique.items() if key not in cached}
-            generated = encoder.documents(list(missing.values())) if missing else []
+            generated = list(encoder.documents(list(missing.values()))) if missing else []
             if len(generated) != len(missing):
                 raise ValueError("embedding response count mismatch")
             query_vector = normalized(encoder.query(query))
@@ -150,7 +172,7 @@ class SQLiteVectorIndex:
                 fresh[key] = (dimension, struct.pack(f"<{dimension}f", *vector))
             if any(cached[key][0] != dimension for key in unique if key in cached):
                 raise ValueError("cached embedding model dimension changed")
-            previous = connection.execute("SELECT COUNT(*) FROM entries WHERE scope=? AND model=?", (scope, encoder.model_id)).fetchone()[0]
+            previous = connection.execute("SELECT COUNT(*) FROM entries WHERE scope=? AND model=?", (scope, model_id)).fetchone()[0]
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 generation = connection.execute("SELECT generation FROM epochs WHERE scope=?", (scope,)).fetchone()
@@ -158,24 +180,24 @@ class SQLiteVectorIndex:
                     raise EmbeddingUnavailable("项目资料已变化，请重新检索当前版本")
                 connection.executemany(
                     "INSERT OR IGNORE INTO embeddings VALUES (?,?,?,?,?)",
-                    [(scope, encoder.model_id, key, dims, vector) for key, (dims, vector) in fresh.items()],
+                    [(scope, model_id, key, dims, vector) for key, (dims, vector) in fresh.items()],
                 )
-                connection.execute("DELETE FROM entries WHERE scope=? AND model=?", (scope, encoder.model_id))
+                connection.execute("DELETE FROM entries WHERE scope=? AND model=?", (scope, model_id))
                 connection.executemany(
                     "INSERT INTO entries VALUES (?,?,?,?,?)",
-                    [(scope, encoder.model_id, key, content, snapshot) for key, (content, _) in documents.items()],
+                    [(scope, model_id, key, content, snapshot) for key, (content, _) in documents.items()],
                 )
                 connection.execute(
                     """DELETE FROM embeddings WHERE scope=? AND model=?
                     AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.scope=embeddings.scope
                     AND e.model=embeddings.model AND e.content_digest=embeddings.content_digest)""",
-                    (scope, encoder.model_id),
+                    (scope, model_id),
                 )
                 snapshot_rows = connection.execute(
                     """SELECT e.citation_id,v.dimension,v.vector
                     FROM entries e JOIN embeddings v USING(scope,model,content_digest)
                     WHERE e.scope=? AND e.model=?""",
-                    (scope, encoder.model_id),
+                    (scope, model_id),
                 ).fetchall()
                 if any(dims != dimension for _, dims, _ in snapshot_rows):
                     raise ValueError("concurrent embedding dimension mismatch")
@@ -189,7 +211,7 @@ class SQLiteVectorIndex:
                 scored.append({**current[key], "vector_score": round(score, 7)})
             return sorted(scored, key=lambda row: (-row["vector_score"], row["id"]))[:limit], {
                 "backend": "sqlite_exact_cosine",
-                "model": encoder.model_id,
+                "model": model_id,
                 "snapshot": snapshot,
                 "indexed_chunks": len(documents),
                 "new_embeddings": len(fresh),
@@ -199,7 +221,7 @@ class SQLiteVectorIndex:
             }
 
     def invalidate(self, repo: str) -> None:
-        scope = digest_of(str(Path(repo).resolve()))
+        scope = _scope_digest(repo)
         with self._lock, closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("DELETE FROM entries WHERE scope=?", (scope,))
@@ -213,7 +235,7 @@ class SQLiteVectorIndex:
     def epoch(self, repo: str) -> int:
         if not self.path.exists():
             return 0
-        scope = digest_of(str(Path(repo).resolve()))
+        scope = _scope_digest(repo)
         with self._lock, closing(self._connect()) as connection:
             row = connection.execute("SELECT generation FROM epochs WHERE scope=?", (scope,)).fetchone()
             return row[0] if row else 0
@@ -222,13 +244,16 @@ class SQLiteVectorIndex:
 class LocalRetrievalRuntime:
     """Workspace-local setup, lazy loading and honest readiness reporting."""
 
-    def __init__(self, root: Path, *, encoder_factory=FastEmbedEncoder):
+    def __init__(self, root: Path, *, encoder_factory=None):
         self.root = root
         self.index = SQLiteVectorIndex(root / "vectors.sqlite")
         self.factory = encoder_factory
         self.encoder = None
         self.error_code = ""
         self._lock = threading.RLock()
+
+    def _encoder_factory(self):
+        return self.factory if self.factory is not None else FastEmbedEncoder
 
     @property
     def enabled(self) -> bool:
@@ -243,7 +268,10 @@ class LocalRetrievalRuntime:
             return False
 
     def status(self) -> dict:
-        installed = importlib.util.find_spec("fastembed") is not None
+        try:
+            installed = importlib.util.find_spec("fastembed") is not None
+        except ValueError:
+            installed = "fastembed" in sys.modules
         enabled = self.enabled
         if self.error_code and enabled:
             state = "error"
@@ -273,7 +301,7 @@ class LocalRetrievalRuntime:
                 atomic_json(self.root / "settings.json", {"enabled": False})
                 return self.status()
             try:
-                encoder = self.factory(self.root / "models", download=download)
+                encoder = self._encoder_factory()(self.root / "models", download=download)
                 dimension = len(normalized(encoder.query("semantic retrieval readiness")))
             except Exception as error:  # noqa: BLE001 - optional inference has no authority
                 self.error_code = getattr(error, "code", "retrieval_model_setup_failed")
@@ -283,7 +311,7 @@ class LocalRetrievalRuntime:
                 self.root / "settings.json",
                 {
                     "enabled": True,
-                    "model": encoder.model_id,
+                    "model": getattr(encoder, "model_id", f"custom:{type(encoder).__name__}"),
                     "dimension": dimension,
                     "prepared_at": utc_now(),
                 },
@@ -298,7 +326,7 @@ class LocalRetrievalRuntime:
                 raise EmbeddingUnavailable("本地语义检索尚未启用")
             try:
                 if self.encoder is None:
-                    self.encoder = self.factory(self.root / "models", download=False)
+                    self.encoder = self._encoder_factory()(self.root / "models", download=False)
                 result = self.index.retrieve(
                     repo,
                     corpus,

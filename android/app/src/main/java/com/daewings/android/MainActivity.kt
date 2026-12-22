@@ -135,7 +135,7 @@ class MainActivity : AppCompatActivity() {
                     if (u.scheme.equals("file", ignoreCase = true)) {
                         return true
                     }
-                    if (u.scheme == "daewings") {
+                    if (u.scheme.equals("daewings", ignoreCase = true)) {
                         handlePairUri(u)
                         return true
                     }
@@ -221,22 +221,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handlePairUri(uri: Uri) {
-        val validation = WingsProtocol.validatePairUri(uri.toString())
-        if (!validation.allowed || validation.info == null) {
-            val msg = if (validation.reason == "disallowed_server_url") {
-                "拒绝非内网/HTTPS 地址"
-            } else {
-                "配对链接格式无效，已忽略"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        val raw = uri.toString()
+        val parsed = WingsProtocol.parsePairUri(raw)
+        if (parsed == null) {
+            Toast.makeText(this, "配对链接格式无效，已忽略", Toast.LENGTH_LONG).show()
             return
         }
-        val parsed = validation.info
+        if (!WingsProtocol.isAllowedServerUrl(parsed.serverUrl)) {
+            Toast.makeText(this, "拒绝非内网/HTTPS 地址", Toast.LENGTH_LONG).show()
+            return
+        }
+        val validation = WingsProtocol.validatePairUri(raw)
+        if (!validation.allowed || validation.info == null) {
+            Toast.makeText(this, "拒绝非内网/HTTPS 地址", Toast.LENGTH_LONG).show()
+            return
+        }
+        val approvedCandidate = validation.info
         val details = buildString {
-            append("目标主机：${parsed.serverUrl}\n")
-            append("设备名称：${parsed.deviceName}")
-            if (parsed.deviceId.isNotBlank()) {
-                append("\n设备标识：${parsed.deviceId}")
+            append("目标主机：${approvedCandidate.serverUrl}\n")
+            append("设备名称：${approvedCandidate.deviceName}")
+            if (approvedCandidate.deviceId.isNotBlank()) {
+                append("\n设备标识：${approvedCandidate.deviceId}")
             }
             append("\n\n确认后将切换为远程联动模式，并更新服务端地址与伴侣设备令牌；控制台交互仍需操作员口令登录。若非本人发起，请点击取消。")
         }
@@ -246,14 +251,26 @@ class MainActivity : AppCompatActivity() {
             .setCancelable(true)
             .setNegativeButton("取消") { dialog, _ -> dialog.dismiss() }
             .setPositiveButton("确认切换") { _, _ ->
-                WingsProtocol.applyPairingDecision(confirmed = true, info = parsed) { approved ->
+                if (!WingsProtocol.isAllowedServerUrl(approvedCandidate.serverUrl)) {
+                    Toast.makeText(this, "拒绝非内网/HTTPS 地址", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                if (!store.isSecureTokenStorageAvailable) {
+                    Toast.makeText(this, "设备安全存储不可用，无法保存令牌，请重新配对或使用本机独立模式", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                val applied = WingsProtocol.applyPairingDecision(confirmed = true, info = approvedCandidate) { approved ->
                     store.standaloneMode = false
                     store.serverUrl = approved.serverUrl
                     store.deviceToken = approved.token
                     store.deviceName = approved.deviceName
                     store.pairedDeviceId = approved.deviceId
                 }
-                Toast.makeText(this, "已切换为远程联动：${parsed.serverUrl}", Toast.LENGTH_SHORT).show()
+                if (!applied) {
+                    Toast.makeText(this, "拒绝非内网/HTTPS 地址", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                Toast.makeText(this, "已切换为远程联动：${approvedCandidate.serverUrl}", Toast.LENGTH_SHORT).show()
                 if (::webView.isInitialized) openWorkbenchPath("/wings")
             }
             .show()

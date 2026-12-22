@@ -25,7 +25,7 @@ interface TokenKeyValueBackend {
 data class TokenMigrationResult(
     val migratedToSecure: Boolean,
     val clearedPlaintext: Boolean,
-    val inMemoryFallback: String = "",
+    val requiresRepair: Boolean = false,
 )
 
 /** Frozen per-cycle transport & identity context so mid-cycle server switches cannot cross-deliver results. */
@@ -125,7 +125,9 @@ object WingsProtocol {
     fun parsePairUri(rawUri: String): PairingInfo? {
         return try {
             val uri = URI(rawUri.trim())
-            if (uri.scheme != "daewings" || uri.host != "pair") return null
+            if (!"daewings".equals(uri.scheme, ignoreCase = true) || !"pair".equals(uri.host, ignoreCase = true)) {
+                return null
+            }
             val params = mutableMapOf<String, String>()
             (uri.rawQuery ?: "").split("&").forEach { pair ->
                 val idx = pair.indexOf('=')
@@ -137,7 +139,7 @@ object WingsProtocol {
             }
             val server = (params["server"] ?: "").trim().trimEnd('/')
             val token = (params["token"] ?: "").trim()
-            val name = (params["name"] ?: "我的安卓手机").trim()
+            val name = (params["name"] ?: "我的安卓手机").trim().ifEmpty { "我的安卓手机" }
             val devId = (params["device_id"] ?: "").trim()
             if (server.isEmpty() || token.isEmpty()) return null
             PairingInfo(serverUrl = server, token = token, deviceName = name, deviceId = devId)
@@ -162,7 +164,7 @@ object WingsProtocol {
         info: PairingInfo,
         applyFn: (PairingInfo) -> Unit,
     ): Boolean {
-        if (!confirmed || !isAllowedServerUrl(info.serverUrl)) return false
+        if (!confirmed || info.token.isBlank() || !isAllowedServerUrl(info.serverUrl)) return false
         applyFn(info)
         return true
     }
@@ -179,10 +181,9 @@ object WingsProtocol {
             ""
         }
         if (legacy.isEmpty()) {
-            return TokenMigrationResult(migratedToSecure = false, clearedPlaintext = false)
+            return TokenMigrationResult(migratedToSecure = false, clearedPlaintext = false, requiresRepair = false)
         }
         var migrated = false
-        var fallback = ""
         if (secureStore != null) {
             try {
                 if (secureStore.get(key).trim().isEmpty()) {
@@ -190,8 +191,8 @@ object WingsProtocol {
                 }
                 migrated = true
             } catch (_: Exception) {
-                // Smoothly degrade without crashing or retaining plaintext on disk.
-                fallback = ""
+                // Smoothly degrade to re-pairing without crashing or retaining plaintext on disk.
+                migrated = false
             }
         }
         var cleared = false
@@ -204,28 +205,74 @@ object WingsProtocol {
         return TokenMigrationResult(
             migratedToSecure = migrated,
             clearedPlaintext = cleared,
-            inMemoryFallback = fallback,
+            requiresRepair = !migrated,
         )
     }
 
-    /** Allow cleartext HTTP strictly for loopback, RFC1918 LAN, or Tailscale 100.64.0.0/10 mesh. */
+    private fun parseIpv4Octets(host: String): IntArray? {
+        val parts = host.split(".")
+        if (parts.size != 4) return null
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || !part.all { it in '0'..'9' }) return null
+            val num = part.toIntOrNull() ?: return null
+            if (num !in 0..255) return null
+            octets[i] = num
+        }
+        return octets
+    }
+
+    private fun isControlledLocalDomain(host: String): Boolean {
+        val suffixes = arrayOf(".local", ".lan", ".home.arpa", ".ts.net")
+        for (suffix in suffixes) {
+            if (host.endsWith(suffix) && host.length > suffix.length) {
+                val prefix = host.substring(0, host.length - suffix.length)
+                if (prefix.isNotEmpty() && !prefix.startsWith(".") && !prefix.endsWith(".")) {
+                    return prefix.all { it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '.' }
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Enforce transport & address policy aligned with `network_security_config.xml`:
+     * - Reject non-http(s) schemes, missing host, embedded credentials (`userinfo`), or invalid ports.
+     * - Permit `https://` to any valid host.
+     * - Permit cleartext `http://` strictly for loopback (`127.0.0.0/8`, `localhost`, `::1`, `10.0.2.2`),
+     *   RFC1918 LAN (`10/8`, `172.16/12`, `192.168/16`), Tailscale CGNAT (`100.64.0.0/10`),
+     *   or controlled local/mesh domains (`.local`, `.lan`, `.home.arpa`, `.ts.net`).
+     */
     fun isAllowedServerUrl(rawUrl: String): Boolean {
         return try {
-            val uri = URI(rawUrl.trim())
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it.code < 0x20 }) return false
+            val uri = URI(trimmed)
             val scheme = (uri.scheme ?: "").lowercase()
-            val host = (uri.host ?: "").lowercase()
+            if (scheme != "https" && scheme != "http") return false
+            if (uri.userInfo != null) return false
+            if (uri.port != -1 && uri.port !in 1..65535) return false
+            val rawHost = (uri.host ?: "").trim().lowercase()
+            val host = rawHost.removePrefix("[").removeSuffix("]")
             if (host.isEmpty()) return false
             if (scheme == "https") return true
-            if (scheme != "http") return false
-            if (host == "localhost" || host == "10.0.2.2") return true
-            val addr = InetAddress.getByName(host).address
-            if (addr.size != 4) return false
-            val b0 = addr[0].toInt() and 0xFF
-            val b1 = addr[1].toInt() and 0xFF
-            val isLoopback = b0 == 127
-            val isRfc1918 = b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
-            val isTailscaleCgnat = b0 == 100 && b1 in 64..127
-            isLoopback || isRfc1918 || isTailscaleCgnat
+            if (host == "localhost" || host == "10.0.2.2" || host == "::1") return true
+            if (isControlledLocalDomain(host)) return true
+            val octets = parseIpv4Octets(host)
+            if (octets != null) {
+                val b0 = octets[0]
+                val b1 = octets[1]
+                val isLoopback = b0 == 127
+                val isRfc1918 = b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
+                val isTailscaleCgnat = b0 == 100 && b1 in 64..127
+                return isLoopback || isRfc1918 || isTailscaleCgnat
+            }
+            // Also recognize IPv6 loopback literal forms without performing public DNS lookups.
+            if (host.contains(":")) {
+                return InetAddress.getByName(host).isLoopbackAddress
+            }
+            false
         } catch (_: Exception) {
             false
         }
