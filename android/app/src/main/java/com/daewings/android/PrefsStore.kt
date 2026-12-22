@@ -4,15 +4,17 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.security.KeyStore
 import java.util.UUID
 
 class PrefsStore(context: Context) {
     private val appContext = context.applicationContext ?: context
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(PLAIN_PREFS_NAME, Context.MODE_PRIVATE)
+    private var recoveredFromCorruptedStore: Boolean = false
     private val securePrefs: SharedPreferences? = openEncryptedPrefs(appContext)
     @Volatile
-    private var credentialDegradedToRepair: Boolean = securePrefs == null
+    private var credentialDegradedToRepair: Boolean = securePrefs == null || recoveredFromCorruptedStore
 
     init {
         migrateLegacyPlaintextToken()
@@ -34,12 +36,22 @@ class PrefsStore(context: Context) {
         return try {
             build()
         } catch (_: Exception) {
-            // Smoothly recover from corrupted keystore/backup artifacts by resetting encrypted store once.
+            // Smoothly recover from corrupted keystore/backup artifacts by resetting key + encrypted store once.
             try {
+                try {
+                    val ks = KeyStore.getInstance("AndroidKeyStore")
+                    ks.load(null)
+                    if (ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+                        ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                    }
+                } catch (_: Exception) {
+                    // Best-effort keystore cleanup before resetting encrypted prefs file.
+                }
                 ctx.deleteSharedPreferences(SECURE_PREFS_NAME)
+                recoveredFromCorruptedStore = true
                 build()
             } catch (_: Exception) {
-                // Fail closed on disk: never fall back to persisting plaintext tokens in plain prefs.
+                // Fail closed on disk: never fall back to persisting credentials in plain SharedPreferences.
                 null
             }
         }
@@ -47,8 +59,8 @@ class PrefsStore(context: Context) {
 
     private fun purgePlaintextTokenResidue() {
         try {
-            if (prefs.contains(KEY_DEVICE_TOKEN)) {
-                prefs.edit().remove(KEY_DEVICE_TOKEN).commit()
+            if (prefs.contains("device_token")) {
+                prefs.edit().remove("device_token").commit()
             }
         } catch (_: Exception) {
             // Never crash startup or token updates when wiping legacy plaintext residue.
@@ -56,16 +68,42 @@ class PrefsStore(context: Context) {
     }
 
     private fun migrateLegacyPlaintextToken() {
-        val plainBackend = ReadAndErasePlaintextBackend(prefs)
-        val secureBackend = securePrefs?.let { EncryptedTokenBackend(it) }
-        val result = WingsProtocol.migratePlaintextToken(
-            plainStore = plainBackend,
-            secureStore = secureBackend,
-            key = KEY_DEVICE_TOKEN,
-        )
-        purgePlaintextTokenResidue()
-        if (result.requiresRepair) {
+        val hasLegacy = try {
+            prefs.contains(KEY_DEVICE_TOKEN)
+        } catch (_: Exception) {
+            false
+        }
+        if (!hasLegacy) {
+            return
+        }
+        val legacy = try {
+            (prefs.getString(KEY_DEVICE_TOKEN, "") ?: "").trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (legacy.isEmpty()) {
+            purgePlaintextTokenResidue()
+            return
+        }
+        if (securePrefs != null) {
+            try {
+                val existing = (securePrefs.getString("device_token", "") ?: "").trim()
+                if (existing.isEmpty()) {
+                    securePrefs.edit().putString("device_token", legacy).commit()
+                }
+                credentialDegradedToRepair = false
+            } catch (_: Exception) {
+                // Smoothly degrade to re-pair without crashing or retaining plaintext on disk.
+                credentialDegradedToRepair = true
+            }
+        } else {
             credentialDegradedToRepair = true
+        }
+        // Unconditionally erase legacy plaintext token from plain SharedPreferences.
+        try {
+            prefs.edit().remove("device_token").commit()
+        } catch (_: Exception) {
+            // Ignore cleanup failure while degrading safely.
         }
     }
 
@@ -81,9 +119,9 @@ class PrefsStore(context: Context) {
     /** Companion device bearer token persisted exclusively in EncryptedSharedPreferences (never plaintext prefs). */
     var deviceToken: String
         get() {
-            val sec = securePrefs ?: return ""
+            if (securePrefs == null) return ""
             return try {
-                sec.getString(KEY_DEVICE_TOKEN, "") ?: ""
+                securePrefs.getString("device_token", "") ?: ""
             } catch (_: Exception) {
                 // Smoothly degrade to re-pair instead of crashing or reading plaintext prefs.
                 credentialDegradedToRepair = true
@@ -93,32 +131,39 @@ class PrefsStore(context: Context) {
         set(value) {
             val clean = value.trim()
             purgePlaintextTokenResidue()
-            val sec = securePrefs
-            if (sec == null) {
+            if (securePrefs == null) {
                 // Keystore unavailable: fail closed by clearing credential state and requiring re-pair.
                 credentialDegradedToRepair = true
                 return
             }
             try {
                 if (clean.isEmpty()) {
-                    sec.edit().remove(KEY_DEVICE_TOKEN).commit()
+                    securePrefs.edit().remove("device_token").commit()
                 } else {
-                    sec.edit().putString(KEY_DEVICE_TOKEN, clean).commit()
+                    securePrefs.edit().putString("device_token", clean).commit()
                 }
                 credentialDegradedToRepair = false
             } catch (_: Exception) {
-                // Never fall back to plaintext prefs; clear encrypted entry if possible and degrade to re-pair.
+                // Never fall back to plain prefs; clear encrypted entry if possible and degrade to re-pair.
                 credentialDegradedToRepair = true
                 try {
-                    sec.edit().remove(KEY_DEVICE_TOKEN).commit()
+                    securePrefs.edit().remove("device_token").commit()
                 } catch (_: Exception) {
                     // Ignore secondary keystore error during degraded cleanup.
                 }
             }
         }
 
+    fun clearDeviceToken() {
+        deviceToken = ""
+        pairedDeviceId = ""
+    }
+
     val isSecureTokenStorageAvailable: Boolean
-        get() = securePrefs != null && !credentialDegradedToRepair
+        get() = securePrefs != null
+
+    val requiresRepair: Boolean
+        get() = credentialDegradedToRepair
 
     var deviceName: String
         get() = prefs.getString("device_name", "我的安卓手机") ?: "我的安卓手机"
@@ -172,29 +217,7 @@ class PrefsStore(context: Context) {
         if (!standaloneMode && pairedDeviceId.isNotBlank()) pairedDeviceId else installationId
 
     fun isConfigured(): Boolean =
-        standaloneMode || (isSecureTokenStorageAvailable && serverUrl.isNotBlank() && WingsProtocol.isAllowedServerUrl(serverUrl))
-
-    /** Read-and-erase-only adapter for legacy plain SharedPreferences: plaintext token writes are forbidden. */
-    private class ReadAndErasePlaintextBackend(private val sp: SharedPreferences) : TokenKeyValueBackend {
-        override fun get(key: String): String = sp.getString(key, "") ?: ""
-        override fun put(key: String, value: String) {
-            throw UnsupportedOperationException("Plaintext device_token writes to plain SharedPreferences are forbidden")
-        }
-        override fun remove(key: String) {
-            sp.edit().remove(key).commit()
-        }
-    }
-
-    /** Encrypted SharedPreferences adapter used exclusively for `SECURE_PREFS_NAME`. */
-    private class EncryptedTokenBackend(private val sp: SharedPreferences) : TokenKeyValueBackend {
-        override fun get(key: String): String = sp.getString(key, "") ?: ""
-        override fun put(key: String, value: String) {
-            sp.edit().putString(key, value).commit()
-        }
-        override fun remove(key: String) {
-            sp.edit().remove(key).commit()
-        }
-    }
+        standaloneMode || (!credentialDegradedToRepair && isSecureTokenStorageAvailable && serverUrl.isNotBlank() && WingsProtocol.isAllowedServerUrl(serverUrl))
 
     companion object {
         const val PLAIN_PREFS_NAME = "dae_wings_companion"

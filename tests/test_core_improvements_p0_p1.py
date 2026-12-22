@@ -1205,11 +1205,25 @@ def test_remediation_imp03_android_pairing_and_encrypted_prefs_contracts() -> No
     assert "uri.userInfo != null" in protocol_kt
     assert "isControlledLocalDomain(" in protocol_kt
 
-    # AC-03.4: PrefsStore uses EncryptedSharedPreferences exclusively, never falls back to memory/plain prefs.
+    # AC-03.4: PrefsStore uses EncryptedSharedPreferences exclusively, directly migrates & erases
+    # legacy plaintext "device_token", never falls back to memory/plain prefs, and manifest disables backups.
+    manifest_xml = (root / "android" / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+    backup_rules_xml = (root / "android" / "app" / "src" / "main" / "res" / "xml" / "backup_rules.xml").read_text(encoding="utf-8")
+    data_rules_xml = (root / "android" / "app" / "src" / "main" / "res" / "xml" / "data_extraction_rules.xml").read_text(encoding="utf-8")
     assert "EncryptedSharedPreferences.create(" in prefs_kt
+    assert "MasterKey.Builder(" in prefs_kt
     assert "memoryFallbackToken" not in prefs_kt
-    assert "Plaintext device_token writes to plain SharedPreferences are forbidden" in prefs_kt
+    assert 'prefs.edit().remove("device_token")' in prefs_kt
+    assert 'securePrefs.getString("device_token"' in prefs_kt
+    assert 'securePrefs.edit().putString("device_token"' in prefs_kt
+    assert 'prefs.edit().putString("device_token"' not in prefs_kt
+    assert "UnsupportedOperationException" not in prefs_kt
     assert "purgePlaintextTokenResidue()" in prefs_kt
+    assert 'android:allowBackup="false"' in manifest_xml
+    assert 'android:dataExtractionRules="@xml/data_extraction_rules"' in manifest_xml
+    assert 'android:fullBackupContent="@xml/backup_rules"' in manifest_xml
+    assert 'domain="sharedpref"' in backup_rules_xml
+    assert 'domain="sharedpref"' in data_rules_xml
 
 
 def test_remediation_imp07_active_docs_links_and_paths_valid() -> None:
@@ -1518,4 +1532,51 @@ def test_remediation_imp10_schema_v4_to_v8_migrations_and_full_backup_fingerprin
     with EventStore(ws_cfg.database_path) as store:
         assert store.connection.execute("SELECT result_json FROM action_executions WHERE action_key = 'ak1'").fetchone()[0] == '{"step":2}'
         assert store.connection.execute("SELECT tainted FROM mission_archive_index WHERE mission_id = 'm1'").fetchone()[0] == 0
+
+    # Verify minimal synthetic v8 DB (missing memories/tool_outbox) migrates cleanly without failing.
+    min_v8 = tmp_path / "minimal_v8.db"
+    raw_min = sqlite3.connect(str(min_v8))
+    try:
+        raw_min.executescript(
+            """
+            CREATE TABLE events (
+                global_sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE, aggregate_id TEXT NOT NULL,
+                execution_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+                event_type TEXT NOT NULL, schema_version INTEGER NOT NULL,
+                actor TEXT NOT NULL, timestamp TEXT NOT NULL,
+                correlation_id TEXT NOT NULL DEFAULT '', causation_id TEXT NOT NULL DEFAULT '',
+                payload TEXT NOT NULL, body_digest TEXT NOT NULL,
+                UNIQUE (aggregate_id, sequence)
+            );
+            CREATE TABLE commitments (
+                commitment_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            INSERT INTO commitments VALUES ('cmt_min', 'preserve me', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            PRAGMA user_version = 8;
+            """
+        )
+        raw_min.commit()
+    finally:
+        raw_min.close()
+    with EventStore(min_v8) as store:
+        assert int(store.connection.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 9
+        tables = {str(r[0]) for r in store.connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert v9_tables <= tables
+        assert {"memories", "tool_outbox", "intakes"} <= tables
+        assert store.connection.execute("SELECT title FROM commitments WHERE commitment_id = 'cmt_min'").fetchone()[0] == "preserve me"
+
+    # Verify main-DB business modules no longer bypass Schema v9 with ad-hoc CREATE TABLE / ALTER TABLE.
+    root = Path(__file__).resolve().parents[1]
+    for rel in (
+        "src/daedalus/harness/handoff.py",
+        "src/daedalus/harness/triggers.py",
+        "src/daedalus/harness/proactive_actions.py",
+        "src/daedalus/harness/share_inbox.py",
+        "src/daedalus/harness/memory.py",
+    ):
+        src_text = (root / rel).read_text(encoding="utf-8")
+        assert "CREATE TABLE" not in src_text, f"Unexpected ad-hoc CREATE TABLE in {rel}"
+        assert "ALTER TABLE" not in src_text, f"Unexpected ad-hoc ALTER TABLE in {rel}"
 

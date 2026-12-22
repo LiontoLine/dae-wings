@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Never back up plain or encrypted SharedPreferences containing companion device credentials -->
+    <exclude domain="sharedpref" path="." />
+</full-backup-content>

@@ -157,45 +157,22 @@ def _verify(path: Path) -> _Verification:
         connection.close()
 
 
-_MANAGED_STATE_TABLES: tuple[str, ...] = (
-    "runs",
-    "specs",
-    "steps",
-    "leases",
-    "artifacts",
-    "gate_results",
-    "idempotency",
-    "approvals",
-    "workers",
-    "timeline",
-    "metrics",
-    "owners",
-    "executions",
-    "intakes",
-    "blobs",
-    "missions",
-    "sessions",
-    "tool_outbox",
-    "memories",
-    "triggers",
-    "harness_meta",
-    "mission_archive_index",
-    "trigger_plans",
-    "trigger_runs",
-    "commitments",
-    "action_feedback",
-    "action_executions",
-    "share_items",
-)
-
-
 def _canonical_sql_cell(value: object) -> object:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return {"__bytes__": bytes(value).hex()}
     return value
 
 
-def _sqlite_tables_fingerprint(connection: sqlite3.Connection, tables: tuple[str, ...] | None = None) -> list[str]:
+def _quote_sql_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _sqlite_tables_fingerprint(
+    connection: sqlite3.Connection,
+    tables: tuple[str, ...] | None = None,
+    *,
+    exclude: tuple[str, ...] = (),
+) -> list[str]:
     """Deterministically hash row contents across managed tables so any insert/update/delete is detected."""
     present = {
         str(r[0])
@@ -203,21 +180,27 @@ def _sqlite_tables_fingerprint(connection: sqlite3.Connection, tables: tuple[str
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    target_tables = tables if tables is not None else tuple(sorted(present))
+    excluded = set(exclude)
+    target_tables = (
+        tuple(t for t in tables if t not in excluded)
+        if tables is not None
+        else tuple(sorted(present - excluded))
+    )
     parts: list[str] = []
     for tbl in target_tables:
         if tbl not in present:
             continue
         try:
-            info_rows = connection.execute(f"PRAGMA table_info({tbl})").fetchall()
+            quoted_tbl = _quote_sql_ident(tbl)
+            info_rows = connection.execute(f"PRAGMA table_info({quoted_tbl})").fetchall()
             col_names = [str(r[1]) for r in info_rows]
             pk_cols = [str(r[1]) for r in sorted((r for r in info_rows if int(r[5]) > 0), key=lambda r: int(r[5]))]
-            order_by = ", ".join(pk_cols) if pk_cols else "rowid"
+            order_by = ", ".join(_quote_sql_ident(col) for col in pk_cols) if pk_cols else "rowid"
             hasher = hashlib.sha256()
             hasher.update(",".join(col_names).encode("utf-8"))
             hasher.update(b"\n")
             count = 0
-            for row in connection.execute(f"SELECT * FROM {tbl} ORDER BY {order_by}"):
+            for row in connection.execute(f"SELECT * FROM {quoted_tbl} ORDER BY {order_by}"):
                 count += 1
                 encoded = json.dumps(
                     [_canonical_sql_cell(cell) for cell in row],
@@ -245,7 +228,7 @@ def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
         last_id = str(last_row["event_id"]) if last_row else ""
         # Deterministically digest all managed non-event tables (including all 8 Schema v9
         # harness tables) so skip_if_unchanged detects every insert, in-place update, and delete.
-        extra_parts = _sqlite_tables_fingerprint(connection, _MANAGED_STATE_TABLES)
+        extra_parts = _sqlite_tables_fingerprint(connection, exclude=("events",))
     finally:
         connection.close()
     root = workspace.root_path

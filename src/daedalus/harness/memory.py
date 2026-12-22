@@ -85,16 +85,6 @@ LAYER_THERMO_DEFAULTS: dict[MemoryLayer, tuple[float, float, float]] = {
     MemoryLayer.PROCEDURAL: (0.90, 4320.0, 0.95),
 }
 
-_THERMO_DDL_COLUMNS: tuple[tuple[str, str], ...] = (
-    ("importance", "REAL NOT NULL DEFAULT 0.5"),
-    ("temperature", "REAL NOT NULL DEFAULT 0.5"),
-    ("stability_hours", "REAL NOT NULL DEFAULT 168.0"),
-    ("access_count", "INTEGER NOT NULL DEFAULT 0"),
-    ("pinned", "INTEGER NOT NULL DEFAULT 0"),
-    ("superseded_by", "TEXT NOT NULL DEFAULT ''"),
-    ("last_accessed_at", "TEXT NOT NULL DEFAULT ''"),
-)
-
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
@@ -388,7 +378,6 @@ class PersonalMemoryStore:
         self._mutation_version: int = 0
         self._last_thermo_maintenance_mono: float = 0.0
         self._nebula_cache: dict[tuple[bool, bool, str], tuple[tuple[Any, ...], dict[str, Any]]] = {}
-        self._ensure_thermodynamic_columns()
 
     def _resolve_encoder(self) -> Any:
         """Lazily load optional offline vector encoder; latch unavailable cleanly on failure."""
@@ -428,16 +417,6 @@ class PersonalMemoryStore:
         with self._state_lock:
             self._mutation_version += 1
             self._nebula_cache.clear()
-
-    def _ensure_thermodynamic_columns(self) -> None:
-        """Ensure pre-existing Phase 0 v8 databases seamlessly receive thermodynamic columns."""
-        existing = {str(row[1]) for row in self.store.connection.execute("PRAGMA table_info(memories)").fetchall()}
-        missing = [(col, ddl) for col, ddl in _THERMO_DDL_COLUMNS if col not in existing]
-        if not missing:
-            return
-        with self.store.transaction() as conn:
-            for col, ddl in missing:
-                conn.execute(f"ALTER TABLE memories ADD COLUMN {col} {ddl}")
 
     def _audit(
         self,

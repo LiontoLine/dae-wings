@@ -184,42 +184,6 @@ class ShareInboxStore:
 
     def __init__(self, store: EventStore) -> None:
         self.store = store
-        self._ensure_tables()
-
-    def _ensure_tables(self) -> None:
-        with self.store.transaction() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS share_items (
-                    share_id TEXT PRIMARY KEY,
-                    source_app TEXT NOT NULL DEFAULT 'Android',
-                    title TEXT NOT NULL DEFAULT '',
-                    url TEXT NOT NULL DEFAULT '',
-                    text_preview TEXT NOT NULL DEFAULT '',
-                    content_hash TEXT NOT NULL,
-                    client_share_id TEXT NOT NULL DEFAULT '',
-                    rel_path TEXT NOT NULL DEFAULT '',
-                    topic TEXT NOT NULL DEFAULT '',
-                    mission_id TEXT NOT NULL,
-                    processing_status TEXT NOT NULL DEFAULT 'saved',
-                    received_at TEXT NOT NULL,
-                    last_used_at TEXT NOT NULL DEFAULT '',
-                    used_count INTEGER NOT NULL DEFAULT 0,
-                    original_filename TEXT NOT NULL DEFAULT '',
-                    blob_sha256 TEXT NOT NULL DEFAULT ''
-                )
-                """
-            )
-            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(share_items)").fetchall()}
-            for col_name, col_ddl in (
-                ("original_filename", "TEXT NOT NULL DEFAULT ''"),
-                ("blob_sha256", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if col_name not in cols:
-                    conn.execute(f"ALTER TABLE share_items ADD COLUMN {col_name} {col_ddl}")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_share_items_hash ON share_items (content_hash)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_share_items_client ON share_items (client_share_id)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_share_items_queue ON share_items (mission_id, processing_status, received_at)")
 
     def _find_duplicate_in_tx(
         self,

@@ -396,6 +396,10 @@ _V9_TRIGGER_RUNS_LEGACY_BACKFILL = """
 """
 
 _V9_MIGRATION_STATEMENTS: tuple[str, ...] = (
+    # Ensure v7/v8 tables also exist on minimal/partial v8 snapshots before adding v9 columns & indexes
+    _INTAKES_TABLE,
+    _INTAKES_INDEX,
+    *_V8_STATEMENTS,
     # Idempotently create or upgrade all 8 harness tables that were previously created ad hoc on v8
     _V9_HARNESS_META_TABLE,
     _V9_MISSION_ARCHIVE_INDEX_TABLE,
@@ -835,13 +839,42 @@ MIGRATION_REQUIRES: dict[int, tuple[str, ...]] = {
     3: ("specs", "workers"),
     4: ("approvals",),
     5: ("executions",),
-    8: ("memories", "tool_outbox"),
 }
 
 
 def _missing_tables(connection: sqlite3.Connection, names: tuple[str, ...]) -> list[str]:
     present = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     return [name for name in names if name not in present]
+
+
+def ensure_v9_schema_complete(connection: sqlite3.Connection) -> None:
+    """Idempotently reconcile Schema v9 tables, columns, indexes, and legacy row backfills.
+
+    Provides one authoritative DDL entry point in `schema.py` so harness subsystems never
+    duplicate `CREATE TABLE` / `ALTER TABLE` statements outside the schema migration pipeline.
+    """
+    use_savepoint = bool(getattr(connection, "in_transaction", False))
+    if use_savepoint:
+        connection.execute("SAVEPOINT _daedalus_schema_v9_heal")
+    else:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        for statement in _V9_MIGRATION_STATEMENTS:
+            if _column_already_present(connection, statement):
+                continue
+            connection.execute(statement)
+    except Exception:
+        if use_savepoint:
+            connection.execute("ROLLBACK TO SAVEPOINT _daedalus_schema_v9_heal")
+            connection.execute("RELEASE SAVEPOINT _daedalus_schema_v9_heal")
+        else:
+            connection.execute("ROLLBACK")
+        raise
+    else:
+        if use_savepoint:
+            connection.execute("RELEASE SAVEPOINT _daedalus_schema_v9_heal")
+        else:
+            connection.execute("COMMIT")
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:

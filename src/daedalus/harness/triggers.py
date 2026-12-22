@@ -44,6 +44,7 @@ from daedalus.harness.contracts import TriggerKind, json_loads_safe, parse_iso_u
 from daedalus.harness.handoff import MissionManager
 from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.infrastructure.store.event_store import EventStore
+from daedalus.infrastructure.store.schema import ensure_v9_schema_complete
 
 TriggerCallback = Callable[["TriggerRecord", str, dict[str, Any]], Any]
 
@@ -507,78 +508,19 @@ class TriggerDaemon:
         return bool(self._can_dispatch())
 
     def _ensure_plan_and_run_tables(self) -> None:
+        """Delegate legacy `trigger_runs` schema reconciliation & backfill to `schema.py`."""
         with self.store.transaction() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS trigger_plans (
-                    trigger_id TEXT PRIMARY KEY,
-                    template_id TEXT NOT NULL DEFAULT 'custom',
-                    name TEXT NOT NULL DEFAULT '',
-                    timezone TEXT NOT NULL DEFAULT '',
-                    task_goal TEXT NOT NULL DEFAULT '',
-                    data_sources_json TEXT NOT NULL DEFAULT '[]',
-                    output_path TEXT NOT NULL DEFAULT '',
-                    completion_criteria TEXT NOT NULL DEFAULT '',
-                    notify_mode TEXT NOT NULL DEFAULT 'attention_only',
-                    token_budget INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS trigger_runs (
-                    run_id TEXT PRIMARY KEY,
-                    trigger_id TEXT NOT NULL,
-                    dedup_key TEXT NOT NULL,
-                    mission_id TEXT NOT NULL,
-                    session_id TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'DISPATCHED',
-                    dispatch_status TEXT NOT NULL DEFAULT 'DISPATCHED',
-                    execution_status TEXT NOT NULL DEFAULT 'RUNNING',
-                    delivery_grade TEXT NOT NULL DEFAULT '',
-                    output_paths_json TEXT NOT NULL DEFAULT '[]',
-                    summary TEXT NOT NULL DEFAULT '',
-                    error TEXT NOT NULL DEFAULT '',
-                    started_at TEXT NOT NULL,
-                    finished_at TEXT NOT NULL DEFAULT ''
-                )
-                """
-            )
             existing_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(trigger_runs)").fetchall()}
-            added_legacy_cols = False
-            if "dispatch_status" not in existing_cols:
-                conn.execute("ALTER TABLE trigger_runs ADD COLUMN dispatch_status TEXT NOT NULL DEFAULT 'DISPATCHED'")
-                added_legacy_cols = True
-            if "execution_status" not in existing_cols:
-                conn.execute("ALTER TABLE trigger_runs ADD COLUMN execution_status TEXT NOT NULL DEFAULT 'RUNNING'")
-                added_legacy_cols = True
-            # Backfill legacy rows so upgraded historical receipts never display execution_status='RUNNING'
-            if (
-                added_legacy_cols
-                or conn.execute("SELECT 1 FROM trigger_runs WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING' LIMIT 1").fetchone()
-                is not None
-            ):
-                conn.execute(
-                    """
-                    UPDATE trigger_runs
-                    SET dispatch_status = CASE
-                            WHEN status = 'FAILED' AND session_id = '' THEN 'DISPATCH_FAILED'
-                            ELSE 'DISPATCHED'
-                        END,
-                        execution_status = CASE status
-                            WHEN 'SUCCEEDED' THEN 'COMPLETED'
-                            WHEN 'NEEDS_CONFIRMATION' THEN 'COMPLETED'
-                            WHEN 'PARTIAL' THEN 'COMPLETED'
-                            WHEN 'FAILED' THEN 'FAILED'
-                            WHEN 'RECONCILE_REQUIRED' THEN 'INTERRUPTED'
-                            WHEN 'SKIPPED' THEN 'SKIPPED'
-                            ELSE execution_status
-                        END
-                    WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING'
-                    """
+            needs_reconcile = not {"dispatch_status", "execution_status"} <= existing_cols
+            if not needs_reconcile:
+                needs_reconcile = (
+                    conn.execute(
+                        "SELECT 1 FROM trigger_runs WHERE status != 'DISPATCHED' AND execution_status = 'RUNNING' LIMIT 1"
+                    ).fetchone()
+                    is not None
                 )
-            conn.execute("CREATE INDEX IF NOT EXISTS trigger_runs_trg_started_idx ON trigger_runs (trigger_id, started_at DESC)")
+            if needs_reconcile:
+                ensure_v9_schema_complete(conn)
 
     def _hydrate_failure_backoff_from_runs(self) -> None:
         """Restore per-trigger failure backoff streaks across restarts without cross-trigger starvation."""

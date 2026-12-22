@@ -605,31 +605,8 @@ class MissionManager:
         self._ensure_archive_index_table()
 
     def _ensure_archive_index_table(self) -> None:
-        """Create control-plane authoritative mission archive index and run one-time legacy backfill."""
+        """Run one-time legacy backfill into the Schema v9 `mission_archive_index` table."""
         with self.store.transaction() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS harness_meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS mission_archive_index (
-                    mission_id TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    blob_sha256 TEXT NOT NULL,
-                    archive_type TEXT NOT NULL DEFAULT 'progress_compaction',
-                    tainted INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    source_event_id TEXT NOT NULL DEFAULT '',
-                    PRIMARY KEY (mission_id, blob_sha256)
-                )
-                """
-            )
-            conn.execute("CREATE INDEX IF NOT EXISTS mission_archive_idx_mission ON mission_archive_index (mission_id, created_at)")
             meta_row = conn.execute("SELECT value FROM harness_meta WHERE key = 'archive_index_backfilled_v1'").fetchone()
             index_has_rows = conn.execute("SELECT 1 FROM mission_archive_index LIMIT 1").fetchone() is not None
             sessions_exist = conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is not None
