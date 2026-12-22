@@ -48,8 +48,8 @@ from daedalus.infrastructure.redact import (
     register_secret_value,
     unregister_secret_value,
 )
-from daedalus.infrastructure.sandbox.base import Capability, IsolationReport
-from daedalus.infrastructure.sandbox.container import ContainerDriver
+from daedalus.infrastructure.sandbox.base import IsolationReport
+from daedalus.infrastructure.sandbox.container import ContainerDriver, ContainerRuntime
 from daedalus.infrastructure.sandbox.host import HostProcessDriver
 from daedalus.infrastructure.sandbox.probe import DriverRegistry, IsolationUnavailable
 from daedalus.infrastructure.sandbox.seatbelt import SeatbeltDriver
@@ -1046,18 +1046,8 @@ def test_imp10_companion_db_busy_timeout_and_posix_permissions(tmp_path: Path) -
 
 def test_imp10_container_probe_for_network_and_driver_selection() -> None:
     class _StubAvailableContainer(ContainerDriver):
-        def probe(self) -> IsolationReport:
-            return IsolationReport(
-                driver=self.name,
-                available=True,
-                code_isolation=Capability("worktree", True, "wt"),
-                process_isolation=Capability("container namespaces", True, "ns"),
-                filesystem=Capability("container mount", True, "ro"),
-                network=Capability("container --network none", True, "none"),
-                resources=Capability("cgroups", True, "mem"),
-                identity=Capability("unprivileged user", True, "uid"),
-                detail="stub container ready",
-            )
+        def resolve_runtime(self) -> ContainerRuntime:
+            return ContainerRuntime(binary="/usr/bin/docker", kind="docker", version="27.0.0", rootless=True)
 
     class _StubUnavailableSeatbelt(SeatbeltDriver):
         def probe(self) -> IsolationReport:
