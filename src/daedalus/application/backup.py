@@ -137,18 +137,24 @@ def validate_source_index_path(workspace_root: Path, *, db_path: Path | None = N
     return db
 
 
-def _mission_index_roots(database: Path) -> set[Path]:
+def _mission_index_roots(database: Path, *, allow_corrupt: bool = False) -> set[Path]:
     """Old event stores may predate missions or explicit workspace selection."""
     if not database.is_file():
         return set()
-    with contextlib.closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
-        if not any(row[1] == "workspace_root" for row in conn.execute("PRAGMA table_info(missions)")):
+    try:
+        with contextlib.closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+            if not any(row[1] == "workspace_root" for row in conn.execute("PRAGMA table_info(missions)")):
+                return set()
+            return {
+                Path(path)
+                for (path,) in conn.execute("SELECT DISTINCT workspace_root FROM missions WHERE workspace_root != ''")
+                if Path(path).is_absolute() and Path(path).parent != Path(path)
+            }
+    except sqlite3.DatabaseError as err:
+        if allow_corrupt:
+            logger.warning("skipping unreadable live database %s during index invalidation: %s", database, err)
             return set()
-        return {
-            Path(path)
-            for (path,) in conn.execute("SELECT DISTINCT workspace_root FROM missions WHERE workspace_root != ''")
-            if Path(path).is_absolute() and Path(path).parent != Path(path)
-        }
+        raise
 
 
 def _invalidate_source_indexes(root: Path, *, staged_db: Path | None = None) -> None:
@@ -165,9 +171,9 @@ def _invalidate_source_indexes(root: Path, *, staged_db: Path | None = None) -> 
             raise BoundaryViolation("refusing linked dots_missions directory")
         if missions.is_dir():
             owned.update(p for p in missions.iterdir() if not p.is_symlink() and p.is_dir())
-        external = _mission_index_roots(root / "daedalus.db")
+        external = _mission_index_roots(root / "daedalus.db", allow_corrupt=True)
         if staged_db is not None:
-            external.update(_mission_index_roots(staged_db))
+            external.update(_mission_index_roots(staged_db, allow_corrupt=False))
         for directory in sorted(owned | external):
             db = validate_source_index_path(directory)
             if directory not in owned:
@@ -175,11 +181,14 @@ def _invalidate_source_indexes(root: Path, *, staged_db: Path | None = None) -> 
                 # same-named file. Check ownership without creating SQLite sidecars.
                 if not db.is_file():
                     continue
-                with contextlib.closing(sqlite3.connect(db.as_uri() + "?immutable=1", uri=True)) as conn:
-                    if not conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_index_files'"
-                    ).fetchone():
-                        continue
+                try:
+                    with contextlib.closing(sqlite3.connect(db.as_uri() + "?immutable=1", uri=True)) as conn:
+                        if not conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_index_files'"
+                        ).fetchone():
+                            continue
+                except sqlite3.DatabaseError:
+                    continue
             for suffix in _INDEX_SUFFIXES:
                 db.with_name(db.name + suffix).unlink(missing_ok=True)
     except (OSError, sqlite3.Error, BoundaryViolation) as err:
