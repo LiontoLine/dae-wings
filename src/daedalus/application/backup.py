@@ -40,6 +40,22 @@ from daedalus.infrastructure.store.schema import SCHEMA_VERSION
 
 logger = get_logger("backup")
 
+COMPANION_SQLITE_DATABASES: tuple[tuple[str, str], ...] = (
+    ("mobile_db", "mobile/mobile.db"),
+    ("radar_db", "radar/radar.db"),
+    ("source_index_db", ".service/source_index.db"),
+)
+REBUILDABLE_INDEX_DATABASES: tuple[str, ...] = (".service/source_index.db",)
+_FTS5_VIRTUAL_TABLE_RE = re.compile(r"\bCREATE\s+VIRTUAL\s+TABLE\b.*\bUSING\s+fts5\b", re.IGNORECASE | re.DOTALL)
+_FTS5_SHADOW_SUFFIXES: tuple[str, ...] = ("data", "idx", "content", "docsize", "config")
+_SERVICE_JSON_COMPANIONS: tuple[tuple[str, str, type], ...] = (
+    ("webhook_secrets", ".service/webhook_secrets.json", dict),
+    ("connectors", ".service/connectors.json", list),
+    ("mcp_servers", ".service/mcp_servers.json", list),
+    ("recipes", ".service/recipes.json", list),
+    ("personas", ".service/personas.json", list),
+)
+
 
 class BackupError(DaedalusError):
     code = "backup_error"
@@ -173,14 +189,26 @@ def _sqlite_tables_fingerprint(
     *,
     exclude: tuple[str, ...] = (),
 ) -> list[str]:
-    """Deterministically hash row contents across managed tables so any insert/update/delete is detected."""
-    present = {
-        str(r[0])
+    """Deterministically hash row contents across managed tables so any insert/update/delete is detected.
+
+    FTS5 internal shadow tables (`<vtab>_{data,idx,content,docsize,config}`) are excluded
+    because their binary segment layout is non-deterministic across rebuilds; logical rows
+    of FTS5 virtual tables are fingerprinted by `rowid` when FTS5 is available.
+    """
+    table_sql: dict[str, str] = {
+        str(r[0]): str(r[1] or "")
         for r in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    excluded = set(exclude)
+    present = set(table_sql)
+    fts5_virtual_tables = {
+        name for name, sql in table_sql.items() if _FTS5_VIRTUAL_TABLE_RE.search(sql) is not None
+    }
+    fts5_shadow_tables = {
+        f"{vtab}_{suffix}" for vtab in fts5_virtual_tables for suffix in _FTS5_SHADOW_SUFFIXES
+    }
+    excluded = set(exclude) | fts5_shadow_tables
     target_tables = (
         tuple(t for t in tables if t not in excluded)
         if tables is not None
@@ -192,6 +220,21 @@ def _sqlite_tables_fingerprint(
             continue
         try:
             quoted_tbl = _quote_sql_ident(tbl)
+            if tbl in fts5_virtual_tables:
+                hasher = hashlib.sha256()
+                hasher.update(b"fts5:rowid\n")
+                count = 0
+                for row in connection.execute(f"SELECT rowid, * FROM {quoted_tbl} ORDER BY rowid"):
+                    count += 1
+                    encoded = json.dumps(
+                        [_canonical_sql_cell(cell) for cell in row],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    hasher.update(encoded.encode("utf-8"))
+                    hasher.update(b"\n")
+                parts.append(f"{tbl}:{count}:{hasher.hexdigest()[:16]}")
+                continue
             info_rows = connection.execute(f"PRAGMA table_info({quoted_tbl})").fetchall()
             col_names = [str(r[1]) for r in info_rows]
             pk_cols = [str(r[1]) for r in sorted((r for r in info_rows if int(r[5]) > 0), key=lambda r: int(r[5]))]
@@ -210,8 +253,11 @@ def _sqlite_tables_fingerprint(
                 hasher.update(encoded.encode("utf-8"))
                 hasher.update(b"\n")
             parts.append(f"{tbl}:{count}:{hasher.hexdigest()[:16]}")
-        except sqlite3.DatabaseError:
-            parts.append(f"{tbl}:unreadable")
+        except sqlite3.DatabaseError as err:
+            if tbl in fts5_virtual_tables and "no such module" in str(err).lower():
+                parts.append(f"{tbl}:fts5_unavailable")
+            else:
+                parts.append(f"{tbl}:unreadable")
     return parts
 
 
@@ -232,7 +278,7 @@ def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
     finally:
         connection.close()
     root = workspace.root_path
-    for rel in ("mobile/mobile.db", "radar/radar.db"):
+    for _, rel in COMPANION_SQLITE_DATABASES:
         fp = root / rel
         if fp.is_file():
             try:
@@ -248,10 +294,7 @@ def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
                 extra_parts.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
     for svc_rel in (
         ".service/mobile_devices.json",
-        ".service/webhook_secrets.json",
-        ".service/connectors.json",
-        ".service/mcp_servers.json",
-        ".service/recipes.json",
+        *(rel for _, rel, _ in _SERVICE_JSON_COMPANIONS),
     ):
         svc_fp = root / svc_rel
         if svc_fp.is_file():
@@ -318,18 +361,27 @@ def _sqlite_backup_and_check(src_path: Path, dst_path: Path) -> str:
 
 
 def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict[str, object]:
-    """Snapshot companion WAL SQLite stores (`mobile.db`, `radar.db`), `mobile_devices.json`, `blobs/`, and `.dots_pending/` with SHA-256 digests."""
+    """Snapshot companion WAL SQLite stores, `.service/*.json`, `blobs/`, and `.dots_pending/` with SHA-256 digests."""
     root = workspace.root_path
     comp_root = target_dir / "companions"
     recorded: dict[str, object] = {}
-    for key, rel in (("mobile_db", "mobile/mobile.db"), ("radar_db", "radar/radar.db")):
+    rebuildable_set = set(REBUILDABLE_INDEX_DATABASES)
+    for key, rel in COMPANION_SQLITE_DATABASES:
         src = root / rel
         if src.is_file():
             dst = comp_root / rel
             integrity = _sqlite_backup_and_check(src, dst)
             if integrity != "ok":
                 raise BackupError(f"companion database {rel} failed integrity_check: {integrity}", path=str(dst))
-            recorded[key] = {"rel": rel, "integrity": integrity, "bytes": dst.stat().st_size, "sha256": _sha256_file(dst)}
+            entry: dict[str, object] = {
+                "rel": rel,
+                "integrity": integrity,
+                "bytes": dst.stat().st_size,
+                "sha256": _sha256_file(dst),
+            }
+            if rel in rebuildable_set:
+                entry["rebuildable"] = True
+            recorded[key] = entry
     dev_file = root / ".service" / "mobile_devices.json"
     if dev_file.is_file():
         try:
@@ -343,12 +395,7 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
         shutil.copy2(dev_file, dst)
         _chmod_private(dst, 0o600)
         recorded["mobile_devices"] = {"rel": ".service/mobile_devices.json", "bytes": dst.stat().st_size, "sha256": _sha256_file(dst)}
-    for key, rel, expected_type in (
-        ("webhook_secrets", ".service/webhook_secrets.json", dict),
-        ("connectors", ".service/connectors.json", list),
-        ("mcp_servers", ".service/mcp_servers.json", list),
-        ("recipes", ".service/recipes.json", list),
-    ):
+    for key, rel, expected_type in _SERVICE_JSON_COMPANIONS:
         svc_file = root / rel
         if svc_file.is_file():
             try:
@@ -436,8 +483,8 @@ def _verify_companions(snapshot_dir: Path) -> None:
                         raise ValueError("mobile_devices.json must be a JSON list")
                 except (OSError, ValueError) as err:
                     raise BackupError(f"backup companion 'mobile_devices' is corrupted JSON: {err}", path=str(expected)) from err
-            elif key in {"webhook_secrets", "connectors", "mcp_servers", "recipes"}:
-                exp_t = dict if key == "webhook_secrets" else list
+            elif key in {k for k, _, _ in _SERVICE_JSON_COMPANIONS}:
+                exp_t = next(t for k, _, t in _SERVICE_JSON_COMPANIONS if k == key)
                 try:
                     parsed_svc = json.loads(expected.read_text(encoding="utf-8") or ("{}" if exp_t is dict else "[]"))
                     if not isinstance(parsed_svc, exp_t):
@@ -447,7 +494,7 @@ def _verify_companions(snapshot_dir: Path) -> None:
 
     if not comp_root.is_dir():
         return
-    for rel in ("mobile/mobile.db", "radar/radar.db"):
+    for _, rel in COMPANION_SQLITE_DATABASES:
         src = comp_root / rel
         if not src.is_file():
             continue
@@ -569,7 +616,7 @@ def _stage_restore_bundle(
 
     if has_companions:
         comp_root = snapshot_dir / "companions"
-        for rel in ("mobile/mobile.db", "radar/radar.db"):
+        for _, rel in COMPANION_SQLITE_DATABASES:
             src = comp_root / rel
             if src.is_file():
                 dst = staging_root / rel
@@ -593,12 +640,7 @@ def _stage_restore_bundle(
                 ]
             dev_dst.write_text(json.dumps(loaded_devs, ensure_ascii=False, indent=2), encoding="utf-8")
             _chmod_private(dev_dst, 0o600)
-        for svc_rel in (
-            ".service/webhook_secrets.json",
-            ".service/connectors.json",
-            ".service/mcp_servers.json",
-            ".service/recipes.json",
-        ):
+        for _, svc_rel, _ in _SERVICE_JSON_COMPANIONS:
             svc_src = comp_root / svc_rel
             if svc_src.is_file():
                 svc_dst = staging_root / svc_rel
@@ -617,7 +659,7 @@ def _stage_restore_bundle(
             f"staged restored database failed verification before swap: integrity={staged_check.integrity} sequence_ok={staged_check.sequence_ok}",
             path=str(staged_db),
         )
-    for rel in ("mobile/mobile.db", "radar/radar.db"):
+    for _, rel in COMPANION_SQLITE_DATABASES:
         staged_comp = staging_root / rel
         if staged_comp.is_file():
             conn = sqlite3.connect(f"file:{staged_comp}?mode=ro", uri=True, timeout=5.0)
@@ -777,7 +819,7 @@ def _swap_staged_into_workspace(
     for suffix in ("-wal", "-shm"):
         plan.append((target.with_name(target.name + suffix), aside_db.with_name(aside_db.name + suffix), None))
     if has_companions:
-        for rel in ("mobile/mobile.db", "radar/radar.db"):
+        for _, rel in COMPANION_SQLITE_DATABASES:
             live_db = root / rel
             aside_c = live_db.with_name(f"{live_db.name}.replaced-{stamp}")
             staged_c = staging_root / rel
@@ -793,12 +835,7 @@ def _swap_staged_into_workspace(
                 dev_staged if dev_staged.is_file() else None,
             )
         )
-        for svc_rel in (
-            ".service/webhook_secrets.json",
-            ".service/connectors.json",
-            ".service/mcp_servers.json",
-            ".service/recipes.json",
-        ):
+        for _, svc_rel, _ in _SERVICE_JSON_COMPANIONS:
             svc_live = root / svc_rel
             svc_staged = staging_root / svc_rel
             plan.append(
@@ -818,6 +855,16 @@ def _swap_staged_into_workspace(
                     dir_staged if dir_staged.is_dir() else None,
                 )
             )
+    else:
+        # Even when restoring a snapshot without a companions bundle, move aside any
+        # rebuildable index caches (e.g. `.service/source_index.db`) so stale post-backup
+        # index rows never linger after restore; `SourceIndex.sync()` rebuilds cleanly.
+        for rel in REBUILDABLE_INDEX_DATABASES:
+            live_idx = root / rel
+            aside_idx = live_idx.with_name(f"{live_idx.name}.replaced-{stamp}")
+            plan.append((live_idx, aside_idx, None))
+            for suffix in ("-wal", "-shm"):
+                plan.append((live_idx.with_name(live_idx.name + suffix), aside_idx.with_name(aside_idx.name + suffix), None))
 
     journal_data: dict[str, object] = {
         "stamp": stamp,
@@ -851,7 +898,7 @@ def _swap_staged_into_workspace(
                 live.parent.mkdir(parents=True, exist_ok=True)
                 staged.rename(live)
                 installed_paths.append(live)
-                if live.name == "mobile_devices.json" or live.suffix == ".db":
+                if live.suffix == ".db" or (live.parent.name == ".service" and live.suffix == ".json"):
                     _chmod_private(live, 0o600)
         journal_data["phase"] = "verifying"
         _write_restore_journal(journal_path, journal_data)
@@ -974,6 +1021,7 @@ def create_backup(
                 "schema_version": verification.schema_version,
                 "state_fingerprint": live_fp,
                 "companions": companions,
+                "rebuildable_indexes": list(REBUILDABLE_INDEX_DATABASES),
                 "integrity": verification.integrity,
                 "sequence_ok": verification.sequence_ok,
                 "verified": verification.verified,

@@ -633,8 +633,8 @@ class MetaSpec:
         """The shipped Meta-Spec: the regulator that guards the regulators."""
         return MetaSpec(
             protected_paths=(
-                # Protect the full policy interpreter and its dependencies, not just
-                # the FSM declaration. UI assets remain ordinary application changes.
+                # Protect the full policy interpreter, control plane, and shipped
+                # frontend assets/templates against agent self-modification.
                 "src/daedalus/domain/**",
                 "src/daedalus/application/**",
                 "src/daedalus/infrastructure/**",
@@ -642,6 +642,8 @@ class MetaSpec:
                 "src/daedalus/harness/**",
                 "src/daedalus/model/**",
                 "src/daedalus/service/*.py",
+                "src/daedalus/service/static/**",
+                "src/daedalus/service/templates/**",
                 "src/daedalus/config.py",
                 "src/daedalus/cli.py",
                 "src/daedalus/errors.py",
