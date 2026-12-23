@@ -42,31 +42,48 @@
       <div class="wings-nav-group" role="tablist" aria-label="功能视图">
         <span id="wings-nav-indicator" class="wings-nav-indicator" aria-hidden="true"></span>
         <button type="button" class="wings-nav-btn active" data-view="chat" role="tab" aria-selected="true" title="聊天协作">
-          <span class="wings-nav-ico" aria-hidden="true">💬</span>
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="18" height="18" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-chat"></use></svg></span>
           <span class="wings-nav-lbl">对话</span>
         </button>
+        <button type="button" class="wings-nav-btn" data-view="evidence" role="tab" aria-selected="false" title="双栏证据与修订工作室">
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="18" height="18" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-evidence"></use></svg></span>
+          <span class="wings-nav-lbl">证据</span>
+        </button>
         <button type="button" class="wings-nav-btn" data-view="brief" role="tab" aria-selected="false" title="今日工作简报">
-          <span class="wings-nav-ico" aria-hidden="true">✨</span>
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="18" height="18" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-brief"></use></svg></span>
           <span class="wings-nav-lbl">简报</span>
         </button>
         <button type="button" class="wings-nav-btn" data-view="followups" role="tab" aria-selected="false" title="定时帮你跟进">
-          <span class="wings-nav-ico" aria-hidden="true">📌</span>
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="18" height="18" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-followups"></use></svg></span>
           <span class="wings-nav-lbl">跟进</span>
           <span id="wings-nav-triggers-count" class="wings-nav-badge" hidden>0</span>
         </button>
         <button type="button" class="wings-nav-btn" data-view="about" role="tab" aria-selected="false" title="关于你的偏好与记忆">
-          <span class="wings-nav-ico" aria-hidden="true">🪪</span>
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="18" height="18" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-about"></use></svg></span>
           <span class="wings-nav-lbl">关于你</span>
           <span id="dots-tab-memories-count" class="wings-nav-badge neutral" hidden>0</span>
         </button>
         <a href="/wings/nebula{% if android_preview %}?android_preview=1{% endif %}" id="wings-nav-nebula" class="wings-nav-btn" title="在 3D 体积星云数据观察台中旋转、平移与放大查看记忆星云团、亮核与关联证据">
-          <span class="wings-nav-ico" aria-hidden="true">🌌</span>
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="18" height="18" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-nebula"></use></svg></span>
           <span class="wings-nav-lbl">星云</span>
         </a>
+        <button type="button" id="wings-mobile-more-nav-btn" class="wings-nav-btn wings-mobile-nav-more" aria-expanded="false" aria-controls="wings-mobile-more-menu" title="更多功能与设置">
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="18" height="18" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-more"></use></svg></span>
+          <span class="wings-nav-lbl">更多</span>
+        </button>
       </div>
+      <div id="wings-mobile-more-menu" class="wings-mobile-more-menu" role="menu" aria-label="移动端快捷入口" hidden></div>
       <div class="wings-nav-foot">
+        <button type="button" id="wings-cmd-open-btn" class="wings-nav-btn compact" title="全局命令面板（Cmd/Ctrl + K）">
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="17" height="17" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-search"></use></svg></span>
+          <span class="wings-nav-lbl">⌘K</span>
+        </button>
+        <button type="button" id="wings-nav-sandbox" class="wings-nav-btn compact" title="30 秒免 Key 沙盒与防投毒实弹靶场">
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="17" height="17" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-sandbox"></use></svg></span>
+          <span class="wings-nav-lbl">沙盒</span>
+        </button>
         <button type="button" id="wings-drawer-toggle" class="wings-nav-btn compact" title="查看生成文件与待确认事项">
-          <span class="wings-nav-ico" aria-hidden="true">📂</span>
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="17" height="17" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-folder"></use></svg></span>
           <span class="wings-nav-lbl">文件</span>
           <span id="dots-tab-approvals-count" class="wings-nav-badge warn" hidden>0</span>
         </button>
@@ -75,11 +92,11 @@
           <span class="wings-nav-lbl">守护</span>
         </button>
         <button type="button" id="wings-model-open" class="wings-nav-btn compact" title="连接你的大模型">
-          <span class="wings-nav-ico" aria-hidden="true">⚙️</span>
+          <span class="wings-nav-ico" aria-hidden="true"><svg class="wings-ico" width="17" height="17" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-settings"></use></svg></span>
           <span class="wings-nav-lbl">模型</span>
         </button>
         <button type="button" id="wings-theme-toggle" class="wings-nav-btn compact" title="切换浅色 / 深色外观">
-          <span class="wings-nav-ico" id="wings-theme-ico" aria-hidden="true">🌙</span>
+          <span class="wings-nav-ico" id="wings-theme-ico" aria-hidden="true"><svg class="wings-ico" width="17" height="17" viewBox="0 0 24 24"><use href="/static/icons.svg#ico-theme-moon"></use></svg></span>
           <span class="wings-nav-lbl" id="wings-theme-lbl">深色</span>
         </button>
       </div>
@@ -118,19 +135,24 @@
             </button>
             <div class="wings-roles-bar" role="group" aria-label="切换专岗搭子">
               <button type="button" class="wings-role-pill active" data-role="general">
-                <span class="wings-role-dot"></span><span>🪶 主助理</span>
+                <span class="wings-role-dot"></span><svg class="wings-ico" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-chat"></use></svg><span>主助理</span>
               </button>
               <button type="button" class="wings-role-pill" data-role="report">
-                <span class="wings-role-dot"></span><span>📊 汇报官</span>
+                <span class="wings-role-dot"></span><svg class="wings-ico" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-brief"></use></svg><span>汇报官</span>
               </button>
               <button type="button" class="wings-role-pill" data-role="notes">
-                <span class="wings-role-dot"></span><span>📝 纪要官</span>
+                <span class="wings-role-dot"></span><svg class="wings-ico" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-document"></use></svg><span>纪要官</span>
               </button>
               <button type="button" class="wings-role-pill" data-role="coder">
-                <span class="wings-role-dot"></span><span>💻 工程官</span>
+                <span class="wings-role-dot"></span><svg class="wings-ico" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-settings"></use></svg><span>工程官</span>
+              </button>
+              <span id="wings-custom-personas-slot" class="wings-custom-personas-slot"></span>
+              <button type="button" id="wings-persona-manage-btn" class="wings-role-pill wings-persona-add-btn" title="管理自定义角色 Persona">
+                <svg class="wings-ico" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-persona"></use></svg><span>角色</span>
               </button>
             </div>
             <div class="wings-topbar-right">
+              <span id="wings-owlet-live-pill" class="wings-owlet-live-pill" data-owlet-state="idle" role="status" aria-live="polite">待命中</span>
               <span id="dots-active-title" class="wings-active-crumb" hidden></span>
               <span id="dots-active-meta" class="dots-badges"></span>
               <button type="button" id="dots-btn-clear-taint" class="wings-btn soft-warn small" hidden>已确认外部内容安全</button>
@@ -141,7 +163,7 @@
                 </svg>
               </button>
               <button type="button" id="wings-open-artifacts-btn" class="wings-btn ghost small" title="查看文件与待确认事项">
-                <span>📂</span><span class="wings-btn-lbl"> 文件与确认</span>
+                <svg class="wings-ico" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-folder"></use></svg><span class="wings-btn-lbl"> 文件与确认</span>
               </button>
               <button type="button" id="wings-android-native-btn" class="wings-icon-btn" title="手机本机内核与系统权限" aria-label="手机设置与权限" hidden>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -150,6 +172,8 @@
               </button>
             </div>
           </header>
+          <div id="wings-mobile-status-strip" class="wings-mobile-status-strip" aria-label="当前任务与状态摘要"></div>
+          <div id="wings-onboarding-bar" class="wings-onboarding-bar" hidden></div>
           <!-- Spacious Conversation Stream / Welcome Cards + Smart Scroll Anchor -->
           <div class="wings-stream-wrap">
             <div id="dots-stream" class="dots-stream" aria-live="polite">
@@ -241,28 +265,29 @@
           </div>
           <!-- Gemini-Style Ultra-Clean Composer: Airy, Never Blocks Stream Above -->
           <form id="dots-composer" class="dots-composer">
+            <div id="wings-inline-mention-menu" class="wings-inline-menu" role="listbox" aria-label="快捷指令与素材引用" hidden></div>
             <!-- Attachment Chips (uploaded into read-only sources/ on send) -->
             <div id="wings-attach-chips" class="wings-attach-chips" hidden></div>
             <!-- Auto-Growing Clean Input -->
             <textarea
               id="dots-input"
               rows="1"
-              placeholder="问点什么（Enter 发送，Shift + Enter 换行），或直接拖入笔记 / Markdown 文件..."
+              placeholder="问点什么（Enter 发送，Shift + Enter 换行；输入 / 呼出指令，@ 引用素材，⌘K 全局搜索）..."
             ></textarea>
             <!-- Single Airy Bottom Toolbar -->
             <div class="wings-composer-foot">
               <div class="wings-composer-left">
-                <input id="wings-file-input" type="file" accept=".md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.log,.rst" multiple hidden />
-                <button type="button" id="wings-attach-btn" class="wings-tool-btn" title="添加本地资料到只读 sources/ 目录（最大 512KB/文件，支持拖入）">📎<span class="wings-btn-lbl"> 添素材</span></button>
+                <input id="wings-file-input" type="file" accept=".md,.markdown,.txt,.csv,.tsv,.json,.yaml,.yml,.log,.rst,.docx,.xlsx,.pptx,.eml,.srt" multiple hidden />
+                <button type="button" id="wings-attach-btn" class="wings-tool-btn" title="添加本地资料到只读 sources/ 目录（支持 Word/Excel/PPT/EML/SRT/MD，支持拖入）"><svg class="wings-ico" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-attach"></use></svg><span class="wings-btn-lbl"> 添素材</span></button>
                 <span class="wings-divider" aria-hidden="true"></span>
                 <!-- Thinking Effort Segmented Control -->
                 <div class="wings-effort-seg" role="radiogroup" aria-label="思考强度">
-                  <button type="button" class="wings-effort-btn" data-effort="low" aria-pressed="false" title="快速直接回复">⚡<span class="wings-effort-lbl"> 快速</span></button>
-                  <button type="button" class="wings-effort-btn active" data-effort="medium" aria-pressed="true" title="速度与质量均衡">⚖️<span class="wings-effort-lbl"> 均衡</span></button>
-                  <button type="button" class="wings-effort-btn" data-effort="high" aria-pressed="false" title="深度思考、严谨拆解与详尽汇总">🧠<span class="wings-effort-lbl"> 深度</span></button>
+                  <button type="button" class="wings-effort-btn" data-effort="low" aria-pressed="false" title="快速直接回复"><svg class="wings-ico" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-bolt"></use></svg><span class="wings-effort-lbl"> 快速</span></button>
+                  <button type="button" class="wings-effort-btn active" data-effort="medium" aria-pressed="true" title="速度与质量均衡"><svg class="wings-ico" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-scale"></use></svg><span class="wings-effort-lbl"> 均衡</span></button>
+                  <button type="button" class="wings-effort-btn" data-effort="high" aria-pressed="false" title="深度思考、严谨拆解与详尽汇总"><svg class="wings-ico" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-brain"></use></svg><span class="wings-effort-lbl"> 深度</span></button>
                 </div>
                 <button type="button" id="wings-more-btn" class="wings-tool-btn" title="打开高级设置窗口（读写权限、工作目录、改稿口径与外发范围）">
-                  <span>⚙️<span class="wings-btn-lbl"> 高级</span></span>
+                  <span><svg class="wings-ico" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-settings"></use></svg><span class="wings-btn-lbl"> 高级</span></span>
                   <span id="wings-more-badge" class="wings-more-badge" hidden></span>
                 </button>
               </div>
@@ -507,6 +532,74 @@
         </div>
         <div id="dots-memories" class="wings-mem-grid">
           <div class="dots-empty">还没有记录偏好，聊几句工作习惯后就会自动记住。</div>
+        </div>
+      </section>
+      <!-- VIEW 5: 双栏证据与修订工作室 (C07 UI + C08 Red-Team) -->
+      <section class="wings-view" data-view-panel="evidence" id="wings-evidence-studio" data-mobile-pane="draft" aria-label="双栏证据与修订工作室">
+        <div class="wings-page-head wings-studio-head">
+          <div>
+            <h2>双栏证据与修订工作室</h2>
+            <p class="wings-sub">左栏查阅草稿与行内引用、发起只读红队挑刺与可回滚修订；右栏实时联动冻结原文与 Truth Seal 真相验真印章。</p>
+          </div>
+          <div class="wings-studio-toolbar">
+            <select id="wings-studio-draft-select" class="wings-studio-select" aria-label="选择交付草稿">
+              <option value="">请先选择或创建对话任务</option>
+            </select>
+            <button type="button" id="wings-studio-verify-btn" class="wings-btn ghost small">
+              <svg class="wings-ico" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-verified"></use></svg> 立即验真
+            </button>
+            <button type="button" id="wings-studio-redteam-btn" class="wings-btn ghost small">
+              <svg class="wings-ico" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-redteam"></use></svg> 只读红队挑刺
+            </button>
+            <div class="wings-studio-export-group">
+              <select id="wings-studio-export-format" class="wings-studio-select" aria-label="选择导出格式"></select>
+              <label class="wings-studio-strip-chk">
+                <input type="checkbox" id="wings-studio-strip-citations" />
+                <span>去引用</span>
+              </label>
+              <button type="button" id="wings-studio-export-btn" class="wings-btn primary small">
+                <svg class="wings-ico" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-export"></use></svg> 导出
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="wings-studio-mobile-tabs" role="tablist" aria-label="移动端双栏切换">
+          <button type="button" class="wings-btn ghost small active" data-studio-pane-tab="draft" role="tab" aria-selected="true">草稿与修订</button>
+          <button type="button" class="wings-btn ghost small" data-studio-pane-tab="evidence" role="tab" aria-selected="false">原文与印章</button>
+        </div>
+        <div class="wings-studio-grid">
+          <div class="wings-studio-col wings-studio-col-draft">
+            <div class="wings-card-panel wings-studio-card">
+              <div class="wings-panel-head">
+                <strong>交付草稿与引用溯源</strong>
+                <div id="wings-studio-snapshots" class="wings-studio-snapshots"></div>
+              </div>
+              <div id="wings-studio-draft-pane" class="wings-studio-draft-pane">
+                <div class="dots-empty">当前任务暂无草稿，请先在对话页生成草稿或运行 30 秒免 Key 沙盒。</div>
+              </div>
+            </div>
+            <div class="wings-card-panel wings-studio-card">
+              <div class="wings-panel-head">
+                <strong>只读红队挑刺官（零写沙箱 · 独立预算）</strong>
+              </div>
+              <div id="wings-studio-redteam-box" class="wings-studio-redteam-box">
+                <div class="dots-empty">点击「只读红队挑刺」对当前草稿执行零写权限证据与逻辑审校。</div>
+              </div>
+            </div>
+          </div>
+          <div class="wings-studio-col wings-studio-col-evidence">
+            <div id="wings-studio-seal-box" class="wings-studio-seal-box">
+              <div class="dots-empty">点击「立即验真」生成 Truth Seal 量化印章。</div>
+            </div>
+            <div class="wings-card-panel wings-studio-card">
+              <div class="wings-panel-head">
+                <strong>冻结原文锚点对照</strong>
+              </div>
+              <div id="wings-studio-source-pane" class="wings-studio-source-pane">
+                <div class="dots-empty">点击左栏草稿中的任意引用徽章，即可在此联动高亮冻结原文片段、行号与 @short_hash。</div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </div>
@@ -1063,21 +1156,93 @@
       </div>
       <footer class="wings-radar-foot">
         <span id="wings-radar-status-msg" class="wings-sub">侧栏轻贴 · 不打扰聊天</span>
-        <button type="button" id="wings-radar-open-yesterday" class="wings-btn ghost small">📊 昨日复盘 →</button>
+        <button type="button" id="wings-radar-open-yesterday" class="wings-btn ghost small">昨日复盘 →</button>
       </footer>
     </aside>
+    <!-- 7. Global Cmd/Ctrl+K Command Palette (C04) -->
+    <div id="wings-cmd-palette" class="wings-cmd-backdrop" role="dialog" aria-modal="true" aria-label="全局命令面板" data-open="false" hidden>
+      <div class="wings-cmd-box">
+        <div class="wings-cmd-search-row">
+          <svg class="wings-ico" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><use href="/static/icons.svg#ico-search"></use></svg>
+          <input id="wings-cmd-input" type="search" placeholder="搜索任务、配方、证据工作室、红队挑刺或设置..." autocomplete="off" />
+          <kbd class="wings-cmd-kbd">ESC</kbd>
+        </div>
+        <div id="wings-cmd-list" class="wings-cmd-list" role="listbox" aria-label="匹配指令"></div>
+      </div>
+    </div>
+    <!-- 8. 30s Keyless Sandbox & 5-Attack Anti-Poisoning Live Arena Dialog (C02 UI) -->
+    <dialog id="wings-sandbox-dialog" class="wings-modal" aria-labelledby="wings-sandbox-title">
+      <div class="wings-modal-card">
+        <header class="wings-modal-head">
+          <div>
+            <h3 id="wings-sandbox-title">30 秒免 Key 沙盒与防投毒实弹靶场</h3>
+            <p class="wings-sub">完全离线运行于独立隔离域，绝不触碰真实任务与真实记忆，支持一键无痕清空。</p>
+          </div>
+          <button type="button" id="wings-sandbox-close" class="wings-icon-close" aria-label="关闭沙盒窗口">✕</button>
+        </header>
+        <div id="wings-sandbox-acts" class="wings-sandbox-acts"></div>
+        <div class="wings-sandbox-actions">
+          <button type="button" id="wings-sandbox-run-all" class="wings-btn primary small">一键连演三幕剧场</button>
+          <button type="button" id="wings-sandbox-run-arena" class="wings-btn ghost small">运行 A1–A5 防投毒靶场</button>
+          <button type="button" id="wings-sandbox-reset" class="wings-btn danger-soft small">一键无痕清空</button>
+        </div>
+        <div id="wings-sandbox-result" class="wings-sandbox-result">
+          <div class="dots-empty">无需 API Key 即可点击上方按钮实测控制面真实验真与防投毒拦截。</div>
+        </div>
+      </div>
+    </dialog>
+    <!-- 9. Custom Persona Manager Dialog (C04) -->
+    <dialog id="wings-persona-dialog" class="wings-modal" aria-labelledby="wings-persona-title">
+      <div class="wings-modal-card">
+        <header class="wings-modal-head">
+          <div>
+            <h3 id="wings-persona-title">自定义角色（Persona）管理</h3>
+            <p class="wings-sub">自定义角色仅调整风格与角色指导，绝不放宽 L0–L3 安全门禁或粘性污点隔离。</p>
+          </div>
+          <button type="button" id="wings-persona-close" class="wings-icon-close" aria-label="关闭角色管理">✕</button>
+        </header>
+        <div id="wings-persona-list" class="wings-persona-list"></div>
+        <form id="wings-persona-form" class="wings-modal-form">
+          <div class="wings-form-grid">
+            <label>
+              <span>角色 ID（小写字母/数字）</span>
+              <input name="persona_id" type="text" required placeholder="如：legal_review" />
+            </label>
+            <label>
+              <span>显示名称</span>
+              <input name="name" type="text" required placeholder="如：法务审校" />
+            </label>
+            <label>
+              <span>默认思考强度</span>
+              <select name="default_effort">
+                <option value="low">快速 (low)</option>
+                <option value="medium" selected>均衡 (medium)</option>
+                <option value="high">深度 (high)</option>
+              </select>
+            </label>
+            <label>
+              <span>简介（可选）</span>
+              <input name="description" type="text" placeholder="专注合同条款风险提示" />
+            </label>
+            <label class="wings-span-2">
+              <span>风格与角色指导（不超过 2000 字符，严禁包含密钥）</span>
+              <textarea name="system_guidance" rows="3" required maxlength="2000" placeholder="例如：逐条检查义务、违约责任与截止日期，所有结论附原文锚点引用。"></textarea>
+            </label>
+          </div>
+          <div class="wings-modal-actions">
+            <button type="submit" class="wings-btn primary small">保存自定义角色</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+    <!-- 10. Non-blocking Toast + Undo Notification Stack (C04) -->
+    <div id="wings-toast-stack" class="wings-toast-stack" aria-live="polite" aria-atomic="false"></div>
   </section>
   {% if android_preview %}
-  <script>
-    window.DaeWingsNative = { isAndroidApp: function () { return true; }, getMode: function () { return "standalone"; },
-      openSettings: function () {
-        try { window.parent.postMessage({ type: "daewings_preview_open_settings" }, window.location.origin); } catch (_e) {} },
-      setTheme: function (theme) {
-        try { window.parent.postMessage({ type: "daewings_preview_theme", theme: theme }, window.location.origin); } catch (_e) {}
-      } };
-</script>
+  <script src="/static/js/android_preview_bridge.js?v=wings-p8-1" data-preview-channel="daewings_preview_open_settings" data-preview-theme-channel="daewings_preview_theme"></script>
   {% endif %}
   <script src="/static/wings-md.js?v=wings-p6-4"></script>
-  <script src="/static/dots.js?v=wings-p6-4"></script>
+  <script src="/static/dots.js?v=wings-p8-1"></script>
+  <script type="module" src="/static/js/app.js?v=wings-p8-1"></script>
 </body>
 </html>

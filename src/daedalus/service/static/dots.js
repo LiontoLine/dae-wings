@@ -1126,6 +1126,60 @@
   if (typeof module !== "undefined" && module.exports) { module.exports = exportsObj;
     return; }
   root.DotsUI = exportsObj;
+  function clearNode(node) {
+    if (!node) return;
+    if (typeof node.replaceChildren === "function") { node.replaceChildren(); return; }
+    while (node.firstChild) node.removeChild(node.firstChild);
+    if (Array.isArray(node.children)) node.children.length = 0;
+    if ("textContent" in node) node.textContent = "";
+  }
+  function sanitizeMarkupElement(srcNode, targetDoc) {
+    if (!srcNode) return null;
+    if (srcNode.nodeType === 3) return targetDoc.createTextNode(srcNode.nodeValue || "");
+    if (srcNode.nodeType !== 1) return null;
+    var tag = String(srcNode.tagName || "").toLowerCase();
+    if (tag === "script" || tag === "iframe" || tag === "object" || tag === "embed" || tag === "base" || tag === "meta") return null;
+    var clone = targetDoc.createElement(tag);
+    var attrs = srcNode.attributes ? Array.prototype.slice.call(srcNode.attributes) : [];
+    for (var i = 0; i < attrs.length; i++) {
+      var an = attrs[i].name;
+      var al = String(an || "").toLowerCase();
+      var av = String(attrs[i].value || "");
+      if (al.indexOf("on") === 0 || al === "srcdoc") continue;
+      if (al === "href" || al === "src" || al === "action" || al === "formaction") {
+        var trimmed = av.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+        var low = trimmed.toLowerCase();
+        if (low.indexOf("javascript:") === 0 || low.indexOf("vbscript:") === 0 || low.indexOf("data:text/html") === 0 || trimmed.indexOf("//") === 0) continue;
+      }
+      clone.setAttribute(an, av);
+    }
+    var kids = srcNode.childNodes ? Array.prototype.slice.call(srcNode.childNodes) : [];
+    for (var j = 0; j < kids.length; j++) {
+      var ck = sanitizeMarkupElement(kids[j], targetDoc);
+      if (ck) clone.appendChild(ck);
+    }
+    return clone;
+  }
+  function mountSafeMarkup(node, html) {
+    if (!node) return;
+    var markup = String(html || "");
+    if (!markup) { clearNode(node); return; }
+    if (typeof DOMParser === "function" && typeof document !== "undefined") {
+      var parsed = new DOMParser().parseFromString(markup, "text/html");
+      var frag = document.createDocumentFragment();
+      if (parsed && parsed.body) {
+        var nodes = Array.prototype.slice.call(parsed.body.childNodes);
+        for (var i = 0; i < nodes.length; i++) {
+          var clean = sanitizeMarkupElement(nodes[i], document);
+          if (clean) frag.appendChild(clean);
+        }
+      }
+      clearNode(node);
+      node.appendChild(frag);
+      return;
+    }
+    node.innerHTML = markup;
+  }
   function triggerDownload(filename, content) { var blob = new Blob([String(content || "")], { type: "text/markdown;charset=utf-8" });
     var url = URL.createObjectURL(blob);
     var a = document.createElement("a");
@@ -1157,7 +1211,8 @@
     var elStream = document.getElementById("dots-stream");
     var elJumpBottom = document.getElementById("wings-scroll-bottom-btn");
     var btnSend = document.getElementById("dots-send");
-    var initialWelcomeHtml = elStream.innerHTML;
+    var initialWelcomeNode = document.getElementById("wings-welcome");
+    var initialWelcomeClone = initialWelcomeNode && typeof initialWelcomeNode.cloneNode === "function" ? initialWelcomeNode.cloneNode(true) : null;
     var elTitle = document.getElementById("dots-active-title");
     var elMeta = document.getElementById("dots-active-meta");
     var elApprovals = document.getElementById("dots-approvals");
@@ -1392,11 +1447,11 @@
       void btnSend.offsetWidth;
       btnSend.classList.add("is-wing-spread");
       wingSpreadTimer = setTimeout(function () { btnSend.classList.remove("is-wing-spread"); }, 260); }
-    function renderAttachmentChips() { if (!state.attachments.length) { elAttachChips.innerHTML = "";
+    function renderAttachmentChips() { if (!state.attachments.length) { clearNode(elAttachChips);
         elAttachChips.hidden = true;
         return; }
       elAttachChips.hidden = false;
-      elAttachChips.innerHTML = state.attachments.map(function (att, idx) { var st = att.status || "pending";
+      mountSafeMarkup(elAttachChips, state.attachments.map(function (att, idx) { var st = att.status || "pending";
           var stateBadge = st === "ingested"
               ? '<span class="wings-attach-state">✓ 已入库 · 只读' + (att.shortHash ? " @" + esc(att.shortHash) : "") + "</span>"
               : st === "uploading"
@@ -1410,7 +1465,7 @@
           var magnetClass = att.justAdded ? " is-magnet-in" : "";
           att.justAdded = false;
           return ('<span class="wings-attach-chip is-' + esc(st) + magnetClass + '">📎 ' + esc(att.name) + " (" +
-            esc(formatBytes(att.size)) + ") " + stateBadge + retryBtn + ' <button type="button" data-remove-attach="' + idx + '" aria-label="移除">✕</button></span>'); }).join(""); }
+            esc(formatBytes(att.size)) + ") " + stateBadge + retryBtn + ' <button type="button" data-remove-attach="' + idx + '" aria-label="移除">✕</button></span>'); }).join("")); }
     function enqueueSourceFiles(fileList) { var files = Array.prototype.slice.call(fileList || []).slice(0, 10);
       files.forEach(function (file) { if (file.size > 512000) { state.attachments.push({ name: file.name, size: file.size,
             content: "", status: "failed", error: "超过 512KB 上限", uploadedSource: null, shortHash: "", justAdded: true, });
@@ -1525,6 +1580,7 @@
           state.activeModelBaseUrl = (picked && picked.base_url) || "";
           state.activeModelFormat = (picked && picked.api_format) || "";
           var hasModel = Boolean(picked && picked.model);
+          try { if (typeof CustomEvent === "function" && typeof root.dispatchEvent === "function") { root.dispatchEvent(new CustomEvent("daewings:model-status", { detail: { hasModel: hasModel, picked: picked } })); } } catch (_mErr) {}
           var isReady = Boolean(hasModel && (picked.key_set || picked.loopback));
           if (dot) dot.className = "wings-model-dot" + (isReady ? " ready" : "");
           if (lbl) { lbl.textContent = isReady
@@ -1532,9 +1588,9 @@
               : hasModel
                 ? picked.model + " · 待填密钥"
                 : "未配置模型 · 点此连接"; }
-          if (activeBox) { activeBox.innerHTML = hasModel
+          if (activeBox) { mountSafeMarkup(activeBox, hasModel
               ? "<strong>当前配置：</strong>" + esc(picked.model) + " <span class='mono'>(" + esc(picked.base_url || "") + ")</span> · " + esc(picked.key || picked.source || "")
-              : "尚未配置可用模型连接，填写下方信息并测试连通即可开始真实对话。"; }
+              : "尚未配置可用模型连接，填写下方信息并测试连通即可开始真实对话。"); }
           var egress = formatEgressBadge(picked);
           var egressBadge = document.getElementById("wings-egress-badge");
           var egressNote = document.getElementById("wings-model-egress-note");
@@ -1552,17 +1608,17 @@
       var datalist = document.getElementById("wings-m-model-datalist");
       var picker = document.getElementById("wings-m-model-picker");
       var input = document.getElementById("wings-m-model");
-      if (datalist) { datalist.innerHTML = state.discoveredModels.map(function (m) { var id = typeof m === "string" ? m : m.id;
-            return '<option value="' + esc(id) + '"></option>'; }).join(""); }
+      if (datalist) { mountSafeMarkup(datalist, state.discoveredModels.map(function (m) { var id = typeof m === "string" ? m : m.id;
+            return '<option value="' + esc(id) + '"></option>'; }).join("")); }
       if (!picker) return;
-      if (!state.discoveredModels.length) { picker.innerHTML = "";
+      if (!state.discoveredModels.length) { clearNode(picker);
         picker.hidden = true;
         return; }
       var curVal = input ? input.value.trim() : "";
-      picker.innerHTML = '<option value="">— 从已识别的 ' + state.discoveredModels.length + " 个模型中选择 —</option>" + state.discoveredModels.map(function (m) { var id = typeof m === "string" ? m : m.id;
+      mountSafeMarkup(picker, '<option value="">— 从已识别的 ' + state.discoveredModels.length + " 个模型中选择 —</option>" + state.discoveredModels.map(function (m) { var id = typeof m === "string" ? m : m.id;
             var label = typeof m === "string" ? m : m.name && m.name !== m.id ? m.id + " · " + m.name : m.id;
             var selected = curVal && curVal === id ? " selected" : "";
-            return '<option value="' + esc(id) + '"' + selected + ">" + esc(label) + "</option>"; }).join("");
+            return '<option value="' + esc(id) + '"' + selected + ">" + esc(label) + "</option>"; }).join(""));
       picker.hidden = false;
       if (input && !curVal) { var firstId = typeof state.discoveredModels[0] === "string"
             ? state.discoveredModels[0]
@@ -1586,8 +1642,8 @@
           state.providerCatalog = providers;
           var sel = document.getElementById("wings-m-provider");
           if (!sel || !providers.length) return;
-          sel.innerHTML = providers.map(function (p) { var grp = p.group ? "[" + p.group + "] " : "";
-              return ('<option value="' + esc(p.id || p.provider) + '">' + esc(grp + (p.label || p.name || p.id)) + "</option>"); }).join("");
+          mountSafeMarkup(sel, providers.map(function (p) { var grp = p.group ? "[" + p.group + "] " : "";
+              return ('<option value="' + esc(p.id || p.provider) + '">' + esc(grp + (p.label || p.name || p.id)) + "</option>"); }).join(""));
           prefillModelFormFromActive(); }).catch(function () { /* keep default custom option */ }); }
     function openModelDialog() { Promise.resolve(refreshModelStatus()).then(function () { return state.providerCatalog.length ? null : loadProviderCatalog(); }).then(function () {
           prefillModelFormFromActive(); });
@@ -1680,14 +1736,14 @@
       state.liveTaskEvents = [];
       state.liveTaskHeadline = ""; }
     function upsertLiveTaskCard(evt, settleAfter) { var welcome = elStream.querySelector(".wings-welcome, .dots-empty");
-      if (welcome) elStream.innerHTML = "";
+      if (welcome) clearNode(elStream);
       if (evt) state.liveTaskEvents.push(evt);
       var summary = summarizeTaskRun(state.liveTaskEvents, { role: state.activeRole });
       var headlineChanged = summary.headline !== state.liveTaskHeadline;
       state.liveTaskHeadline = summary.headline;
       var card = elStream.querySelector('[data-live-task="true"]');
       if (!card) { var wrap = document.createElement("div");
-        wrap.innerHTML = renderTaskCard(summary, { live: !settleAfter, animateStatus: false, morphFinish: Boolean(settleAfter && summary.isDeliverable), });
+        mountSafeMarkup(wrap, renderTaskCard(summary, { live: !settleAfter, animateStatus: false, morphFinish: Boolean(settleAfter && summary.isDeliverable), }));
         card = wrap.firstElementChild;
         if (card) elStream.appendChild(card); } else { var logDetails = card.querySelector(".wings-task-details");
         var keepOpen = Boolean(logDetails && logDetails.open);
@@ -1695,7 +1751,7 @@
         var shouldMorph = Boolean(settleAfter && summary.isDeliverable && !wasDeliverable);
         card.className = "wings-task-card phase-" + summary.phase + (summary.isDeliverable ? " is-deliverable" : "") + (shouldMorph ? " is-morph-finish" : "");
         if (summary.lastSeq) card.dataset.seq = String(summary.lastSeq);
-        card.innerHTML = renderTaskCardInner(summary, { animateStatus: headlineChanged, keepLogOpen: keepOpen, });
+        mountSafeMarkup(card, renderTaskCardInner(summary, { animateStatus: headlineChanged, keepLogOpen: keepOpen, }));
         if (shouldMorph) { (function (morphEl) { setTimeout(function () { morphEl.classList.remove("is-morph-finish"); }, 220); })(card); }
         if (settleAfter) card.removeAttribute("data-live-task"); }
       if (settleAfter) { state.liveTaskEvents = [];
@@ -1717,11 +1773,11 @@
           pill.textContent = resolved.pillText; }
         if (resolved.settled) { if (actWrap) actWrap.hidden = true;
           if (resBox) { resBox.hidden = false;
-            resBox.innerHTML = resolved.resultHtml; } } }); }
+            mountSafeMarkup(resBox, resolved.resultHtml); } } }); }
     function appendStandaloneEventNode(evt) { var welcome = elStream.querySelector(".wings-welcome, .dots-empty");
-      if (welcome) elStream.innerHTML = "";
+      if (welcome) clearNode(elStream);
       var wrapper = document.createElement("div");
-      wrapper.innerHTML = renderTimelineEvent(evt, getProactiveStateSnapshot());
+      mountSafeMarkup(wrapper, renderTimelineEvent(evt, getProactiveStateSnapshot()));
       var isFreshUser = evt && evt.type === "user_message" && state.justSentAt && Date.now() - state.justSentAt < 3500;
       if (isFreshUser) state.justSentAt = 0;
       while (wrapper.firstElementChild) { var node = wrapper.firstElementChild;
@@ -1762,7 +1818,7 @@
         "mission_steered", "approval_parked", "approval_approved", "approval_rejected", "approved_tool_executed",
         "memory_auto_updated", "delivery_verified", "proactive_opportunities", "commitment_reminder_delivered",
         "commitment_reminder_unavailable", "commitment_reminder_failed", "session_finished", "session_failed", "mission_paused",
-        "mission_resumed", "mission_cancelled", "mission_recovered", "taint_cleared", "trigger_fired",].forEach(function (evName) { es.addEventListener(evName, function (ev) { try { var data = JSON.parse(ev.data);
+        "mission_resumed", "mission_cancelled", "mission_recovered", "taint_cleared", "trigger_fired", "model_thinking", "verification_started", "redteam_started",].forEach(function (evName) { es.addEventListener(evName, function (ev) { try { var data = JSON.parse(ev.data);
             var seq = Number(data.seq || ev.lastEventId || 0);
             if (seq <= state.lastSeq) return;
             state.lastSeq = seq;
@@ -1779,6 +1835,7 @@
                 if (state.source === es) state.source = null; } else if (evName === "approval_parked") {
                 elComposerStatus.textContent = "等你确认 · 查看右侧抽屉动作"; } } else if (evName === "preference_save_skipped") { if (elComposerStatus) { elComposerStatus.textContent = "⚠️ 长期偏好未能保存（记忆空间已满或异常，对话不受影响）"; } }
             applyStreamEvent({ seq: seq, type: evName, payload: data });
+            try { if (typeof CustomEvent === "function" && typeof root.dispatchEvent === "function") { root.dispatchEvent(new CustomEvent("daewings:sse", { detail: { seq: seq, type: evName, payload: data, mission_id: missionId } })); } } catch (_evErr) {}
             if (evName === "approval_parked") { setDrawerOpen(true, "approvals"); }
             if (evName === "approval_parked" || evName === "session_finished" || evName === "session_failed" || evName === "approval_approved" || evName === "approval_rejected" || evName === "memory_auto_updated") { refreshMissions();
               refreshApprovals();
@@ -1812,7 +1869,7 @@
     function clearDrawerPreviews() { state.activeFilePath = "";
       state.activeFileContent = "";
       if (elPreviewWrap) elPreviewWrap.hidden = true;
-      if (elPreview) elPreview.innerHTML = "";
+      if (elPreview) clearNode(elPreview);
       if (elPreviewName) elPreviewName.textContent = "";
       if (elFileObsidian) elFileObsidian.hidden = true;
       closeCitationPreview(false); }
@@ -1943,19 +2000,72 @@
       shell.dataset.busy = "false";
       elTitle.hidden = true;
       elTitle.textContent = "";
-      elMeta.innerHTML = "";
+      clearNode(elMeta);
       btnPause.hidden = true;
       btnClearTaint.hidden = true;
       if (elRevisionBar) elRevisionBar.hidden = true;
       if (elSavePrefCheck) elSavePrefCheck.checked = false;
       clearDrawerPreviews();
-      if (elFilesList) elFilesList.innerHTML = '<div class="dots-empty">本次对话还没有生成文件。</div>';
+      if (elFilesList) mountSafeMarkup(elFilesList, '<div class="dots-empty">本次对话还没有生成文件。</div>');
       syncMissionScopeInputs(null);
-      elStream.innerHTML = initialWelcomeHtml;
+      clearNode(elStream); if (initialWelcomeClone && typeof initialWelcomeClone.cloneNode === "function") { elStream.appendChild(initialWelcomeClone.cloneNode(true)); }
       mascotState.comboCount = 0;
       closeMascotBubble();
-      bindWelcomeMascotParallax();
-      elMissions.innerHTML = renderMissionList(state.missions, "");
+      root.DotsBridge = {
+      getState: function () {
+        return {
+          activeMissionId: state.activeMissionId,
+          activeView: state.activeView,
+          activeRole: state.activeRole,
+          missions: state.missions.slice(),
+          workspaceFiles: state.workspaceFiles.slice(),
+          activeFilePath: state.activeFilePath,
+          hasConfiguredModel: Boolean(state.activeModelConfig && state.activeModelConfig.model),
+        };
+      },
+      switchView: function (viewName) { switchView(viewName); },
+      openMission: function (missionId) {
+        if (!missionId) return;
+        state.activeMissionId = missionId;
+        switchView("chat");
+        loadMissionDetail(missionId, false).then(function () { connectStream(missionId); });
+      },
+      newChat: function () {
+        var btn = document.getElementById("dots-toggle-new");
+        if (btn) btn.click();
+      },
+      openModelDialog: function () {
+        var btn = document.getElementById("wings-model-open");
+        if (btn) btn.click();
+      },
+      openDrawer: function (tab) { setDrawerOpen(true, tab || "files"); },
+      openAdvTab: function (tab) {
+        var btn = document.querySelector('[data-open-adv="' + tab + '"]') || document.getElementById("wings-more-btn");
+        if (btn) btn.click();
+      },
+      openArtifact: function (relPath) {
+        if (!state.activeMissionId || !relPath) return;
+        setDrawerOpen(true, "files");
+        openWorkspaceFile(state.activeMissionId, relPath);
+      },
+      setRole: function (roleId) {
+        state.activeRole = String(roleId || "general");
+        var inp = document.getElementById("dots-input");
+        if (inp && ROLE_HINTS[state.activeRole]) inp.placeholder = ROLE_HINTS[state.activeRole];
+      },
+      insertPrompt: function (snippet) {
+        var inp = document.getElementById("dots-input");
+        if (!inp) return;
+        var val = String(inp.value || "");
+        inp.value = val ? (val.endsWith(" ") || val.endsWith("\n") ? val + snippet : val + " " + snippet) : snippet;
+        if (typeof inp.focus === "function") inp.focus();
+      },
+      refreshMissions: function () { return refreshMissions(); },
+      refreshWorkspaceFiles: function (mid) { return refreshWorkspaceFiles(mid || state.activeMissionId); },
+      refreshModelStatus: function () { return refreshModelStatus(); },
+    };
+    bindWelcomeMascotParallax();
+      mountSafeMarkup(elMissions, renderMissionList(state.missions, ""));
       if (inputBox) inputBox.focus(); }
     function loadMissionDetail(missionId, keepStream) { if (!missionId) return Promise.resolve();
       var switchingMission = state.activeMissionId && state.activeMissionId !== missionId;
@@ -1967,24 +2077,25 @@
         shell.dataset.busy = detail.running_in_background ? "true" : "false";
         elTitle.hidden = false;
         elTitle.textContent = m.title || m.mission_id;
-        elMeta.innerHTML = detail.tainted
+        mountSafeMarkup(elMeta, detail.tainted
           ? '<span class="dots-pill warn" title="已读取外部网页，敏感操作会先征求你确认">🛡️ 已隔离外部内容</span>'
-          : "";
+          : "");
         btnPause.hidden = m.status !== "RUNNING" && m.status !== "WAITING_EVENT";
         btnClearTaint.hidden = !detail.tainted;
         syncMissionScopeInputs(m);
-        elProgress.innerHTML = renderProgressCard(detail);
+        try { if (typeof CustomEvent === "function" && typeof root.dispatchEvent === "function") { root.dispatchEvent(new CustomEvent("daewings:mission-loaded", { detail: { mission: m, tainted: Boolean(detail.tainted), events: detail.events || [] } })); } } catch (_mlErr) {}
+        mountSafeMarkup(elProgress, renderProgressCard(detail));
         var evs = detail.events || [];
         if (!keepStream) { state.lastSeq = evs.length ? Number(evs[evs.length - 1].seq || 0) : 0;
           state.liveTaskEvents = [];
           state.liveTaskHeadline = "";
           if (evs.length) { var grouped = groupTimelineItems(evs, { role: state.activeRole });
-            elStream.innerHTML = grouped.map(function (item, idx) { if (item.kind === "task") { var isTailLive = !item.settled && idx === grouped.length - 1;
+            mountSafeMarkup(elStream, grouped.map(function (item, idx) { if (item.kind === "task") { var isTailLive = !item.settled && idx === grouped.length - 1;
                   if (isTailLive) { state.liveTaskEvents = item.events.slice();
                     state.liveTaskHeadline = item.summary.headline; }
                   return renderTaskCard(item.summary, { live: isTailLive }); }
-                return renderTimelineEvent(item.event, getProactiveStateSnapshot()); }).join("");
-            maybeFollowStream("initial"); } else { elStream.innerHTML = '<div class="dots-empty">会话已就绪，输入下一条指令即可开始推进。</div>'; }
+                return renderTimelineEvent(item.event, getProactiveStateSnapshot()); }).join(""));
+            maybeFollowStream("initial"); } else { mountSafeMarkup(elStream, '<div class="dots-empty">会话已就绪，输入下一条指令即可开始推进。</div>'); }
           if (detail.running_in_background || !isTerminalMissionStatus(m.status)) { connectStream(missionId); } else { closeStream(); } } else { evs.forEach(function (evt) { var seq = Number(evt.seq || 0);
             if (seq <= state.lastSeq) return;
             state.lastSeq = seq;
@@ -1997,17 +2108,17 @@
                 : ""; }
         var hasReplies = evs.some(function (e) { return e.type === "session_finished" && String((e.payload && e.payload.status) || "COMPLETED") === "COMPLETED"; });
         if (elRevisionBar) elRevisionBar.hidden = !hasReplies;
-        elMissions.innerHTML = renderMissionList(state.missions, state.activeMissionId);
+        mountSafeMarkup(elMissions, renderMissionList(state.missions, state.activeMissionId));
         refreshWorkspaceFiles(missionId); }); }
     function refreshWorkspaceFiles(missionId) { if (!missionId) return Promise.resolve();
       return api("/api/dots/missions/" + encodeURIComponent(missionId) + "/files").then(function (data) {
           state.workspaceFiles = data.files || [];
-          elFilesList.innerHTML = renderWorkspaceFiles(state.workspaceFiles, state.activeFilePath); }).catch(function () { elFilesList.innerHTML = '<div class="dots-empty">无法读取工作区文件列表。</div>'; }); }
+          mountSafeMarkup(elFilesList, renderWorkspaceFiles(state.workspaceFiles, state.activeFilePath)); }).catch(function () { mountSafeMarkup(elFilesList, '<div class="dots-empty">无法读取工作区文件列表。</div>'); }); }
     function refreshFileSnapshots(missionId, relPath) {
       if (!elFileHistoryBtn || !elFileHistoryBox) return;
       elFileHistoryBtn.hidden = true;
       elFileHistoryBox.hidden = true;
-      elFileHistoryBox.innerHTML = "";
+      clearNode(elFileHistoryBox);
       if (!missionId || !relPath) return;
       api("/api/dots/missions/" + encodeURIComponent(missionId) + "/snapshots?path=" + encodeURIComponent(relPath) + "&limit=20").then(function (res) {
         if (state.activeMissionId !== missionId || state.activeFilePath !== relPath) return;
@@ -2015,13 +2126,13 @@
         if (!snaps.length) return;
         elFileHistoryBtn.hidden = false;
         elFileHistoryBtn.textContent = "🕘 历史版本 (" + snaps.length + ")";
-        elFileHistoryBox.innerHTML = snaps.map(function (s) {
+        mountSafeMarkup(elFileHistoryBox, snaps.map(function (s) {
           var ts = String(s.created_at || "").replace("T", " ").replace("Z", "") || "历史快照";
           var desc = s.existed ? "回退到写入前内容" : "删除此新建文件（写入前不存在）";
           return ('<div class="dots-card"><div class="dots-card-head"><span class="mono">' + esc(s.snapshot_id) + '</span><span class="wings-sub">' + esc(ts) +
             '</span></div><div class="dots-card-actions"><span class="wings-sub">' + esc(desc) +
             '</span><button type="button" class="wings-btn ghost small" data-rollback-snap="' + esc(s.snapshot_id) + '">↩️ 恢复此版本</button></div></div>');
-        }).join("");
+        }).join(""));
       }).catch(function () {});
     }
     function openWorkspaceFile(relPath) { if (!state.activeMissionId || !relPath) return;
@@ -2032,23 +2143,23 @@
           if (elFileObsidian) { var safeFileObs = safeObsidianUri(data.obsidian_uri);
             if (safeFileObs) { elFileObsidian.href = safeFileObs;
               elFileObsidian.hidden = false; } else { elFileObsidian.hidden = true; } }
-          if (data.binary) { elPreview.innerHTML = '<div class="dots-empty">二进制文件，暂不支持文本预览。</div>'; } else if (data.is_markdown) { elPreview.innerHTML = renderMd(data.content || ""); } else {
-            elPreview.innerHTML = '<pre class="wings-step-pre">' + esc(data.content || "") + "</pre>"; }
+          if (data.binary) { mountSafeMarkup(elPreview, '<div class="dots-empty">二进制文件，暂不支持文本预览。</div>'); } else if (data.is_markdown) { mountSafeMarkup(elPreview, renderMd(data.content || "")); } else {
+            mountSafeMarkup(elPreview, '<pre class="wings-step-pre">' + esc(data.content || "") + "</pre>"); }
           if (elPreviewWrap && typeof elPreviewWrap.scrollIntoView === "function") { elPreviewWrap.scrollIntoView({ block: "nearest" }); }
           refreshWorkspaceFiles(state.activeMissionId);
           refreshFileSnapshots(state.activeMissionId, data.path || relPath); }).catch(function (err) { elPreviewWrap.hidden = false;
           elPreviewName.textContent = relPath;
           if (elFileHistoryBtn) elFileHistoryBtn.hidden = true;
           if (elFileHistoryBox) elFileHistoryBox.hidden = true;
-          elPreview.innerHTML = '<div class="dots-empty">读取失败：' + esc(err.message) + "</div>"; }); }
+          mountSafeMarkup(elPreview, '<div class="dots-empty">读取失败：' + esc(err.message) + "</div>"); }); }
     function syncTriggerMissionSelect() { var sel = document.getElementById("wings-trg-mission");
       if (!sel) return;
-      sel.innerHTML = state.missions.length
+      mountSafeMarkup(sel, state.missions.length
         ? state.missions.map(function (m) { return ('<option value="' + esc(m.mission_id) + '"' + (m.mission_id === state.activeMissionId ? " selected" : "") + ">" + esc(m.title || m.mission_id) + "</option>");
             }).join("")
-        : '<option value="">请先在对话页新建会话</option>'; }
+        : '<option value="">请先在对话页新建会话</option>'); }
     function refreshMissions() { return api("/api/dots/missions").then(function (data) { state.missions = data.missions || [];
-        elMissions.innerHTML = renderMissionList(state.missions, state.activeMissionId);
+        mountSafeMarkup(elMissions, renderMissionList(state.missions, state.activeMissionId));
         syncTriggerMissionSelect();
         refreshMascotHintNotice();
         if (state.activeMissionId) { var exists = state.missions.some(function (m) { return m.mission_id === state.activeMissionId; });
@@ -2075,7 +2186,7 @@
           navCount.hidden = pending === 0; }
         var drawerBadge = document.getElementById("wings-drawer-approvals-badge");
         if (drawerBadge) drawerBadge.textContent = String(pending);
-        elApprovals.innerHTML = renderApprovalCards(list, Boolean(pendingData.signature_enforced || recentData.signature_enforced));
+        mountSafeMarkup(elApprovals, renderApprovalCards(list, Boolean(pendingData.signature_enforced || recentData.signature_enforced)));
         if (pending > 0 && shell.dataset.initialOutbox) { shell.dataset.initialOutbox = "";
           setDrawerOpen(true, "approvals"); } }); }
     function refreshCommitments() { return api("/api/dots/commitments").then(function (data) { var allCmts = (data && data.commitments) || [];
@@ -2086,7 +2197,7 @@
           state.actionFeedbackByKey = fbMap;
           state.enabledChannels = (data && data.enabled_channels) || [];
           if (elCommitmentsSummary) { elCommitmentsSummary.textContent = state.commitments.length + " 项待办"; }
-          if (elCommitmentsList) { elCommitmentsList.innerHTML = renderCommitmentsPanel(allCmts); }
+          if (elCommitmentsList) { mountSafeMarkup(elCommitmentsList, renderCommitmentsPanel(allCmts)); }
           hydrateProactiveCards();
           refreshMascotHintNotice(); }).catch(function () { /* ignore offline */ }); }
     if (elCommitmentsList) { elCommitmentsList.addEventListener("click", function (ev) { var cmtBtn = ev.target.closest("[data-commitment-status]");
@@ -2106,7 +2217,7 @@
         if (q) { var hay = ((m.memory_key || "") + " " + (m.content || "") + " " + (m.layer || "")).toLowerCase();
           if (hay.indexOf(q) === -1) return false; }
         return true; });
-      elMemories.innerHTML = renderMemoryCards(filtered); }
+      mountSafeMarkup(elMemories, renderMemoryCards(filtered)); }
     function refreshMemories() { var layer = document.getElementById("dots-mem-layer-filter").value || "";
       var qs = layer ? "?layer=" + encodeURIComponent(layer) : "";
       return api("/api/dots/memories" + qs).then(function (data) { state.allMemories = data.memories || [];
@@ -2115,16 +2226,16 @@
         if (badge) { badge.textContent = String(state.allMemories.length);
           badge.hidden = state.allMemories.length === 0; }
         if (elMemSuggestions) { var sugHtml = renderMemorySuggestions(state.allMemories, state.promotionCandidates);
-          elMemSuggestions.innerHTML = sugHtml;
+          mountSafeMarkup(elMemSuggestions, sugHtml);
           elMemSuggestions.hidden = !sugHtml; }
-        if (elAboutPortrait) { elAboutPortrait.innerHTML = renderMemoryPortrait(state.allMemories); }
+        if (elAboutPortrait) { mountSafeMarkup(elAboutPortrait, renderMemoryPortrait(state.allMemories)); }
         renderFilteredMemories();
         refreshMascotHintNotice(); }); }
-    function refreshChannels() { return api("/api/dots/channels").then(function (data) { elChannels.innerHTML = renderChannels(data); }); }
-    function refreshConnectors() { return api("/api/dots/connectors").then(function (data) { if (elConnectors) elConnectors.innerHTML = renderConnectors(data); }); }
-    function refreshMcpServers() { return api("/api/dots/mcp/servers").then(function (data) { if (elMcpServersList) elMcpServersList.innerHTML = renderMcpServers(data); }); }
+    function refreshChannels() { return api("/api/dots/channels").then(function (data) { mountSafeMarkup(elChannels, renderChannels(data)); }); }
+    function refreshConnectors() { return api("/api/dots/connectors").then(function (data) { if (elConnectors) mountSafeMarkup(elConnectors, renderConnectors(data)); }); }
+    function refreshMcpServers() { return api("/api/dots/mcp/servers").then(function (data) { if (elMcpServersList) mountSafeMarkup(elMcpServersList, renderMcpServers(data)); }); }
     function refreshRecipes() { return api("/api/dots/recipes").then(function (data) { var list = (data && data.recipes) || [];
-      if (elRecipesList) elRecipesList.innerHTML = renderRecipesList(list);
+      if (elRecipesList) mountSafeMarkup(elRecipesList, renderRecipesList(list));
       if (elRecipesSummary) elRecipesSummary.textContent = list.length + " 套配方"; }); }
     function updateKillSwitchUI(ks, daemonRunning) { var active = Boolean(ks && ks.active);
       if (typeof daemonRunning === "boolean") { state.daemonRunning = daemonRunning; }
@@ -2158,7 +2269,7 @@
     function refreshTriggers() { return api("/api/dots/triggers").then(function (data) { var list = data.triggers || [];
         state.triggers = list;
         refreshMascotHintNotice();
-        elTriggersList.innerHTML = renderTriggersList(list);
+        mountSafeMarkup(elTriggersList, renderTriggersList(list));
         elTriggersSummary.textContent = list.length + " 条计划";
         var navTrg = document.getElementById("wings-nav-triggers-count");
         if (navTrg) { navTrg.textContent = String(list.length);
@@ -2185,8 +2296,8 @@
       if (elCiteBox) { elCiteBox.hidden = false;
         elCiteBox.classList.remove("is-exact"); }
       if (elCiteTitle) elCiteTitle.textContent = "📎 原文出处对照 · " + citePath;
-      if (elCiteMeta) elCiteMeta.innerHTML = '<span class="dots-pill">加载原文片段...</span>';
-      if (elCiteBody) elCiteBody.innerHTML = "";
+      if (elCiteMeta) mountSafeMarkup(elCiteMeta, '<span class="dots-pill">加载原文片段...</span>');
+      if (elCiteBody) clearNode(elCiteBody);
       if (elCiteObsidian) elCiteObsidian.hidden = true;
       if (elCiteSyncBtn) elCiteSyncBtn.hidden = true;
       state.lastCiteSnippet = null;
@@ -2196,14 +2307,14 @@
           var isExact = Boolean(!snip.version_changed && snip.heading && snip.heading_found === true && snip.heading_exact === true);
           if (elCiteBox) elCiteBox.classList.toggle("is-exact", isExact);
           if (elCiteTitle) { elCiteTitle.textContent = "📎 " + (snip.path || citePath) + (snip.heading ? " · #" + snip.heading : ""); }
-          if (elCiteMeta) elCiteMeta.innerHTML = renderSourceSnippetMeta(snip);
-          if (elCiteBody) { elCiteBody.innerHTML = renderSourceSnippetBody(snip);
+          if (elCiteMeta) mountSafeMarkup(elCiteMeta, renderSourceSnippetMeta(snip));
+          if (elCiteBody) { mountSafeMarkup(elCiteBody, renderSourceSnippetBody(snip));
             elCiteBody.scrollTop = 0; }
           if (elCiteSyncBtn) elCiteSyncBtn.hidden = !Boolean(snip.version_changed);
           if (elCiteObsidian) { var safeCiteObs = safeObsidianUri(snip.obsidian_uri);
             if (safeCiteObs) { elCiteObsidian.href = safeCiteObs;
               elCiteObsidian.hidden = false; } else { elCiteObsidian.hidden = true; } } }).catch(function (err) { if (reqSeq !== state.citeRequestSeq) return;
-          if (elCiteMeta) { elCiteMeta.innerHTML = '<span class="dots-pill bad">无法定位原文：' + esc(err.message) + "</span>"; } }); }
+          if (elCiteMeta) { mountSafeMarkup(elCiteMeta, '<span class="dots-pill bad">无法定位原文：' + esc(err.message) + "</span>"); } }); }
     function triggerStaleCitationSync(missionId, draftPath, sourcePath, heading, expectedHash) {
       if (!missionId || !draftPath || !sourcePath) return Promise.resolve();
       elComposerStatus.textContent = "正在按最新原文增量修订草稿 " + draftPath + "...";
@@ -2260,30 +2371,30 @@
         state.lastDailyReport = report || null;
         state.lastWorkBrief = brief || null;
         state.lastDigest = diag;
-        if (elBriefHero) { elBriefHero.innerHTML = renderBriefVisualHero(report, brief); }
+        if (elBriefHero) { mountSafeMarkup(elBriefHero, renderBriefVisualHero(report, brief)); }
         if (elBriefDayInput && report && report.day && elBriefDayInput.value !== report.day) { elBriefDayInput.value = report.day; }
         if (elBriefRadarTitle && report) { elBriefRadarTitle.textContent = (report.is_yesterday ? "🏆 昨日成果与进展 · " : "🏆 成果与进展 · ") + (report.day || ""); }
-        if (elBriefRadarBody) { elBriefRadarBody.innerHTML = renderDailyRadarReport(report); }
+        if (elBriefRadarBody) { mountSafeMarkup(elBriefRadarBody, renderDailyRadarReport(report)); }
         if (elBriefGapsDetails && brief && brief.summary) { var gapsN = Number(brief.summary.evidence_gaps_count || 0);
           var gapsSum = elBriefGapsDetails.querySelector("summary");
           if (gapsSum) gapsSum.textContent = "🔍 出处待核验提醒（" + gapsN + " 项）"; }
         if (elBriefSourcesDetails && brief && brief.summary) { var srcN = Number(brief.summary.changed_sources_count || 0);
           var srcSum = elBriefSourcesDetails.querySelector("summary");
           if (srcSum) srcSum.textContent = "📂 参考过的只读素材（" + srcN + " 份）"; }
-        elBriefKpis.innerHTML = renderWorkBriefKpis(brief);
-        if (elBriefDrafts) elBriefDrafts.innerHTML = renderWorkBriefDrafts(brief && brief.recent_drafts);
-        if (elBriefDecisions) elBriefDecisions.innerHTML = renderWorkBriefDecisions(brief && brief.pending_decisions);
-        if (elBriefGaps) elBriefGaps.innerHTML = renderWorkBriefGaps(brief && brief.evidence_gaps);
-        if (elBriefSources) elBriefSources.innerHTML = renderWorkBriefSources(brief && brief.changed_sources);
-        if (elBriefDiagKpis) elBriefDiagKpis.innerHTML = renderBriefKpis(diag);
+        mountSafeMarkup(elBriefKpis, renderWorkBriefKpis(brief));
+        if (elBriefDrafts) mountSafeMarkup(elBriefDrafts, renderWorkBriefDrafts(brief && brief.recent_drafts));
+        if (elBriefDecisions) mountSafeMarkup(elBriefDecisions, renderWorkBriefDecisions(brief && brief.pending_decisions));
+        if (elBriefGaps) mountSafeMarkup(elBriefGaps, renderWorkBriefGaps(brief && brief.evidence_gaps));
+        if (elBriefSources) mountSafeMarkup(elBriefSources, renderWorkBriefSources(brief && brief.changed_sources));
+        if (elBriefDiagKpis) mountSafeMarkup(elBriefDiagKpis, renderBriefKpis(diag));
         var pushNote = " · 点击展开运行指标";
         if (push && report) { if (report.push_status === "sent") { pushNote = " · 已推送工作复盘通知";
           } else if (report.push_status === "failed") { pushNote = " · 通知推送失败，请检查渠道配置"; } else { pushNote = " · 未启用通知渠道（未外发）"; } }
         elBriefMeta.textContent = brief ? (brief.day || (diag && diag.day) || "") + pushNote : "";
-        elBriefBody.innerHTML = diag ? renderMd(diag.rendered_summary || "") : '<div class="dots-empty">暂无诊断摘要。</div>'; }); }
+        mountSafeMarkup(elBriefBody, diag ? renderMd(diag.rendered_summary || "") : '<div class="dots-empty">暂无诊断摘要。</div>'); }); }
     function verifyCurrentMission() { if (!state.activeMissionId) return;
       api("/api/dots/missions/" + encodeURIComponent(state.activeMissionId) + "/verify", { method: "POST",
-        body: JSON.stringify({ auto_pause_on_drift: true, actor: "workbench_verifier" }), }).then(function (data) { elVerifyResult.innerHTML = renderVerificationReport(data.verification);
+        body: JSON.stringify({ auto_pause_on_drift: true, actor: "workbench_verifier" }), }).then(function (data) { mountSafeMarkup(elVerifyResult, renderVerificationReport(data.verification));
           elComposerStatus.textContent = "独立核验完成：" + statusLabel(data.verification.status);
           refreshMissions();
           loadMissionDetail(state.activeMissionId, true); }).catch(function (err) { elComposerStatus.textContent = "核验失败：" + err.message; }); }
@@ -2341,7 +2452,7 @@
         api("/api/dots/memories/" + encodeURIComponent(confirmMid) + "/confirm", { method: "POST", body: JSON.stringify({ confirmed_by: "owner", pin: true }), }).then(function () { if (confirmRow) {
               confirmRow.classList.add("is-settled");
               var acts = confirmRow.querySelector(".wings-auto-mem-actions");
-              if (acts) acts.innerHTML = '<span class="dots-pill ok">✓ 已记住</span>'; } else { streamMemConfirm.textContent = "✓ 已记住"; }
+              if (acts) mountSafeMarkup(acts, '<span class="dots-pill ok">✓ 已记住</span>'); } else { streamMemConfirm.textContent = "✓ 已记住"; }
             refreshMemories(); }).catch(function (err) { streamMemConfirm.disabled = false;
             elComposerStatus.textContent = "确认记忆失败：" + err.message; });
         return; }
@@ -2359,7 +2470,7 @@
                 : "已撤销";
             if (delRow) { delRow.classList.add("is-settled");
               var acts = delRow.querySelector(".wings-auto-mem-actions");
-              if (acts) acts.innerHTML = '<span class="dots-pill neutral">' + esc(doneLabel) + "</span>"; } else { streamMemDelete.textContent = doneLabel; }
+              if (acts) mountSafeMarkup(acts, '<span class="dots-pill neutral">' + esc(doneLabel) + "</span>"); } else { streamMemDelete.textContent = doneLabel; }
             refreshMemories(); }).catch(function (err) { streamMemDelete.disabled = false;
             elComposerStatus.textContent = "撤销记忆失败：" + err.message; });
         return; }
@@ -2390,9 +2501,9 @@
                 statusPill.textContent = cmt.reminder_status === "scheduled" ? "已安排" : "已保存"; }
               if (actWrap) actWrap.hidden = true;
               if (resEl) { resEl.hidden = false;
-                resEl.innerHTML = '<span class="dots-pill ok">' + esc(stTxt) + '</span> <a class="wings-btn ghost small" href="' + esc(icsUrl) + '" download>导出日历 .ics</a> ' +
+                mountSafeMarkup(resEl, '<span class="dots-pill ok">' + esc(stTxt) + '</span> <a class="wings-btn ghost small" href="' + esc(icsUrl) + '" download>导出日历 .ics</a> ' +
                   '<button type="button" class="wings-btn ghost small" data-commitment-status="completed" data-commitment-id="' + esc(cmt.commitment_id) + '">✓ 标记完成</button> ' +
-                  '<button type="button" class="wings-btn ghost small" data-commitment-status="dismissed" data-commitment-id="' + esc(cmt.commitment_id) + '">↩ 撤销</button>'; }
+                  '<button type="button" class="wings-btn ghost small" data-commitment-status="dismissed" data-commitment-id="' + esc(cmt.commitment_id) + '">↩ 撤销</button>'); }
               refreshCommitments(); } else if (res && Array.isArray(res.shares)) { var titles = res.shares.map(function (s) {
                   return "「" + (s.title || s.topic || s.mounted_rel_path || s.rel_path) + "」"; }).join("、");
               var stillSameMission = (state.activeMissionId || "") === originMissionId;
@@ -2407,13 +2518,13 @@
                 statusPill.textContent = "已挂载引用"; }
               if (actWrap) actWrap.hidden = true;
               if (resEl) { resEl.hidden = false;
-                resEl.innerHTML = wrotePrompt
+                mountSafeMarkup(resEl, wrotePrompt
                   ? '<span class="dots-pill ok">已关联历史收藏：' + esc(titles || "无") + "</span>"
-                  : '<span class="dots-pill ok">已挂载至原会话（未覆盖当前草稿）：' + esc(titles || "无") + "</span>"; } } else if (res && res.memory) { if (statusPill) { statusPill.className = "dots-pill ok";
+                  : '<span class="dots-pill ok">已挂载至原会话（未覆盖当前草稿）：' + esc(titles || "无") + "</span>"); } } else if (res && res.memory) { if (statusPill) { statusPill.className = "dots-pill ok";
                 statusPill.textContent = "已记住"; }
               if (actWrap) actWrap.hidden = true;
               if (resEl) { resEl.hidden = false;
-                resEl.innerHTML = '<span class="dots-pill ok">已确认记住偏好</span>'; }
+                mountSafeMarkup(resEl, '<span class="dots-pill ok">已确认记住偏好</span>'); }
               refreshMemories(); } }).catch(function (err) { proactiveAcceptBtn.disabled = false;
             if (elComposerStatus) elComposerStatus.textContent = "执行建议失败：" + err.message; });
         return; }
@@ -2431,7 +2542,7 @@
               if (statusPill) { statusPill.className = "dots-pill neutral";
                 statusPill.textContent = "已跳过"; }
               var actWrap = dismissCard.querySelector(".wings-proactive-actions");
-              if (actWrap) actWrap.innerHTML = '<span class="dots-pill neutral">已跳过，近期不再重复打扰</span>'; }
+              if (actWrap) mountSafeMarkup(actWrap, '<span class="dots-pill neutral">已跳过，近期不再重复打扰</span>'); }
             refreshCommitments(); }).catch(function (err) { proactiveDismissBtn.disabled = false;
             if (elComposerStatus) elComposerStatus.textContent = "忽略失败：" + err.message; });
         return; }
@@ -2444,7 +2555,7 @@
             var parentCard = cmtStatusBtn.closest(".wings-proactive-card");
             var labelDone = nextCmtSt === "completed" ? "✓ 已完成，停止提醒" : "已取消该待办";
             if (parentCard) { var resBox = parentCard.querySelector("[data-proactive-result]") || parentCard.querySelector(".wings-proactive-actions");
-              if (resBox) resBox.innerHTML = '<span class="dots-pill neutral">' + esc(labelDone) + "</span>"; }
+              if (resBox) mountSafeMarkup(resBox, '<span class="dots-pill neutral">' + esc(labelDone) + "</span>"); }
             refreshCommitments(); }).catch(function (err) { cmtStatusBtn.disabled = false;
             if (elComposerStatus) elComposerStatus.textContent = "更新事项失败：" + err.message; });
         return; }
@@ -2912,8 +3023,8 @@
       var filtered = items.filter(function (it) { if (!state.radarFilter) return true;
         if (state.radarFilter === "running") { return it.status === "running" || it.status === "attention" || it.status === "pending_sync"; }
         return it.source_kind === state.radarFilter; });
-      if (elRadarItems) elRadarItems.innerHTML = renderRadarItems(filtered);
-      if (elRadarSourcesList) elRadarSourcesList.innerHTML = renderRadarSources(snap && snap.sources); }
+      if (elRadarItems) mountSafeMarkup(elRadarItems, renderRadarItems(filtered));
+      if (elRadarSourcesList) mountSafeMarkup(elRadarSourcesList, renderRadarSources(snap && snap.sources)); }
     function refreshRadar(scanNow, fetchRemote) { var parts = [];
       if (scanNow) parts.push("scan=true");
       if (fetchRemote) parts.push("fetch_remote=true");
@@ -2980,13 +3091,13 @@
         api("/api/dots/radar/discover", { method: "POST", body: JSON.stringify({ auto_add: false }), }).then(function (res) { var list = (res && res.candidates) || [];
           if (!elRadarDiscoverResults) return;
           elRadarDiscoverResults.hidden = false;
-          if (!list.length) { elRadarDiscoverResults.innerHTML = '<div class="dots-empty">未检测到更多常见本地仓库或 Agent 目录。</div>';
+          if (!list.length) { mountSafeMarkup(elRadarDiscoverResults, '<div class="dots-empty">未检测到更多常见本地仓库或 Agent 目录。</div>');
             return; }
-          elRadarDiscoverResults.innerHTML = list.map(function (c) { return ('<div class="wings-radar-src-row"><div class="wings-radar-src-meta"><strong>' + esc(c.label) +
+          mountSafeMarkup(elRadarDiscoverResults, list.map(function (c) { return ('<div class="wings-radar-src-row"><div class="wings-radar-src-meta"><strong>' + esc(c.label) +
                 "</strong><span>" + esc(c.path) + "</span></div>" + (c.already_added
                   ? '<span class="dots-pill ok">已监控</span>'
                   : '<button type="button" class="wings-btn primary small" data-radar-quick-add="true" data-kind="' +
-                    esc(c.kind) + '" data-label="' + esc(c.label) + '" data-path="' + esc(c.path) + '" data-agent-type="' + esc(c.agent_type || "auto") + '">加入</button>') + "</div>"); }).join(""); }); });
+                    esc(c.kind) + '" data-label="' + esc(c.label) + '" data-path="' + esc(c.path) + '" data-agent-type="' + esc(c.agent_type || "auto") + '">加入</button>') + "</div>"); }).join("")); }); });
       if (elRadarDiscoverResults) { elRadarDiscoverResults.addEventListener("click", function (ev) { var addBtn = ev.target.closest("[data-radar-quick-add]");
           if (!addBtn) return;
           addBtn.disabled = true;
@@ -3034,13 +3145,13 @@
     function refreshMobileBridge() { if (!elMobileDevicesList && !elMobileActionsList) return Promise.resolve();
       return Promise.all([api("/api/dots/mobile/devices"), api("/api/dots/mobile/actions"),]).then(function (results) { var devs = results[0] && results[0].devices;
           var acts = results[1] && results[1].actions;
-          if (elMobileDevicesList) elMobileDevicesList.innerHTML = renderMobileDevices(devs);
-          if (elMobileActionsList) elMobileActionsList.innerHTML = renderMobileActions(acts);
+          if (elMobileDevicesList) mountSafeMarkup(elMobileDevicesList, renderMobileDevices(devs));
+          if (elMobileActionsList) mountSafeMarkup(elMobileActionsList, renderMobileActions(acts));
           var devSelect = document.getElementById("wings-ma-device");
           if (devSelect) { var prevVal = devSelect.value || "android-default";
             var opts = '<option value="android-default">任意已连接手机</option>';
             (Array.isArray(devs) ? devs : []).forEach(function (d) { opts += '<option value="' + esc(d.device_id) + '">' + esc((d.name || d.device_id) + " (" + d.device_id + ")") + "</option>"; });
-            devSelect.innerHTML = opts;
+            mountSafeMarkup(devSelect, opts);
             if (Array.from(devSelect.options).some(function (o) { return o.value === prevVal; })) { devSelect.value = prevVal; } } }).catch(function (_err) { /* ignore */ }); }
     var mobilePairForm = document.getElementById("wings-mobile-pair-form");
     if (mobilePairForm) { mobilePairForm.addEventListener("submit", function (ev) { ev.preventDefault();

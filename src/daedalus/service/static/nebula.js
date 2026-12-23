@@ -319,6 +319,60 @@
   if (typeof module !== "undefined" && module.exports) { module.exports = NebulaUI;
     return; }
   root.NebulaUI = NebulaUI;
+  function clearNode(node) {
+    if (!node) return;
+    if (typeof node.replaceChildren === "function") { node.replaceChildren(); return; }
+    while (node.firstChild) node.removeChild(node.firstChild);
+    if (Array.isArray(node.children)) node.children.length = 0;
+    if ("textContent" in node) node.textContent = "";
+  }
+  function sanitizeMarkupElement(srcNode, targetDoc) {
+    if (!srcNode) return null;
+    if (srcNode.nodeType === 3) return targetDoc.createTextNode(srcNode.nodeValue || "");
+    if (srcNode.nodeType !== 1) return null;
+    var tag = String(srcNode.tagName || "").toLowerCase();
+    if (tag === "script" || tag === "iframe" || tag === "object" || tag === "embed" || tag === "base" || tag === "meta") return null;
+    var clone = targetDoc.createElement(tag);
+    var attrs = srcNode.attributes ? Array.prototype.slice.call(srcNode.attributes) : [];
+    for (var i = 0; i < attrs.length; i++) {
+      var an = attrs[i].name;
+      var al = String(an || "").toLowerCase();
+      var av = String(attrs[i].value || "");
+      if (al.indexOf("on") === 0 || al === "srcdoc") continue;
+      if (al === "href" || al === "src" || al === "action" || al === "formaction") {
+        var trimmed = av.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+        var low = trimmed.toLowerCase();
+        if (low.indexOf("javascript:") === 0 || low.indexOf("vbscript:") === 0 || low.indexOf("data:text/html") === 0 || trimmed.indexOf("//") === 0) continue;
+      }
+      clone.setAttribute(an, av);
+    }
+    var kids = srcNode.childNodes ? Array.prototype.slice.call(srcNode.childNodes) : [];
+    for (var j = 0; j < kids.length; j++) {
+      var ck = sanitizeMarkupElement(kids[j], targetDoc);
+      if (ck) clone.appendChild(ck);
+    }
+    return clone;
+  }
+  function mountSafeMarkup(node, html) {
+    if (!node) return;
+    var markup = String(html || "");
+    if (!markup) { clearNode(node); return; }
+    if (typeof DOMParser === "function" && typeof document !== "undefined") {
+      var parsed = new DOMParser().parseFromString(markup, "text/html");
+      var frag = document.createDocumentFragment();
+      if (parsed && parsed.body) {
+        var nodes = Array.prototype.slice.call(parsed.body.childNodes);
+        for (var i = 0; i < nodes.length; i++) {
+          var clean = sanitizeMarkupElement(nodes[i], document);
+          if (clean) frag.appendChild(clean);
+        }
+      }
+      clearNode(node);
+      node.appendChild(frag);
+      return;
+    }
+    node.innerHTML = markup;
+  }
   /* Procedural Painterly Corona Australis Volumetric Brushstroke Texture Generator
    * Synthesizes asymmetric domain-warped fBm wisps with frayed dusty edges (never circular balls!) */
   var SPECIES_PALETTES = { dark_dust: { inner: [2, 2, 4], mid: [9, 7, 7], outer: [26, 17, 13], composite: "source-over", ridgePow: 1.15, }, umber_veil: {
@@ -509,7 +563,7 @@
       html += list.map(function (cl) { var active = state.activeClusterId === cl.cluster_id;
           return ('<button type="button" class="neb-cloud-pill' + (active ? " active" : "") + '" data-cloud-id="' +
             esc(cl.cluster_id) + '"><span>' + esc(cl.name) + '</span><span class="neb-cloud-meta">' + esc(cl.memory_count) + "</span></button>"); }).join("");
-      if (elCloudList) elCloudList.innerHTML = html; }
+      if (elCloudList) mountSafeMarkup(elCloudList, html); }
     function openInspector(nodeId, animateSettle) { state.selectedId = nodeId || "";
       var node = state.byId[state.selectedId];
       if (!node) { elInspector.hidden = true;
@@ -522,8 +576,8 @@
         void elInspector.offsetWidth;
         elInspector.classList.add("is-settling"); } else { elInspector.classList.remove("is-settling"); }
       if (node.kind === "mission") { elInspTitle.textContent = node.title || node.label;
-        elInspBadges.innerHTML = '<span class="neb-pill mission">来源任务</span>' + '<span class="neb-pill">生成 ' +
-          esc(node.spawned_count || 0) + " 核</span>" + (node.is_demo ? '<span class="neb-pill warn">示例</span>' : ""); } else { elInspTitle.textContent = node.label;
+        mountSafeMarkup(elInspBadges, '<span class="neb-pill mission">来源任务</span>' + '<span class="neb-pill">生成 ' +
+          esc(node.spawned_count || 0) + " 核</span>" + (node.is_demo ? '<span class="neb-pill warn">示例</span>' : "")); } else { elInspTitle.textContent = node.label;
         var badges = ['<span class="neb-pill ' + esc(node.temperature_band || "warm") + '">强度 ' + esc(Number(node.signalStrength || 0).toFixed(2)) + "</span>",
           '<span class="neb-pill">' + esc(layerLabel(node.layer)) + "</span>",];
         if (node.pinned) badges.push('<span class="neb-pill hot">核心底色</span>');
@@ -532,8 +586,8 @@
         else badges.push('<span class="neb-pill ok">生效中</span>');
         if (node.tainted) badges.push('<span class="neb-pill bad">TAINTED</span>');
         if (node.is_demo) badges.push('<span class="neb-pill warn">示例</span>');
-        elInspBadges.innerHTML = badges.join(""); }
-      elInspBody.innerHTML = renderInspectorHtml(node, state.edges, state.byId, state.clustersById); }
+        mountSafeMarkup(elInspBadges, badges.join("")); }
+      mountSafeMarkup(elInspBody, renderInspectorHtml(node, state.edges, state.byId, state.clustersById)); }
     function capturePreFocusIfNeeded() { if (!state.preFocusCam) { state.preFocusCam = snapshotCamera(state.cam);
         state.preFocusClusterId = state.activeClusterId || ""; } }
     function flyToNodes(targetNodes, closeUp, durationMs) { var list = targetNodes && targetNodes.length ? targetNodes : state.nodes;
@@ -926,8 +980,8 @@
       if (hit) { elTooltip.hidden = false;
         elTooltip.style.left = Math.min(window.innerWidth - 275, ev.clientX + 14) + "px";
         elTooltip.style.top = Math.min(window.innerHeight - 90, ev.clientY + 14) + "px";
-        elTooltip.innerHTML = "<strong>" + esc(hit.label || hit.title) + '</strong><div class="neb-tt-mono">' + esc(hit.kind === "mission" ? "来源任务" : layerLabel(hit.layer)) + " · 相对强度 " +
-          esc(Number(hit.signalStrength || 0).toFixed(2)) + (hit.tainted ? " · TAINTED" : "") + "</div>"; } else { elTooltip.hidden = true; } });
+        mountSafeMarkup(elTooltip, "<strong>" + esc(hit.label || hit.title) + '</strong><div class="neb-tt-mono">' + esc(hit.kind === "mission" ? "来源任务" : layerLabel(hit.layer)) + " · 相对强度 " +
+          esc(Number(hit.signalStrength || 0).toFixed(2)) + (hit.tainted ? " · TAINTED" : "") + "</div>"); } else { elTooltip.hidden = true; } });
     window.addEventListener("pointerup", function (ev) { if (!state.dragMode) return;
       state.dragMode = "";
       canvas.classList.remove("dragging");
