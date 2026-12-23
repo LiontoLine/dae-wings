@@ -615,7 +615,7 @@ domReady();
   resolveAcceptFetch();
   for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
   assert.strictEqual(byId["dots-input"].value, "正在写给B的新草稿", "async recall from A must NEVER overwrite B draft");
-  assert.ok(resBox.innerHTML.includes("未覆盖当前草稿"), "result badge should report safe non-overwrite mount");
+  assert.ok((resBox.textContent || resBox.innerHTML).includes("未覆盖当前草稿"), "result badge should report safe non-overwrite mount");
 }})().catch((err) => {{
   console.error(err);
   process.exit(1);

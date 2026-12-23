@@ -99,7 +99,13 @@ export function createToastManager(container, opts = {}) {
     container.appendChild(node);
     while (container.children && container.children.length > maxVisible) {
       const oldest = container.children[0];
-      if (oldest && oldest.parentNode) oldest.parentNode.removeChild(oldest);
+      if (!oldest) break;
+      const oldId = oldest.dataset && oldest.dataset.toastId;
+      if (oldId && timers.has(oldId)) {
+        clearTimeout(timers.get(oldId));
+        timers.delete(oldId);
+      }
+      if (oldest.parentNode) oldest.parentNode.removeChild(oldest);
       else break;
     }
 

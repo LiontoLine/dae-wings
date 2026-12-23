@@ -16,6 +16,8 @@ from daedalus.harness.evidence import (
     build_obsidian_uri,
     extract_source_snippet,
     find_obsidian_vault,
+    is_source_tainted,
+    mark_source_tainted,
     parse_markdown_document,
     read_utf8_exact,
     sanitize_source_filename,
@@ -27,7 +29,7 @@ from daedalus.harness.evidence import (
     index_workspace_sources as index_workspace_sources,
 )
 from daedalus.harness.proactive_actions import ProactiveActionError
-from daedalus.harness.workspace import LocalDirWorkspace
+from daedalus.harness.workspace import SourceBatch
 from daedalus.infrastructure.redact import redact_text
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
 
@@ -234,44 +236,45 @@ def read_workspace_file(runtime: Any, mission_id: str, rel_path: str, *, max_byt
 
 
 def ingest_sources(runtime: Any, mission_id: str, files: list[dict[str, str]], *, actor: str = "user") -> dict[str, Any]:
-    """Safely upload user files into the agent-immutable `sources/` folder."""
+    """Safely upload user files into the agent-immutable `sources/` folder (all-or-nothing batch)."""
     if not files:
         raise SourceEvidenceError("请至少提供一个素材文件")
     if len(files) > MAX_SOURCES_PER_BATCH:
         raise SourceEvidenceError(f"单次最多上传 {MAX_SOURCES_PER_BATCH} 个素材文件")
     root = mission_workspace_dir(runtime, mission_id)
-    ws = LocalDirWorkspace(root, blob_store=runtime.blob_store)
-    ingested: list[dict[str, Any]] = []
-    for item in files:
-        safe_name = sanitize_source_filename(str(item.get("name") or ""))
-        clean_content = validate_source_content(safe_name, str(item.get("content") or ""))
-        existing_target = root / "sources" / safe_name
-        previous_sha = ""
-        if existing_target.is_symlink():
-            raise SourceEvidenceError(f"拒绝通过符号链接读取或覆盖素材：{safe_name!r}")
-        if existing_target.is_file():
-            try:
-                previous_sha = runtime.blob_store.put_bytes(existing_target.read_bytes(), media_type="text/plain; charset=utf-8").sha256
-            except OSError:
-                previous_sha = ""
-        rel, _ = ws.ingest_source(safe_name, clean_content)
-        full_sha = sha256_text(clean_content)
-        parsed = parse_markdown_document(clean_content)
-        ingested.append(
-            {
-                "path": rel,
-                "name": safe_name,
-                "size_bytes": len(clean_content.encode("utf-8")),
-                "sha256": full_sha,
-                "short_hash": short_hash(full_sha),
-                "previous_sha256": previous_sha,
-                "readonly_protected": True,
-                "headings": parsed["headings"][:20],
-                "tags": parsed["tags"][:15],
-                "open_tasks_count": len(parsed["open_tasks"]),
-                "obsidian_uri": build_obsidian_uri(root, rel),
-            }
-        )
+    batch = SourceBatch(root, runtime.blob_store)
+    staged: list[tuple[dict[str, Any], str, str, dict[str, Any]]] = []
+    try:
+        for item in files:
+            safe_name = sanitize_source_filename(str(item.get("name") or ""))
+            clean_content = validate_source_content(safe_name, str(item.get("content") or ""))
+            raw_bytes = clean_content.encode("utf-8")
+            receipt = batch.add(safe_name, raw_bytes, media_type="text/plain; charset=utf-8")
+            full_sha = sha256_text(clean_content)
+            parsed = parse_markdown_document(clean_content)
+            staged.append((receipt, safe_name, full_sha, parsed))
+
+        with batch.install():
+            ingested: list[dict[str, Any]] = []
+            for receipt, safe_name, full_sha, parsed in staged:
+                rel = receipt["path"]
+                ingested.append(
+                    {
+                        "path": rel,
+                        "name": safe_name,
+                        "size_bytes": receipt["size_bytes"],
+                        "sha256": full_sha,
+                        "short_hash": short_hash(full_sha),
+                        "previous_sha256": receipt["previous_sha256"],
+                        "readonly_protected": True,
+                        "headings": parsed["headings"][:20],
+                        "tags": parsed["tags"][:15],
+                        "open_tasks_count": len(parsed["open_tasks"]),
+                        "obsidian_uri": build_obsidian_uri(root, rel),
+                    }
+                )
+    except BoundaryViolation as err:
+        raise SourceEvidenceError(str(err)) from err
     runtime.events.publish(
         mission_id,
         "sources_ingested",
@@ -371,14 +374,19 @@ def mount_shared_sources_to_mission(
             mounted_content = mount_text
         ing_items = ingest_sources(runtime, clean_target, [{"name": mounted_name, "content": mounted_content}], actor=actor).get("sources") or []
         mounted_info = ing_items[0] if ing_items else {}
+        mounted_rel = str(mounted_info.get("path") or f"sources/{mounted_name}")
+        mounted_sha = str(mounted_info.get("sha256") or sha256_text(mounted_content))
+        if is_source_tainted(src_root, rel_clean, content=mount_text) or str(item.source_app or "").lower() in {"bookmarklet", "web", "inbox"}:
+            target_root = mission_workspace_dir(runtime, clean_target)
+            mark_source_tainted(target_root, mounted_rel, content_sha256=mounted_sha, origin=f"share:{item.source_app}")
         results.append(
             {
                 **item.to_dict(),
-                "mounted_rel_path": str(mounted_info.get("path") or f"sources/{mounted_name}"),
+                "mounted_rel_path": mounted_rel,
                 "mounted": True,
                 "already_in_mission": False,
                 "source_mission_id": item.mission_id,
-                "mounted_sha256": str(mounted_info.get("sha256") or sha256_text(mounted_content)),
+                "mounted_sha256": mounted_sha,
             }
         )
     return results
@@ -420,14 +428,22 @@ def archive_workspace_source(runtime: Any, mission_id: str, rel_path: str, text:
             if already_logged:
                 break
     if not already_logged:
+        tainted_flag = False
+        try:
+            root = mission_workspace_dir(runtime, mission_id)
+            tainted_flag = is_source_tainted(root, norm_rel, content=text, content_sha256=full_sha)
+        except Exception:  # noqa: BLE001
+            tainted_flag = False
         runtime.events.publish(
             mission_id,
             "source_snapshot_archived",
             {
                 "path": norm_rel,
                 "sha256": full_sha,
+                "blob_sha256": full_sha,
                 "short_hash": short_hash(full_sha),
                 "size_bytes": len(raw_bytes),
+                "tainted": tainted_flag,
             },
             actor="source_archiver",
         )

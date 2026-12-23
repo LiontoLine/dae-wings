@@ -7,7 +7,7 @@ All operations are strictly local, deterministic, zero-dependency, and symlink/t
 
 from __future__ import annotations
 
-import email
+import codecs
 import email.policy
 import hashlib
 import html as _html
@@ -16,17 +16,25 @@ import json
 import os
 import re
 import sqlite3
+import stat
+import struct
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from contextlib import suppress
 from datetime import UTC, datetime
+from email.errors import MessageError
+from email.message import Message
+from email.parser import BytesParser
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from daedalus.errors import BoundaryViolation, DaedalusError
+from daedalus.infrastructure.blob_store import validate_storage_path
+from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.infrastructure.redact import redact_text
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
 from daedalus.security.outbound import SecretInPayload, scan_text
@@ -41,6 +49,10 @@ MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES = 4 * 1024 * 1024  # 4 MB
 MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES = 16 * 1024 * 1024  # 16 MB
 MAX_OOXML_RATIO_TRIGGER_BYTES = 1 * 1024 * 1024  # 1 MB
 MAX_OOXML_COMPRESSION_RATIO = 100.0
+MAX_XLSX_COLS = 512
+MAX_XLSX_ROWS = 50_000
+MAX_XLSX_CELLS = 200_000
+MAX_XLSX_SHARED_STRINGS = 200_000
 MAX_TEXT_EXTRACT_BYTES = 16 * 1024 * 1024  # 16 MB
 
 _OOXML_SUFFIXES = frozenset({".docx", ".xlsx", ".pptx"})
@@ -99,7 +111,7 @@ _HAS_DUE_RE = re.compile(
     re.IGNORECASE,
 )
 _BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?(.+?)\s*$")
-_CITE_RE = re.compile(r"\[(?:来源|Source)\s*[:：]\s*([^\]\n]{1,180})\]")
+_CITE_RE = re.compile(r"(?<!\\)\[(?:来源|Source)\s*[:：]\s*([^\]\r\n]*)\]")
 _FACT_HEADING_HINTS = (
     "已决定",
     "决定",
@@ -141,14 +153,201 @@ def short_hash(full_sha256: str) -> str:
     return full_sha256[:8] if full_sha256 else ""
 
 
+def _assert_clean_text(text: str) -> None:
+    findings = scan_text(text)
+    if findings:
+        kinds = ", ".join(f.kind for f in findings)
+        raise SecretInPayload(f"素材疑似包含明文凭据（{kinds}），已拒绝；请脱敏后再上传。")
+
+
+def _check_source_name(name: str) -> None:
+    _assert_clean_text(name)
+    lowered = name.lower()
+    if lowered.endswith(tuple(_DISALLOWED_SOURCE_SUFFIXES)) or matches_any(ALWAYS_DENIED_PATHS, lowered):
+        raise SourceEvidenceError("拒绝读取凭据或受保护路径")
+
+
+# ---------------------------------------------------------------------------
+# Persistent per-workspace external source taint ledger (P1-REQ-10 / P1-REQ-23)
+# ---------------------------------------------------------------------------
+
+_SOURCE_TAINT_REL = ".service/source_taint.json"
+_FRONTMATTER_TAINT_RE = re.compile(r"^\s*tainted\s*:\s*true\s*$", re.IGNORECASE)
+
+
+def _source_taint_path(workspace_root: Path) -> Path:
+    raw_root = Path(workspace_root)
+    validate_storage_path(raw_root, directory=True)
+    root = raw_root.resolve()
+    taint_file = root / _SOURCE_TAINT_REL
+    if taint_file.parent.exists() or taint_file.parent.is_symlink():
+        validate_storage_path(taint_file.parent, directory=True, within=root)
+    if taint_file.exists() or taint_file.is_symlink():
+        validate_storage_path(taint_file, within=root)
+    return taint_file
+
+
+def _load_source_taint_ledger(workspace_root: Path) -> dict[str, Any]:
+    path = _source_taint_path(workspace_root)
+    if not path.exists():
+        return {"paths": {}, "hashes": {}}
+    raw = json.loads(path.read_text(encoding="utf-8") or "{}")
+    if not isinstance(raw, dict):
+        raise SourceEvidenceError("corrupted source taint ledger")
+    paths = raw.get("paths")
+    hashes = raw.get("hashes")
+    return {
+        "paths": dict(paths) if isinstance(paths, dict) else {},
+        "hashes": dict(hashes) if isinstance(hashes, dict) else {},
+    }
+
+
+def mark_source_tainted(
+    workspace_root: Path,
+    rel_path: str,
+    *,
+    content_sha256: str = "",
+    raw_sha256: str = "",
+    origin: str = "external",
+) -> None:
+    """Persistently bind untrusted external provenance to a workspace source path and content digest."""
+    from daedalus.harness.workspace import workspace_edit_lock
+
+    norm_rel = normalize_path(str(rel_path or "").strip().replace("\\", "/").lstrip("/"))
+    if not norm_rel:
+        return
+    with workspace_edit_lock:
+        path = _source_taint_path(workspace_root)
+        ledger = _load_source_taint_ledger(workspace_root)
+        ledger["paths"][norm_rel] = {
+            "tainted": True,
+            "origin": str(origin or "external")[:64],
+            "content_sha256": str(content_sha256 or "").lower()[:64],
+            "raw_sha256": str(raw_sha256 or "").lower()[:64],
+            "recorded_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        for digest in (content_sha256, raw_sha256):
+            clean_d = str(digest or "").strip().lower()
+            if len(clean_d) == 64:
+                ledger["hashes"][clean_d] = True
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_json(path, ledger)
+
+
+def _content_declares_tainted_frontmatter(content: str) -> bool:
+    if not content:
+        return False
+    lines = content.replace("\r\n", "\n").split("\n", 32)
+    if not lines or lines[0].strip() != "---":
+        return False
+    for ln in lines[1:30]:
+        if ln.strip() == "---":
+            break
+        if _FRONTMATTER_TAINT_RE.match(ln):
+            return True
+    return False
+
+
+def is_source_tainted(
+    workspace_root: Path,
+    rel_path: str = "",
+    *,
+    content: str = "",
+    content_sha256: str = "",
+) -> bool:
+    """Check whether a source path or content carries persisted external taint (fail-closed on ledger error)."""
+    if _content_declares_tainted_frontmatter(content):
+        return True
+    try:
+        ledger = _load_source_taint_ledger(workspace_root)
+    except (OSError, ValueError, BoundaryViolation, SourceEvidenceError):
+        return True
+    norm_rel = normalize_path(str(rel_path or "").strip().replace("\\", "/").lstrip("/"))
+    if norm_rel:
+        if norm_rel in ledger["paths"]:
+            return True
+        if "/" not in norm_rel and f"sources/{norm_rel}" in ledger["paths"]:
+            return True
+    hashes = ledger["hashes"]
+    if content_sha256 and content_sha256.strip().lower() in hashes:
+        return True
+    return bool(content and hashes and sha256_text(content) in hashes)
+
+
+def _scan_eml_message_clean(msg: Message, raw_bytes: bytes) -> None:
+    """Inspect EVERY header and EVERY MIME part (including attachments & skipped bodies) for secrets."""
+    _assert_clean_text(raw_bytes.decode("latin-1"))
+    for hdr_name, hdr_val in msg.items():
+        _assert_clean_text(f"{hdr_name}: {hdr_val}")
+    part_count = 0
+    for part in msg.walk():
+        part_count += 1
+        if part_count > MAX_OOXML_ENTRIES:
+            raise SourceEvidenceError("EML MIME 段数量超过安全上限")
+        if part.is_multipart():
+            continue
+        fname = part.get_filename()
+        if fname:
+            _check_source_name(str(fname))
+        payload = part.get_payload(decode=True)
+        if isinstance(payload, bytes):
+            if len(payload) > MAX_TEXT_EXTRACT_BYTES:
+                raise SourceEvidenceError("EML MIME 段体积超过安全上限")
+            _assert_clean_text(payload.decode("latin-1"))
+            with suppress(UnicodeDecodeError):
+                _assert_clean_text(payload.decode("utf-8"))
+            ctype = str(part.get_content_type() or "").lower()
+            if ctype.startswith("text/") or ctype in {"application/json", "application/xml", "message/rfc822"}:
+                try:
+                    decoded = part.get_content()
+                except (MessageError, LookupError, UnicodeError, ValueError, KeyError):
+                    decoded = payload.decode("utf-8", errors="replace")
+                if isinstance(decoded, str):
+                    _assert_clean_text(decoded)
+            elif fname and Path(str(fname)).suffix.lower() in _OOXML_SUFFIXES:
+                _safe_read_ooxml_members(payload, filename=str(fname), scan_secrets=True)
+            elif payload and b"\x00" in payload:
+                raise SourceEvidenceError(f"EML 包含无法完整检查凭据的二进制附件：{fname or ctype!r}")
+        else:
+            try:
+                content = part.get_content()
+            except (MessageError, LookupError, UnicodeError, ValueError, KeyError):
+                content = str(payload or "")
+            if isinstance(content, str):
+                _assert_clean_text(content)
+
+
+def assert_source_bytes_clean(filename: str, raw_bytes: bytes) -> None:
+    """Validate format limits and scan ALL raw/decoded content (including hidden parts & attachments) for secrets."""
+    _check_source_name(filename)
+    suffix = Path(filename).suffix.lower()
+    if suffix in _OOXML_SUFFIXES:
+        _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=True)
+        return
+    if suffix == ".eml":
+        if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
+            raise SourceEvidenceError(f"EML 文件超过大小上限：{filename!r}")
+        try:
+            msg = BytesParser(policy=email.policy.default).parsebytes(raw_bytes)
+        except (MessageError, ValueError) as err:
+            raise SourceEvidenceError(f"无法安全解析 EML 邮件：{filename!r}") from err
+        _scan_eml_message_clean(msg, raw_bytes)
+        return
+    if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
+        raise SourceEvidenceError(f"素材文件超过大小上限：{filename!r}")
+    text = _decode_text(raw_bytes, "utf-8-sig" if suffix == ".srt" else "utf-8")
+    _assert_clean_text(text)
+
+
 def sanitize_source_filename(raw_name: str) -> str:
     """Return a safe flat filename for `sources/<name>`, refusing traversal and secret files."""
     raw = str(raw_name or "").replace("\\", "/").strip()
     if not raw or "\x00" in raw:
         raise SourceEvidenceError("文件名不能为空或包含非法字符")
-    if "/" in raw:
-        raw = raw.rsplit("/", 1)[-1]
-    clean = raw.strip()
+    if "/" in raw or _WIN_DRIVE_RE.match(raw):
+        raise SourceEvidenceError("素材文件名不得包含路径")
+    _check_source_name(raw)
+    clean = raw
     if not clean or clean in {".", ".."} or clean.startswith("."):
         raise SourceEvidenceError(f"不允许上传隐藏文件或非法文件名：{raw_name!r}")
     if ".." in clean or len(clean) > 120:
@@ -158,8 +357,8 @@ def sanitize_source_filename(raw_name: str) -> str:
     if not clean or clean.startswith("."):
         raise SourceEvidenceError(f"清理后的文件名无效：{raw_name!r}")
     suffix = Path(clean).suffix.lower()
-    if suffix in _DISALLOWED_SOURCE_SUFFIXES or clean.lower().endswith(".env"):
-        raise SourceEvidenceError(f"为保护凭据安全，拒绝上传密钥/环境文件：{clean!r}")
+    if clean != raw:
+        _check_source_name(clean)
     if suffix and suffix not in _SOURCE_SUFFIXES:
         raise SourceEvidenceError(f"当前只支持受控文本/Markdown/OOXML/EML/SRT 素材，暂不支持 {suffix!r}")
     return clean
@@ -171,14 +370,18 @@ def validate_source_content(filename: str, content: str, *, allow_large: bool = 
         raise SourceEvidenceError("素材内容必须为 UTF-8 文本")
     if "\x00" in content:
         raise SourceEvidenceError(f"检测到二进制内容，暂不支持直接作为文本素材：{filename!r}")
-    encoded = content.encode("utf-8")
+    try:
+        encoded = content.encode("utf-8")
+    except UnicodeEncodeError as err:
+        raise SourceEvidenceError("素材内容必须为 UTF-8 文本") from err
     max_bytes = MAX_TEXT_EXTRACT_BYTES if allow_large else MAX_SOURCE_UPLOAD_BYTES
     if len(encoded) > max_bytes:
         raise SourceEvidenceError(f"{filename} 超过单文件上限（{max_bytes // 1024} KB）")
-    findings = scan_text(content)
-    if findings:
-        kinds = ", ".join(f.kind for f in findings)
-        raise SecretInPayload(f"素材 {filename} 疑似包含明文凭据（{kinds}），已拒绝入库；请脱敏后再上传。")
+    if Path(filename).suffix.lower() in _RICH_SOURCE_SUFFIXES:
+        assert_source_bytes_clean(filename, encoded)
+    else:
+        _check_source_name(filename)
+        _assert_clean_text(content)
     return content
 
 
@@ -187,12 +390,14 @@ def validate_source_content(filename: str, content: str, *, allow_large: bool = 
 # ---------------------------------------------------------------------------
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_XML_XXE_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
-_SLIDE_XML_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$", re.IGNORECASE)
+_XML_XXE_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)", re.IGNORECASE)
+_XML_ENCODING_RE = re.compile(r"""^<\?xml\s+[^?]*?\bencoding\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_SLIDE_XML_RE = re.compile(r"^ppt/slides/slide([0-9]+)\.xml$", re.IGNORECASE)
+_CELL_REF_RE = re.compile(r"([a-zA-Z]{1,3})([1-9][0-9]{0,6})")
 _SRT_TIME_RE = re.compile(
     r"^\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
 )
-_DOCX_HEADING_STYLE_RE = re.compile(r"^(?:Heading|标题|Title)\s*(\d*)$", re.IGNORECASE)
+_DOCX_HEADING_STYLE_RE = re.compile(r"^(?:Heading|标题|Title)\s*([0-9]{0,2})$", re.IGNORECASE)
 _P_ANCHOR_RE = re.compile(r"^p(\d+)$", re.IGNORECASE)
 _XLSX_RANGE_ANCHOR_RE = re.compile(r"^(.+?)!r(\d+)(?:-r?(\d+))?$", re.IGNORECASE)
 _SRT_ANCHOR_RE = re.compile(r"^(\d{1,2}:\d{2}:\d{2})$")
@@ -246,100 +451,171 @@ def _strip_html_for_eml(html_body: str) -> str:
 def _validate_zip_member_path(name: str, *, filename: str) -> str:
     if not name or "\x00" in name:
         raise SourceEvidenceError(f"压缩包成员路径非法（空或含空字节）：{filename!r}")
-    if name.startswith(("/", "\\")) or _WIN_DRIVE_RE.match(name):
-        raise SourceEvidenceError(f"检测到 Zip Slip 绝对路径成员，已拒绝：{name!r}")
     norm = name.replace("\\", "/")
-    parts = [p for p in norm.split("/") if p]
-    if any(p == ".." for p in parts):
-        raise SourceEvidenceError(f"检测到 Zip Slip 路径穿越成员，已拒绝：{name!r}")
+    parts = norm.removesuffix("/").split("/")
+    if any(p in {"", ".", ".."} or _WIN_DRIVE_RE.match(p) for p in parts):
+        raise SourceEvidenceError("检测到 Zip Slip 绝对路径或路径穿越成员，已拒绝")
     return "/".join(parts)
 
 
-def _safe_parse_xml(raw_xml: bytes, *, member: str) -> ET.Element:
-    if _XML_XXE_RE.search(raw_xml):
-        raise SourceEvidenceError(f"检测到 XML DOCTYPE/ENTITY 声明（XXE 防护熔断）：{member!r}")
+def _decode_text(data: bytes, charset: str = "utf-8") -> str:
     try:
-        return ET.fromstring(raw_xml)
-    except ET.ParseError as err:
-        raise SourceEvidenceError(f"XML 解析失败（{member!r}）：{err}") from err
+        text = data.decode(charset)
+    except (LookupError, UnicodeError, ValueError) as err:
+        raise SourceEvidenceError("无法安全解码素材内容") from err
+    if "\x00" in text:
+        raise SourceEvidenceError("素材包含无法安全检查的二进制内容")
+    return text
 
 
-def _safe_read_ooxml_members(raw_bytes: bytes, *, filename: str = "") -> dict[str, bytes]:
-    """Read an OOXML archive strictly enforcing Zip-bomb, Zip Slip, and XXE hard limits."""
-    if not isinstance(raw_bytes, (bytes, bytearray)):
-        raise SourceEvidenceError("OOXML 载荷必须为字节序列")
-    archive_size = len(raw_bytes)
-    if archive_size == 0:
-        raise SourceEvidenceError(f"空的 OOXML 压缩包：{filename!r}")
-    if archive_size > MAX_OOXML_ARCHIVE_BYTES:
-        raise SourceEvidenceError(
-            f"OOXML 原始压缩包超过上限（{MAX_OOXML_ARCHIVE_BYTES // (1024 * 1024)} MB）：{filename!r}"
-        )
+def _xml_text(data: bytes) -> str:
+    # Decode before looking for declarations. Never let the XML parser choose
+    # another encoding after validation (including BOM-less UTF-16/32).
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        encoding = "utf-32"
+    elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    elif data.startswith(b"\0\0\0"):
+        encoding = "utf-32-be"
+    elif data[1:4] == b"\0\0\0":
+        encoding = "utf-32-le"
+    elif data.startswith(b"\0"):
+        encoding = "utf-16-be"
+    elif data[1:2] == b"\0":
+        encoding = "utf-16-le"
+    else:
+        encoding = "utf-8-sig"
+    text = _decode_text(data, encoding)
+    if _XML_XXE_RE.search(text):
+        raise SourceEvidenceError("检测到 XML DOCTYPE/ENTITY 声明（XXE 防护熔断）")
+    declaration = _XML_ENCODING_RE.match(text)
+    if declaration and not re.fullmatch(r"(?i)(?:utf-?(?:8|16|32)(?:be|le)?|us-ascii)", declaration[1]):
+        raise SourceEvidenceError("OOXML 包含不受支持的 XML 编码")
+    return text
+
+
+def _safe_parse_xml(xml: str, *, member: str) -> ET.Element:
+    # All XML members were decoded and declaration-checked before dispatch.
     try:
-        zf = zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r")
-    except zipfile.BadZipFile as err:
+        return ET.fromstring(xml)
+    except (ET.ParseError, ValueError, LookupError) as err:
+        raise SourceEvidenceError(f"XML 解析失败（{member!r}）") from err
+
+
+def _check_ooxml_limits(entry: int, compressed: int, total: int, compressed_total: int) -> None:
+    if entry > MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES:
+        raise SourceEvidenceError("OOXML 单条目解压体积超过上限")
+    if total > MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES:
+        raise SourceEvidenceError("OOXML 累计解压体积超过上限")
+    for size, packed in ((entry, compressed), (total, compressed_total)):
+        if size > MAX_OOXML_RATIO_TRIGGER_BYTES and size > MAX_OOXML_COMPRESSION_RATIO * max(packed, 1):
+            raise SourceEvidenceError("检测到异常压缩比（Zip-bomb 熔断）")
+
+
+def _read_ooxml_entry(
+    data: memoryview, info: zipfile.ZipInfo, total: int, compressed_total: int
+) -> bytes:
+    # ZipExtFile truncates to the declared file_size, so it cannot detect a
+    # forged short size/CRC. Bound the inflater itself and count consumed input.
+    inflater = zlib.decompressobj(-zlib.MAX_WBITS) if info.compress_type == zipfile.ZIP_DEFLATED else None
+    out = bytearray()
+    pos = 0
+    while pos < len(data):
+        block = data[pos : pos + 65_536]
+        if inflater is None:
+            chunk = block
+            pos += len(block)
+        else:
+            chunk = inflater.decompress(block, 65_536)
+            pos += len(block) - len(inflater.unconsumed_tail)
+            if inflater.unused_data or (inflater.eof and pos < len(data)):
+                raise SourceEvidenceError("OOXML 成员含未声明的压缩数据")
+        size = len(out) + len(chunk)
+        _check_ooxml_limits(size, pos, total + size, compressed_total + pos)
+        if size > info.file_size:
+            raise SourceEvidenceError("OOXML 成员实际大小超出声明值")
+        out.extend(chunk)
+    if (inflater and not inflater.eof) or len(out) != info.file_size or zlib.crc32(out) != info.CRC:
+        raise SourceEvidenceError("OOXML 成员大小或校验码不匹配")
+    return bytes(out)
+
+
+def _safe_read_ooxml_members(
+    raw_bytes: bytes, *, filename: str = "", scan_secrets: bool = False
+) -> dict[str, str]:
+    """Preflight the entire directory before inflating any member, then enforce actual limits."""
+    if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+        raise SourceEvidenceError("OOXML 载荷必须为非空字节序列")
+    if len(raw_bytes) > MAX_OOXML_ARCHIVE_BYTES:
+        raise SourceEvidenceError("OOXML 原始压缩包超过上限")
+    members: dict[str, str] = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_OOXML_ENTRIES:
+                raise SourceEvidenceError(f"OOXML 成员条目数超过上限（{MAX_OOXML_ENTRIES}）：{len(infos)}")
+            plan: dict[str, tuple[zipfile.ZipInfo, int]] = {}
+            total = packed = 0
+            for info in infos:
+                name = _validate_zip_member_path(info.orig_filename, filename=filename)
+                if name in plan or info.filename != info.orig_filename:
+                    raise SourceEvidenceError("OOXML 包含重复或歧义成员")
+                if stat.S_ISLNK(info.external_attr >> 16) or (info.is_dir() and info.file_size):
+                    raise SourceEvidenceError("OOXML 包含链接或带数据的目录")
+                if info.compress_type not in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED) or info.flag_bits & 1:
+                    raise SourceEvidenceError("OOXML 不支持加密或未知压缩类型")
+                total += info.file_size
+                packed += info.compress_size
+                _check_ooxml_limits(info.file_size, info.compress_size, total, packed)
+                # Validate local headers, overlaps and filenames without reading payloads.
+                with zf.open(info):
+                    name_len, extra_len = struct.unpack_from("<HH", raw_bytes, info.header_offset + 26)
+                    offset = info.header_offset + 30 + name_len + extra_len
+                plan[name] = (info, offset)
+
+            if scan_secrets:
+                _assert_clean_text(raw_bytes.decode("latin-1"))
+            total = packed = 0
+            archive = memoryview(raw_bytes)
+            for name, (info, offset) in plan.items():
+                if scan_secrets:
+                    _check_source_name(name)
+                data = _read_ooxml_entry(archive[offset : offset + info.compress_size], info, total, packed)
+                total += len(data)
+                packed += info.compress_size
+                if info.is_dir():
+                    continue
+                is_xml = name.lower().endswith((".xml", ".rels", ".vml", ".svg"))
+                if not is_xml and not scan_secrets:
+                    continue
+                text = _xml_text(data) if is_xml else _decode_text(data)
+                if scan_secrets:
+                    _assert_clean_text(text)
+                    if is_xml and ("&" in text or "</" in text):
+                        # Character references and rich-text runs can split a token
+                        # even in an unused header, comment or hidden worksheet.
+                        root = _safe_parse_xml(text, member=name)
+                        _assert_clean_text("".join(root.itertext()))
+                        if "&" in text:
+                            _assert_clean_text("\n".join(v for el in root.iter() for v in el.attrib.values()))
+                        del root
+                if is_xml:
+                    members[name] = text
+    except (zipfile.BadZipFile, RuntimeError, OSError, ValueError, EOFError, struct.error, zlib.error) as err:
         raise SourceEvidenceError(f"无效的 OOXML/Zip 文件：{filename!r}") from err
-
-    members: dict[str, bytes] = {}
-    with zf:
-        infos = zf.infolist()
-        if len(infos) > MAX_OOXML_ENTRIES:
-            raise SourceEvidenceError(f"OOXML 成员条目数超过上限（{MAX_OOXML_ENTRIES}）：{len(infos)}")
-
-        total_uncompressed = 0
-        total_compressed = 0
-        for info in infos:
-            safe_rel = _validate_zip_member_path(info.filename, filename=filename)
-            if info.is_dir():
-                continue
-            if info.file_size > MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES:
-                raise SourceEvidenceError(
-                    f"OOXML 单条目解压体积超过上限（{MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES // (1024 * 1024)} MB）：{safe_rel!r}"
-                )
-            entry_buf = bytearray()
-            entry_uncompressed = 0
-            comp_size = max(int(info.compress_size or 0), 1)
-            total_compressed += comp_size
-            try:
-                with zf.open(info, "r") as stream:
-                    while True:
-                        chunk = stream.read(65_536)
-                        if not chunk:
-                            break
-                        entry_uncompressed += len(chunk)
-                        total_uncompressed += len(chunk)
-                        if entry_uncompressed > MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES:
-                            raise SourceEvidenceError(
-                                f"OOXML 单条目流式解压超过上限（{MAX_OOXML_ENTRY_UNCOMPRESSED_BYTES // (1024 * 1024)} MB）：{safe_rel!r}"
-                            )
-                        if total_uncompressed > MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES:
-                            raise SourceEvidenceError(
-                                f"OOXML 累计解压体积超过上限（{MAX_OOXML_TOTAL_UNCOMPRESSED_BYTES // (1024 * 1024)} MB）：{filename!r}"
-                            )
-                        if (
-                            entry_uncompressed > MAX_OOXML_RATIO_TRIGGER_BYTES
-                            and (entry_uncompressed / comp_size) > MAX_OOXML_COMPRESSION_RATIO
-                        ):
-                            raise SourceEvidenceError(
-                                f"检测到异常压缩比（Zip-bomb 熔断，>{MAX_OOXML_COMPRESSION_RATIO:.0f}:1）：{safe_rel!r}"
-                            )
-                        if (
-                            total_uncompressed > MAX_OOXML_RATIO_TRIGGER_BYTES
-                            and (total_uncompressed / max(total_compressed, 1)) > MAX_OOXML_COMPRESSION_RATIO
-                        ):
-                            raise SourceEvidenceError(
-                                f"检测到整包异常压缩比（Zip-bomb 熔断，>{MAX_OOXML_COMPRESSION_RATIO:.0f}:1）：{filename!r}"
-                            )
-                        entry_buf.extend(chunk)
-            except (zipfile.BadZipFile, RuntimeError, OSError) as err:
-                raise SourceEvidenceError(f"读取 OOXML 成员失败（{safe_rel!r}）：{err}") from err
-
-            data = bytes(entry_buf)
-            low_rel = safe_rel.lower()
-            if (low_rel.endswith(".xml") or low_rel.endswith(".rels")) and _XML_XXE_RE.search(data):
-                raise SourceEvidenceError(f"检测到 XML DOCTYPE/ENTITY 声明（XXE 防护熔断）：{safe_rel!r}")
-            members[safe_rel] = data
     return members
+
+
+class _TextBudget:
+    """Charge UTF-8 expansion before materializing sparse rows and repeated strings."""
+
+    def __init__(self) -> None:
+        self.remaining = MAX_TEXT_EXTRACT_BYTES
+
+    def charge(self, size: int) -> None:
+        self.remaining -= size
+        if self.remaining < 0:
+            raise SourceEvidenceError("规范化文本超过提取上限")
 
 
 def _local_tag(tag: str) -> str:
@@ -348,6 +624,7 @@ def _local_tag(tag: str) -> str:
 
 def extract_docx_bytes(raw_bytes: bytes, *, filename: str = "document.docx") -> dict[str, Any]:
     """Extract normalized Markdown text and deterministic anchors from a `.docx` archive."""
+    budget = _TextBudget()
     members = _safe_read_ooxml_members(raw_bytes, filename=filename)
     doc_xml = members.get("word/document.xml")
     if doc_xml is None:
@@ -370,6 +647,7 @@ def extract_docx_bytes(raw_bytes: bytes, *, filename: str = "document.docx") -> 
         for elem in p_el.iter():
             lt = _local_tag(elem.tag)
             if lt == "t" and elem.text:
+                budget.charge(len(elem.text.encode("utf-8")))
                 chunks.append(elem.text)
             elif lt == "tab":
                 chunks.append("\t")
@@ -456,15 +734,22 @@ def extract_docx_bytes(raw_bytes: bytes, *, filename: str = "document.docx") -> 
 
 
 def _col_letters_to_index(ref: str) -> int:
-    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+    m = _CELL_REF_RE.fullmatch(ref.strip())
+    if not m:
+        raise SourceEvidenceError(f"XLSX 单元格坐标非法：{ref!r}")
+    letters = m.group(1).upper()
     idx = 0
     for ch in letters:
         idx = idx * 26 + (ord(ch) - ord("A") + 1)
-    return max(0, idx - 1)
+    col_idx = idx - 1
+    if col_idx < 0 or col_idx >= MAX_XLSX_COLS:
+        raise SourceEvidenceError(f"XLSX 工作表列坐标超过安全上限（{MAX_XLSX_COLS} 列）：{ref!r}")
+    return col_idx
 
 
 def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> dict[str, Any]:
     """Extract normalized Markdown text and sheet/row anchors from an `.xlsx` archive."""
+    budget = _TextBudget()
     members = _safe_read_ooxml_members(raw_bytes, filename=filename)
     wb_xml = members.get("xl/workbook.xml")
     if wb_xml is None:
@@ -474,11 +759,16 @@ def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> 
     ss_xml = members.get("xl/sharedStrings.xml")
     if ss_xml is not None:
         ss_root = _safe_parse_xml(ss_xml, member="xl/sharedStrings.xml")
+        ss_budget = _TextBudget()
         for si in ss_root:
             if _local_tag(si.tag) != "si":
                 continue
+            if len(shared_strings) >= MAX_XLSX_SHARED_STRINGS:
+                raise SourceEvidenceError("XLSX 共享字符串数量超过安全上限")
             parts = [el.text for el in si.iter() if _local_tag(el.tag) == "t" and el.text]
-            shared_strings.append("".join(parts))
+            joined = "".join(parts)
+            ss_budget.charge(len(joined.encode("utf-8")) + 1)
+            shared_strings.append(joined)
 
     rels_map: dict[str, str] = {}
     rels_xml = members.get("xl/_rels/workbook.xml.rels")
@@ -513,6 +803,7 @@ def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> 
     sheets_out: list[str] = []
     row_counts: dict[str, int] = {}
     lines: list[str] = []
+    total_cells = 0
 
     for sheet_name, target_path in sheet_defs:
         ws_xml = members.get(target_path)
@@ -526,6 +817,8 @@ def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> 
             if _local_tag(el.tag) != "row":
                 continue
             fallback_row_no += 1
+            if fallback_row_no > MAX_XLSX_ROWS:
+                raise SourceEvidenceError(f"XLSX 工作表行数超过安全上限（{MAX_XLSX_ROWS} 行）")
             r_attr = el.attrib.get("r", "")
             row_no = int(r_attr) if r_attr.isdigit() else fallback_row_no
             row_map: dict[int, str] = {}
@@ -533,8 +826,13 @@ def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> 
             for cell in el:
                 if _local_tag(cell.tag) != "c":
                     continue
-                ref = cell.attrib.get("r", "")
+                total_cells += 1
+                if total_cells > MAX_XLSX_CELLS:
+                    raise SourceEvidenceError(f"XLSX 单元格总数超过安全上限（{MAX_XLSX_CELLS}）")
+                ref = cell.attrib.get("r", "").strip()
                 col_idx = _col_letters_to_index(ref) if ref else next_col
+                if col_idx >= MAX_XLSX_COLS:
+                    raise SourceEvidenceError(f"XLSX 工作表列数超过安全上限（{MAX_XLSX_COLS} 列）")
                 next_col = col_idx + 1
                 ctype = cell.attrib.get("t", "")
                 val = ""
@@ -550,9 +848,13 @@ def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> 
                         val = "TRUE" if raw_v == "1" else "FALSE"
                     else:
                         val = raw_v
-                row_map[col_idx] = val.strip().replace("|", "\\|").replace("\n", " ")
+                cleaned_val = val.strip().replace("|", "\\|").replace("\n", " ")
+                budget.charge(len(cleaned_val.encode("utf-8")) + 3)
+                row_map[col_idx] = cleaned_val
             if row_map:
                 max_c = max(row_map)
+                empty_span = max(0, (max_c + 1) - len(row_map))
+                budget.charge(empty_span * 3)
                 row_vals = [row_map.get(c, "") for c in range(max_c + 1)]
                 if any(row_vals):
                     rows_data.append((row_no, row_vals))
@@ -588,6 +890,7 @@ def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> 
 
 def extract_pptx_bytes(raw_bytes: bytes, *, filename: str = "deck.pptx") -> dict[str, Any]:
     """Extract normalized Markdown text and `#Slide-<n>` anchors from a `.pptx` archive."""
+    budget = _TextBudget()
     members = _safe_read_ooxml_members(raw_bytes, filename=filename)
     slide_entries: list[tuple[int, str]] = []
     for name in members:
@@ -620,6 +923,7 @@ def extract_pptx_bytes(raw_bytes: bytes, *, filename: str = "deck.pptx") -> dict
                     continue
                 p_txt = "".join(t.text for t in p.iter() if _local_tag(t.tag) == "t" and t.text).strip()
                 if p_txt:
+                    budget.charge(len(p_txt.encode("utf-8")) + 4)
                     sp_paras.append(p_txt)
             if not sp_paras:
                 continue
@@ -628,12 +932,12 @@ def extract_pptx_bytes(raw_bytes: bytes, *, filename: str = "deck.pptx") -> dict
             else:
                 body_lines.extend(sp_paras)
 
-        # Fallback if slide has text outside `sp` shapes (e.g. tables)
         if not title_text and not body_lines:
             for p in root.iter():
                 if _local_tag(p.tag) == "p":
                     p_txt = "".join(t.text for t in p.iter() if _local_tag(t.tag) == "t" and t.text).strip()
                     if p_txt:
+                        budget.charge(len(p_txt.encode("utf-8")) + 4)
                         body_lines.append(p_txt)
 
         heading_label = f"Slide-{slide_num}: {title_text}" if title_text else f"Slide-{slide_num}"
@@ -650,6 +954,7 @@ def extract_pptx_bytes(raw_bytes: bytes, *, filename: str = "deck.pptx") -> dict
                 if _local_tag(p.tag) == "p":
                     nt = "".join(t.text for t in p.iter() if _local_tag(t.tag) == "t" and t.text).strip()
                     if nt and nt != str(slide_num):
+                        budget.charge(len(nt.encode("utf-8")) + 2)
                         note_lines.append(nt)
             if note_lines:
                 lines.append(f"Notes: {' '.join(note_lines)}")
@@ -670,7 +975,11 @@ def extract_eml_bytes(raw_bytes: bytes, *, filename: str = "message.eml") -> dic
     """Extract normalized Markdown text (`# Header`, `# Body`, `# Part-n`) from an `.eml` email."""
     if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
         raise SourceEvidenceError(f"EML 文件超过大小上限：{filename!r}")
-    msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+    budget = _TextBudget()
+    try:
+        msg = BytesParser(policy=email.policy.default).parsebytes(raw_bytes)
+    except (MessageError, ValueError) as err:
+        raise SourceEvidenceError(f"EML 解析失败：{filename!r}") from err
     subject = str(msg.get("subject") or "").strip()
     sender = str(msg.get("from") or "").strip()
     recipient = str(msg.get("to") or "").strip()
@@ -694,10 +1003,13 @@ def extract_eml_bytes(raw_bytes: bytes, *, filename: str = "message.eml") -> dic
             if not isinstance(content, str):
                 content = str(content or "")
             if ctype == "text/plain" and content.strip():
-                plain_parts.append(content.strip())
+                body_s = content.strip()
+                budget.charge(len(body_s.encode("utf-8")))
+                plain_parts.append(body_s)
             elif ctype == "text/html" and content.strip():
                 cleaned = _strip_html_for_eml(content)
                 if cleaned:
+                    budget.charge(len(cleaned.encode("utf-8")))
                     html_parts.append(cleaned)
     else:
         ctype = str(msg.get_content_type() or "text/plain").lower()
@@ -711,9 +1023,12 @@ def extract_eml_bytes(raw_bytes: bytes, *, filename: str = "message.eml") -> dic
         if ctype == "text/html":
             cleaned = _strip_html_for_eml(content)
             if cleaned:
+                budget.charge(len(cleaned.encode("utf-8")))
                 html_parts.append(cleaned)
         elif content.strip():
-            plain_parts.append(content.strip())
+            body_s = content.strip()
+            budget.charge(len(body_s.encode("utf-8")))
+            plain_parts.append(body_s)
 
     body_parts = plain_parts if plain_parts else html_parts
     lines = [
@@ -837,6 +1152,9 @@ def extract_source_document(
         fname = filename or "source.txt"
         suffix = Path(fname).suffix.lower()
         raw_bytes = bytes(source)
+
+    if scan_secrets:
+        assert_source_bytes_clean(fname, raw_bytes)
 
     if suffix == ".docx":
         extracted = extract_docx_bytes(raw_bytes, filename=fname)
@@ -1525,6 +1843,7 @@ def audit_draft_evidence(
     draft_text: str,
     *,
     preindexed_sources: dict[str, tuple[str, list[str]]] | None = None,
+    bundle_sources: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
     """Deterministically inspect citation validity (version + heading), tables, prose & gaps.
 
@@ -1535,7 +1854,6 @@ def audit_draft_evidence(
     - Separates machine-verifiable checks (`version_verified`, `heading_verified`) from
       human fact sign-off (`human_verified=False`).
     """
-    root = workspace_root.resolve()
     lines = draft_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     citations: list[dict[str, Any]] = []
     broken_citations: list[dict[str, Any]] = []
@@ -1545,70 +1863,50 @@ def audit_draft_evidence(
     conflicts: list[dict[str, Any]] = []
     unresolved_items: list[dict[str, Any]] = []
 
-    file_meta_cache: dict[str, tuple[str, list[str]] | None] = (
-        dict(preindexed_sources) if preindexed_sources is not None else {}
-    )
+    file_meta_cache: dict[str, tuple[str, list[str]] | None] = {}
+    source_hashes: dict[str, str] = {}
+    structured_text: dict[str, str] = {}
+    anchor_matches: dict[tuple[str, str], bool] = {}
 
-    def _resolve_file_meta(path_str: str) -> tuple[str, list[str]] | None:
-        clean_key = normalize_path(path_str)
-        if path_str in file_meta_cache:
-            return file_meta_cache[path_str]
-        if clean_key and clean_key in file_meta_cache:
-            return file_meta_cache[clean_key]
-        if clean_key and "/" not in clean_key and f"sources/{clean_key}" in file_meta_cache:
-            return file_meta_cache[f"sources/{clean_key}"]
+    def _resolve_file_meta(rel: str) -> tuple[str, list[str]] | None:
+        if rel in file_meta_cache:
+            return file_meta_cache[rel]
         try:
-            parts = [p for p in str(path_str or "").strip().replace("\\", "/").split("/") if p]
-            if not parts or any(p in {".", ".."} for p in parts) or not clean_key or matches_any(ALWAYS_DENIED_PATHS, clean_key):
-                file_meta_cache[path_str] = None
-                return None
-            candidate = root.joinpath(*parts)
-            if not candidate.exists() and len(parts) == 1:
-                alt = root / "sources" / parts[0]
-                if alt.is_file() and not alt.is_symlink():
-                    candidate = alt
-            if candidate.is_symlink():
-                file_meta_cache[path_str] = None
-                return None
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(root) or not resolved.is_file():
-                file_meta_cache[path_str] = None
-                return None
-            norm_rel = normalize_path(resolved.relative_to(root).as_posix())
-            if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
-                file_meta_cache[path_str] = None
-                return None
-            if norm_rel in file_meta_cache:
-                file_meta_cache[path_str] = file_meta_cache[norm_rel]
-                return file_meta_cache[norm_rel]
-            if resolved.suffix.lower() in _RICH_SOURCE_SUFFIXES:
-                doc = extract_source_document(resolved, filename=resolved.name, scan_secrets=False)
-                full_text = doc["text"]
-                parsed_doc = doc["parsed"]
-            else:
-                full_text = read_utf8_exact(resolved)
-                parsed_doc = parse_markdown_document(full_text)
-            headings = [str(h["text"]).strip().lower() for h in parsed_doc["headings"]]
-            meta = (sha256_text(full_text), headings)
-            file_meta_cache[path_str] = meta
-            file_meta_cache[norm_rel] = meta
-        except Exception:  # noqa: BLE001
-            file_meta_cache[path_str] = None
-        return file_meta_cache[path_str]
+            _authorize_evidence_path(rel)
+            if rel.startswith(("drafts/", "reports/")) or Path(rel).suffix.lower() not in _SOURCE_SUFFIXES:
+                raise BoundaryViolation("citation is not an authorized source")
+            if bundle_sources is not None and not rel.startswith("sources/"):
+                raise BoundaryViolation("only protected sources may be bundled")
+            if bundle_sources is None and preindexed_sources is not None and rel in preindexed_sources:
+                return preindexed_sources[rel]
 
-    def _heading_matches(target: str, headings_lower: list[str]) -> bool:
+            raw = _read_evidence_bytes(workspace_root, rel)
+            doc = extract_source_document(raw, filename=Path(rel).name, scan_secrets=True)
+            headings = [str(h["text"]).strip().lower() for h in doc["parsed"]["headings"]]
+            file_meta_cache[rel] = (doc["sha256"], headings)
+            source_hashes[rel] = hashlib.sha256(raw).hexdigest()
+            if Path(rel).suffix.lower() in _RICH_SOURCE_SUFFIXES:
+                structured_text[rel] = doc["text"]
+            if bundle_sources is not None:
+                bundle_sources[rel] = raw
+        except (OSError, BoundaryViolation, SourceEvidenceError, SecretInPayload, ValueError) as err:
+            if bundle_sources is not None:
+                raise SourceEvidenceError("无法安全读取或完整检查被引用的原文，已拒绝导出证据包。") from err
+            file_meta_cache[rel] = None
+        return file_meta_cache[rel]
+
+    def _heading_matches(rel: str, target: str, headings_lower: list[str]) -> bool:
         clean_t = target.strip().lstrip("#").strip().lower()
         if not clean_t:
             return True
-        if any(h == clean_t or clean_t in h for h in headings_lower):
+        if clean_t in headings_lower:
             return True
-        # Structured C05 anchor matching (e.g. `Sheet1!R1-R10` matches `sheet1`, `P1` matches paragraphs)
-        xlsx_m = _XLSX_RANGE_ANCHOR_RE.match(clean_t)
-        if xlsx_m:
-            sheet_key = xlsx_m.group(1).strip().lower()
-            if any(h == sheet_key for h in headings_lower):
-                return True
-        return bool(_P_ANCHOR_RE.match(clean_t) and headings_lower)
+        if rel not in structured_text:
+            return False
+        key = (rel, clean_t)
+        if key not in anchor_matches:
+            anchor_matches[key] = _slice_heading_snippet(structured_text[rel], heading=clean_t, max_chars=1)[2]
+        return anchor_matches[key]
 
     fence_state: tuple[str, int] | None = None
     in_table_body = False
@@ -1617,6 +1915,8 @@ def audit_draft_evidence(
     cited_claim_count = 0
     version_verified_count = 0
     heading_verified_count = 0
+    verified_citations = 0
+    conflict_count = 0
 
     for idx, line in enumerate(lines):
         line_no = idx + 1
@@ -1635,6 +1935,44 @@ def audit_draft_evidence(
             in_table_body = False
             continue
 
+        if _TABLE_SEP_RE.match(stripped) and "|" in stripped:
+            in_table_body = True
+            continue
+
+        is_table_row = in_table_body and stripped.startswith("|") and stripped.count("|") >= 2
+        if not stripped.startswith("|"):
+            in_table_body = False
+
+        # A code example must neither count as evidence nor pull a file into a bundle.
+        visible = re.sub(r"(`+)[^`]*\1", "", line) if "`" in line else line
+        line_cites = list(_CITE_RE.finditer(visible))
+        line_valid_cites = 0
+        for m in line_cites:
+            parsed = parse_citation_spec(m.group(1))
+            rec = {"line": line_no, "raw": m.group(0), **parsed}
+            citations.append(rec)
+            rel = parsed["path"].replace("\\", "/")
+            if "/" not in rel:
+                rel = f"sources/{rel}"
+            meta = _resolve_file_meta(rel)
+            if meta is None:
+                broken_citations.append(rec)
+                continue
+            actual_sha, headings_lower = meta
+            is_stale = bool(parsed["short_hash"] and not actual_sha.startswith(parsed["short_hash"]))
+            heading_ok = _heading_matches(rel, parsed["heading"], headings_lower)
+            if not is_stale:
+                version_verified_count += 1
+            else:
+                stale_citations.append({**rec, "current_hash": short_hash(actual_sha)})
+            if heading_ok:
+                heading_verified_count += 1
+            else:
+                missing_heading_citations.append(rec)
+            if not is_stale and heading_ok:
+                line_valid_cites += 1
+        verified_citations += line_valid_cites
+
         h_match = _HEADING_RE.match(line)
         if h_match:
             lvl = len(h_match.group(1))
@@ -1646,49 +1984,18 @@ def audit_draft_evidence(
             in_table_body = False
             continue
 
-        if _TABLE_SEP_RE.match(stripped) and "|" in stripped:
-            in_table_body = True
-            continue
-
-        is_table_row = in_table_body and stripped.startswith("|") and stripped.count("|") >= 2
-        if not stripped.startswith("|"):
-            in_table_body = False
-
-        line_cites = list(_CITE_RE.finditer(line))
-        line_valid_cites = 0
-        for m in line_cites:
-            parsed = parse_citation_spec(m.group(1))
-            rec = {"line": line_no, "raw": m.group(0), **parsed}
-            citations.append(rec)
-            meta = _resolve_file_meta(parsed["path"])
-            if meta is None:
-                broken_citations.append(rec)
-                continue
-            actual_sha, headings_lower = meta
-            is_stale = bool(parsed["short_hash"] and not actual_sha.startswith(parsed["short_hash"]))
-            heading_ok = _heading_matches(parsed["heading"], headings_lower)
-            if not is_stale:
-                version_verified_count += 1
-            else:
-                stale_citations.append({**rec, "current_hash": short_hash(actual_sha)})
-            if heading_ok:
-                heading_verified_count += 1
-            else:
-                missing_heading_citations.append(rec)
-            if not is_stale and heading_ok:
-                line_valid_cites += 1
-
-        if "冲突" in stripped:
+        has_conflict = "冲突" in stripped or "⚠" in stripped
+        if has_conflict:
             conflicts.append({"line": line_no, "heading": current_heading, "text": stripped[:220]})
 
         task_match = _TASK_RE.match(line)
         has_unresolved_marker = bool(_UNRESOLVED_MARKER_RE.search(stripped))
+        if task_match and task_match.group(1) == " ":
+            has_unresolved_marker |= not (_HAS_OWNER_RE.search(stripped) and _HAS_DUE_RE.search(stripped))
         if has_unresolved_marker:
             unresolved_items.append({"line": line_no, "heading": current_heading, "text": stripped[:220]})
-        elif task_match and task_match.group(1) == " ":
-            has_complete_owner_due = bool(_HAS_OWNER_RE.search(stripped) and _HAS_DUE_RE.search(stripped))
-            if not has_complete_owner_due:
-                unresolved_items.append({"line": line_no, "heading": current_heading, "text": stripped[:220]})
+        if has_conflict or has_unresolved_marker:
+            conflict_count += 1
 
         is_fact_section = any(hint in h_title.lower() for _lvl, h_title in heading_stack for hint in _FACT_HEADING_HINTS)
 
@@ -1707,7 +2014,7 @@ def audit_draft_evidence(
                     cited_claim_count += 1
                 else:
                     uncited_claims.append({"line": line_no, "heading": current_heading, "text": substantive[:200]})
-        elif is_fact_section and not stripped.startswith((">", "|", "#")) and len(stripped) >= 24:
+        elif line_cites or (is_fact_section and not stripped.startswith((">", "|", "#")) and len(stripped) >= 24):
             if line_valid_cites > 0:
                 cited_claim_count += 1
             else:
@@ -1718,6 +2025,12 @@ def audit_draft_evidence(
     return {
         "draft_path": draft_rel_path,
         "citations_count": len(citations),
+        "verified_citations": verified_citations,
+        "broken_citations_count": len(broken_citations),
+        "stale_citations_count": len(stale_citations),
+        "missing_heading_count": len(missing_heading_citations),
+        "conflict_count": conflict_count,
+        "source_file_hashes": source_hashes,
         "cited_claims": cited_claim_count,
         "total_checked_claims": total_checked,
         "evaluated": evaluated,
@@ -1800,16 +2113,17 @@ class SourceIndex:
         blob_store: Any = None,
         force_fallback: bool = False,
     ) -> None:
+        from daedalus.application.backup import validate_source_index_path
+
         self.workspace_root = Path(workspace_root).resolve()
-        self.db_path = (
-            Path(db_path).resolve()
-            if db_path is not None
-            else (self.workspace_root / ".service" / "source_index.db")
+        self.db_path = validate_source_index_path(
+            self.workspace_root,
+            db_path=Path(db_path) if db_path is not None else None,
         )
         self.blob_store = blob_store
         self._force_fallback = bool(force_fallback)
         self.index_engine: str = "fallback_scan"
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with suppress(sqlite3.OperationalError):
@@ -1972,38 +2286,69 @@ class SourceIndex:
         now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         with self._conn:
-            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith("."))
-                cur = Path(dirpath)
-                for fname in sorted(filenames):
+            # Use os.scandir with explicit symlink rejection instead of os.walk + per-file Path.resolve()
+            # so unchanged files skip in O(1) lstat time (meeting >=80% incremental sync speedup on 500+ docs).
+            dir_stack: list[tuple[str, str]] = [(str(root), "")]
+            while dir_stack:
+                cur_dir, dir_rel = dir_stack.pop()
+                try:
+                    with os.scandir(cur_dir) as it:
+                        dir_entries = sorted(it, key=lambda e: e.name)
+                except OSError:
+                    continue
+                sub_dirs: list[tuple[str, str]] = []
+                for entry in dir_entries:
+                    fname = entry.name
                     if fname.startswith("."):
                         continue
-                    candidate = cur / fname
                     try:
-                        if candidate.is_symlink():
+                        if entry.is_symlink():
                             continue
-                        resolved = candidate.resolve()
-                        if not resolved.is_relative_to(root) or not resolved.is_file():
+                        if entry.is_dir(follow_symlinks=False):
+                            if fname not in _IGNORED_DIRS:
+                                sub_rel = f"{dir_rel}/{fname}" if dir_rel else fname
+                                sub_dirs.append((entry.path, sub_rel))
                             continue
-                        rel = normalize_path(resolved.relative_to(root).as_posix())
-                        if not rel or matches_any(ALWAYS_DENIED_PATHS, rel):
+                        if not entry.is_file(follow_symlinks=False):
                             continue
-                        suffix = resolved.suffix.lower()
-                        if suffix not in _SOURCE_SUFFIXES:
-                            continue
-                        is_draft = rel.startswith("drafts/") or rel.startswith("reports/")
-                        if is_draft and not include_drafts:
-                            continue
-                        st = resolved.stat()
                     except OSError:
                         continue
 
-                    scanned += 1
-                    seen_paths.add(rel)
+                    suffix = os.path.splitext(fname)[1].lower()
+                    if suffix not in _SOURCE_SUFFIXES:
+                        continue
+                    rel = f"{dir_rel}/{fname}" if dir_rel else fname
+                    is_draft = rel.startswith(("drafts/", "reports/"))
+                    if is_draft and not include_drafts:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+
                     sig = (int(st.st_mtime_ns), int(st.st_size))
                     if existing.get(rel) == sig:
+                        scanned += 1
+                        seen_paths.add(rel)
                         skipped += 1
                         continue
+
+                    candidate = Path(entry.path)
+                    try:
+                        resolved = candidate.resolve()
+                        if not resolved.is_relative_to(root) or not resolved.is_file():
+                            continue
+                        norm_rel = normalize_path(resolved.relative_to(root).as_posix())
+                        if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
+                            continue
+                    except OSError:
+                        continue
+
+                    rel = norm_rel
+                    scanned += 1
+                    seen_paths.add(rel)
 
                     try:
                         doc = extract_source_document(resolved, filename=fname, scan_secrets=True)
@@ -2073,6 +2418,8 @@ class SourceIndex:
                         ),
                     )
                     indexed += 1
+                if sub_dirs:
+                    dir_stack.extend(reversed(sub_dirs))
 
             removed = 0
             stale_paths = set(existing) - seen_paths
@@ -2109,6 +2456,10 @@ class SourceIndex:
             return {"index_engine": self.index_engine, "query": q, "count": 0, "hits": [], "elapsed_ms": 0.0}
         if auto_sync:
             self.sync()
+        else:
+            row_count = int(self._conn.execute("SELECT COUNT(*) FROM source_index_files").fetchone()[0])
+            if row_count == 0:
+                self.sync()
 
         t0 = time.perf_counter()
         cap = max(1, min(int(max_results), 100))
@@ -2234,12 +2585,102 @@ def clear_source_index(workspace_root: Path) -> bool:
 # ---------------------------------------------------------------------------
 
 SUPPORTED_EXPORT_FORMATS = frozenset({"html", "md", "docx", "xlsx", "ics", "zip"})
-_EXPORT_DATE_RE = re.compile(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b")
+_EXPORT_DATE_RE = re.compile(r"(?<!\d)(20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?!\d)")
+
+
+def _authorize_evidence_path(rel: str, writable_paths: tuple[str, ...] = ()) -> None:
+    """Check the logical name before any filesystem operation, including metadata lookup."""
+    from daedalus.security.outbound import assert_outbound_clean
+
+    parts = rel.split("/")
+    if (
+        not rel
+        or rel.startswith("~")
+        or any(not p or p.startswith(".") or p.strip() != p or p.casefold() in _IGNORED_DIRS for p in parts)
+        or re.search(r'[:\\\x00-\x1f\x7f]', rel)
+        or matches_any(ALWAYS_DENIED_PATHS, rel.casefold())
+        or Path(rel).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES
+        or (writable_paths and not matches_any(writable_paths, rel))
+    ):
+        raise BoundaryViolation("evidence path outside authorized workspace scope")
+    assert_outbound_clean(rel, where="evidence_path")
+
+
+def _read_evidence_bytes(root: Path, rel: str, writable_paths: tuple[str, ...] = ()) -> bytes:
+    """Open beneath the workspace by descriptor; never follow even an exchanged parent link."""
+    import stat
+
+    _authorize_evidence_path(rel, writable_paths)
+    validate_storage_path(root, directory=True)
+    resolved_root = root.resolve()
+    limit = MAX_OOXML_ARCHIVE_BYTES if Path(rel).suffix.lower() in _OOXML_SUFFIXES else MAX_TEXT_EXTRACT_BYTES
+    parts = rel.split("/")
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    try:
+        parent = os.open(resolved_root, flags | os.O_DIRECTORY)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=parent)
+        finally:
+            os.close(parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise BoundaryViolation("evidence must be a regular, unlinked workspace file")
+            if info.st_size > limit:
+                raise SourceEvidenceError("evidence exceeds inspection size limit")
+            raw = stream.read(info.st_size + 1)
+            if len(raw) != info.st_size:
+                raise SourceEvidenceError("evidence changed during inspection")
+            return raw
+    except FileNotFoundError:
+        raise
+    except OSError as err:
+        raise BoundaryViolation("unable to open evidence safely") from err
+
+
+class ExportDraft:
+    """One checked in-memory version for grading and rendering. No renderer reopens a path."""
+
+    def __init__(
+        self,
+        root: Path,
+        path: str,
+        *,
+        writable_paths: tuple[str, ...],
+        strip_citations: bool,
+        bundle: bool,
+    ) -> None:
+        from daedalus.security.outbound import assert_outbound_clean
+
+        self.path = path.replace("\\", "/")
+        if not self.path.startswith("drafts/") or Path(self.path).suffix.lower() not in {".md", ".markdown", ".txt"}:
+            raise BoundaryViolation("export requires a text draft under drafts/")
+        raw = _read_evidence_bytes(root, self.path, writable_paths)
+        raw_text = raw.decode("utf-8")
+        if not raw_text.strip() or "\x00" in raw_text:
+            raise SourceEvidenceError("export requires a nonempty UTF-8 draft")
+        assert_outbound_clean(raw_text, where="export_draft")
+        self.raw_text = raw_text
+        self.raw_sha256 = hashlib.sha256(raw).hexdigest()
+        self.sources: dict[str, bytes] = {}
+        self.audit = audit_draft_evidence(root, self.path, raw_text, bundle_sources=self.sources if bundle else None)
+        if strip_citations:
+            text = _strip_citations_from_markdown(raw_text)
+            assert_outbound_clean(text, where="export_rendered")
+            raw = text.encode("utf-8")
+        else:
+            text = raw_text
+        self.text = text
+        self.raw = raw
 
 
 def _xml_escape(text: str) -> str:
     # Strip invalid XML 1.0 control characters before escaping.
-    cleaned = "".join(ch for ch in str(text) if ch in "\t\n\r" or ord(ch) >= 0x20)
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", text)
     return (
         cleaned.replace("&", "&amp;")
         .replace("<", "&lt;")
@@ -2250,13 +2691,7 @@ def _xml_escape(text: str) -> str:
 
 
 def _strip_citations_from_markdown(text: str) -> str:
-    lines = text.replace("\r\n", "\n").split("\n")
-    cleaned: list[str] = []
-    for ln in lines:
-        stripped = _CITE_RE.sub("", ln)
-        stripped = re.sub(r"[ \t]{2,}", " ", stripped).rstrip()
-        cleaned.append(stripped)
-    return "\n".join(cleaned)
+    return _CITE_RE.sub("", text)
 
 
 def _sanitize_download_stem(rel_path: str) -> str:
@@ -2726,54 +3161,18 @@ def _render_export_ics(
 
 
 def _render_export_zip_bundle(
-    workspace_root: Path,
     *,
     draft_text_for_bundle: str,
-    raw_draft_text: str,
+    checked_sources: dict[str, bytes],
     truth_seal: dict[str, Any],
 ) -> bytes:
-    """Build a self-verifying `.zip` evidence bundle containing draft, cited sources, truth_seal.json & manifest.sha256."""
+    """Build a self-verifying `.zip` evidence bundle strictly from the checked in-memory snapshot."""
     from daedalus.security.outbound import assert_outbound_clean
 
-    root = workspace_root.resolve()
     bundle_files: dict[str, bytes] = {}
     bundle_files["draft.md"] = draft_text_for_bundle.encode("utf-8")
 
-    # Collect ONLY actually cited, authorized, non-sensitive workspace sources.
-    cited_paths: list[str] = []
-    for m in _CITE_RE.finditer(raw_draft_text):
-        parsed = parse_citation_spec(m.group(1))
-        p_str = parsed.get("path", "").strip()
-        if p_str and p_str not in cited_paths:
-            cited_paths.append(p_str)
-
-    for rel_cand in cited_paths:
-        clean = rel_cand.replace("\\", "/").strip()
-        if not clean or clean.startswith(("/", "~")) or "\x00" in clean:
-            continue
-        parts = [p for p in clean.split("/") if p]
-        if not parts or any(p in {".", ".."} for p in parts):
-            continue
-        cand = root.joinpath(*parts)
-        if not cand.exists() and len(parts) == 1:
-            alt = root / "sources" / parts[0]
-            if alt.is_file() and not alt.is_symlink():
-                cand = alt
-        if cand.is_symlink():
-            continue
-        resolved = cand.resolve()
-        if not resolved.is_relative_to(root) or not resolved.is_file():
-            continue
-        norm_rel = normalize_path(resolved.relative_to(root).as_posix())
-        if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
-            continue
-        raw_src = resolved.read_bytes()
-        # Verify referenced source contains zero plaintext credentials before packaging!
-        if resolved.suffix.lower() in _RICH_SOURCE_SUFFIXES:
-            doc = extract_source_document(resolved, filename=resolved.name, scan_secrets=True)
-            assert_outbound_clean(doc["text"], where=f"export_zip_source:{norm_rel}")
-        else:
-            assert_outbound_clean(raw_src.decode("utf-8", errors="replace"), where=f"export_zip_source:{norm_rel}")
+    for norm_rel, raw_src in sorted(checked_sources.items()):
         arc_path = norm_rel if norm_rel.startswith("sources/") else f"sources/{norm_rel}"
         bundle_files[arc_path] = raw_src
 
@@ -2803,8 +3202,10 @@ def export_draft_deliverable(
     strip_citations: bool = False,
     truth_seal: dict[str, Any] | None = None,
     commitments: list[dict[str, Any]] | None = None,
+    writable_paths: tuple[str, ...] = (),
+    export_draft: ExportDraft | None = None,
 ) -> tuple[bytes, str, str]:
-    """Export a workspace draft into `html|md|docx|xlsx|ics|zip` with strict boundary & secret gates."""
+    """Export a workspace draft into `html|md|docx|xlsx|ics|zip` from ONE immutable checked snapshot."""
     from daedalus.security.outbound import assert_outbound_clean
 
     clean_fmt = str(fmt or "").strip().lower()
@@ -2812,35 +3213,19 @@ def export_draft_deliverable(
         raise SourceEvidenceError(f"不支持的导出格式：{fmt!r}（支持：{', '.join(sorted(SUPPORTED_EXPORT_FORMATS))}）")
 
     root = workspace_root.resolve()
-    clean = str(rel_path or "").strip().replace("\\", "/")
-    if not clean or "\x00" in clean or clean.startswith(("/", "~")):
-        raise BoundaryViolation(f"invalid export path: {rel_path!r}")
-    parts = [p for p in clean.split("/") if p]
-    if not parts or any(p in {".", ".."} for p in parts):
-        raise BoundaryViolation(f"export path traversal refused: {rel_path!r}")
-    norm_in = normalize_path(clean)
-    if not norm_in or matches_any(ALWAYS_DENIED_PATHS, norm_in):
-        raise BoundaryViolation(f"export path denied by platform policy: {norm_in or clean}")
-
-    candidate = root.joinpath(*parts)
-    if candidate.is_symlink():
-        raise BoundaryViolation(f"symlink export refused: {rel_path!r}")
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(root):
-        raise BoundaryViolation(f"export path escapes workspace: {rel_path!r}")
-    norm_rel = normalize_path(resolved.relative_to(root).as_posix())
-    if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
-        raise BoundaryViolation(f"resolved export path denied by platform policy: {norm_rel}")
-    if not resolved.is_file():
-        raise FileNotFoundError(f"draft file not found: {norm_rel!r}")
-
-    raw_text = read_utf8_exact(resolved)
-    # Hard anti-leak gate BEFORE generating any export artifact.
-    assert_outbound_clean(raw_text, where=f"export:{norm_rel}")
-
-    export_text = _strip_citations_from_markdown(raw_text) if strip_citations else raw_text
-    assert_outbound_clean(export_text, where=f"export_rendered:{norm_rel}")
-
+    draft = (
+        export_draft
+        if export_draft is not None
+        else ExportDraft(
+            root,
+            rel_path,
+            writable_paths=writable_paths,
+            strip_citations=strip_citations,
+            bundle=(clean_fmt == "zip"),
+        )
+    )
+    norm_rel = draft.path
+    export_text = draft.text
     safe_stem = _sanitize_download_stem(norm_rel)
     seal = dict(truth_seal) if truth_seal else {
         "draft_path": norm_rel,
@@ -2878,11 +3263,9 @@ def export_draft_deliverable(
         payload = _render_export_ics(export_text, draft_path=norm_rel, commitments=commitments)
         assert_outbound_clean(payload.decode("utf-8"), where="export_ics")
         return payload, "text/calendar; charset=utf-8", f"{safe_stem}.ics"
-    # clean_fmt == "zip"
     payload = _render_export_zip_bundle(
-        root,
         draft_text_for_bundle=export_text,
-        raw_draft_text=raw_text,
+        checked_sources=draft.sources,
         truth_seal=seal,
     )
     return payload, "application/zip", f"{safe_stem}_evidence_bundle.zip"

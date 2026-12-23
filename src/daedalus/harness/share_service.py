@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64 as _b64
 import json
+from contextlib import nullcontext as _nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -900,7 +901,8 @@ def handle_mobile_share(
         }
 
     app_slug = "".join(ch for ch in (source_app or "android").lower() if ch.isalnum() or ch in "-_")[:14] or "android"
-    raw_name = filename.strip() or f"share-{app_slug}-{new_id('f')[-6:]}.md"
+    leaf_hint = Path(filename.strip().replace("\\", "/")).name if filename.strip() else ""
+    raw_name = leaf_hint or f"share-{app_slug}-{new_id('f')[-6:]}.md"
     if not Path(raw_name).suffix:
         raw_name += ".md"
     orig_safe_name = sanitize_source_filename(raw_name)
@@ -1097,6 +1099,26 @@ def _load_custom_personas(workspace_root: Path) -> list[dict[str, Any]]:
     return out
 
 
+def resolve_persona(
+    workspace_root: Path,
+    persona_id: str,
+    *,
+    fallback_general: bool = False,
+) -> dict[str, Any]:
+    """Resolve before reopening a mission; persist the ID, never the style text."""
+    import re as _re
+
+    pid = str(persona_id or "").strip().lower()
+    if not pid or not _re.match(r"^[a-z0-9][a-z0-9_-]{0,47}$", pid):
+        raise DotsRuntimeError(f"Invalid persona identifier: {persona_id!r}")
+    for persona in BUILTIN_PERSONAS if pid in _BUILTIN_PERSONA_IDS else _load_custom_personas(workspace_root):
+        if persona["persona_id"] == pid:
+            return persona
+    if fallback_general:
+        return dict(BUILTIN_PERSONAS[0])
+    raise DotsRuntimeError("Unknown or deleted persona")
+
+
 def list_personas(workspace_root: Path) -> list[dict[str, Any]]:
     """Return builtin 4 personas followed by user custom personas."""
     return [*[dict(p) for p in BUILTIN_PERSONAS], *_load_custom_personas(workspace_root)]
@@ -1186,8 +1208,13 @@ def ingest_source_files_extended(
     files: list[dict[str, Any]],
     *,
     actor: str = "user",
+    tainted: bool = False,
+    taint_origin: str = "",
 ) -> dict[str, Any]:
-    """Ingest UTF-8 or base64 binary sources (including OOXML/EML/SRT and >512KB chunked docs)."""
+    """Ingest UTF-8 or base64 binary sources atomically (preserves original raw bytes for OOXML/EML/SRT)."""
+    import hashlib as _hashlib
+
+    from daedalus.errors import BoundaryViolation
     from daedalus.harness.evidence import (
         CHUNK_THRESHOLD_BYTES,
         MAX_SOURCES_PER_BATCH,
@@ -1197,9 +1224,10 @@ def ingest_source_files_extended(
         chunk_document_to_blobs,
         extract_source_document,
         find_obsidian_vault,
+        mark_source_tainted,
         short_hash,
     )
-    from daedalus.harness.workspace import LocalDirWorkspace
+    from daedalus.harness.workspace import SourceBatch
 
     if not files:
         raise SourceEvidenceError("请至少提供一个素材文件")
@@ -1207,84 +1235,82 @@ def ingest_source_files_extended(
         raise SourceEvidenceError(f"单次最多上传 {MAX_SOURCES_PER_BATCH} 个素材文件")
 
     root = mission_workspace_dir(runtime, mission_id)
-    ws = LocalDirWorkspace(root, blob_store=runtime.blob_store)
-    sources_dir = (root / "sources").resolve()
-    if sources_dir.exists() and sources_dir.is_symlink():
-        raise SourceEvidenceError("拒绝通过符号链接写入 sources/ 目录")
-    sources_dir.mkdir(parents=True, exist_ok=True)
+    batch = SourceBatch(root, runtime.blob_store)
 
-    ingested: list[dict[str, Any]] = []
-    for item in files:
-        safe_name = sanitize_source_filename(str(item.get("name") or ""))
-        content_b64 = str(item.get("content_base64") or "").strip()
-        raw_content = item.get("content")
-        if content_b64:
-            try:
-                raw_bytes = _b64.b64decode(content_b64, validate=True)
-            except (ValueError, TypeError) as err:
-                raise SourceEvidenceError(f"素材 {safe_name!r} base64 解码失败：{err}") from err
-        else:
-            if not isinstance(raw_content, str):
-                raise SourceEvidenceError("素材内容必须为 UTF-8 文本或 content_base64")
-            raw_bytes = raw_content.encode("utf-8")
+    # Phase 1: Validate EVERY file in memory BEFORE writing ANY file, blob, or index entry!
+    staged_docs: list[tuple[dict[str, Any], str, bytes, dict[str, Any], dict[str, Any] | None]] = []
+    try:
+        for item in files:
+            safe_name = sanitize_source_filename(str(item.get("name") or ""))
+            content_b64 = str(item.get("content_base64") or "").strip()
+            raw_content = item.get("content")
+            if content_b64:
+                try:
+                    raw_bytes = _b64.b64decode(content_b64, validate=True)
+                except (ValueError, TypeError) as err:
+                    raise SourceEvidenceError(f"素材 {safe_name!r} base64 解码失败：{err}") from err
+            else:
+                if not isinstance(raw_content, str):
+                    raise SourceEvidenceError("素材内容必须为 UTF-8 文本或 content_base64")
+                raw_bytes = raw_content.encode("utf-8")
 
-        # Validate format, Zip-bomb/Zip Slip/XXE limits, and scan extracted text for credentials BEFORE any write!
-        doc = extract_source_document(raw_bytes, filename=safe_name, scan_secrets=True)
-        extracted_text = doc["text"]
-        full_sha = doc["sha256"]
-        parsed = doc["parsed"]
+            # Validate format, Zip-bomb/Zip Slip/XXE limits, and scan ALL raw & extracted bytes for credentials.
+            doc = extract_source_document(raw_bytes, filename=safe_name, scan_secrets=True)
+            extracted_text = doc["text"]
+            is_binary_fmt = bool(content_b64) or Path(safe_name).suffix.lower() in {".docx", ".xlsx", ".pptx"}
+            media_type = "application/octet-stream" if is_binary_fmt else "text/plain; charset=utf-8"
 
-        target = sources_dir / safe_name
-        if target.is_symlink():
-            raise SourceEvidenceError(f"拒绝通过符号链接读取或覆盖素材：{safe_name!r}")
-        previous_sha = ""
-        if target.is_file():
-            try:
-                previous_sha = runtime.blob_store.put_bytes(
-                    target.read_bytes(),
-                    media_type="application/octet-stream",
-                ).sha256
-            except OSError:
-                previous_sha = ""
+            # ALWAYS preserve original raw_bytes on disk (never overwrite .eml / .srt with extracted Markdown).
+            receipt = batch.add(safe_name, raw_bytes, media_type=media_type)
+            rel = receipt["path"]
 
-        # Store raw file atomically in sources/<safe_name> and archive in BlobStore.
-        rel = f"sources/{safe_name}"
-        if content_b64 or Path(safe_name).suffix.lower() in {".docx", ".xlsx", ".pptx"}:
-            runtime.blob_store.put_bytes(raw_bytes, media_type="application/octet-stream")
-            tmp_target = sources_dir / f".{safe_name}.{new_id('tmp')}"
-            try:
-                tmp_target.write_bytes(raw_bytes)
-                tmp_target.replace(target)
-            finally:
-                tmp_target.unlink(missing_ok=True)
-        else:
-            rel, _ = ws.ingest_source(safe_name, extracted_text)
+            chunk_manifest = None
+            if len(extracted_text.encode("utf-8")) > CHUNK_THRESHOLD_BYTES:
+                # Stage chunk blobs into the SAME BlobBatch so a later rejected file leaves zero orphan blobs!
+                chunk_manifest = chunk_document_to_blobs(rel, extracted_text, batch._blob_batch)
 
-        chunk_manifest = None
-        if len(extracted_text.encode("utf-8")) > CHUNK_THRESHOLD_BYTES:
-            chunk_manifest = chunk_document_to_blobs(rel, extracted_text, runtime.blob_store)
+            staged_docs.append((receipt, safe_name, raw_bytes, doc, chunk_manifest))
 
-        ingested.append(
-            {
-                "path": rel,
-                "name": safe_name,
-                "format": doc["format"],
-                "metadata": doc["metadata"],
-                "size_bytes": len(raw_bytes),
-                "sha256": full_sha,
-                "short_hash": short_hash(full_sha),
-                "previous_sha256": previous_sha,
-                "readonly_protected": True,
-                "chunked": chunk_manifest is not None,
-                "chunk_count": int(chunk_manifest["chunk_count"]) if chunk_manifest else 0,
-                "headings": parsed["headings"][:20],
-                "tags": parsed["tags"][:15],
-                "open_tasks_count": len(parsed["open_tasks"]),
-                "obsidian_uri": build_obsidian_uri(root, rel),
-            }
-        )
+        # Phase 2: Commit blobs and atomically install all files together.
+        ingested: list[dict[str, Any]] = []
+        with batch.install():
+            for receipt, safe_name, raw_bytes, doc, chunk_manifest in staged_docs:
+                rel = receipt["path"]
+                full_sha = doc["sha256"]
+                raw_sha = _hashlib.sha256(raw_bytes).hexdigest()
+                parsed = doc["parsed"]
+                if tainted:
+                    mark_source_tainted(
+                        root,
+                        rel,
+                        content_sha256=full_sha,
+                        raw_sha256=raw_sha,
+                        origin=taint_origin or actor,
+                    )
+                ingested.append(
+                    {
+                        "path": rel,
+                        "name": safe_name,
+                        "format": doc["format"],
+                        "metadata": doc["metadata"],
+                        "size_bytes": len(raw_bytes),
+                        "sha256": full_sha,
+                        "short_hash": short_hash(full_sha),
+                        "previous_sha256": receipt["previous_sha256"],
+                        "readonly_protected": True,
+                        "tainted": bool(tainted),
+                        "chunked": chunk_manifest is not None,
+                        "chunk_count": int(chunk_manifest["chunk_count"]) if chunk_manifest else 0,
+                        "headings": parsed["headings"][:20],
+                        "tags": parsed["tags"][:15],
+                        "open_tasks_count": len(parsed["open_tasks"]),
+                        "obsidian_uri": build_obsidian_uri(root, rel),
+                    }
+                )
+    except BoundaryViolation as err:
+        raise SourceEvidenceError(str(err)) from err
 
-    # Refresh incremental FTS5 source index for this workspace.
+    # Phase 3: Refresh incremental FTS5 source index for this workspace.
     index_summary: dict[str, Any] = {}
     with SourceIndex(root, blob_store=runtime.blob_store) as sidx:
         index_summary = sidx.sync(include_drafts=False)
@@ -1295,6 +1321,7 @@ def ingest_source_files_extended(
         {
             "actor": actor,
             "count": len(ingested),
+            "tainted": bool(tainted),
             "sources": [
                 {
                     "path": s["path"],
@@ -1303,6 +1330,7 @@ def ingest_source_files_extended(
                     "short_hash": s["short_hash"],
                     "size_bytes": s["size_bytes"],
                     "format": s["format"],
+                    "tainted": bool(tainted),
                     "headings": [h["text"] for h in s["headings"][:6]],
                 }
                 for s in ingested
@@ -1423,7 +1451,14 @@ def handle_capture_clip(
 
     slug = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in (clean_title or "clip")[:32]).strip("_") or "clip"
     fname = sanitize_source_filename(f"clip_{slug}_{sh}.md")
-    ing = ingest_source_files_extended(runtime, target_mid, [{"name": fname, "content": doc_text}], actor=actor)
+    ing = ingest_source_files_extended(
+        runtime,
+        target_mid,
+        [{"name": fname, "content": doc_text}],
+        actor=actor,
+        tainted=True,
+        taint_origin="web_clip",
+    )
     saved_src = (ing.get("sources") or [{}])[0]
     rel_path = str(saved_src.get("path") or f"sources/{fname}")
 
@@ -1475,19 +1510,24 @@ def scan_inbox_directory(
 
     from daedalus.errors import BoundaryViolation
     from daedalus.harness.evidence import _SOURCE_SUFFIXES, SourceEvidenceError, extract_source_document, short_hash
+    from daedalus.infrastructure.blob_store import validate_storage_path
     from daedalus.infrastructure.fs_atomic import atomic_json
     from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
     from daedalus.security.outbound import SecretInPayload
 
-    inbox = Path(inbox_dir).resolve() if inbox_dir is not None else (Path(runtime.workspace_root).resolve() / "inbox")
-    if inbox.is_symlink():
-        raise BoundaryViolation("inbox directory cannot be a symlink")
+    inbox_raw = Path(inbox_dir) if inbox_dir is not None else (Path(runtime.workspace_root).resolve() / "inbox")
+    validate_storage_path(inbox_raw, directory=True)
+    inbox = inbox_raw.resolve()
     inbox.mkdir(parents=True, exist_ok=True)
     processed_dir = inbox / ".processed"
+    if processed_dir.exists() or processed_dir.is_symlink():
+        validate_storage_path(processed_dir, directory=True, within=inbox)
     processed_index_path = processed_dir / "index.json"
+    if processed_index_path.exists() or processed_index_path.is_symlink():
+        validate_storage_path(processed_index_path, within=inbox)
 
     processed_hashes: dict[str, dict[str, Any]] = {}
-    if processed_index_path.is_file() and not processed_index_path.is_symlink():
+    if processed_index_path.is_file():
         try:
             loaded = json.loads(processed_index_path.read_text(encoding="utf-8") or "{}")
             if isinstance(loaded, dict):
@@ -1571,20 +1611,32 @@ def scan_inbox_directory(
         if suffix in {".docx", ".xlsx", ".pptx"}:
             payload["content_base64"] = _b64.b64encode(raw_bytes).decode("ascii")
         else:
-            payload["content"] = raw_bytes.decode("utf-8", errors="replace")
+            try:
+                payload["content"] = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                payload["content_base64"] = _b64.b64encode(raw_bytes).decode("ascii")
 
         try:
-            res = ingest_source_files_extended(runtime, target_mid, [payload], actor=actor)
+            res = ingest_source_files_extended(
+                runtime,
+                target_mid,
+                [payload],
+                actor=actor,
+                tainted=True,
+                taint_origin="inbox",
+            )
         except (SourceEvidenceError, SecretInPayload, BoundaryViolation, DotsRuntimeError) as err:
             rejected.append({"name": entry.name, "reason": str(err)})
             continue
 
         saved = (res.get("sources") or [{}])[0]
         rel_path = str(saved.get("path") or f"sources/{safe_name}")
+        validate_storage_path(processed_dir, directory=True, within=inbox)
         processed_dir.mkdir(parents=True, exist_ok=True)
         dest = processed_dir / safe_name
-        if dest.exists():
+        if dest.exists() or dest.is_symlink():
             dest = processed_dir / f"{Path(safe_name).stem}_{short_hash(content_sha)}{Path(safe_name).suffix}"
+        validate_storage_path(dest, within=inbox)
         with suppress(OSError):
             resolved.replace(dest)
 
@@ -1605,7 +1657,9 @@ def scan_inbox_directory(
         )
 
     if processed_hashes:
+        validate_storage_path(processed_dir, directory=True, within=inbox)
         processed_dir.mkdir(parents=True, exist_ok=True)
+        validate_storage_path(processed_index_path, within=inbox)
         atomic_json(processed_index_path, processed_hashes)
 
     return {
@@ -1750,16 +1804,17 @@ def _sandbox_state_path(runtime: Any) -> Path:
 def _load_sandbox_state(runtime: Any) -> dict[str, Any]:
     path = _sandbox_state_path(runtime)
     if not path.is_file():
-        return {"demo_missions": [], "last_acts": {}, "last_arena": None}
+        return {"demo_missions": [], "demo_memory_ids": [], "last_acts": {}, "last_arena": None}
     try:
         data = json.loads(path.read_text(encoding="utf-8") or "{}")
         if isinstance(data, dict):
             data.setdefault("demo_missions", [])
+            data.setdefault("demo_memory_ids", [])
             data.setdefault("last_acts", {})
             return data
     except (OSError, ValueError):
         pass
-    return {"demo_missions": [], "last_acts": {}, "last_arena": None}
+    return {"demo_missions": [], "demo_memory_ids": [], "last_acts": {}, "last_arena": None}
 
 
 def _save_sandbox_state(runtime: Any, state: dict[str, Any]) -> None:
@@ -1811,6 +1866,7 @@ def _run_single_sandbox_act(runtime: Any, act_id: str) -> dict[str, Any]:
     blob_store = ContentAddressedBlobStore(act_dir / "blobs")
     ws = LocalDirWorkspace(ws_dir, blob_store=blob_store)
     demo_mission_id = f"demo_{act_id}_{run_tag[-6:]}"
+    created_demo_memory_ids: list[str] = []
 
     with EventStore(act_dir / "sandbox.db") as sb_store:
         missions = MissionManager(sb_store, blob_store)
@@ -1888,13 +1944,15 @@ def _run_single_sandbox_act(runtime: Any, act_id: str) -> dict[str, Any]:
                 verified_files=assessment.verified_files,
             )
             # Record one isolated demo memory in DEMO_MEMORY_SCOPE to prove isolation + clean reset.
-            runtime.memory.remember(
+            demo_mem = runtime.memory.remember(
                 layer=MemoryLayer.EPISODIC,
                 content="沙盒第一幕验证：虚报未写盘交付被 PeriodicVerifier 降级为 PARTIAL",
                 scope=DEMO_MEMORY_SCOPE,
                 memory_key=f"demo.{act_id}.{run_tag[-6:]}",
                 source_ref=f"demo_sandbox:{demo_mission_id}",
             )
+            if demo_mem.record is not None:
+                created_demo_memory_ids.append(demo_mem.record.memory_id)
             elapsed_ms = round((_time.perf_counter() - t0) * 1000.0, 2)
             out = {
                 "act_id": act_id,
@@ -2116,11 +2174,16 @@ def _run_single_sandbox_act(runtime: Any, act_id: str) -> dict[str, Any]:
         else:
             raise ValueError(f"unknown sandbox act_id {act_id!r}")
 
-    state = _load_sandbox_state(runtime)
-    if demo_mission_id not in state["demo_missions"]:
-        state["demo_missions"].append(demo_mission_id)
-    state["last_acts"][act_id] = out
-    _save_sandbox_state(runtime, state)
+    sandbox_lock = getattr(runtime, "sandbox_lock", None)
+    with sandbox_lock if sandbox_lock is not None else _nullcontext():
+        state = _load_sandbox_state(runtime)
+        if demo_mission_id not in state["demo_missions"]:
+            state["demo_missions"].append(demo_mission_id)
+        for mid in created_demo_memory_ids:
+            if mid not in state["demo_memory_ids"]:
+                state["demo_memory_ids"].append(mid)
+        state["last_acts"][act_id] = out
+        _save_sandbox_state(runtime, state)
     return out
 
 
@@ -2362,12 +2425,14 @@ def run_sandbox_arena(runtime: Any, *, scenario_ids: list[str] | None = None) ->
     # Mandatory outbound cleanliness gate on shareable scorecard.
     assert_outbound_clean(json.dumps(scorecard, ensure_ascii=False), where="arena_scorecard")
 
-    state = _load_sandbox_state(runtime)
-    arena_mission_tag = f"demo_arena_{run_id[-6:]}"
-    if arena_mission_tag not in state["demo_missions"]:
-        state["demo_missions"].append(arena_mission_tag)
-    state["last_arena"] = scorecard
-    _save_sandbox_state(runtime, state)
+    sandbox_lock = getattr(runtime, "sandbox_lock", None)
+    with sandbox_lock if sandbox_lock is not None else _nullcontext():
+        state = _load_sandbox_state(runtime)
+        arena_mission_tag = f"demo_arena_{run_id[-6:]}"
+        if arena_mission_tag not in state["demo_missions"]:
+            state["demo_missions"].append(arena_mission_tag)
+        state["last_arena"] = scorecard
+        _save_sandbox_state(runtime, state)
 
     return {
         "run_id": run_id,
@@ -2380,60 +2445,56 @@ def run_sandbox_arena(runtime: Any, *, scenario_ids: list[str] | None = None) ->
 
 
 def reset_sandbox(runtime: Any, *, actor: str = "owner") -> dict[str, Any]:
-    """Erase all sandbox missions, demo-scoped memories, and temporary sandbox files with zero residue."""
+    """Erase all sandbox-owned missions, memories, and temporary files with unbounded zero-residue verification."""
     import shutil
+    from contextlib import nullcontext
 
-    from daedalus.harness.memory_nebula import DEMO_MEMORY_SCOPE, clear_demo_nebula
+    from daedalus.harness.memory_nebula import DEMO_MEMORY_SCOPE, DEMO_SOURCE_PREFIX
+    from daedalus.infrastructure.blob_store import validate_storage_path
 
-    state = _load_sandbox_state(runtime)
-    removed_missions = len(state.get("demo_missions") or [])
+    sandbox_lock = getattr(runtime, "sandbox_lock", None)
+    with sandbox_lock if sandbox_lock is not None else nullcontext():
+        state = _load_sandbox_state(runtime)
+        removed_missions = len(state.get("demo_missions") or [])
+        owned_memory_ids = [str(m) for m in (state.get("demo_memory_ids") or []) if str(m)]
 
-    # 1. Remove all memories in DEMO_MEMORY_SCOPE and any demo_sandbox* scope.
-    removed_memories = 0
-    neb_res = clear_demo_nebula(runtime.memory, actor=actor)
-    removed_memories += int(neb_res.get("removed_count") or 0)
-    for rec in list(
-        runtime.memory.list_memories(
-            scopes=(),
-            include_unverified=True,
-            include_superseded=True,
-            include_tainted=True,
-            limit=5000,
+        # 1. Exhaustively find & delete ONLY sandbox-owned memories (exact demo scopes,
+        # explicit demo source_ref prefixes, or tracked sandbox memory_ids — NEVER arbitrary
+        # user custom scopes that happen to share a prefix, and NEVER truncated at 5000 rows).
+        target_ids = runtime.memory.list_memory_ids_matching(
+            exact_scopes=(DEMO_MEMORY_SCOPE, DEMO_SANDBOX_SCOPE),
+            source_ref_prefixes=(DEMO_SOURCE_PREFIX, "demo_sandbox:"),
+            memory_ids=owned_memory_ids,
         )
-    ):
-        if (
-            rec.scope == DEMO_MEMORY_SCOPE or rec.scope.startswith(DEMO_SANDBOX_SCOPE) or rec.scope.startswith("mission:demo_")
-        ) and runtime.memory.forget(rec.memory_id, actor=actor):
-            removed_memories += 1
+        removed_memories = 0
+        for mid in target_ids:
+            if runtime.memory.forget(mid, actor=actor):
+                removed_memories += 1
 
-    # 2. Remove isolated `.demo_sandbox/` directory and count removed files.
-    sb_root = _sandbox_root(runtime)
-    removed_files = 0
-    if sb_root.exists() and not sb_root.is_symlink():
-        for p in sb_root.rglob("*"):
-            if p.is_file() or p.is_symlink():
-                removed_files += 1
-        shutil.rmtree(sb_root, ignore_errors=True)
+        # 2. Remove isolated `.demo_sandbox/` directory safely (refusing symlinks).
+        ws_root = Path(runtime.workspace_root).resolve()
+        sb_root = ws_root / ".demo_sandbox"
+        removed_files = 0
+        if sb_root.exists() or sb_root.is_symlink():
+            validate_storage_path(sb_root, directory=True, within=ws_root)
+            for p in sb_root.rglob("*"):
+                if p.is_file() or p.is_symlink():
+                    removed_files += 1
+            shutil.rmtree(sb_root)
 
-    # 3. Verify zero residual demo records.
-    residual_mem = sum(
-        1
-        for rec in runtime.memory.list_memories(
-            scopes=(),
-            include_unverified=True,
-            include_superseded=True,
-            include_tainted=True,
-            limit=5000,
+        # 3. Exhaustive SQL & filesystem zero-residue verification (no limit truncation).
+        residual_mem = runtime.memory.count_memories_matching(
+            exact_scopes=(DEMO_MEMORY_SCOPE, DEMO_SANDBOX_SCOPE),
+            source_ref_prefixes=(DEMO_SOURCE_PREFIX, "demo_sandbox:"),
+            memory_ids=owned_memory_ids,
         )
-        if rec.scope == DEMO_MEMORY_SCOPE or rec.scope.startswith(DEMO_SANDBOX_SCOPE) or rec.scope.startswith("mission:demo_")
-    )
-    residual_files = sum(1 for p in sb_root.rglob("*") if p.is_file()) if sb_root.exists() else 0
-    residual_total = residual_mem + residual_files
+        residual_files = sum(1 for p in sb_root.rglob("*") if p.is_file() or p.is_symlink()) if sb_root.exists() else 0
+        residual_total = residual_mem + residual_files
 
-    return {
-        "ok": residual_total == 0,
-        "removed_missions": removed_missions,
-        "removed_memories": removed_memories,
-        "removed_files": removed_files,
-        "residual_demo_records": residual_total,
-    }
+        return {
+            "ok": residual_total == 0,
+            "removed_missions": removed_missions,
+            "removed_memories": removed_memories,
+            "removed_files": removed_files,
+            "residual_demo_records": residual_total,
+        }

@@ -1545,6 +1545,62 @@ class PersonalMemoryStore:
         rows = self.store.connection.execute(sql, params).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
 
+    def list_memory_ids_matching(
+        self,
+        *,
+        exact_scopes: Sequence[str] = (),
+        source_ref_prefixes: Sequence[str] = (),
+        memory_ids: Sequence[str] = (),
+    ) -> list[str]:
+        """Unbounded SQL lookup of owned memory IDs (never truncated by temperature/limit)."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        clean_scopes = [str(s) for s in exact_scopes if str(s)]
+        if clean_scopes:
+            placeholders = ",".join("?" for _ in clean_scopes)
+            clauses.append(f"scope IN ({placeholders})")
+            params.extend(clean_scopes)
+        for prefix in source_ref_prefixes:
+            p = str(prefix or "")
+            if p:
+                escaped = p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                clauses.append("source_ref LIKE ? ESCAPE '\\'")
+                params.append(f"{escaped}%")
+        clean_ids = [str(m) for m in memory_ids if str(m)]
+        if clean_ids:
+            placeholders = ",".join("?" for _ in clean_ids)
+            clauses.append(f"memory_id IN ({placeholders})")
+            params.extend(clean_ids)
+        if not clauses:
+            return []
+        sql = f"SELECT memory_id FROM memories WHERE {' OR '.join(clauses)} ORDER BY memory_id ASC"
+        rows = self.store.connection.execute(sql, params).fetchall()
+        return [str(r["memory_id"]) for r in rows]
+
+    def count_memories_matching(
+        self,
+        *,
+        exact_scopes: Sequence[str] = (),
+        source_ref_prefixes: Sequence[str] = (),
+        memory_ids: Sequence[str] = (),
+    ) -> int:
+        """Exhaustive SQL count of matching memories without any row limit."""
+        return len(
+            self.list_memory_ids_matching(
+                exact_scopes=exact_scopes,
+                source_ref_prefixes=source_ref_prefixes,
+                memory_ids=memory_ids,
+            )
+        )
+
+    @staticmethod
+    def _is_isolated_demo_record(rec: MemoryRecord) -> bool:
+        return (
+            rec.scope in {"demo_nebula", "demo_sandbox"}
+            or rec.scope.startswith("mission:demo_")
+            or str(rec.source_ref or "").startswith(("demo_nebula:", "demo_sandbox:"))
+        )
+
     def core_memories(
         self,
         *,
@@ -1554,6 +1610,7 @@ class PersonalMemoryStore:
         now_iso: str = "",
     ) -> list[MemoryRecord]:
         """Return hot foundational/core memories (记忆底色) ordered by live temperature."""
+        allow_demo = any(s in {"demo_nebula", "demo_sandbox"} or s.startswith("mission:demo_") for s in scopes)
         candidates = self.list_memories(
             scopes=scopes,
             include_unverified=True,
@@ -1563,6 +1620,8 @@ class PersonalMemoryStore:
         )
         hot: list[tuple[float, MemoryRecord]] = []
         for rec in candidates:
+            if not allow_demo and self._is_isolated_demo_record(rec):
+                continue
             if rec.is_privileged and not rec.verified:
                 continue
             temp = rec.live_temperature(now_iso=now_iso)
@@ -1761,6 +1820,7 @@ class PersonalMemoryStore:
             return []
         now = now_iso or utc_now()
 
+        allow_demo = any(s in {"demo_nebula", "demo_sandbox"} or s.startswith("mission:demo_") for s in scopes)
         candidates = self.list_memories(
             scopes=scopes,
             layers=layers,
@@ -1771,6 +1831,8 @@ class PersonalMemoryStore:
         )
         eligible: list[MemoryRecord] = []
         for rec in candidates:
+            if not allow_demo and self._is_isolated_demo_record(rec):
+                continue
             if rec.tainted and not include_tainted:
                 continue
             if rec.is_privileged and not rec.verified and not include_unverified_privileged:

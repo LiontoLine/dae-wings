@@ -16,23 +16,12 @@ const ALLOWED_PROTOCOLS = new Set(["http:", "https:", "obsidian:", "mailto:"]);
  */
 export function sanitizeHref(raw) {
   if (raw == null) return "";
-  const cleaned = String(raw).replace(/[\u0000-\u001f\u007f]+/g, "").trim();
-  if (!cleaned) return "";
+  const cleaned = String(raw).trim();
+  if (!cleaned || /[\u0000-\u001f\u007f\\]/.test(cleaned)) return "";
   if (cleaned.startsWith("#")) return cleaned;
-  if (cleaned.startsWith("/")) {
-    if (cleaned.startsWith("//")) return "";
-    return cleaned;
-  }
-  const lower = cleaned.toLowerCase();
-  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("data:")) {
-    return "";
-  }
-  const colonIdx = cleaned.indexOf(":");
-  if (colonIdx > 0) {
-    const scheme = lower.slice(0, colonIdx + 1);
-    return ALLOWED_PROTOCOLS.has(scheme) ? cleaned : "";
-  }
-  return cleaned;
+  if (cleaned.startsWith("/")) return cleaned.startsWith("//") ? "" : cleaned;
+  const scheme = cleaned.slice(0, cleaned.indexOf(":") + 1).toLowerCase();
+  return ALLOWED_PROTOCOLS.has(scheme) ? cleaned : "";
 }
 
 /**
@@ -43,7 +32,16 @@ export function isSafeAttr(name, value) {
   if (!attr) return false;
   const lower = attr.toLowerCase();
   if (lower.startsWith("on")) return false;
-  if (lower === "srcdoc") return false;
+  if (
+    ["srcdoc", "srcset", "imagesrcset", "ping", "innerhtml", "outerhtml", "dangerouslysetinnerhtml"].includes(lower)
+  ) {
+    return false;
+  }
+  if (lower === "style" && typeof value === "string") {
+    if (/(?:javascript:|vbscript:|expression\s*\(|data\s*:\s*text\/html)/i.test(value)) {
+      return false;
+    }
+  }
   if (URL_ATTRS.has(lower)) {
     return sanitizeHref(value) !== "";
   }
@@ -239,6 +237,23 @@ export function svgIcon(id, opts = {}, doc = null) {
   return svg;
 }
 
+// Only a locally minted URL may bypass the generic URL allowlist, and only for
+// the lifetime of this download. Never accept a URL supplied by the caller.
+export function downloadBlob(blob, filename, doc = null) {
+  const d = resolveDoc(doc);
+  const anchor = el("a", { download: filename }, null, d);
+  const url = URL.createObjectURL(blob);
+  try {
+    anchor.href = url;
+    d.body.appendChild(anchor);
+    anchor.click();
+  } finally {
+    anchor.remove();
+    // Navigation consumes the URL asynchronously, particularly on WebKit.
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
 function cloneSanitizedTree(sourceNode, targetDoc) {
   if (!sourceNode) return null;
   if (sourceNode.nodeType === 3) {
@@ -295,7 +310,7 @@ export function renderSafeMarkdown(container, markdownText, doc = null) {
   const mdLib =
     (typeof window !== "undefined" && (window.WingsMD || window.WingsMarkdown)) ||
     (typeof globalThis !== "undefined" && (globalThis.WingsMD || globalThis.WingsMarkdown));
-  if (mdLib && typeof mdLib.renderMarkdown === "function") {
+  if (typeof DOMParser === "function" && mdLib && typeof mdLib.renderMarkdown === "function") {
     const html = mdLib.renderMarkdown(String(markdownText || ""));
     const frag = parseSafeHtmlFragment(html, doc || container.ownerDocument);
     return replaceChildren(container, frag, doc || container.ownerDocument);

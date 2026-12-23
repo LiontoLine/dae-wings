@@ -9,17 +9,143 @@ reversible without Git.
 
 from __future__ import annotations
 
+import os
+import tempfile
+import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import Any, Protocol, runtime_checkable
 
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.domain.pathglob import matches_any, normalize_path
 from daedalus.errors import BoundaryViolation
 from daedalus.harness.contracts import WorkspaceKind
-from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
+from daedalus.infrastructure.blob_store import ContentAddressedBlobStore, validate_storage_path
+from daedalus.infrastructure.fs_atomic import atomic_bytes
 from daedalus.infrastructure.git_sandbox import GitSandbox
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS
+
+# Runtime ownership excludes other processes. Different sessions and HTTP requests
+# can still construct independent workspaces and snapshot ledgers over the same files.
+workspace_edit_lock = RLock()
+
+
+class SourceBatch:
+    """Validate and stage an entire batch of `sources/` writes before touching disk or BlobStore.
+
+    Guarantees zero partial files, zero orphan blobs, and zero symlink/traversal escapes
+    when any single file in the batch is rejected.
+    """
+
+    def __init__(self, root: Path, blob_store: ContentAddressedBlobStore) -> None:
+        raw_root = Path(root)
+        validate_storage_path(raw_root, directory=True)
+        self.root = raw_root.resolve()
+        self.sources_dir = self.root / "sources"
+        if self.sources_dir.exists() or self.sources_dir.is_symlink():
+            validate_storage_path(self.sources_dir, directory=True, within=self.root)
+        self.blob_store = blob_store
+        self._blob_batch = blob_store.batch()
+        self._seen_keys: set[str] = set()
+        self._items: list[tuple[str, str, Path, bytes]] = []
+
+    def stage_blob(self, data: bytes, *, media_type: str = "application/octet-stream") -> str:
+        return self._blob_batch.put_bytes(data, media_type=media_type).sha256
+
+    def stage_json_blob(self, payload: Any, *, redact_secrets: bool = True) -> str:
+        return self._blob_batch.put_json(payload, redact_secrets=redact_secrets).sha256
+
+    def add(
+        self,
+        safe_filename: str,
+        raw_bytes: bytes,
+        *,
+        media_type: str = "application/octet-stream",
+    ) -> dict[str, Any]:
+        rel = normalize_path(f"sources/{safe_filename}")
+        if not rel.startswith("sources/") or "/" in rel[len("sources/") :]:
+            raise BoundaryViolation(f"invalid source filename: {safe_filename!r}")
+        if matches_any(ALWAYS_DENIED_PATHS, rel.casefold()):
+            raise BoundaryViolation(f"source path denied by platform policy: {rel}")
+        norm_key = unicodedata.normalize("NFC", rel[len("sources/") :]).casefold()
+        if norm_key in self._seen_keys:
+            raise BoundaryViolation(f"duplicate source filename in batch: {safe_filename!r}")
+        self._seen_keys.add(norm_key)
+
+        target = self.sources_dir / rel[len("sources/") :]
+        if target.parent != self.sources_dir:
+            raise BoundaryViolation(f"source target escapes sources/: {safe_filename!r}")
+        validate_storage_path(target, within=self.root)
+
+        previous_sha = ""
+        if target.exists():
+            prev_bytes = target.read_bytes()
+            previous_sha = self._blob_batch.put_bytes(prev_bytes, media_type="application/octet-stream").sha256
+
+        raw_sha = self._blob_batch.put_bytes(raw_bytes, media_type=media_type).sha256
+        self._items.append((rel, safe_filename, target, raw_bytes))
+        return {
+            "path": rel,
+            "name": safe_filename,
+            "previous_sha256": previous_sha,
+            "raw_sha256": raw_sha,
+            "size_bytes": len(raw_bytes),
+        }
+
+    @contextmanager
+    def install(self) -> Iterator[list[tuple[str, Path]]]:
+        """Atomically persist all staged blobs and files; rolls back files on any failure."""
+        with workspace_edit_lock:
+            validate_storage_path(self.root, directory=True)
+            if self.sources_dir.exists() or self.sources_dir.is_symlink():
+                validate_storage_path(self.sources_dir, directory=True, within=self.root)
+            for _rel, _name, target, _data in self._items:
+                validate_storage_path(target, within=self.root)
+
+            created_sources_dir = not self.sources_dir.exists()
+            self.sources_dir.mkdir(parents=True, exist_ok=True)
+            staged_temps: list[tuple[Path, Path, bytes | None]] = []
+            swapped: list[tuple[Path, bytes | None]] = []
+            try:
+                for _rel, _name, target, data in self._items:
+                    prior = target.read_bytes() if target.is_file() else None
+                    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(self.sources_dir))
+                    tmp_path = Path(tmp_name)
+                    try:
+                        with os.fdopen(fd, "wb") as out:
+                            out.write(data)
+                            out.flush()
+                            os.fsync(out.fileno())
+                    except BaseException:
+                        tmp_path.unlink(missing_ok=True)
+                        raise
+                    staged_temps.append((tmp_path, target, prior))
+
+                self._blob_batch.commit()
+                for tmp_path, target, prior in staged_temps:
+                    validate_storage_path(target, within=self.root)
+                    os.replace(tmp_path, target)
+                    swapped.append((target, prior))
+                yield [(rel, target) for rel, _name, target, _data in self._items]
+            except BaseException:
+                for target, prior in reversed(swapped):
+                    with suppress(OSError):
+                        if prior is None:
+                            target.unlink(missing_ok=True)
+                        else:
+                            atomic_bytes(target, prior)
+                if created_sources_dir:
+                    with suppress(OSError):
+                        if not any(self.sources_dir.iterdir()):
+                            self.sources_dir.rmdir()
+                raise
+            finally:
+                for tmp_path, _target, _prior in staged_temps:
+                    with suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,29 +249,11 @@ class LocalDirWorkspace:
 
     def ingest_source(self, safe_filename: str, content: str) -> tuple[str, Path]:
         """Host-controlled write into the agent-immutable `sources/` folder with immutable version archiving."""
-        rel = normalize_path(f"sources/{safe_filename}")
-        if not rel.startswith("sources/") or "/" in rel[len("sources/") :]:
-            raise BoundaryViolation(f"invalid source filename: {safe_filename!r}")
-        if matches_any(ALWAYS_DENIED_PATHS, rel):
-            raise BoundaryViolation(f"source path denied by platform policy: {rel}")
-        sources_dir = (self.root / "sources").resolve()
-        if not sources_dir.is_relative_to(self.root):
-            raise BoundaryViolation("sources directory escapes workspace root")
-        sources_dir.mkdir(parents=True, exist_ok=True)
-        target = (sources_dir / rel[len("sources/") :]).resolve()
-        if not target.is_relative_to(sources_dir):
-            raise BoundaryViolation(f"source target escapes sources/: {safe_filename!r}")
-        if target.exists() and target.is_symlink():
-            raise BoundaryViolation(f"symlink source refused: {safe_filename!r}")
-        # Archive previous version immutably in ContentAddressedBlobStore before overwriting
-        # so historical citations (`@short_hash`) can always retrieve the exact original text.
-        if target.is_file():
-            prev_bytes = target.read_bytes()
-            self.blob_store.put_bytes(prev_bytes, media_type="text/plain; charset=utf-8")
-        new_bytes = content.encode("utf-8")
-        self.blob_store.put_bytes(new_bytes, media_type="text/plain; charset=utf-8")
-        target.write_bytes(new_bytes)
-        return rel, target
+        batch = SourceBatch(self.root, self.blob_store)
+        receipt = batch.add(safe_filename, content.encode("utf-8"))
+        with batch.install():
+            rel = receipt["path"]
+            return rel, self.root / rel
 
     def read_text(self, relative_path: str, *, max_bytes: int = 256_000) -> str:
         path = self.resolve_path(relative_path, for_write=False)
@@ -177,27 +285,31 @@ class LocalDirWorkspace:
         )
 
     def write_text(self, relative_path: str, content: str) -> SnapshotRecord:
-        path = self.resolve_path(relative_path, for_write=True)
-        snapshot = self._capture_snapshot(path, relative_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        return snapshot
+        with workspace_edit_lock:
+            path = self.resolve_path(relative_path, for_write=True)
+            snapshot = self._capture_snapshot(path, relative_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            return snapshot
 
     def delete_file(self, relative_path: str) -> SnapshotRecord:
-        path = self.resolve_path(relative_path, for_write=True)
-        snapshot = self._capture_snapshot(path, relative_path)
-        if path.is_file():
-            path.unlink()
-        return snapshot
+        with workspace_edit_lock:
+            path = self.resolve_path(relative_path, for_write=True)
+            snapshot = self._capture_snapshot(path, relative_path)
+            if path.is_file():
+                path.unlink()
+            return snapshot
 
     def rollback_snapshot(self, snapshot: SnapshotRecord) -> None:
-        path = self.resolve_path(snapshot.relative_path, for_write=True)
-        if snapshot.existed:
-            previous = self.blob_store.get_bytes(snapshot.previous_blob_sha256)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(previous)
-        else:
-            path.unlink(missing_ok=True)
+        with workspace_edit_lock:
+            path = self.resolve_path(snapshot.relative_path, for_write=True)
+            if path != self.root / normalize_path(snapshot.relative_path):
+                raise BoundaryViolation("snapshot path changed through a symbolic link")
+            if snapshot.existed:
+                previous = self.blob_store.get_bytes(snapshot.previous_blob_sha256)
+                atomic_bytes(path, previous)
+            else:
+                path.unlink(missing_ok=True)
 
 
 class GitWorkspace:

@@ -1156,6 +1156,23 @@ class MissionManager:
             current = SessionRecord.from_row(parent_row) if parent_row is not None else None
         return None
 
+    def latch_session_taint(self, session_id: str) -> None:
+        """Persist first exposure even if an external pause closes the turn before checkpoint."""
+        with self.store.transaction() as conn:
+            row = conn.execute("SELECT mission_id, tainted FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+            if row is None:
+                raise HandoffError(f"unknown session_id: {session_id!r}")
+            if row["tainted"]:
+                return
+            conn.execute("UPDATE sessions SET tainted = 1, updated_at = ? WHERE session_id = ?", (utc_now(), session_id))
+            self._append_session_event(
+                session_id=session_id,
+                mission_id=row["mission_id"],
+                event_type="AuditNote",
+                actor="agent_loop",
+                payload={"kind": "session_taint_latched", "tainted": True},
+            )
+
     def record_aborted_token_usage(
         self,
         session_id: str,

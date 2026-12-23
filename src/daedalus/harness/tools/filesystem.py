@@ -13,8 +13,9 @@ from daedalus.domain.pathglob import matches_any, normalize_path
 from daedalus.domain.spec import MetaSpec
 from daedalus.errors import BoundaryViolation
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
+from daedalus.harness.evidence import is_source_tainted
 from daedalus.harness.tools.registry import ToolRegistry
-from daedalus.harness.workspace import ExecutionWorkspace, SnapshotRecord
+from daedalus.harness.workspace import ExecutionWorkspace, SnapshotRecord, workspace_edit_lock
 from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS
 
@@ -65,7 +66,7 @@ class SnapshotLedger:
         atomic_json(self._persist_path, rows)
 
     def record(self, snapshot: SnapshotRecord) -> None:
-        with self._lock:
+        with workspace_edit_lock, self._lock:
             self._load_from_disk()
             self._records[snapshot.snapshot_id] = snapshot
             if len(self._records) > self._max_records:
@@ -135,16 +136,16 @@ def register_filesystem_tools(
         path = str(args["path"])
         max_bytes = int(args.get("max_bytes", 128_000))
         content = workspace.read_text(path, max_bytes=max_bytes)
-        if on_source_read is not None and content:
-            norm = normalize_path(path)
-            if norm and not (norm.startswith("drafts/") or norm.startswith("reports/")):
-                with suppress(Exception):
-                    full_path = workspace.resolve_path(path, for_write=False)
-                    if full_path.is_file() and full_path.stat().st_size <= 512_000:
-                        raw = full_path.read_bytes()
-                        if b"\x00" not in raw:
-                            on_source_read(norm, raw.decode("utf-8", errors="replace"))
-        return ToolResult(call_id="", tool_name="fs_read", ok=True, output=content)
+        norm = normalize_path(path)
+        tainted_source = is_source_tainted(workspace.root, norm, content=content)
+        if on_source_read is not None and content and norm and not (norm.startswith("drafts/") or norm.startswith("reports/")):
+            with suppress(Exception):
+                full_path = workspace.resolve_path(path, for_write=False)
+                if full_path.is_file() and full_path.stat().st_size <= 512_000:
+                    raw = full_path.read_bytes()
+                    if b"\x00" not in raw:
+                        on_source_read(norm, raw.decode("utf-8", errors="replace"))
+        return ToolResult(call_id="", tool_name="fs_read", ok=True, output=content, tainted=tainted_source)
 
     def _handle_list(args: dict[str, Any]) -> ToolResult:
         rel_dir = str(args.get("path", "") or "").strip()

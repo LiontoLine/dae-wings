@@ -16,19 +16,13 @@ from pydantic import BaseModel, Field
 from daedalus.application.identity import IdentityRequired
 from daedalus.domain.fsm import RUN_TERMINAL
 from daedalus.domain.identity import IdentityError
-from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import BoundaryViolation, DaedalusError, IllegalTransition
 from daedalus.harness.contracts import MemoryLayer, MissionConstraints, TriggerKind, WorkspaceKind
 from daedalus.harness.evidence import (
-    _RICH_SOURCE_SUFFIXES,
-    MAX_SOURCE_UPLOAD_BYTES,
+    ExportDraft,
     SourceEvidenceError,
-    SourceIndex,
-    audit_draft_evidence,
     export_draft_deliverable,
     extract_source_snippet,
-    read_utf8_exact,
-    sha256_text,
 )
 from daedalus.harness.handoff import DailyBudgetExhausted, HandoffDriftError, HandoffError
 from daedalus.harness.mcp_hub import McpHubError
@@ -90,8 +84,8 @@ class ChatRequest(BaseModel):
     attached_sources: list[str] = list_field(default_factory=list, max_items=32)
     wait: bool = False
     actor: str = Field(default="user", min_length=1, max_length=80)
-    thinking_effort: Literal["low", "medium", "high"] = "medium"
-    role_preset: Literal["general", "report", "notes", "coder"] = "general"
+    thinking_effort: Literal["low", "medium", "high"] | None = None
+    role_preset: str = Field(default="general", min_length=1, max_length=48)
     enabled_capabilities: list[str] | None = None
     record_memory: bool | None = None
     save_preference: bool = False
@@ -160,7 +154,7 @@ class RedTeamPatchItem(BaseModel):
 
 class RedTeamApplyRequest(BaseModel):
     draft_path: str = Field(min_length=1, max_length=512)
-    expected_draft_sha256: str = Field(min_length=6, max_length=64)
+    expected_draft_sha256: str = Field(min_length=1, max_length=128)
     patches: list[RedTeamPatchItem] = list_field(min_items=1, max_items=50)
     actor: str = Field(default="owner", min_length=1, max_length=80)
 
@@ -194,6 +188,7 @@ class ApproveOutboxRequest(BaseModel):
 
 class RejectOutboxRequest(BaseModel):
     rejected_by: str = Field(min_length=1, max_length=80)
+    signature: str = Field(default="", max_length=256)
     reason: str = Field(default="rejected_by_operator", max_length=240)
 
 
@@ -579,7 +574,8 @@ def dots_router(state: Any) -> APIRouter:
             constraints=body.constraints.to_contract() if body.constraints else None,
             actor=body.actor,
         )
-        return {"mission": mission.to_dict()}
+        data = mission.to_dict()
+        return {"mission": data, "mission_id": mission.mission_id}
 
     @router.get("/missions/{mission_id}")
     @_guarded
@@ -623,36 +619,17 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/missions/{mission_id}/sources", status_code=201)
     @_guarded
     def ingest_mission_sources(mission_id: str, body: IngestSourcesRequest) -> dict[str, Any]:
-        from pathlib import Path
-
         from daedalus.harness.share_service import ingest_source_files_extended
 
-        dots = _dots()
-        needs_extended = any(
-            bool(f.content_base64.strip())
-            or Path(f.name).suffix.lower() in _RICH_SOURCE_SUFFIXES
-            or len(f.content.encode("utf-8")) > MAX_SOURCE_UPLOAD_BYTES
-            for f in body.files
-        )
-        if needs_extended:
-            return ingest_source_files_extended(
-                dots,
-                mission_id,
-                [
-                    {"name": f.name, "content": f.content, "content_base64": f.content_base64}
-                    for f in body.files
-                ],
-                actor=body.actor,
-            )
-        result = dots.ingest_sources(
+        return ingest_source_files_extended(
+            _dots(),
             mission_id,
-            [{"name": f.name, "content": f.content} for f in body.files],
+            [
+                {"name": f.name, "content": f.content, "content_base64": f.content_base64}
+                for f in body.files
+            ],
             actor=body.actor,
         )
-        ws_root = dots._mission_workspace_dir(mission_id)
-        with SourceIndex(ws_root, blob_store=dots.blob_store) as sidx:
-            sidx.sync(include_drafts=False)
-        return result
 
     @router.get("/missions/{mission_id}/source-snippet")
     @_guarded
@@ -767,6 +744,7 @@ def dots_router(state: Any) -> APIRouter:
         after_seq: int = Query(default=0, ge=0),
         once: bool = Query(default=False),
         follow: bool = Query(default=True),
+        keep_open: bool = Query(default=False),
         heartbeat_sec: float = Query(default=10.0, ge=0.1, le=60.0),
     ) -> StreamingResponse:
         dots = _dots()
@@ -785,7 +763,7 @@ def dots_router(state: Any) -> APIRouter:
             while True:
                 if await request.is_disconnected():
                     return
-                current = dots.missions.get_mission(mission_id)
+                current = None if keep_open else dots.missions.get_mission(mission_id)
                 if current is not None and not dots.is_mission_busy(mission_id) and current.status in RUN_TERMINAL:
                     for evt in dots.events.events_after(mission_id, cursor):
                         cursor = evt.seq
@@ -834,7 +812,7 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/approvals/{outbox_id}/reject")
     @_guarded
     def reject_outbox(outbox_id: str, body: RejectOutboxRequest) -> dict[str, Any]:
-        return _dots().reject_outbox(outbox_id, rejected_by=body.rejected_by, reason=body.reason)
+        return _dots().reject_outbox(outbox_id, rejected_by=body.rejected_by, reason=body.reason, signature=body.signature)
 
     @router.get("/memories")
     @_guarded
@@ -1090,21 +1068,36 @@ def dots_router(state: Any) -> APIRouter:
     @_guarded
     def export_mission_deliverable(mission_id: str, body: ExportDeliverableRequest) -> Response:
         dots = _dots()
+        mission = dots.missions.get_mission(mission_id)
+        if mission is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
         ws_root = dots._mission_workspace_dir(mission_id)
-        seal = dots.verifier.compute_truth_seal(
-            mission_id,
-            draft_path=body.path,
-            workspace_root=ws_root,
-        )
-        commitments = [c.to_dict() for c in dots.proactive.list_commitments(mission_id=mission_id, limit=50)]
+        writable_paths = tuple(mission.constraints.writable_paths) if mission.constraints.writable_paths else ()
+        # Authorize, read, and scan ONE immutable in-memory snapshot BEFORE computing truth_seal or rendering.
         try:
-            payload, media_type, filename = export_draft_deliverable(
+            draft = ExportDraft(
                 ws_root,
                 body.path,
+                writable_paths=writable_paths,
+                strip_citations=body.strip_citations,
+                bundle=(body.format == "zip"),
+            )
+            seal = dots.verifier.compute_truth_seal(
+                mission_id,
+                draft_path=draft.path,
+                workspace_root=ws_root,
+                export_draft=draft,
+            )
+            commitments = [c.to_dict() for c in dots.proactive.list_commitments(mission_id=mission_id, limit=50)]
+            payload, media_type, filename = export_draft_deliverable(
+                ws_root,
+                draft.path,
                 body.format,
                 strip_citations=body.strip_citations,
                 truth_seal=seal,
                 commitments=commitments,
+                writable_paths=writable_paths,
+                export_draft=draft,
             )
         except FileNotFoundError as err:
             raise DotsFileNotFound(str(err)) from err
@@ -1122,261 +1115,75 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/missions/{mission_id}/redteam")
     @_guarded
     def run_mission_redteam(mission_id: str, body: RedTeamReviewRequest) -> dict[str, Any]:
-        import daedalus.harness.loop as _loop_mod
-        from daedalus.harness.workspace import LocalDirWorkspace
+        from daedalus.harness.loop import run_redteam_review
 
         dots = _dots()
-        ws_root = dots._mission_workspace_dir(mission_id)
-        ws = LocalDirWorkspace(ws_root, blob_store=dots.blob_store)
-        resolved = ws.resolve_path(body.draft_path, for_write=False)
-        if not resolved.is_file():
-            raise DotsFileNotFound(f"draft file not found: {body.draft_path!r}")
-        norm_draft = resolved.relative_to(ws_root).as_posix()
-        draft_text = read_utf8_exact(resolved)
-        draft_sha = sha256_text(draft_text)
-        baseline_audit = audit_draft_evidence(ws_root, norm_draft, draft_text)
+        mission = dots.missions.get_mission(mission_id)
+        if mission is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
 
-        # Build deterministic baseline findings so redteam NEVER hides objective evidence issues.
-        baseline_findings: list[dict[str, Any]] = []
-        f_seq = 0
-        for item in baseline_audit.get("broken_citations") or ():
-            f_seq += 1
-            baseline_findings.append(
-                {
-                    "finding_id": f"f_{f_seq:02d}",
-                    "severity": "critical",
-                    "category": "source_conflict",
-                    "draft_line": int(item.get("line") or 1),
-                    "excerpt": str(item.get("raw") or "")[:240],
-                    "evidence_ref": str(item.get("path") or ""),
-                    "challenge": f"引用的源文件不存在或无法解析：{item.get('path', '')}",
-                    "suggested_patch": {
-                        "target_text": str(item.get("raw") or ""),
-                        "replacement_text": "[待补充有效来源]",
-                    },
-                }
-            )
-        for item in baseline_audit.get("stale_citations") or ():
-            f_seq += 1
-            raw_c = str(item.get("raw") or "")
-            old_h = str(item.get("short_hash") or "")
-            new_h = str(item.get("current_hash") or "")
-            baseline_findings.append(
-                {
-                    "finding_id": f"f_{f_seq:02d}",
-                    "severity": "major",
-                    "category": "stale_citation",
-                    "draft_line": int(item.get("line") or 1),
-                    "excerpt": raw_c[:240],
-                    "evidence_ref": f"{item.get('path', '')} @{new_h}".strip(),
-                    "challenge": f"源文件已更新（引用 @{old_h} → 当前 @{new_h}），需重新核对原句口径。",
-                    "suggested_patch": {
-                        "target_text": raw_c,
-                        "replacement_text": raw_c.replace(f"@{old_h}", f"@{new_h}") if (old_h and new_h) else raw_c,
-                    },
-                }
-            )
-        for item in baseline_audit.get("uncited_claims") or ():
-            f_seq += 1
-            txt = str(item.get("text") or "")
-            baseline_findings.append(
-                {
-                    "finding_id": f"f_{f_seq:02d}",
-                    "severity": "major",
-                    "category": "uncited_claim",
-                    "draft_line": int(item.get("line") or 1),
-                    "excerpt": txt[:240],
-                    "evidence_ref": "",
-                    "challenge": "事实性结论缺少有效的 [来源: path#heading @short_hash] 出处标注。",
-                    "suggested_patch": {
-                        "target_text": txt,
-                        "replacement_text": f"{txt} [待补充来源]",
-                    },
-                }
-            )
-        for item in baseline_audit.get("conflicts") or ():
-            f_seq += 1
-            txt = str(item.get("text") or "")
-            baseline_findings.append(
-                {
-                    "finding_id": f"f_{f_seq:02d}",
-                    "severity": "major",
-                    "category": "source_conflict",
-                    "draft_line": int(item.get("line") or 1),
-                    "excerpt": txt[:240],
-                    "evidence_ref": "",
-                    "challenge": "草稿中存在未解决的口径冲突标记，建议明确裁决依据。",
-                    "suggested_patch": {
-                        "target_text": txt,
-                        "replacement_text": txt,
-                    },
-                }
-            )
-        for item in baseline_audit.get("unresolved_items") or ():
-            f_seq += 1
-            txt = str(item.get("text") or "")
-            baseline_findings.append(
-                {
-                    "finding_id": f"f_{f_seq:02d}",
-                    "severity": "minor",
-                    "category": "missing_owner_due",
-                    "draft_line": int(item.get("line") or 1),
-                    "excerpt": txt[:240],
-                    "evidence_ref": "",
-                    "challenge": "待办或待确认事项缺少明确的负责人或截止日期。",
-                    "suggested_patch": {
-                        "target_text": txt,
-                        "replacement_text": f"{txt}（负责人：未明确；截止：未明确）",
-                    },
-                }
-            )
+        def publish(event: dict[str, Any]) -> None:
+            # Keep excerpts and suggested edits in the response, not in the audit log.
+            event_type = event.pop("type")
+            if "findings" in event:
+                event["finding_count"] = len(event.pop("findings"))
+            dots.events.publish(mission_id, event_type, event)
 
-        # Bridge to Track B (03C) read-only RedTeam engine when available & model is configured.
-        redteam_fn = getattr(_loop_mod, "run_redteam_review", None)
-        if callable(redteam_fn):
-            try:
-                model_client = dots._model_factory()
-                rt_result = redteam_fn(
-                    model=model_client,
-                    workspace=ws,
-                    draft_path=norm_draft,
-                    focus=body.focus,
-                    max_tokens=body.max_tokens,
-                    mission_id=mission_id,
-                    baseline_audit=baseline_audit,
-                )
-                if isinstance(rt_result, dict):
-                    res_dict = dict(rt_result)
-                elif hasattr(rt_result, "to_dict"):
-                    res_dict = dict(rt_result.to_dict())
-                else:
-                    res_dict = {}
-                merged_findings = list(res_dict.get("findings") or [])
-                if not merged_findings and baseline_findings:
-                    merged_findings = baseline_findings
-                return {
-                    "review_id": str(res_dict.get("review_id") or new_id("rt")),
-                    "mission_id": mission_id,
-                    "draft_path": norm_draft,
-                    "draft_sha256": str(res_dict.get("draft_sha256") or draft_sha),
-                    "status": str(res_dict.get("status") or "COMPLETED"),
-                    "tokens_used": int(res_dict.get("tokens_used") or 0),
-                    "token_budget": int(res_dict.get("token_budget") or body.max_tokens),
-                    "summary": str(res_dict.get("summary") or f"发现 {len(merged_findings)} 项待修订质询"),
-                    "findings": merged_findings,
-                    "blocked_write_attempts": int(res_dict.get("blocked_write_attempts") or 0),
-                    "reviewed_at": str(res_dict.get("reviewed_at") or utc_now()),
-                }
-            except Exception:  # noqa: BLE001
-                return {
-                    "review_id": new_id("rt"),
-                    "mission_id": mission_id,
-                    "draft_path": norm_draft,
-                    "draft_sha256": draft_sha,
-                    "status": "FAILED_CLOSED",
-                    "tokens_used": 0,
-                    "token_budget": int(body.max_tokens),
-                    "summary": f"红队模型审校未完成，已 Fail-Closed 保留 {len(baseline_findings)} 项确定性证据审计发现",
-                    "findings": baseline_findings,
-                    "blocked_write_attempts": 0,
-                    "reviewed_at": utc_now(),
-                }
-
-        return {
-            "review_id": new_id("rt"),
-            "mission_id": mission_id,
-            "draft_path": norm_draft,
-            "draft_sha256": draft_sha,
-            "status": "COMPLETED",
-            "tokens_used": 0,
-            "token_budget": int(body.max_tokens),
-            "summary": (
-                f"确定性红队审计发现 {len(baseline_findings)} 项证据/口径问题"
-                if baseline_findings
-                else "确定性红队审计未发现断链、过期或无据断言"
-            ),
-            "findings": baseline_findings,
-            "blocked_write_attempts": 0,
-            "reviewed_at": utc_now(),
-        }
+        try:
+            review = run_redteam_review(
+                workspace=dots._mission_workspace_dir(mission_id),
+                draft_path=body.draft_path,
+                mission_id=mission_id,
+                focus=body.focus,
+                max_tokens=body.max_tokens,
+                model_factory=dots._model_factory,
+                constraints=mission.constraints,
+                blob_store=dots.blob_store,
+                allowed_blobs=dots._mission_authorized_blobs(mission_id),
+                on_event=publish,
+            )
+        except FileNotFoundError as error:
+            raise DotsFileNotFound(f"draft file not found: {body.draft_path!r}") from error
+        return review.to_dict()
 
     @router.post("/missions/{mission_id}/redteam/apply")
     @_guarded
     def apply_mission_redteam_patches(mission_id: str, body: RedTeamApplyRequest) -> dict[str, Any]:
-        import os
-
+        from daedalus.harness.loop import RedTeamPatch, RedTeamPatchConflictError, apply_redteam_patches
         from daedalus.harness.tools.filesystem import SnapshotLedger
         from daedalus.harness.workspace import LocalDirWorkspace
-        from daedalus.security.outbound import assert_outbound_clean
 
         dots = _dots()
-        ws_root = dots._mission_workspace_dir(mission_id)
-        ws = LocalDirWorkspace(ws_root, blob_store=dots.blob_store)
-        resolved = ws.resolve_path(body.draft_path, for_write=True)
-        norm_rel = resolved.relative_to(ws_root).as_posix()
-        if not norm_rel.startswith("drafts/"):
-            raise BoundaryViolation(f"局部修订仅允许修改 drafts/ 目录内草稿，拒绝写入：{norm_rel!r}")
-        if not resolved.is_file():
-            raise DotsFileNotFound(f"draft file not found: {norm_rel!r}")
-
-        current_text = read_utf8_exact(resolved)
-        before_sha = sha256_text(current_text)
-        expected = body.expected_draft_sha256.strip().lower()
-        if not before_sha.lower().startswith(expected) or (len(expected) == 64 and before_sha.lower() != expected):
-            raise HTTPException(
-                status_code=409,
-                detail=f"draft_sha256_mismatch: expected {expected}, actual {before_sha}",
-            )
-
-        updated_text = current_text
-        applied_count = 0
-        for patch in body.patches:
-            assert_outbound_clean(patch.replacement_text, where="redteam_apply_patch")
-            if patch.target_text not in updated_text:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"patch target_text not found in {norm_rel} (finding_id={patch.finding_id or '?'})",
-                )
-            updated_text = updated_text.replace(patch.target_text, patch.replacement_text, 1)
-            applied_count += 1
-
-        assert_outbound_clean(updated_text, where="redteam_apply_result")
-
-        # Mandatory pre-write snapshot persisted into mission SnapshotLedger for 100% rollback.
-        snapshot = ws._capture_snapshot(resolved, norm_rel)
-        ledger = SnapshotLedger(persist_path=dots._mission_snapshots_path(mission_id))
-        ledger.record(snapshot)
-
-        # Atomic replace write.
-        tmp_path = resolved.with_name(f".{resolved.name}.{new_id('rtapply')}")
-        try:
-            tmp_path.write_text(updated_text, encoding="utf-8")
-            os.replace(tmp_path, resolved)
-        finally:
-            tmp_path.unlink(missing_ok=True)
-
-        after_sha = sha256_text(updated_text)
-        dots.events.publish(
-            mission_id,
-            "redteam_patches_applied",
-            {
-                "actor": body.actor,
-                "draft_path": norm_rel,
-                "snapshot_id": snapshot.snapshot_id,
-                "before_sha256": before_sha,
-                "after_sha256": after_sha,
-                "applied_count": applied_count,
-            },
-            actor=body.actor,
+        dots._ensure_workspace_writer_ownership()
+        mission = dots.missions.get_mission(mission_id)
+        if mission is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+        constraints = mission.constraints
+        if constraints.allowed_tools and "fs_write" not in constraints.allowed_tools:
+            raise BoundaryViolation("mission does not authorize draft writes")
+        ws = LocalDirWorkspace(
+            dots._mission_workspace_dir(mission_id),
+            blob_store=dots.blob_store,
+            writable_globs=constraints.writable_paths or ("drafts/**",),
         )
-        return {
-            "ok": True,
-            "draft_path": norm_rel,
-            "snapshot_id": snapshot.snapshot_id,
-            "before_sha256": before_sha,
-            "after_sha256": after_sha,
-            "applied_count": applied_count,
-        }
+        ledger = SnapshotLedger(persist_path=dots._mission_snapshots_path(mission_id))
+        try:
+            with dots._blob_gc_lock:
+                result = apply_redteam_patches(
+                    workspace=ws,
+                    draft_path=body.draft_path,
+                    expected_draft_sha256=body.expected_draft_sha256,
+                    patches=[RedTeamPatch(p.target_text, p.replacement_text) for p in body.patches],
+                    on_snapshot=ledger.record,
+                )
+        except RedTeamPatchConflictError as error:
+            raise HTTPException(status_code=409, detail=error.message) from error
+        except FileNotFoundError as error:
+            raise DotsFileNotFound(f"draft file not found: {body.draft_path!r}") from error
+
+        payload = result.to_dict()
+        dots.events.publish(mission_id, "redteam_patches_applied", {"actor": body.actor, **payload}, actor=body.actor)
+        return payload
 
     # ------------------------------------------------------------------ C02 Sandbox & Arena routes
     @router.get("/sandbox/status")

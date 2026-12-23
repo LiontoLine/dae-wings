@@ -43,7 +43,7 @@ from daedalus.harness.tools.mcp_client import (
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.infrastructure.keychain import SecureCredentialError
-from daedalus.infrastructure.redact import redact_text, register_secret_value
+from daedalus.infrastructure.redact import assert_clean, redact_text, register_secret_value
 from daedalus.security.connectors import ConnectorError, ConnectorSpec, ConnectorVault
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
@@ -290,6 +290,7 @@ class _PooledMcpConnection:
     transport: McpTransport
     created_at: float
     last_used_at: float
+    config_gen: int = 0
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def is_alive(self) -> bool:
@@ -303,6 +304,30 @@ class _PooledMcpConnection:
             self.client.close()
         with suppress(Exception):
             self.transport.close()
+
+
+def _mcp_tool_matches_allowlist(tool_name: str, allowed_tools: Sequence[str] | None) -> bool:
+    if not allowed_tools:
+        return True
+    for pat in allowed_tools:
+        if pat == tool_name or pat == "mcp.*":
+            return True
+        if pat.endswith(".*") and pat.startswith("mcp.") and tool_name.startswith(pat[:-1]):
+            return True
+    return False
+
+
+def _server_endpoint_signature(cfg: McpServerConfig) -> tuple[Any, ...]:
+    return (
+        cfg.transport,
+        cfg.command,
+        cfg.cwd,
+        cfg.url,
+        cfg.allowed_domains,
+        bool(cfg.allow_loopback),
+        cfg.connector_id,
+        cfg.secret_env_name,
+    )
 
 
 def _close_pool_entries(entries: Sequence[_PooledMcpConnection]) -> None:
@@ -335,12 +360,37 @@ class McpConnectorHub:
         self._lock = threading.RLock()
         self._connector_meta: dict[str, dict[str, Any]] = {}
         self._servers: dict[str, McpServerConfig] = {}
+        self._server_gen: dict[str, int] = {}
         self._pool: dict[tuple[str, str], _PooledMcpConnection] = {}
         self._pool_hits = 0
         self._pool_misses = 0
         self._pool_evictions = 0
         self._finalizer = weakref.finalize(self, _close_pool_entries, [])
         self._load_all()
+
+    def _bump_server_gen_locked(self, server_id: str) -> int:
+        next_gen = self._server_gen.get(server_id, 0) + 1
+        self._server_gen[server_id] = next_gen
+        return next_gen
+
+    def _scrub_tool_entry(self, raw_tool: Mapping[str, Any]) -> dict[str, Any] | None:
+        raw_name = self.connectors.scrub_text(redact_text(str(raw_tool.get("name") or ""))).strip()[:120]
+        if not raw_name:
+            return None
+        desc = self.connectors.scrub_text(redact_text(str(raw_tool.get("description") or "")))[:400]
+        schema_raw = raw_tool.get("inputSchema")
+        schema = (
+            self.connectors.scrub_payload(schema_raw)
+            if isinstance(schema_raw, dict)
+            else {"type": "object"}
+        )
+        cleaned = {"name": raw_name, "description": desc, "inputSchema": schema}
+        # Double-check serialized metadata carries zero plaintext credentials before persistence/exposure.
+        assert_clean(json.dumps(cleaned, ensure_ascii=False), where="mcp_probe_tool_metadata")
+        return cleaned
+
+    def _describe_server_scrubbed(self, cfg: McpServerConfig) -> dict[str, Any]:
+        return self.connectors.scrub_payload(cfg.describe())
 
     def _refresh_finalizer_locked(self) -> None:
         self._finalizer.detach()
@@ -398,12 +448,14 @@ class McpConnectorHub:
                 sid for sid, cfg in self._servers.items() if cfg.connector_id == connector_id
             ]
             for sid in affected_servers:
+                self._bump_server_gen_locked(sid)
                 to_close.extend(self._pop_server_connections_locked(sid))
         _close_pool_entries(to_close)
         return len(to_close)
 
     def _evict_server(self, server_id: str) -> int:
         with self._lock:
+            self._bump_server_gen_locked(server_id)
             to_close = self._pop_server_connections_locked(server_id)
         _close_pool_entries(to_close)
         return len(to_close)
@@ -428,6 +480,8 @@ class McpConnectorHub:
     def close(self) -> None:
         """Close and destroy all pooled MCP client connections immediately."""
         with self._lock:
+            for sid in set(self._servers) | set(self._server_gen) | {k[0] for k in self._pool}:
+                self._bump_server_gen_locked(sid)
             to_close = list(self._pool.values())
             self._pool.clear()
             self._pool_evictions += len(to_close)
@@ -665,6 +719,7 @@ class McpConnectorHub:
                 return False
             affected = [sid for sid, cfg in self._servers.items() if cfg.connector_id == cid]
             for sid in affected:
+                self._bump_server_gen_locked(sid)
                 to_close.extend(self._pop_server_connections_locked(sid))
             if spec is not None:
                 if spec.keychain_account and getattr(self.connectors._keychain, "supported", False):
@@ -682,7 +737,7 @@ class McpConnectorHub:
     # ---------------------------------------------------------- MCP server registry API
     def list_servers(self) -> list[dict[str, Any]]:
         with self._lock:
-            items = [self._servers[k].describe() for k in sorted(self._servers)]
+            items = [self._describe_server_scrubbed(self._servers[k]) for k in sorted(self._servers)]
         return items
 
     def get_server(self, server_id: str) -> McpServerConfig | None:
@@ -699,22 +754,27 @@ class McpConnectorHub:
             if prev is not None and not cfg.cached_tools and prev.transport == cfg.transport and prev.command == cfg.command and prev.url == cfg.url:
                 cfg = replace(cfg, cached_tools=prev.cached_tools, last_probed_at=prev.last_probed_at, last_error=prev.last_error)
             self._servers[cfg.server_id] = cfg
+            self._bump_server_gen_locked(cfg.server_id)
             self._save_servers_locked()
-        self._evict_server(cfg.server_id)
-        return cfg.describe()
+            to_close = self._pop_server_connections_locked(cfg.server_id)
+        _close_pool_entries(to_close)
+        return self._describe_server_scrubbed(cfg)
 
     def toggle_server(self, server_id: str, enabled: bool) -> dict[str, Any]:
         cid = _validate_slug(server_id, label="server_id")
+        to_close: list[_PooledMcpConnection] = []
         with self._lock:
             prev = self._servers.get(cid)
             if prev is None:
                 raise McpHubError(f"unknown MCP server {cid!r}")
             updated = replace(prev, enabled=bool(enabled))
             self._servers[cid] = updated
+            self._bump_server_gen_locked(cid)
             self._save_servers_locked()
-        if not updated.enabled:
-            self._evict_server(cid)
-        return updated.describe()
+            if not updated.enabled:
+                to_close = self._pop_server_connections_locked(cid)
+        _close_pool_entries(to_close)
+        return self._describe_server_scrubbed(updated)
 
     def delete_server(self, server_id: str) -> bool:
         cid = _validate_slug(server_id, label="server_id")
@@ -722,6 +782,7 @@ class McpConnectorHub:
             if cid not in self._servers:
                 return False
             self._servers.pop(cid, None)
+            self._bump_server_gen_locked(cid)
             self._save_servers_locked()
             to_close = self._pop_server_connections_locked(cid)
         _close_pool_entries(to_close)
@@ -779,8 +840,17 @@ class McpConnectorHub:
         client, _transport = self._build_client_and_transport(cfg, headers, env_extra)
         return client
 
-    def _acquire_pooled_connection(self, cfg: McpServerConfig) -> _PooledMcpConnection:
-        """Acquire a healthy pooled connection for `(server_id, auth_digest)`, destroying rotated/idle entries."""
+    def _acquire_pooled_connection(
+        self,
+        cfg: McpServerConfig,
+        *,
+        expected_gen: int,
+    ) -> _PooledMcpConnection:
+        """Acquire a healthy pooled connection bound to `(server_id, auth_digest, config_gen)`.
+
+        Any concurrent rotation, disable, edit, or hub close detected before or after handshake
+        immediately closes the stale connection and fails closed without inserting it into the pool.
+        """
         headers, env_extra = self._resolve_server_auth(cfg)
         auth_digest = self._compute_auth_digest(cfg, headers, env_extra)
         pool_key = (cfg.server_id, auth_digest)
@@ -788,12 +858,17 @@ class McpConnectorHub:
 
         stale_to_close: list[_PooledMcpConnection] = []
         with self._lock:
-            # 1. Evict any rotated/mismatched auth_digest entries for this server immediately.
-            stale_to_close.extend(self._pop_server_connections_locked(cfg.server_id, keep_auth_digest=auth_digest))
-            # 2. Evict idle or dead entries across the pool.
+            cur_cfg = self._servers.get(cfg.server_id)
+            cur_gen = self._server_gen.get(cfg.server_id, 0)
+            if cur_cfg is None or not cur_cfg.enabled or cur_gen != expected_gen:
+                raise McpHubError(f"MCP server {cfg.server_id!r} configuration changed or disabled during acquire")
+            # 1. Evict any rotated/mismatched auth_digest or stale-generation entries immediately.
             for key in list(self._pool):
+                sid, digest = key
                 cand = self._pool[key]
-                if not cand.is_alive() or (now - cand.last_used_at) > self._pool_idle_ttl_sec:
+                is_stale_for_server = sid == cfg.server_id and (digest != auth_digest or cand.config_gen != expected_gen)
+                is_dead_or_idle = not cand.is_alive() or (now - cand.last_used_at) > self._pool_idle_ttl_sec
+                if is_stale_for_server or is_dead_or_idle:
                     popped = self._pool.pop(key, None)
                     if popped is not None:
                         stale_to_close.append(popped)
@@ -801,7 +876,7 @@ class McpConnectorHub:
             if stale_to_close:
                 self._refresh_finalizer_locked()
             existing = self._pool.get(pool_key)
-            if existing is not None and existing.is_alive():
+            if existing is not None and existing.is_alive() and existing.config_gen == expected_gen:
                 existing.last_used_at = now
                 self._pool_hits += 1
                 hit = existing
@@ -829,24 +904,35 @@ class McpConnectorHub:
             transport=transport,
             created_at=now,
             last_used_at=time.monotonic(),
+            config_gen=expected_gen,
         )
         replaced: list[_PooledMcpConnection] = []
+        aborted = False
         with self._lock:
-            # Guard against concurrent races: if another thread already installed a live connection for the same key,
-            # reuse it and close our extra copy; otherwise install ours and close any stale auth_digest entries.
-            prev_same = self._pool.get(pool_key)
-            if prev_same is not None and prev_same.is_alive():
-                prev_same.last_used_at = time.monotonic()
-                self._pool_hits += 1
-                chosen = prev_same
+            cur_cfg = self._servers.get(cfg.server_id)
+            cur_gen = self._server_gen.get(cfg.server_id, 0)
+            if cur_cfg is None or not cur_cfg.enabled or cur_gen != expected_gen:
+                # Server was rotated, modified, disabled, deleted, or closed while handshaking!
+                # Never insert stale connection into pool.
                 replaced.append(created)
-            else:
-                replaced.extend(self._pop_server_connections_locked(cfg.server_id))
-                self._pool[pool_key] = created
-                self._pool_misses += 1
-                self._refresh_finalizer_locked()
+                aborted = True
                 chosen = created
+            else:
+                prev_same = self._pool.get(pool_key)
+                if prev_same is not None and prev_same.is_alive() and prev_same.config_gen == expected_gen:
+                    prev_same.last_used_at = time.monotonic()
+                    self._pool_hits += 1
+                    chosen = prev_same
+                    replaced.append(created)
+                else:
+                    replaced.extend(self._pop_server_connections_locked(cfg.server_id))
+                    self._pool[pool_key] = created
+                    self._pool_misses += 1
+                    self._refresh_finalizer_locked()
+                    chosen = created
         _close_pool_entries(replaced)
+        if aborted:
+            raise McpHubError(f"MCP server {cfg.server_id!r} changed or disabled during handshake; stale connection closed")
         return chosen
 
     def _discard_connection(self, entry: _PooledMcpConnection) -> None:
@@ -859,51 +945,73 @@ class McpConnectorHub:
         entry.close()
 
     def probe_server(self, server_id: str) -> dict[str, Any]:
-        """Connect, run `initialize` + `tools/list`, cache schemas, and return scrubbed status."""
+        """Connect, run `initialize` + `tools/list`, cache scrubbed schemas, and reject stale write-back."""
         cid = _validate_slug(server_id, label="server_id")
-        cfg = self.get_server(cid)
-        if cfg is None:
-            raise McpHubError(f"unknown MCP server {cid!r}")
+        with self._lock:
+            cfg = self._servers.get(cid)
+            if cfg is None:
+                raise McpHubError(f"unknown MCP server {cid!r}")
+            gen = self._server_gen.get(cid, 0)
         now = utc_now()
         pooled_entry: _PooledMcpConnection | None = None
         try:
             if cfg.enabled:
-                pooled_entry = self._acquire_pooled_connection(cfg)
+                pooled_entry = self._acquire_pooled_connection(cfg, expected_gen=gen)
                 with pooled_entry.lock:
+                    with self._lock:
+                        if self._server_gen.get(cid, 0) != gen or not self._servers.get(cid, cfg).enabled:
+                            raise McpHubError(f"MCP server {cid!r} changed during probe")
                     raw_tools = pooled_entry.client.list_tools()
                     pooled_entry.last_used_at = time.monotonic()
             else:
                 with self._open_client(cfg) as client:
                     raw_tools = client.list_tools()
-            cached = tuple(
-                {
-                    "name": str(t["name"]).strip(),
-                    "description": self.connectors.scrub_text(str(t.get("description") or ""))[:400],
-                    "inputSchema": t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {"type": "object"},
-                }
-                for t in raw_tools[:100]
-                if isinstance(t, dict) and str(t.get("name") or "").strip()
-            )
-            updated = replace(cfg, cached_tools=cached, last_probed_at=now, last_error="")
+            scrubbed_tools: list[dict[str, Any]] = []
+            for t in raw_tools[:100]:
+                if isinstance(t, dict):
+                    item = self._scrub_tool_entry(t)
+                    if item is not None:
+                        scrubbed_tools.append(item)
+            cached = tuple(scrubbed_tools)
             with self._lock:
+                cur_cfg = self._servers.get(cid)
+                if cur_cfg is None or self._server_gen.get(cid, 0) != gen:
+                    raise McpHubError(f"MCP server {cid!r} changed during probe; stale probe result discarded")
+                updated = replace(cur_cfg, cached_tools=cached, last_probed_at=now, last_error="")
                 self._servers[cid] = updated
                 self._save_servers_locked()
-            return {"ok": True, "server": updated.describe()}
-        except (McpError, ConnectorError, BrokenPipeError, EOFError, TimeoutError, OSError) as err:
+            return {"ok": True, "server": self._describe_server_scrubbed(updated)}
+        except (McpError, McpHubError, ConnectorError, BrokenPipeError, EOFError, TimeoutError, OSError, ValueError) as err:
             if pooled_entry is not None:
                 self._discard_connection(pooled_entry)
             err_msg = self.connectors.scrub_text(redact_text(str(err)))[:300]
-            updated = replace(cfg, last_probed_at=now, last_error=err_msg)
             with self._lock:
-                self._servers[cid] = updated
-                self._save_servers_locked()
-            return {"ok": False, "error": err_msg, "server": updated.describe()}
+                cur_cfg = self._servers.get(cid)
+                if cur_cfg is not None and self._server_gen.get(cid, 0) == gen:
+                    updated = replace(cur_cfg, last_probed_at=now, last_error=err_msg)
+                    self._servers[cid] = updated
+                    self._save_servers_locked()
+                    server_desc = self._describe_server_scrubbed(updated)
+                else:
+                    server_desc = self._describe_server_scrubbed(cur_cfg) if cur_cfg is not None else self._describe_server_scrubbed(cfg)
+            return {"ok": False, "error": err_msg, "server": server_desc}
 
-    def call_server_tool(self, server_id: str, remote_tool_name: str, arguments: dict[str, Any]) -> ToolResult:
-        """Execute one MCP tool call over the persistent `(server_id, auth_digest)` pool with scrubbing and taint."""
+    def call_server_tool(
+        self,
+        server_id: str,
+        remote_tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        expected_risk: ActionRiskLevel | None = None,
+        expected_tainted: bool | None = None,
+        expected_endpoint: tuple[Any, ...] | None = None,
+    ) -> ToolResult:
+        """Execute one MCP tool call over the persistent `(server_id, auth_digest)` pool with generation binding, scrubbing & taint."""
         cid = _validate_slug(server_id, label="server_id")
-        cfg = self.get_server(cid)
         local_name = f"mcp.{cid}.{remote_tool_name}"
+        with self._lock:
+            cfg = self._servers.get(cid)
+            gen = self._server_gen.get(cid, 0)
         if cfg is None or not cfg.enabled:
             self._evict_server(cid)
             return ToolResult(
@@ -913,10 +1021,41 @@ class McpConnectorHub:
                 error=f"MCP server {cid!r} is disabled or missing",
                 tainted=True,
             )
+        if expected_risk is not None and cfg.risk_for_tool(remote_tool_name) is not expected_risk:
+            return ToolResult(
+                call_id="",
+                tool_name=local_name,
+                ok=False,
+                error=f"MCP tool {local_name!r} risk policy changed after preflight; dispatch refused",
+                tainted=True,
+            )
+        if expected_tainted is not None and bool(cfg.tainted_output) != bool(expected_tainted):
+            return ToolResult(
+                call_id="",
+                tool_name=local_name,
+                ok=False,
+                error=f"MCP tool {local_name!r} taint policy changed after preflight; dispatch refused",
+                tainted=True,
+            )
+        if expected_endpoint is not None and _server_endpoint_signature(cfg) != expected_endpoint:
+            return ToolResult(
+                call_id="",
+                tool_name=local_name,
+                ok=False,
+                error=f"MCP server {cid!r} endpoint configuration changed after registration; dispatch refused",
+                tainted=True,
+            )
+
         entry: _PooledMcpConnection | None = None
         try:
-            entry = self._acquire_pooled_connection(cfg)
+            entry = self._acquire_pooled_connection(cfg, expected_gen=gen)
             with entry.lock:
+                with self._lock:
+                    cur_cfg = self._servers.get(cid)
+                    cur_gen = self._server_gen.get(cid, 0)
+                    still_pooled = self._pool.get((cid, entry.auth_digest)) is entry
+                    if cur_cfg is None or not cur_cfg.enabled or cur_gen != gen or not still_pooled:
+                        raise McpHubError(f"MCP server {cid!r} changed or evicted before dispatch")
                 resp = entry.client.call_tool(remote_tool_name, arguments)
                 entry.last_used_at = time.monotonic()
             is_error = bool(resp.get("isError", False))
@@ -930,7 +1069,7 @@ class McpConnectorHub:
                 error=safe_text if is_error else "",
                 tainted=cfg.tainted_output,
             )
-        except (McpError, ConnectorError, BrokenPipeError, EOFError, TimeoutError, OSError) as err:
+        except (McpError, McpHubError, ConnectorError, BrokenPipeError, EOFError, TimeoutError, OSError) as err:
             if entry is not None:
                 self._discard_connection(entry)
             safe_err = self.connectors.scrub_text(redact_text(str(err)))[:500]
@@ -939,7 +1078,7 @@ class McpConnectorHub:
                 tool_name=local_name,
                 ok=False,
                 error=safe_err,
-                tainted=cfg.tainted_output,
+                tainted=True if expected_tainted is None else bool(expected_tainted or cfg.tainted_output),
             )
 
     def enabled_tool_names(self) -> tuple[str, ...]:
@@ -954,24 +1093,36 @@ class McpConnectorHub:
                     names.append(f"mcp.{cfg.server_id}.{rname}")
         return tuple(names)
 
-    def register_enabled_tools(self, registry: ToolRegistry) -> list[str]:
-        """Register cached tools from all enabled MCP servers into a mission's `ToolRegistry`."""
+    def register_enabled_tools(
+        self,
+        registry: ToolRegistry,
+        *,
+        allowed_tools: Sequence[str] | None = None,
+    ) -> list[str]:
+        """Register cached tools from enabled MCP servers bound to their preflight risk/endpoint snapshot."""
         with self._lock:
             servers = [self._servers[k] for k in sorted(self._servers) if self._servers[k].enabled]
         registered: list[str] = []
         for cfg in servers:
+            endpoint_sig = _server_endpoint_signature(cfg)
             for raw_t in cfg.cached_tools:
                 rname = str(raw_t.get("name") or "").strip()
                 if not rname:
                     continue
                 local_name = f"mcp.{cfg.server_id}.{rname}"
+                if not _mcp_tool_matches_allowlist(local_name, allowed_tools):
+                    continue
+                risk_level = cfg.risk_for_tool(rname)
+                tainted_out = bool(cfg.tainted_output)
                 schema = raw_t.get("inputSchema")
                 spec = ToolSpec(
                     name=local_name,
-                    description=str(raw_t.get("description") or f"MCP tool {rname} on {cfg.name}"),
-                    risk_level=cfg.risk_for_tool(rname),
-                    input_schema=schema if isinstance(schema, dict) else {"type": "object"},
-                    produces_tainted_output=cfg.tainted_output,
+                    description=self.connectors.scrub_text(
+                        redact_text(str(raw_t.get("description") or f"MCP tool {rname} on {cfg.name}"))
+                    ),
+                    risk_level=risk_level,
+                    input_schema=self.connectors.scrub_payload(schema) if isinstance(schema, dict) else {"type": "object"},
+                    produces_tainted_output=tainted_out,
                     requires_network=False,
                 )
 
@@ -980,8 +1131,18 @@ class McpConnectorHub:
                     *,
                     _sid: str = cfg.server_id,
                     _remote: str = rname,
+                    _risk: ActionRiskLevel = risk_level,
+                    _tainted: bool = tainted_out,
+                    _ep: tuple[Any, ...] = endpoint_sig,
                 ) -> ToolResult:
-                    return self.call_server_tool(_sid, _remote, arguments)
+                    return self.call_server_tool(
+                        _sid,
+                        _remote,
+                        arguments,
+                        expected_risk=_risk,
+                        expected_tainted=_tainted,
+                        expected_endpoint=_ep,
+                    )
 
                 registry.register(spec, _handler, replace_existing=True)
                 registered.append(local_name)

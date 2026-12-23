@@ -22,7 +22,7 @@ from typing import Any
 
 from daedalus.errors import DaedalusError
 from daedalus.infrastructure.keychain import MacOSKeychain, SecureCredentialError
-from daedalus.infrastructure.redact import REDACTED, redact, redact_text, register_secret_value
+from daedalus.infrastructure.redact import REDACTED, is_secret_key, redact_text, register_secret_value
 from daedalus.security.egress import check_egress
 
 
@@ -162,7 +162,9 @@ class ConnectorVault:
             raise ConnectorCredentialUnavailable(f"credential for connector {connector_id!r} is not configured")
         with self._lock:
             self._seen_secrets.add(secret)
-        register_secret_value(secret)
+            register_secret_value(secret)
+            if self._connectors.get(connector_id) is not spec:
+                raise ConnectorScopeDenied("connector changed during authorization")
         return secret
 
     def build_auth_headers(
@@ -185,27 +187,31 @@ class ConnectorVault:
             method=method,
             allow_loopback=allow_loopback,
         )
+        if self.get(connector_id) is not spec:
+            raise ConnectorScopeDenied("connector changed during authorization")
         return {spec.header_name: f"{spec.header_prefix}{secret}"}
 
     def scrub_text(self, text: str) -> str:
         """Guarantee 100% redaction of all resolved connector secrets plus standard patterns."""
-        cleaned = redact_text(str(text))
+        cleaned = str(text)
         with self._lock:
             secrets_snapshot = sorted(self._seen_secrets, key=len, reverse=True)
         for secret in secrets_snapshot:
             if secret and secret in cleaned:
                 cleaned = cleaned.replace(secret, REDACTED)
-        return cleaned
+        return redact_text(cleaned)
 
     def scrub_payload(self, value: Any) -> Any:
         """Recursively scrub connector secrets from any JSON-like structure."""
-        base = redact(value)
-        if isinstance(base, str):
-            return self.scrub_text(base)
-        if isinstance(base, dict):
-            return {k: self.scrub_payload(v) for k, v in base.items()}
-        if isinstance(base, list):
-            return [self.scrub_payload(item) for item in base]
-        if isinstance(base, tuple):
-            return tuple(self.scrub_payload(item) for item in base)
-        return base
+        if isinstance(value, str):
+            return self.scrub_text(value)
+        if isinstance(value, dict):
+            return {
+                self.scrub_text(str(key)): (
+                    REDACTED if is_secret_key(str(key)) and item not in (None, "") else self.scrub_payload(item)
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [self.scrub_payload(item) for item in value]
+        return value

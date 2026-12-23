@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import threading
 import time
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from daedalus.errors import BoundaryViolation
 from daedalus.infrastructure.redact import redact, redact_text
 
 #: Payloads larger than this threshold are stored gzip-compressed.
@@ -49,6 +51,93 @@ class BlobRef:
         }
 
 
+def validate_storage_path(
+    path: Path,
+    *,
+    directory: bool = False,
+    within: Path | None = None,
+) -> None:
+    """Check storage path components for traversal, symlinks, and hardlinks without rejecting OS mount symlinks.
+
+    When `within` is supplied, validates EVERY component strictly beneath `within.resolve()`.
+    When `within` is omitted (validating a root directory itself), refuses `..` segments and checks
+    the target path itself (never rejecting OS-level prefixes like macOS `/var -> /private/var`).
+    """
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise BoundaryViolation("storage path traversal refused")
+
+    def _check_entry(entry: Path, *, expect_dir: bool) -> bool:
+        try:
+            st = entry.lstat()
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise BoundaryViolation(f"拒绝通过符号链接访问存储路径（symlink refused）：{entry.name!r}")
+        if expect_dir:
+            if not stat.S_ISDIR(st.st_mode):
+                raise BoundaryViolation(f"storage parent is not a directory: {entry.name!r}")
+        elif not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise BoundaryViolation(f"storage file must be regular and unlinked: {entry.name!r}")
+        return True
+
+    if within is None:
+        _check_entry(raw.absolute(), expect_dir=directory)
+        return
+
+    base = Path(within).resolve()
+    _check_entry(base, expect_dir=True)
+    # Determine relative segments beneath `within` without resolving symlinks inside the tree.
+    raw_abs = raw.absolute()
+    try:
+        rel = raw_abs.relative_to(base)
+    except ValueError:
+        try:
+            rel = raw_abs.relative_to(Path(within).absolute())
+        except ValueError:
+            raise BoundaryViolation(f"storage path escapes authorized root: {raw.name!r}") from None
+    cur = base
+    parts = rel.parts
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        is_last = idx == len(parts) - 1
+        if not _check_entry(cur, expect_dir=(directory or not is_last)):
+            break
+
+
+def _json_bytes(payload: Any, redact_secrets: bool) -> bytes:
+    clean = redact(payload) if redact_secrets else payload
+    return json.dumps(clean, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class PendingBlob:
+    sha256: str
+
+
+class BlobBatch:
+    """Stage immutable bytes in memory so a rejected batch creates no shards or blobs."""
+
+    def __init__(self, store: ContentAddressedBlobStore) -> None:
+        self._store = store
+        self._pending: dict[str, tuple[bytes, str]] = {}
+
+    def put_bytes(self, data: bytes, *, media_type: str = "application/octet-stream") -> PendingBlob:
+        digest = hashlib.sha256(data).hexdigest()
+        if digest not in self._pending:
+            self._store.validate_path(digest)
+            self._pending[digest] = (data, media_type)
+        return PendingBlob(digest)
+
+    def put_json(self, payload: Any, *, redact_secrets: bool = True) -> PendingBlob:
+        return self.put_bytes(_json_bytes(payload, redact_secrets), media_type="application/json")
+
+    def commit(self) -> None:
+        for data, media_type in self._pending.values():
+            self._store.put_bytes(data, media_type=media_type)
+        self._pending.clear()
+
+
 class ContentAddressedBlobStore:
     """Deduplicated on-disk store keyed strictly by SHA-256 content digest."""
 
@@ -59,7 +148,9 @@ class ContentAddressedBlobStore:
         compress_threshold: int = DEFAULT_COMPRESS_THRESHOLD_BYTES,
         on_put: Callable[[BlobRef], None] | None = None,
     ) -> None:
-        self.root = Path(root).resolve()
+        raw_root = Path(root)
+        validate_storage_path(raw_root, directory=True)
+        self.root = raw_root.resolve()
         self.compress_threshold = max(0, int(compress_threshold))
         self._on_put = on_put
         self._lock = threading.RLock()
@@ -74,7 +165,15 @@ class ContentAddressedBlobStore:
         shard = self.root / digest[:2]
         return shard / f"{digest}.raw", shard / f"{digest}.gz"
 
+    def batch(self) -> BlobBatch:
+        return BlobBatch(self)
+
+    def validate_path(self, digest: str) -> None:
+        for path in self._blob_paths(digest):
+            validate_storage_path(path, within=self.root)
+
     def _existing_path(self, digest: str) -> tuple[Path | None, bool]:
+        self.validate_path(digest)
         raw_path, gz_path = self._blob_paths(digest)
         if gz_path.is_file():
             return gz_path, True
@@ -153,9 +252,7 @@ class ContentAddressedBlobStore:
         *,
         redact_secrets: bool = True,
     ) -> BlobRef:
-        clean = redact(payload) if redact_secrets else payload
-        encoded = json.dumps(clean, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return self.put_bytes(encoded, media_type="application/json")
+        return self.put_bytes(_json_bytes(payload, redact_secrets), media_type="application/json")
 
     def get_bytes(self, digest: str) -> bytes:
         path, is_gz = self._existing_path(digest)

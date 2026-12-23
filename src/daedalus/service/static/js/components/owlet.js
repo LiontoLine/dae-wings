@@ -14,6 +14,47 @@ const L0_SEARCH_TOOLS = new Set([
   "browser_browse",
 ]);
 
+const TAINT_EVENT_TYPES = new Set([
+  "approval_parked",
+  "approval_required",
+  "taint_detected",
+  "taint_latched",
+  "taint",
+  "policy_blocked",
+  "policy_denied",
+  "egress_blocked",
+  "security_alert",
+  "redteam_tool_denied",
+  "memory_poisoning_blocked",
+]);
+
+const ERROR_EVENT_TYPES = new Set([
+  "session_failed",
+  "mission_failed",
+  "run_failed",
+  "drift_detected",
+  "verification_failed",
+  "error",
+]);
+
+const VERIFYING_EVENT_TYPES = new Set([
+  "verification_started",
+  "verify_started",
+  "truth_seal_started",
+  "redteam_started",
+  "redteam_review_started",
+  "verifying",
+]);
+
+const ACTIVE_NON_CELEBRATING_TYPES = new Set([
+  "turn_started",
+  "model_thinking",
+  "session_started",
+  "thinking",
+  "tool_called",
+  "tool_started",
+]);
+
 export const OWLET_STATES = Object.freeze([
   "idle",
   "thinking",
@@ -46,76 +87,118 @@ export function resolveOwletState(sseEvent) {
   const payload =
     sseEvent.payload && typeof sseEvent.payload === "object"
       ? sseEvent.payload
-      : sseEvent;
+      : sseEvent.data && typeof sseEvent.data === "object"
+        ? sseEvent.data
+        : sseEvent;
+
+  const status = String(payload.status || sseEvent.status || "").trim().toUpperCase();
+  const truthSeal =
+    (payload.truth_seal && typeof payload.truth_seal === "object" && payload.truth_seal) ||
+    (sseEvent.truth_seal && typeof sseEvent.truth_seal === "object" && sseEvent.truth_seal) ||
+    null;
 
   // 1. Taint / Approval guard / Security block ALWAYS maps to `shield_taint`
   if (
-    type === "approval_parked" ||
-    type === "taint_detected" ||
-    type === "policy_blocked" ||
-    type === "egress_blocked" ||
+    TAINT_EVENT_TYPES.has(type) ||
     sseEvent.tainted === true ||
     payload.tainted === true ||
+    sseEvent.tainted_context === true ||
     payload.tainted_context === true ||
-    payload.blocked === true
+    (truthSeal && truthSeal.tainted_context === true) ||
+    sseEvent.blocked === true ||
+    payload.blocked === true ||
+    payload.approval_required === true ||
+    status === "AWAITING_APPROVAL"
   ) {
     return "shield_taint";
   }
 
   // 2. Failure / Drift detection
-  const status = String(payload.status || "").toUpperCase();
   const verificationStatus = String(
-    payload.verification_status || (payload.truth_seal && payload.truth_seal.verification_status) || ""
-  ).toUpperCase();
+    payload.verification_status ||
+      sseEvent.verification_status ||
+      (truthSeal && truthSeal.verification_status) ||
+      ""
+  )
+    .trim()
+    .toUpperCase();
+  const sealGrade = String(
+    (truthSeal && truthSeal.seal_grade) ||
+      payload.seal_grade ||
+      sseEvent.seal_grade ||
+      payload.grade ||
+      sseEvent.grade ||
+      ""
+  )
+    .trim()
+    .toUpperCase();
   if (
-    type === "session_failed" ||
-    type === "drift_detected" ||
+    ERROR_EVENT_TYPES.has(type) ||
     status === "FAILED" ||
     status === "PARTIAL_FAILURE" ||
-    verificationStatus === "DRIFT_DETECTED"
+    status === "DRIFT_DETECTED" ||
+    status === "ERROR" ||
+    verificationStatus === "DRIFT_DETECTED" ||
+    payload.error === true
   ) {
     return "error";
   }
 
   // 3. Verification / Red-team review active
-  if (type === "verification_started" || type === "redteam_started") {
+  if (VERIFYING_EVENT_TYPES.has(type)) {
     return "verifying";
   }
 
   // 4. Verified delivery celebration
-  const sealGrade = String(
-    (payload.truth_seal && payload.truth_seal.seal_grade) ||
-      payload.seal_grade ||
-      payload.grade ||
-      ""
-  ).toUpperCase();
-  if (
-    (type === "session_finished" || type === "delivery_verified" || type === "truth_seal_verified") &&
-    sealGrade === "VERIFIED"
-  ) {
+  if (sealGrade === "VERIFIED" && !ACTIVE_NON_CELEBRATING_TYPES.has(type)) {
     return "celebrating";
   }
 
   // 5. L0 Read / Search tool invocation
-  if (type === "tool_called") {
-    const toolName = String(payload.tool_name || "").trim().toLowerCase();
-    const riskLevel = String(payload.risk_level || "").trim().toLowerCase();
-    if (riskLevel === "read_only" || L0_SEARCH_TOOLS.has(toolName) || toolName.startsWith("search_")) {
+  if (type === "tool_called" || type === "tool_started") {
+    const toolName = String(
+      payload.tool_name || payload.tool || payload.name || sseEvent.tool_name || sseEvent.tool || sseEvent.name || ""
+    )
+      .trim()
+      .toLowerCase();
+    const riskLevel = String(payload.risk_level || payload.risk || sseEvent.risk_level || sseEvent.risk || "")
+      .trim()
+      .toLowerCase();
+    const isMutatingRisk =
+      riskLevel === "l1" ||
+      riskLevel === "l2" ||
+      riskLevel === "l3" ||
+      riskLevel.includes("mutating") ||
+      riskLevel.includes("reversible") ||
+      riskLevel.includes("privileged") ||
+      riskLevel.includes("high");
+    if (
+      !isMutatingRisk &&
+      (riskLevel === "read_only" ||
+        riskLevel === "l0" ||
+        L0_SEARCH_TOOLS.has(toolName) ||
+        toolName.startsWith("search_") ||
+        toolName.startsWith("read_") ||
+        toolName.startsWith("list_") ||
+        toolName.startsWith("get_") ||
+        toolName.endsWith("_read") ||
+        toolName.endsWith("_list") ||
+        toolName.endsWith("_search") ||
+        toolName.includes("search") ||
+        toolName.includes("lookup") ||
+        toolName.includes("grep"))
+    ) {
       return "searching";
     }
     return "thinking";
   }
 
   // 6. Active reasoning / turn start
-  if (type === "turn_started" || type === "model_thinking" || type === "session_started") {
+  if (type === "turn_started" || type === "model_thinking" || type === "session_started" || type === "thinking") {
     return "thinking";
   }
 
-  // 7. Terminal non-verified completion returns to idle
-  if (type === "session_finished" || type === "taint_cleared" || type === "stream_end" || type === "idle") {
-    return "idle";
-  }
-
+  // 7. Terminal non-verified completion or unknown/idle returns to idle
   return "idle";
 }
 

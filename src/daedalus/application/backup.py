@@ -24,28 +24,35 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 from daedalus.application.observability import get_logger
 from daedalus.config import WorkspaceSettings
-from daedalus.errors import DaedalusError
+from daedalus.errors import BoundaryViolation, DaedalusError
 from daedalus.infrastructure.fs_atomic import (
     TombstoneError,
     WorkspaceWriterLock,
     load_revoked_device_tombstones,
 )
 from daedalus.infrastructure.store.schema import SCHEMA_VERSION
+from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any
 
 logger = get_logger("backup")
 
 COMPANION_SQLITE_DATABASES: tuple[tuple[str, str], ...] = (
     ("mobile_db", "mobile/mobile.db"),
     ("radar_db", "radar/radar.db"),
-    ("source_index_db", ".service/source_index.db"),
 )
-REBUILDABLE_INDEX_DATABASES: tuple[str, ...] = (".service/source_index.db",)
+_SOURCE_INDEX_REL = ".service/source_index.db"
+_INDEX_SUFFIXES = ("", "-wal", "-shm", "-journal")
+REBUILDABLE_INDEX_DATABASES: tuple[str, ...] = (
+    _SOURCE_INDEX_REL,
+    f"dots_missions/*/{_SOURCE_INDEX_REL}",
+    f"<missions.workspace_root>/{_SOURCE_INDEX_REL}",
+)
 _FTS5_VIRTUAL_TABLE_RE = re.compile(r"\bCREATE\s+VIRTUAL\s+TABLE\b.*\bUSING\s+fts5\b", re.IGNORECASE | re.DOTALL)
 _FTS5_SHADOW_SUFFIXES: tuple[str, ...] = ("data", "idx", "content", "docsize", "config")
 _SERVICE_JSON_COMPANIONS: tuple[tuple[str, str, type], ...] = (
@@ -59,6 +66,124 @@ _SERVICE_JSON_COMPANIONS: tuple[tuple[str, str, type], ...] = (
 
 class BackupError(DaedalusError):
     code = "backup_error"
+
+
+def validate_source_index_path(workspace_root: Path, *, db_path: Path | None = None) -> Path:
+    """Validate the cache and every path SQLite can open alongside it, before mkdir/connect."""
+    raw_root = Path(workspace_root)
+    if ".." in raw_root.parts:
+        raise BoundaryViolation(f"refusing traversal in source index root: {workspace_root}")
+    try:
+        root_st = raw_root.lstat()
+    except FileNotFoundError:
+        root_st = None
+    if root_st is not None:
+        if stat.S_ISLNK(root_st.st_mode):
+            raise BoundaryViolation(f"refusing symlinked source index root: {workspace_root}")
+        if not stat.S_ISDIR(root_st.st_mode):
+            raise BoundaryViolation(f"not a source index directory: {workspace_root}")
+    root = raw_root.resolve()
+
+    if db_path is None:
+        db = root / _SOURCE_INDEX_REL
+        check_rel_parts = Path(_SOURCE_INDEX_REL).parts
+        cur = root
+        for idx, part in enumerate(check_rel_parts):
+            cur = cur / part
+            is_last = idx == len(check_rel_parts) - 1
+            try:
+                st = cur.lstat()
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(st.st_mode):
+                raise BoundaryViolation(f"refusing linked source index path: {cur}")
+            if not is_last and not stat.S_ISDIR(st.st_mode):
+                raise BoundaryViolation(f"not a source index directory: {cur}")
+    else:
+        raw_db = Path(db_path)
+        if ".." in raw_db.parts:
+            raise BoundaryViolation(f"refusing traversal in source index path: {db_path}")
+        try:
+            parent_st = raw_db.parent.lstat()
+        except FileNotFoundError:
+            parent_st = None
+        if parent_st is not None and (stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode)):
+            raise BoundaryViolation(f"refusing linked or invalid source index directory: {raw_db.parent}")
+        db = raw_db.parent.resolve() / raw_db.name
+        if db.is_relative_to(root):
+            cur = root
+            for part in db.relative_to(root).parts[:-1]:
+                cur = cur / part
+                try:
+                    st = cur.lstat()
+                except FileNotFoundError:
+                    break
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    raise BoundaryViolation(f"refusing linked source index directory: {cur}")
+            relative = db.relative_to(root)
+        else:
+            relative = db.relative_to(db.anchor)
+        if matches_any(ALWAYS_DENIED_PATHS, relative.as_posix().casefold()):
+            raise BoundaryViolation("source index path denied by platform policy")
+
+    for suffix in _INDEX_SUFFIXES:
+        path = db.with_name(db.name + suffix)
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise BoundaryViolation(f"refusing linked or non-regular source index file: {path}")
+    return db
+
+
+def _mission_index_roots(database: Path) -> set[Path]:
+    """Old event stores may predate missions or explicit workspace selection."""
+    if not database.is_file():
+        return set()
+    with contextlib.closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+        if not any(row[1] == "workspace_root" for row in conn.execute("PRAGMA table_info(missions)")):
+            return set()
+        return {
+            Path(path)
+            for (path,) in conn.execute("SELECT DISTINCT workspace_root FROM missions WHERE workspace_root != ''")
+            if Path(path).is_absolute() and Path(path).parent != Path(path)
+        }
+
+
+def _invalidate_source_indexes(root: Path, *, staged_db: Path | None = None) -> None:
+    """Discard derived caches, never restore them alongside a different BlobStore generation.
+
+    Invalidate *before* swapping even the first file. These are not rollback entries:
+    a rolled-back generation also needs to rediscover its live external documents.
+    """
+    root = root.absolute()
+    try:
+        owned = {root}
+        missions = root / "dots_missions"
+        if missions.is_symlink():
+            raise BoundaryViolation("refusing linked dots_missions directory")
+        if missions.is_dir():
+            owned.update(p for p in missions.iterdir() if not p.is_symlink() and p.is_dir())
+        external = _mission_index_roots(root / "daedalus.db")
+        if staged_db is not None:
+            external.update(_mission_index_roots(staged_db))
+        for directory in sorted(owned | external):
+            db = validate_source_index_path(directory)
+            if directory not in owned:
+                # A historical workspace path is not authority to delete an unrelated
+                # same-named file. Check ownership without creating SQLite sidecars.
+                if not db.is_file():
+                    continue
+                with contextlib.closing(sqlite3.connect(db.as_uri() + "?immutable=1", uri=True)) as conn:
+                    if not conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_index_files'"
+                    ).fetchone():
+                        continue
+            for suffix in _INDEX_SUFFIXES:
+                db.with_name(db.name + suffix).unlink(missing_ok=True)
+    except (OSError, sqlite3.Error, BoundaryViolation) as err:
+        raise BackupError(f"cannot safely invalidate source indexes: {err}", path=str(root)) from err
 
 
 def _chmod_private(path: Path, mode: int = 0o600) -> None:
@@ -365,7 +490,6 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
     root = workspace.root_path
     comp_root = target_dir / "companions"
     recorded: dict[str, object] = {}
-    rebuildable_set = set(REBUILDABLE_INDEX_DATABASES)
     for key, rel in COMPANION_SQLITE_DATABASES:
         src = root / rel
         if src.is_file():
@@ -379,8 +503,6 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
                 "bytes": dst.stat().st_size,
                 "sha256": _sha256_file(dst),
             }
-            if rel in rebuildable_set:
-                entry["rebuildable"] = True
             recorded[key] = entry
     dev_file = root / ".service" / "mobile_devices.json"
     if dev_file.is_file():
@@ -784,6 +906,9 @@ def reconcile_interrupted_restore(workspace_root: Path) -> dict[str, object]:
             path=str(journal_path),
         )
 
+    # Historical journals can reinstall an old cache during rollback and contain
+    # no entries for mission-local indexes. Never expose them to the next reader.
+    _invalidate_source_indexes(root)
     staging_str = str(raw.get("staging_root") or "").strip()
     if staging_str:
         staging_p = Path(staging_str)
@@ -855,16 +980,6 @@ def _swap_staged_into_workspace(
                     dir_staged if dir_staged.is_dir() else None,
                 )
             )
-    else:
-        # Even when restoring a snapshot without a companions bundle, move aside any
-        # rebuildable index caches (e.g. `.service/source_index.db`) so stale post-backup
-        # index rows never linger after restore; `SourceIndex.sync()` rebuilds cleanly.
-        for rel in REBUILDABLE_INDEX_DATABASES:
-            live_idx = root / rel
-            aside_idx = live_idx.with_name(f"{live_idx.name}.replaced-{stamp}")
-            plan.append((live_idx, aside_idx, None))
-            for suffix in ("-wal", "-shm"):
-                plan.append((live_idx.with_name(live_idx.name + suffix), aside_idx.with_name(aside_idx.name + suffix), None))
 
     journal_data: dict[str, object] = {
         "stamp": stamp,
@@ -1117,6 +1232,7 @@ def restore_backup(
                 staging_root=staging_root,
                 has_companions=has_companions,
             )
+            _invalidate_source_indexes(workspace.root_path, staged_db=staged_db)
             moved, installed_paths, moved_pairs, journal_path = _swap_staged_into_workspace(
                 workspace,
                 staging_root=staging_root,

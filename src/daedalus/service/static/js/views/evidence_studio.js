@@ -2,7 +2,7 @@
  * C07 Dual-Pane Evidence & Revision Studio + Truth Seal + C08 Red-Team Panel (P1-REQ-26).
  * 100% safe DOM construction via `dom.js`.
  */
-import { el, replaceChildren, sanitizeHref, svgIcon } from "../dom.js";
+import { downloadBlob, el, replaceChildren, sanitizeHref, svgIcon } from "../dom.js";
 
 const CITE_REGEX = /\[来源:\s*([^\]@#\n]+?)(?:#([^\]@\n]+?))?(?:\s*@([A-Za-z0-9_-]{4,64}))?\s*\]/g;
 
@@ -597,9 +597,13 @@ export function createEvidenceStudioView({
             title: `回滚至快照 ${s.snapshot_id}`,
             listeners: {
               click: async () => {
-                await api.rollbackSnapshot(currentMissionId, s.snapshot_id);
-                if (toast) toast.success(`已回滚草稿至快照 ${s.snapshot_id}`);
-                await loadDraft(currentDraftPath);
+                try {
+                  await api.rollbackSnapshot(currentMissionId, s.snapshot_id);
+                  if (toast) toast.success(`已回滚草稿至快照 ${s.snapshot_id}`);
+                  await loadDraft(currentDraftPath);
+                } catch (err) {
+                  if (toast) toast.error(`回滚快照失败：${err && err.message ? err.message : "未知错误"}`);
+                }
               },
             },
           },
@@ -730,7 +734,6 @@ export function createEvidenceStudioView({
       if (toast) toast.warning("请先选择一份草稿文件再发起只读红队挑刺");
       return;
     }
-    if (store) store.dispatchSseEvent({ type: "redteam_started", payload: { draft_path: currentDraftPath } });
     if (redteamBtn) redteamBtn.disabled = true;
     try {
       const report = await api.runRedteam(currentMissionId, {
@@ -762,19 +765,13 @@ export function createEvidenceStudioView({
   if (verifyBtn) {
     verifyBtn.addEventListener("click", async () => {
       if (!currentMissionId) return;
-      if (store) store.dispatchSseEvent({ type: "verification_started", payload: {} });
       verifyBtn.disabled = true;
       try {
         const res = await api.verifyMission(currentMissionId);
         currentSeal = res.truth_seal || res;
         if (sealBox) replaceChildren(sealBox, renderTruthSealCard(currentSeal, doc), doc);
         renderCurrentDraft();
-        if (store) {
-          store.dispatchSseEvent({
-            type: "delivery_verified",
-            payload: { truth_seal: currentSeal, seal_grade: currentSeal.seal_grade },
-          });
-        }
+        if (store) store.setState({ truthSeal: currentSeal });
         if (toast) toast.success(`验真完成：${formatTruthSealSummary(currentSeal).seal_label}`);
       } catch (err) {
         if (toast) toast.error(`验真失败：${err.message}`);
@@ -803,14 +800,8 @@ export function createEvidenceStudioView({
           format: fmt,
           strip_citations: stripCitations,
         });
-        const blob = await resp.blob();
-        const url = URL.createObjectURL(blob);
-        const a = el("a", { href: url, download: `dae-wings-export.${fmt}` }, null, doc);
-        doc.body.appendChild(a);
-        a.click();
-        doc.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 600);
-        if (toast) toast.success(`已导出 ${fmt.toUpperCase()} 交付文件`);
+        downloadBlob(await resp.blob(), `dae-wings-export.${fmt}`, doc);
+        if (toast) toast.success(`已发起 ${fmt.toUpperCase()} 交付文件下载`);
       } catch (err) {
         if (toast) toast.error(`导出被拦截或失败：${err.message}`);
       } finally {

@@ -28,6 +28,7 @@ export async function apiRequest(path, options = {}) {
   const resp = await fetchFn(path, {
     method: options.method || "GET",
     credentials: "same-origin",
+    redirect: "error",
     headers,
     body: options.body,
   });

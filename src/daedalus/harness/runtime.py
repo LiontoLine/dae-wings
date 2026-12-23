@@ -34,7 +34,7 @@ from daedalus.application.worker import CodingWorker
 from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.domain.spec import BoundarySpec, MetaSpec, NetworkPolicy, RiskLevel
-from daedalus.errors import DaedalusError, ModelResponseIncomplete
+from daedalus.errors import BoundaryViolation, DaedalusError, ModelResponseIncomplete
 from daedalus.harness import share_service as _share_service
 from daedalus.harness import workspace_io as _ws_io
 from daedalus.harness.channels import (
@@ -115,7 +115,7 @@ from daedalus.harness.verifier import (
     PeriodicVerifier,
     VerificationStatus,
 )
-from daedalus.harness.workspace import LocalDirWorkspace
+from daedalus.harness.workspace import LocalDirWorkspace, workspace_edit_lock
 from daedalus.harness.workspace_io import (
     DotsApprovalNotFound as DotsApprovalNotFound,
 )
@@ -257,6 +257,11 @@ def resolve_capability_tools(
 def approval_sign_subject(outbox_id: str, args_digest: str) -> str:
     """Canonical subject signed by `OwnerRegistry` for an outbox approval."""
     return f"outbox:{outbox_id}:{args_digest}"
+
+
+def rejection_sign_subject(outbox_id: str, args_digest: str) -> str:
+    """A rejection signature must never authorize execution of the same intent."""
+    return f"outbox_reject:{outbox_id}:{args_digest}"
 
 
 def mobile_action_sign_subject(action_id: str) -> str:
@@ -583,6 +588,7 @@ class DotsRuntime:
         self.shares = ShareInboxStore(store)
         self.proactive = ProactiveActionEngine(store)
         self._share_drain_lock = threading.RLock()
+        self.sandbox_lock = threading.RLock()
         self._closed = False
         self.triggers = TriggerDaemon(
             store=store,
@@ -1210,6 +1216,7 @@ class DotsRuntime:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+        self.mcp_hub.close()
         self.triggers.stop()
         self._pool.shutdown(wait=True)
         self.radar.close()
@@ -1528,6 +1535,7 @@ class DotsRuntime:
             WHERE aggregate_id = ?
               AND event_type = 'DotsTimelineEvent'
               AND payload LIKE '%"delivery_verified"%'
+              AND payload NOT LIKE '%"manual_verification":true%'
             ORDER BY sequence DESC
             LIMIT 1
             """,
@@ -1660,7 +1668,8 @@ class DotsRuntime:
             plugins = list(self._tool_plugins)
         for registrar in plugins:
             registrar(registry, mission)
-        self.mcp_hub.register_enabled_tools(registry)
+        mcp_scope = mission.constraints.allowed_tools if allowed_tools_override is None else allowed_tools_override
+        self.mcp_hub.register_enabled_tools(registry, allowed_tools=mcp_scope)
 
         policy = ActionPolicyEngine(
             allow_loopback_egress=self.allow_loopback_egress,
@@ -1858,7 +1867,7 @@ class DotsRuntime:
         wait: bool = False,
         actor: str = "user",
         config: LoopConfig | None = None,
-        thinking_effort: str = "medium",
+        thinking_effort: str | None = None,
         role_preset: str = "general",
         enabled_capabilities: list[str] | None = None,
         allow_reopen: bool = True,
@@ -1891,6 +1900,14 @@ class DotsRuntime:
             mission = self.missions.get_mission(mission_id)
             if mission is None:
                 raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+            role = (config.role_preset if config is not None else role_preset).strip().lower() or "general"
+            persona = _share_service.resolve_persona(self.workspace_root, role, fallback_general=True)
+            role = str(persona["persona_id"])
+            guidance = "" if persona["builtin"] else persona["system_guidance"]
+            if guidance:
+                assert_outbound_clean(guidance, where="custom_persona")
+            if thinking_effort is None:
+                thinking_effort = "medium" if persona["builtin"] else persona["default_effort"]
             if mission.status in {RunState.COMPLETED, RunState.FAILED}:
                 is_trigger_actor = str(actor).startswith("trigger:")
                 can_reopen = allow_reopen and (mission.status is RunState.COMPLETED or not is_trigger_actor)
@@ -1932,12 +1949,12 @@ class DotsRuntime:
                 resumed_paused_ids = tuple(it.share_id for it in paused_shares)
             default_effort_cfg = build_effort_loop_config(
                 thinking_effort=(config.thinking_effort if config is not None else thinking_effort),
-                role_preset=(config.role_preset if config is not None else role_preset),
+                role_preset=role,
             )
             profile = SessionExecutionProfile(
                 enabled_capabilities=tuple(normalized_caps) if normalized_caps is not None else None,
                 thinking_effort=(config.thinking_effort if config is not None else thinking_effort),
-                role_preset=(config.role_preset if config is not None else role_preset),
+                role_preset=role,
                 record_memory=record_memory,
                 auto_recall_memory=(config.auto_recall_memory if config is not None else None),
                 is_scheduled=is_scheduled_run,
@@ -1964,6 +1981,8 @@ class DotsRuntime:
                 trigger_detected_anomalies=tuple(trigger_detected_anomalies),
             )
             eff_config = profile.build_loop_config(base_config=config)
+            if guidance or eff_config.persona_guidance:
+                eff_config = replace(eff_config, role_preset=role, persona_guidance=guidance)
             auth_snapshot = profile.to_snapshot(eff_config)
             clean_attached_sources = [str(s).strip()[:800] for s in (attached_sources or ()) if str(s).strip()][:32]
             prompt_message = message
@@ -2092,6 +2111,8 @@ class DotsRuntime:
                 written_artifacts = list(result.artifacts_written)
 
                 # P3: Deterministic post-session delivery grading (zero extra LLM call)
+                delivery_context = {"session_id": result.session_id, "status": result.status.value, "tainted": result.tainted}
+                self.events.publish(mission_id, "verification_started", delivery_context, actor="delivery_verifier")
                 expected_files_tuple = (trigger_expected_output,) if trigger_expected_output else ()
                 try:
                     ws_dir = self._mission_workspace_dir(mission_id)
@@ -2135,14 +2156,10 @@ class DotsRuntime:
                         reasons=(f"交付核验发生异常，结果需人工确认（{type(ver_err).__name__}: {redact_text(str(ver_err))[:160]}）",),
                     )
                 latest_assessment_holder[0] = assessment
+                delivery = {**assessment.to_dict(), **delivery_context}
                 with self._lock:
-                    self._latest_delivery[mission_id] = assessment.to_dict()
-                self.events.publish(
-                    mission_id,
-                    "delivery_verified",
-                    assessment.to_dict(),
-                    actor="delivery_verifier",
-                )
+                    self._latest_delivery[mission_id] = delivery
+                self.events.publish(mission_id, "delivery_verified", delivery, actor="delivery_verifier")
 
                 # P2: Record async trigger execution receipt & low-noise notification
                 if trigger_run_id:
@@ -2615,6 +2632,7 @@ class DotsRuntime:
             "risk_level": rec.risk_level,
             "args_digest": rec.args_digest,
             "sign_subject": approval_sign_subject(rec.outbox_id, rec.args_digest),
+            "reject_sign_subject": rejection_sign_subject(rec.outbox_id, rec.args_digest),
             "tainted_context": rec.tainted_context,
             "status": rec.status.value,
             "execution_phase": self.outbox.execution_phase(rec),
@@ -2759,15 +2777,20 @@ class DotsRuntime:
         *,
         rejected_by: str,
         reason: str = "rejected_by_operator",
+        signature: str = "",
     ) -> dict[str, Any]:
         self._ensure_workspace_writer_ownership()
         record = self.outbox.get(outbox_id)
         if record is None:
             raise DotsApprovalNotFound(f"unknown outbox approval {outbox_id!r}")
-        if self.identity.enforced:
-            owner = self.identity.get(rejected_by.strip())
-            if owner is None or owner.revoked:
-                raise DotsRuntimeError(f"owner {rejected_by!r} is not an active registered principal")
+        outcome = self.identity.authorise(
+            approved_by=rejected_by,
+            risk=_RISK_MAP.get(record.risk_level, RiskLevel.CRITICAL),
+            spec_digest=rejection_sign_subject(outbox_id, record.args_digest),
+            signature=signature,
+        )
+        rejected_by = outcome.owner_id
+        assert_outbound_clean(reason, where="outbox_rejection")
         _, auth_snapshot = self._load_pending_envelope(outbox_id)
         rejected = self.outbox.reject(
             outbox_id,
@@ -2818,6 +2841,7 @@ class DotsRuntime:
                     "outbox_id": outbox_id,
                     "tool_name": rejected.tool_name,
                     "rejected_by": rejected_by,
+                    "verified": outcome.verified,
                     "reason": redact_text(reason)[:240],
                     "mission_status": mission_status,
                 },
@@ -2833,7 +2857,10 @@ class DotsRuntime:
                         "status": RunState.PAUSED.value,
                     },
                 )
-        payload_out: dict[str, Any] = {"approval": self._describe_outbox_record(rejected)}
+        payload_out: dict[str, Any] = {
+            "approval": self._describe_outbox_record(rejected),
+            "verification": outcome.to_payload(),
+        }
         if updated_mission is not None:
             payload_out["mission_status"] = updated_mission.status.value
         return payload_out
@@ -3027,11 +3054,13 @@ class DotsRuntime:
         root = _ws_io.mission_workspace_dir(self, mission_id)
         writable_globs = tuple(mission.constraints.writable_paths) if mission.constraints.writable_paths else ("**",)
         ws = LocalDirWorkspace(root, blob_store=self.blob_store, writable_globs=writable_globs)
-        # Save a pre-rollback snapshot so the rollback itself remains reversible.
-        cur_path = ws.resolve_path(snap.relative_path, for_write=True)
-        pre_rollback_snap = ws._capture_snapshot(cur_path, snap.relative_path)
-        ws.rollback_snapshot(snap)
-        ledger.record(pre_rollback_snap)
+        with self._blob_gc_lock, workspace_edit_lock:
+            cur_path = ws.resolve_path(snap.relative_path, for_write=True)
+            if cur_path != root / snap.relative_path:
+                raise BoundaryViolation("snapshot path changed through a symbolic link")
+            pre_rollback_snap = ws._capture_snapshot(cur_path, snap.relative_path)
+            ledger.record(pre_rollback_snap)
+            ws.rollback_snapshot(snap)
         self.events.publish(
             mission_id,
             "file_rolled_back",

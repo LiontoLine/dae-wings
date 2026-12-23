@@ -325,18 +325,38 @@ function bootDaeWingsApp() {
   }
 
   // 11. Bridge SSE / Mission / Model events from dots.js into modular store + live owlet
-  window.addEventListener("daewings:sse", (ev) => {
-    const detail = ev && ev.detail ? ev.detail : null;
+  function syncOwletFromSse(detail) {
     if (!detail) return;
-    appStore.dispatchSseEvent(detail);
     const nextOwlet = owlet.handleSseEvent(detail);
+    const prevTainted = appStore.getState().tainted;
+    const nextTainted =
+      detail.type === "taint_cleared"
+        ? false
+        : prevTainted || nextOwlet === "shield_taint";
     appStore.setState({
       owletState: nextOwlet,
-      tainted: appStore.getState().tainted || nextOwlet === "shield_taint",
+      tainted: nextTainted,
     });
     if (detail.type === "sources_ingested") {
       onboarding.markSourceIngested();
     }
+  }
+
+  appStore.on("sse", syncOwletFromSse);
+
+  window.addEventListener("daewings:sse", (ev) => {
+    const detail = ev && ev.detail ? ev.detail : null;
+    if (!detail) return;
+    appStore.dispatchSseEvent(detail);
+  });
+
+  document.querySelectorAll(".wings-role-pill[data-role]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset && btn.dataset.role) {
+        personaBar.syncActiveRole(btn.dataset.role);
+        appStore.setState({ activeRole: btn.dataset.role });
+      }
+    });
   });
 
   window.addEventListener("daewings:mission-loaded", (ev) => {

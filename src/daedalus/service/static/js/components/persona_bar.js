@@ -45,18 +45,22 @@ export function validateCustomPersona(input) {
   const personaId = String((input && input.persona_id) || "").trim().toLowerCase();
   const name = String((input && input.name) || "").trim();
   const guidance = String((input && input.system_guidance) || "").trim();
+  const description = String((input && input.description) || "").trim();
   const effort = String((input && input.default_effort) || "medium").trim().toLowerCase();
-  if (!personaId || !/^[a-z0-9][a-z0-9_-]{1,39}$/.test(personaId)) {
-    return { ok: false, error: "角色 ID 须为 2–40 位小写字母、数字、下划线或连字符" };
+  if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(personaId)) {
+    return { ok: false, error: "角色 ID 须为 1–48 位小写字母、数字、下划线或连字符，首位须为字母或数字" };
   }
   if (BUILTIN_PERSONA_IDS.has(personaId)) {
     return { ok: false, error: "内置预设角色不可覆盖" };
   }
-  if (!name || name.length > 40) {
-    return { ok: false, error: "角色名称须为 1–40 字符" };
+  if (!name || name.length > 80) {
+    return { ok: false, error: "角色名称须为 1–80 字符" };
   }
-  if (!guidance || guidance.length > 2000) {
-    return { ok: false, error: "风格指导不能为空且不超过 2000 字符" };
+  if (description.length > 400) {
+    return { ok: false, error: "角色简介不能超过 400 字符" };
+  }
+  if (guidance.length > 2000) {
+    return { ok: false, error: "风格指导不能超过 2000 字符" };
   }
   if (!["low", "medium", "high"].includes(effort)) {
     return { ok: false, error: "默认思考强度须为 low / medium / high" };
@@ -66,7 +70,7 @@ export function validateCustomPersona(input) {
     payload: {
       persona_id: personaId,
       name,
-      description: String((input && input.description) || "").trim().slice(0, 160),
+      description,
       system_guidance: guidance,
       default_effort: effort,
       icon: String((input && input.icon) || "persona").trim() || "persona",
@@ -104,6 +108,7 @@ export function createPersonaBar({
           type: "button",
           className: `wings-role-pill wings-custom-persona-pill${activeId === p.persona_id ? " active" : ""}`,
           dataset: { role: p.persona_id, customPersona: "true" },
+          "aria-pressed": String(activeId === p.persona_id),
           title: p.description || p.name,
           listeners: {
             click: () => selectPersona(p),
@@ -179,17 +184,20 @@ export function createPersonaBar({
     replaceChildren(listEl, cards, doc);
   }
 
+  function syncActiveRole(roleId) {
+    activeId = roleId;
+    if (!doc) return;
+    doc.querySelectorAll(".wings-role-pill[data-role]").forEach((btn) => {
+      const active = btn.dataset.role === activeId;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+      if (active) btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+  }
+
   function selectPersona(persona) {
-    activeId = persona.persona_id;
-    if (doc) {
-      doc.querySelectorAll(".wings-role-pill").forEach((btn) => {
-        btn.classList.toggle("active", btn.dataset && btn.dataset.role === activeId);
-      });
-    }
-    if (typeof onSelectPersona === "function") {
-      onSelectPersona(persona);
-    }
-    renderBar();
+    syncActiveRole(persona.persona_id);
+    if (typeof onSelectPersona === "function") onSelectPersona(persona);
   }
 
   async function refresh() {
@@ -202,9 +210,11 @@ export function createPersonaBar({
       const data = await api.listPersonas();
       const raw = Array.isArray(data) ? data : data.personas || [];
       personas = mergePersonas(raw);
-    } catch (_err) {
-      personas = [...BUILTIN_PERSONAS];
+    } catch (err) {
+      if (toast) toast.error(`读取角色失败：${err.message}`);
+      return personas;
     }
+    if (!personas.some((p) => p.persona_id === activeId)) selectPersona(BUILTIN_PERSONAS[0]);
     renderBar();
     renderDialogList();
     return personas;
@@ -217,8 +227,10 @@ export function createPersonaBar({
     }
     try {
       await api.deletePersona(personaId);
+      personas = personas.filter((p) => p.persona_id !== personaId);
       if (activeId === personaId) selectPersona(BUILTIN_PERSONAS[0]);
-      await refresh();
+      renderBar();
+      renderDialogList();
       if (toast) toast.success("已删除自定义角色");
     } catch (err) {
       if (toast) toast.error(`删除失败：${err.message}`);
@@ -276,5 +288,6 @@ export function createPersonaBar({
     closeDialog,
     getPersonas: () => personas.slice(),
     selectPersona,
+    syncActiveRole,
   };
 }

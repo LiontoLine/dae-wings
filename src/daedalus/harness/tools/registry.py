@@ -14,6 +14,7 @@ from typing import Any
 
 from daedalus.errors import BoundaryViolation, DaedalusError
 from daedalus.harness.contracts import (
+    ActionRiskLevel,
     MissionConstraints,
     OutboxStatus,
     ToolCall,
@@ -219,6 +220,7 @@ class ToolExecutor:
         turn: int = 1,
         session_tainted: bool = False,
         approved_outbox_id: str = "",
+        parallel_l0: bool = False,
     ) -> ToolResult:
         entry = self.registry.get(call.tool_name)
         if entry is None:
@@ -250,6 +252,23 @@ class ToolExecutor:
             constraints,
             session_tainted=session_tainted,
         )
+        # A registry or policy change after preflight must never turn a worker
+        # into an outbox/side-effect dispatcher.
+        if parallel_l0 and (
+            spec.risk_level is not ActionRiskLevel.READ_ONLY
+            or decision.verdict is not PolicyVerdict.ALLOW
+            or decision.requires_approval
+            or decision.requires_outbox
+            or approved_outbox_id
+        ):
+            return ToolResult(
+                call_id=call.call_id,
+                tool_name=spec.name,
+                ok=False,
+                error=f"policy_denied: parallel L0 admission changed: {decision.reason}",
+                tainted=True,
+                extra={"policy": decision.to_dict()},
+            )
         if decision.verdict is PolicyVerdict.DENY:
             err = f"policy_denied: {decision.reason}"
             self._release_unstarted_approved_outbox(approved_outbox_id, call=call, reason=err)
@@ -397,13 +416,19 @@ class ToolExecutor:
                 return replace(result_to_record, ok=False, error=merged_error, extra=merged_extra)
 
         try:
-            raw_result = entry.handler(dict(call.arguments))
+            arguments = dict(call.arguments)
+            if session_tainted and spec.name in {"memory_save", "memory_propose_preference"}:
+                # A handler must not depend on the model or an optional live
+                # taint provider for the provenance of the current call.
+                arguments["tainted"] = True
+            raw_result = entry.handler(arguments)
         except BoundaryViolation as error:
             final = ToolResult(
                 call_id=call.call_id,
                 tool_name=spec.name,
                 ok=False,
                 error=f"boundary_violation: {redact_text(error.message)}",
+                tainted=True,
             )
             return _persist_outbox_outcome(final)
         except Exception as error:  # noqa: BLE001 - tool failures must be contained, never crash harness
@@ -412,6 +437,7 @@ class ToolExecutor:
                 tool_name=spec.name,
                 ok=False,
                 error=f"tool_error: {type(error).__name__}: {redact_text(str(error))[:400]}",
+                tainted=True,
             )
             return _persist_outbox_outcome(final)
 

@@ -129,14 +129,15 @@ def _build_parser() -> argparse.ArgumentParser:
     appr_ok = appr_actions.add_parser("approve", help="approve an outbox intent with OwnerRegistry verification")
     appr_ok.add_argument("outbox_id", help="outbox_id to approve")
     appr_ok.add_argument("--actor", required=True, help="approving owner_id")
-    appr_ok.add_argument("--token", default="", help="HMAC signature token when identity is enforced")
+    appr_ok.add_argument("--token", "--signature", dest="token", default="", help="HMAC signature token when identity is enforced")
     appr_ok.add_argument("--no-resume", action="store_true", help="do not auto-resume mission after approval")
     appr_ok.add_argument("--config", default="")
     appr_ok.add_argument("--workspace", default="")
     appr_ok.add_argument("--json", dest="as_json", action="store_true")
-    appr_rej = appr_actions.add_parser("reject", help="reject an outbox intent")
+    appr_rej = appr_actions.add_parser("reject", help="reject an outbox intent with OwnerRegistry verification")
     appr_rej.add_argument("outbox_id", help="outbox_id to reject")
     appr_rej.add_argument("--actor", required=True, help="rejecting actor")
+    appr_rej.add_argument("--token", "--signature", dest="token", default="", help="HMAC signature token when identity is enforced")
     appr_rej.add_argument("--reason", default="rejected_by_cli")
     appr_rej.add_argument("--config", default="")
     appr_rej.add_argument("--workspace", default="")
@@ -302,7 +303,7 @@ def _open_cli_runtime(settings: Settings):
 
     def _model_factory():
         if settings.providers:
-            prov = settings.provider_for(settings.default_role)
+            prov = settings.provider(settings.default_role)
             return build_client(
                 prov,
                 api_key_resolver=lambda: os.environ.get(prov.api_key_env, "") if prov.api_key_env else "",
@@ -368,9 +369,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     latest_backup = ""
     backup_count = 0
     if backups_dir.is_dir():
+        def _safe_mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+
         b_items = sorted(
             (p for p in backups_dir.iterdir() if not p.name.startswith(".")),
-            key=lambda p: p.stat().st_mtime,
+            key=_safe_mtime,
             reverse=True,
         )
         backup_count = len(b_items)
@@ -476,7 +483,10 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         if fp.suffix.lower() in _OOXML_SUFFIXES:
             uploads.append({"name": fp.name, "content_base64": base64.b64encode(raw).decode("ascii")})
         else:
-            uploads.append({"name": fp.name, "content": raw.decode("utf-8", errors="replace")})
+            try:
+                uploads.append({"name": fp.name, "content": raw.decode("utf-8")})
+            except UnicodeDecodeError:
+                uploads.append({"name": fp.name, "content_base64": base64.b64encode(raw).decode("ascii")})
 
     settings = _resolve_settings(args)
     store, runtime = _open_cli_runtime(settings)
@@ -573,6 +583,7 @@ def cmd_approvals(args: argparse.Namespace) -> int:
                 args.outbox_id,
                 rejected_by=args.actor,
                 reason=args.reason,
+                signature=args.token,
             )
             payload = {"ok": True, **res}
             if getattr(args, "as_json", False):

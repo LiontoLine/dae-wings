@@ -10,7 +10,7 @@
   function esc(value) { return String(value == null ? "" : value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
   function sanitizeUrl(raw) { var trimmed = String(raw == null ? "" : raw).trim();
     if (!trimmed) return "";
-    if (/[\u0000-\u001F\u007F]/.test(trimmed)) return "";
+    if (/[\u0000-\u001F\u007F\\]/.test(trimmed)) return "";
     var lower = trimmed.toLowerCase();
     if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("mailto:") || (trimmed.startsWith("/") && !trimmed.startsWith("//")) || trimmed.startsWith("#")) { return trimmed; }
     return ""; }

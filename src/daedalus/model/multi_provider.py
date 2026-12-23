@@ -7,6 +7,7 @@ are never treated as candidate code. Credentials are resolved at call time.
 from __future__ import annotations
 
 import email.utils
+import http.client
 import json
 import random
 import ssl
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC
 
 from daedalus.errors import ModelResponseIncomplete
-from daedalus.infrastructure.redact import redact_text
+from daedalus.infrastructure.redact import redact_text, register_secret_value
 from daedalus.model.base import (
     Completion,
     Message,
@@ -117,7 +118,6 @@ def normalize_base_url(base_url: str, api_format: str) -> str:
 
 
 _RETRYABLE_HTTP_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
-_NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 401, 403, 404, 413, 422})
 _NO_FAILOVER_HTTP_STATUSES = frozenset({400, 413, 422})
 
 
@@ -209,15 +209,12 @@ class MultiProviderClient(OpenAICompatibleClient):
     def _should_failover(error: Exception) -> bool:
         if _is_tls_verification_error(error):
             return False
-        if isinstance(error, (ModelUnavailable, ModelTimeout)):
-            return True
-        if isinstance(error, ModelError):
-            status = getattr(error, "context", {}).get("status")
-            if isinstance(status, int) and status in _NO_FAILOVER_HTTP_STATUSES:
-                return False
-            if isinstance(status, int) and status in {401, 403, 404}:
-                return True
-        return False
+        status = getattr(error, "context", {}).get("status")
+        if status in _NO_FAILOVER_HTTP_STATUSES:
+            return False
+        return isinstance(error, (ModelUnavailable, ModelTimeout)) or (
+            isinstance(error, ModelError) and status in {401, 403, 404}
+        )
 
     def for_profile(self, profile: str):
         """Derive request-only settings; endpoint, credential resolver and saved data stay bound."""
@@ -278,6 +275,8 @@ class MultiProviderClient(OpenAICompatibleClient):
 
     def _json(self, suffix: str, body: dict | None = None):
         key = self._api_key()
+        if key:
+            register_secret_value(key)
 
         def safe(value):
             text = str(value)
@@ -324,18 +323,19 @@ class MultiProviderClient(OpenAICompatibleClient):
                 self.requests_made += 1
                 return payload, safe, recovered
             except urllib.error.HTTPError as error:
-                detail = safe(error.read(2000).decode("utf-8", "replace"))[:700]
-                code = int(error.code)
+                # A provider can echo request content or another channel's credentials.
+                # Never propagate its error body, even when this is the last fallback.
+                with error:
+                    code = int(error.code)
+                    ra_raw = _extract_retry_after_header(error) if code in {429, 503} else None
                 is_retryable = self._is_retryable_status(code)
                 if is_retryable and attempt < retries_allowed:
-                    ra_raw = _extract_retry_after_header(error) if code in {429, 503} else None
                     delay = self._compute_backoff_delay(attempt, ra_raw)
-                    if delay > 0.0:
-                        self.sleep_fn(delay)
+                    self.sleep_fn(delay)
                     continue
                 kind = ModelUnavailable if is_retryable else ModelError
-                raise kind(f"模型接口 HTTP {code}: {detail}", status=code) from None
-            except TimeoutError:
+                raise kind(f"模型接口 HTTP {code}", status=code) from None
+            except (TimeoutError, ModelTimeout):
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
                     if delay > 0.0:
@@ -346,8 +346,8 @@ class MultiProviderClient(OpenAICompatibleClient):
                 err = verification_failure()
                 err.context["tls_verification_failed"] = True
                 raise err from None
-            except urllib.error.URLError as error:
-                if isinstance(error.reason, ssl.SSLCertVerificationError):
+            except ssl.SSLError as error:
+                if _is_tls_verification_error(error):
                     err = verification_failure()
                     err.context["tls_verification_failed"] = True
                     raise err from None
@@ -356,7 +356,25 @@ class MultiProviderClient(OpenAICompatibleClient):
                     if delay > 0.0:
                         self.sleep_fn(delay)
                     continue
-                raise ModelUnavailable("模型接口不可达：" + safe(error.reason)) from None
+                raise ModelUnavailable("模型接口 TLS 连接异常") from None
+            except urllib.error.URLError as error:
+                if _is_tls_verification_error(error):
+                    err = verification_failure()
+                    err.context["tls_verification_failed"] = True
+                    raise err from None
+                if attempt < retries_allowed:
+                    delay = self._compute_backoff_delay(attempt)
+                    if delay > 0.0:
+                        self.sleep_fn(delay)
+                    continue
+                raise ModelUnavailable("模型接口不可达") from None
+            except (http.client.HTTPException, ConnectionError):
+                if attempt < retries_allowed:
+                    delay = self._compute_backoff_delay(attempt)
+                    if delay > 0.0:
+                        self.sleep_fn(delay)
+                    continue
+                raise ModelUnavailable("模型接口连接中断") from None
             except (ValueError, UnicodeError):
                 raise ModelError("模型接口返回了无法解析的 JSON，请检查 API 地址与协议") from None
 
@@ -379,7 +397,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                 max_tokens=max_tokens,
                 response_format_json=response_format_json,
             )
-        except Exception as primary_error:
+        except (ModelUnavailable, ModelTimeout, ModelError) as primary_error:
             if not self.fallback_clients or not self._should_failover(primary_error):
                 raise
             last_error: Exception = primary_error
@@ -407,8 +425,8 @@ class MultiProviderClient(OpenAICompatibleClient):
                     raw_meta["failover_from"] = self.name
                     raw_meta["failover_to"] = getattr(fb, "name", fb.model)
                     return replace(comp, raw=raw_meta)
-                except Exception as fb_error:
-                    if _is_tls_verification_error(fb_error):
+                except (ModelUnavailable, ModelTimeout, ModelError) as fb_error:
+                    if not self._should_failover(fb_error):
                         raise
                     last_error = fb_error
             raise last_error from None

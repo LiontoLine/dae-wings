@@ -85,19 +85,27 @@ def resource_enforcement() -> dict[str, bool | str]:
     }
 
 
-def _terminate(process: subprocess.Popen[str]) -> None:
+def _terminate(process: subprocess.Popen[Any]) -> None:
     if os.name == "posix":
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(process.pid, sig)
             except ProcessLookupError:
-                break
+                if process.poll() is None:
+                    with suppress(ProcessLookupError, PermissionError):
+                        process.send_signal(sig)
+                else:
+                    break
+            except PermissionError:
+                with suppress(ProcessLookupError, PermissionError):
+                    process.send_signal(sig)
             if sig == signal.SIGTERM:
                 with suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=0.3)
     elif process.poll() is None:
         process.kill()
-    process.wait(timeout=2)
+    with suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=2)
 
 
 def run_command(

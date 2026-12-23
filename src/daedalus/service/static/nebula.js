@@ -338,11 +338,10 @@
       var an = attrs[i].name;
       var al = String(an || "").toLowerCase();
       var av = String(attrs[i].value || "");
-      if (al.indexOf("on") === 0 || al === "srcdoc") continue;
-      if (al === "href" || al === "src" || al === "action" || al === "formaction") {
-        var trimmed = av.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
-        var low = trimmed.toLowerCase();
-        if (low.indexOf("javascript:") === 0 || low.indexOf("vbscript:") === 0 || low.indexOf("data:text/html") === 0 || trimmed.indexOf("//") === 0) continue;
+      if (al.indexOf("on") === 0 || /^(srcdoc|srcset|imagesrcset|ping)$/.test(al)) continue;
+      if (/^(href|src|action|formaction|xlink:href|poster)$/.test(al)) {
+        av = av.trim();
+        if (/[\u0000-\u001f\u007f\\]/.test(av) || !/^(https?:|obsidian:|mailto:|#|\/(?!\/))/i.test(av)) continue;
       }
       clone.setAttribute(an, av);
     }
@@ -371,7 +370,7 @@
       node.appendChild(frag);
       return;
     }
-    node.innerHTML = markup;
+    node.textContent = markup;
   }
   /* Procedural Painterly Corona Australis Volumetric Brushstroke Texture Generator
    * Synthesizes asymmetric domain-warped fBm wisps with frayed dusty edges (never circular balls!) */

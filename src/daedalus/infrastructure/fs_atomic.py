@@ -10,9 +10,10 @@ import json
 import os
 import stat
 import sys
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import DaedalusError
@@ -24,8 +25,8 @@ class TombstoneError(DaedalusError):
     code = "revocation_tombstone_error"
 
 
-def atomic_json(path: Path, value: Any) -> None:
-    """Atomically write JSON with owner-only 0600 permissions (POSIX) and fsync."""
+@contextmanager
+def _atomic_output(path: Path, *, binary: bool) -> Iterator[IO[Any]]:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + "." + new_id("write"))
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -33,13 +34,25 @@ def atomic_json(path: Path, value: Any) -> None:
         if os.name == "posix" and hasattr(os, "fchmod"):
             with suppress(OSError):
                 os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump(value, output, ensure_ascii=False, allow_nan=False)
+        with os.fdopen(descriptor, "wb" if binary else "w", encoding=None if binary else "utf-8") as output:
+            yield output
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def atomic_json(path: Path, value: Any) -> None:
+    """Atomically write JSON with owner-only 0600 permissions (POSIX) and fsync."""
+    with _atomic_output(path, binary=False) as output:
+        json.dump(value, output, ensure_ascii=False, allow_nan=False)
+
+
+def atomic_bytes(path: Path, data: bytes) -> None:
+    """Atomically replace a file without decoding or translating newlines."""
+    with _atomic_output(path, binary=True) as output:
+        output.write(data)
 
 
 def load_revoked_device_tombstones(

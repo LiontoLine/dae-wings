@@ -13,16 +13,20 @@ import json
 import os
 import select
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from daedalus.errors import DaedalusError
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
 from daedalus.harness.tools.registry import ToolRegistry
+from daedalus.infrastructure.process import _terminate
+from daedalus.infrastructure.redact import redact_text
 from daedalus.security.egress import check_egress
 
 
@@ -58,32 +62,61 @@ class StdioMcpTransport:
         if env:
             safe_env.update(env)
         self._rx_buf = bytearray()
-        self._proc = subprocess.Popen(
-            self.command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=self.cwd,
-            env=safe_env,
-            bufsize=0,
-        )
+        self._io_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed = False
+        self._owns_session = os.name == "posix"
+        try:
+            self._proc = subprocess.Popen(
+                self.command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=self.cwd,
+                env=safe_env,
+                bufsize=0,
+                start_new_session=self._owns_session,
+            )
+        except PermissionError:
+            self._owns_session = False
+            self._proc = subprocess.Popen(
+                self.command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=self.cwd,
+                env=safe_env,
+                bufsize=0,
+                start_new_session=False,
+            )
+        try:
+            assert self._proc.stdin is not None
+            os.set_blocking(self._proc.stdin.fileno(), False)
+        except BaseException:
+            self.close()
+            raise
 
-    def _read_line_with_timeout(self) -> str:
+    def _remaining(self, deadline: float) -> float:
+        if self._closed:
+            raise McpError("stdio MCP transport closed")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise McpError(f"stdio MCP request timed out after {self.timeout_sec}s")
+        return remaining
+
+    def _read_line_with_timeout(self, deadline: float) -> str:
         assert self._proc.stdout is not None
-        deadline = time.monotonic() + self.timeout_sec
         fd = self._proc.stdout.fileno()
         while True:
+            remaining = self._remaining(deadline)
             nl = self._rx_buf.find(b"\n")
             if nl != -1:
                 line_bytes = bytes(self._rx_buf[: nl + 1])
                 del self._rx_buf[: nl + 1]
                 return line_bytes.decode("utf-8", errors="replace")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise McpError(f"stdio MCP request timed out after {self.timeout_sec}s")
-            ready, _, _ = select.select([fd], [], [], remaining)
+            ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
             if not ready:
-                raise McpError(f"stdio MCP request timed out after {self.timeout_sec}s")
+                continue
             chunk = os.read(fd, 65536)
             if not chunk:
                 if self._rx_buf:
@@ -92,8 +125,16 @@ class StdioMcpTransport:
                     return tail
                 raise McpError("stdio MCP server closed stdout unexpectedly")
             self._rx_buf.extend(chunk)
+            if len(self._rx_buf) > 1_000_000:
+                raise McpError("stdio MCP response exceeded limit")
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self._io_lock:
+            return self._request(method, params)
+
+    def _request(self, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
+        if self._closed:
+            raise McpError("stdio MCP transport closed")
         if self._proc.poll() is not None:
             raise McpError(f"stdio MCP server already exited with code {self._proc.returncode}")
         assert self._proc.stdin is not None
@@ -103,12 +144,18 @@ class StdioMcpTransport:
         if params is not None:
             payload["params"] = params
         wire = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        self._proc.stdin.write(wire)
-        self._proc.stdin.flush()
+        deadline = time.monotonic() + self.timeout_sec
+        fd = self._proc.stdin.fileno()
+        pending = memoryview(wire)
+        while pending:
+            _, writable, _ = select.select([], [fd], [], min(self._remaining(deadline), 0.25))
+            if writable:
+                with suppress(BlockingIOError):
+                    pending = pending[os.write(fd, pending) :]
 
-        # Skip server notifications until we receive the matching response id.
+        # A stream of notifications must not extend the request deadline.
         while True:
-            raw = self._read_line_with_timeout()
+            raw = self._read_line_with_timeout(deadline)
             try:
                 message = json.loads(raw)
             except json.JSONDecodeError as error:
@@ -116,20 +163,26 @@ class StdioMcpTransport:
             if not isinstance(message, dict) or message.get("id") != req_id:
                 continue
             if "error" in message and message["error"] is not None:
-                raise McpError(f"MCP error on {method}: {message['error']}")
+                raise McpError(f"MCP server returned an error on {method}")
             result = message.get("result")
             return result if isinstance(result, dict) else {"value": result}
 
     def close(self) -> None:
-        if self._proc.poll() is None:
+        # Interrupt an in-flight request before joining it. Don't close a descriptor
+        # while another thread can still call os.read/os.write on its integer fd.
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
             try:
-                if self._proc.stdin:
-                    self._proc.stdin.close()
-                self._proc.terminate()
-                self._proc.wait(timeout=3)
-            except Exception:  # noqa: BLE001 - best-effort child teardown
-                self._proc.kill()
-                self._proc.wait(timeout=2)
+                _terminate(self._proc)
+            finally:
+                with self._io_lock:
+                    for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                        if pipe is not None:
+                            with suppress(OSError):
+                                pipe.close()
+                    self._rx_buf.clear()
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -178,6 +231,7 @@ class HttpMcpTransport:
         if not decision.allowed:
             raise McpError(f"HTTP MCP endpoint refused by egress policy: {decision.reason}")
         self.url = url
+        self._closed = False
         self.headers = dict(headers or {})
         self.timeout_sec = max(0.5, float(timeout_sec))
         self.max_response_bytes = max(1024, int(max_response_bytes))
@@ -203,26 +257,35 @@ class HttpMcpTransport:
         ).encode("utf-8")
         req_headers = {"Content-Type": "application/json", **self.headers}
         req = urllib.request.Request(self.url, data=body, headers=req_headers, method="POST")
+        if self._closed:
+            raise McpError("HTTP MCP transport closed")
         try:
             with _open_no_redirect(req, timeout=self.timeout_sec) as resp:
                 raw = resp.read(self.max_response_bytes + 1)
-        except (urllib.error.URLError, OSError) as error:
-            raise McpError(f"HTTP MCP transport failed on {method}: {error}") from error
+        except urllib.error.HTTPError as error:
+            error.close()
+            reason = "redirect refused" if 300 <= error.code < 400 else "request failed"
+            raise McpError(f"HTTP MCP {error.code} {reason}") from None
+        except OSError:
+            raise McpError(f"HTTP MCP transport failed on {method}") from None
+        if self._closed:
+            raise McpError("HTTP MCP transport closed")
         if len(raw) > self.max_response_bytes:
             raise McpError(f"HTTP MCP response exceeded limit ({self.max_response_bytes} bytes)")
         try:
             message = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise McpError(f"invalid JSON from HTTP MCP server: {error}") from error
-        if not isinstance(message, dict):
-            raise McpError("HTTP MCP response must be a JSON object")
+        if not isinstance(message, dict) or message.get("id") != req_id:
+            raise McpError("HTTP MCP response must match the request id")
         if "error" in message and message["error"] is not None:
-            raise McpError(f"MCP error on {method}: {message['error']}")
+            raise McpError(f"MCP server returned an error on {method}")
         result = message.get("result")
         return result if isinstance(result, dict) else {"value": result}
 
     def close(self) -> None:
-        return None
+        self._closed = True
+        self.headers.clear()
 
 
 @dataclass
@@ -262,7 +325,11 @@ class McpClient:
         self.transport.close()
 
     def __enter__(self) -> McpClient:
-        self.initialize()
+        try:
+            self.initialize()
+        except BaseException:
+            self.close()
+            raise
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -318,7 +385,7 @@ def register_mcp_tools(
         ) -> ToolResult:
             resp = client.call_tool(_remote, arguments)
             is_error = bool(resp.get("isError", False))
-            text = _format_mcp_content(resp)
+            text = redact_text(_format_mcp_content(resp))
             return ToolResult(
                 call_id="",
                 tool_name=_local,

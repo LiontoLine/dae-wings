@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import stat
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -19,13 +20,14 @@ from typing import Any
 
 from daedalus.domain.fsm import RunState
 from daedalus.domain.ids import utc_now
+from daedalus.domain.pathglob import matches_any, normalize_path
 from daedalus.harness.channels import (
     ChannelDispatcher,
     NotificationMessage,
     NotificationSeverity,
 )
 from daedalus.harness.contracts import OutboxStatus
-from daedalus.harness.evidence import audit_draft_evidence
+from daedalus.harness.evidence import ExportDraft, audit_draft_evidence
 from daedalus.harness.handoff import (
     HandoffDriftError,
     MissionManager,
@@ -33,6 +35,7 @@ from daedalus.harness.handoff import (
 )
 from daedalus.harness.memory import PersonalMemoryStore
 from daedalus.infrastructure.store.event_store import EventStore
+from daedalus.security.boundary import ALWAYS_DENIED_PATHS
 
 InvariantCheck = tuple[str, Callable[[], tuple[bool, str]]]
 
@@ -411,18 +414,42 @@ def _read_bounded_text(resolved: Path) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _safe_workspace_file(root: Path, rel: str) -> tuple[bool, str]:
+def _resolve_verified_deliverable(root: Path, rel: str) -> tuple[Path | None, str, str]:
+    """Validate path policy, ancestor symlinks, regular-file status, and hardlinks before reading."""
     clean = rel.strip().replace("\\", "/")
-    if not clean or clean.startswith("/") or ".." in clean.split("/"):
-        return False, f"unsafe claimed file path: {rel!r}"
-    candidate = root / clean
-    if candidate.is_symlink():
-        return False, f"claimed file is a symlink: {rel!r}"
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(root.resolve()):
-        return False, f"claimed file escapes workspace: {rel!r}"
-    if not resolved.is_file():
-        return False, f"claimed file does not exist on disk: {clean}"
+    if not clean or "\x00" in clean or clean.startswith(("/", "~")) or ".." in clean.split("/"):
+        return None, "", f"unsafe claimed file path: {rel!r}"
+    norm_in = normalize_path(clean)
+    if not norm_in or matches_any(ALWAYS_DENIED_PATHS, norm_in.casefold()):
+        return None, "", f"claimed file path denied by platform policy: {rel!r}"
+    root_abs = root.resolve()
+    parts = norm_in.split("/")
+    strict_symlink = parts[0] == "sources"
+    cur = root_abs
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        is_leaf = idx == len(parts) - 1
+        if (strict_symlink or is_leaf) and cur.is_symlink():
+            return None, "", f"claimed file traverses a forbidden symlink: {rel!r}"
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root_abs):
+        return None, "", f"claimed file escapes workspace: {rel!r}"
+    norm_rel = normalize_path(resolved.relative_to(root_abs).as_posix())
+    if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel.casefold()):
+        return None, "", f"resolved file path denied by platform policy: {norm_rel or rel!r}"
+    try:
+        st = resolved.lstat()
+    except OSError:
+        return None, norm_rel, f"claimed file does not exist on disk: {clean}"
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return None, norm_rel, f"claimed file is not a regular unlinked file: {clean}"
+    return resolved, norm_rel, ""
+
+
+def _safe_workspace_file(root: Path, rel: str) -> tuple[bool, str]:
+    resolved, clean, err = _resolve_verified_deliverable(root, rel)
+    if resolved is None:
+        return False, err
     size = resolved.stat().st_size
     if size == 0:
         return False, f"claimed file is empty (0 bytes): {clean}"
@@ -436,21 +463,13 @@ def _safe_workspace_file(root: Path, rel: str) -> tuple[bool, str]:
 
 
 def _inspect_deliverable_once(root: Path, rel: str) -> tuple[str, str, dict[str, Any] | None]:
-    """Single bounded read combining existence, non-empty check, and `evidence.audit_draft_evidence`.
+    """Single bounded read combining boundary check, non-empty check, and `evidence.audit_draft_evidence`.
 
     Returns `(status, detail, evidence_audit)` where `status` is `'ok' | 'weak' | 'missing'`.
     """
-    clean = rel.strip().replace("\\", "/")
-    if not clean or clean.startswith("/") or ".." in clean.split("/"):
-        return "missing", f"unsafe claimed file path: {rel!r}", None
-    candidate = root / clean
-    if candidate.is_symlink():
-        return "missing", f"claimed file is a symlink: {rel!r}", None
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(root.resolve()):
-        return "missing", f"claimed file escapes workspace: {rel!r}", None
-    if not resolved.is_file():
-        return "missing", f"claimed file does not exist on disk: {clean}", None
+    resolved, clean, err = _resolve_verified_deliverable(root, rel)
+    if resolved is None:
+        return "missing", err, None
     size = resolved.stat().st_size
     if size == 0:
         return "weak", f"claimed file is empty (0 bytes): {clean}", None
@@ -459,13 +478,12 @@ def _inspect_deliverable_once(root: Path, rel: str) -> tuple[str, str, dict[str,
     if suffix in {".md", ".txt", ".json", ".yaml", ".yml", ".csv"}:
         try:
             text = _read_bounded_text(resolved)
-        except OSError as err:
-            return "missing", f"unable to read file {clean}: {err}", None
+        except OSError as read_err:
+            return "missing", f"unable to read file {clean}: {read_err}", None
         if not text.strip():
             return "weak", f"claimed file contains only whitespace: {clean}", None
         if suffix in {".md", ".txt"}:
             audit = dict(audit_draft_evidence(root, clean, text))
-            # Catch general unresolved/warning/conflict markers inside the draft even on cited lines.
             already_flagged_lines = {
                 int(it.get("line") or 0) for it in (*(audit.get("conflicts") or ()), *(audit.get("unresolved_items") or ())) if isinstance(it, dict)
             }
@@ -1139,6 +1157,7 @@ class PeriodicVerifier:
         draft_path: str = "",
         expected_files: Sequence[str] = (),
         workspace_root: Path | None = None,
+        export_draft: ExportDraft | None = None,
     ) -> dict[str, Any]:
         """Compute the deterministic C07 Truth Seal (`truth_seal`) for a mission and primary draft."""
         mission = self.missions.get_mission(mission_id)
@@ -1162,6 +1181,59 @@ class PeriodicVerifier:
             getattr(mission, "tainted", False)
             or (latest_session is not None and getattr(latest_session, "tainted", False))
         )
+
+        # Fast-path immutable snapshot verification for export (zero TOCTOU second read).
+        if export_draft is not None:
+            audit = export_draft.audit
+            total_citations = int(audit.get("citations_count") or 0)
+            broken_n = int(audit.get("broken_citations_count", len(audit.get("broken_citations") or ())))
+            stale_n = int(audit.get("stale_citations_count", len(audit.get("stale_citations") or ())))
+            head_n = int(audit.get("missing_heading_count", len(audit.get("missing_heading_citations") or ())))
+            valid_cites = int(
+                audit.get("verified_citations", max(0, total_citations - broken_n - stale_n - head_n))
+            )
+            cited_claims = int(audit.get("cited_claims") or 0)
+            total_checked_claims = int(audit.get("total_checked_claims") or 0)
+            uncited_n = int(audit.get("uncited_claims_count") or 0)
+            conflict_n = int(
+                audit.get(
+                    "conflict_count",
+                    len(audit.get("conflicts") or ()) + len(audit.get("unresolved_items") or ()),
+                )
+            )
+            file_hashes = {export_draft.path: export_draft.raw_sha256, **(audit.get("source_file_hashes") or {})}
+            grade, eff_status, _ = classify_delivery_grade(
+                session_status=mission.status if mission.status is not RunState.PENDING else RunState.COMPLETED,
+                missing_files=[],
+                weak_files=[],
+                stale_unwritten_files=[],
+                verified_files=[export_draft.path],
+                tools_succeeded=1,
+                total_valid_cites=valid_cites or cited_claims,
+                total_broken_cites=broken_n,
+                total_stale_cites=stale_n,
+                total_missing_heading_cites=head_n,
+                total_uncited_claims=uncited_n,
+                total_conflicts=conflict_n,
+            )
+            return build_truth_seal(
+                mission_id=mission_id,
+                draft_path=export_draft.path,
+                seal_grade=grade,
+                verification_status=eff_status,
+                cited_claims=cited_claims,
+                total_checked_claims=total_checked_claims,
+                verified_citations=valid_cites,
+                total_citations=total_citations,
+                broken_citations_count=broken_n,
+                stale_citations_count=stale_n,
+                missing_heading_count=head_n,
+                uncited_claims_count=uncited_n,
+                conflict_count=conflict_n,
+                tainted_context=tainted_context,
+                verified_files=(export_draft.path,),
+                verified_file_hashes=file_hashes,
+            )
 
         prior_delivery = self._latest_session_delivery_event(mission_id, session_id)
         target_files: list[str] = []
@@ -1228,12 +1300,14 @@ class PeriodicVerifier:
                     file_hashes[rel] = ""
                 if audit is not None and not rel.startswith("sources/"):
                     total_citations += int(audit.get("citations_count") or 0)
-                    broken_n = len(audit.get("broken_citations") or ())
-                    stale_n = len(audit.get("stale_citations") or ())
-                    head_n = len(audit.get("missing_heading_citations") or ())
-                    valid_cites_file = max(
-                        0,
-                        int(audit.get("citations_count") or 0) - broken_n - stale_n - head_n,
+                    broken_n = int(audit.get("broken_citations_count", len(audit.get("broken_citations") or ())))
+                    stale_n = int(audit.get("stale_citations_count", len(audit.get("stale_citations") or ())))
+                    head_n = int(audit.get("missing_heading_count", len(audit.get("missing_heading_citations") or ())))
+                    valid_cites_file = int(
+                        audit.get(
+                            "verified_citations",
+                            max(0, int(audit.get("citations_count") or 0) - broken_n - stale_n - head_n),
+                        )
                     )
                     verified_citations += valid_cites_file
                     cited_claims += int(audit.get("cited_claims") or 0)
@@ -1242,11 +1316,13 @@ class PeriodicVerifier:
                     stale_citations_count += stale_n
                     missing_heading_count += head_n
                     uncited_claims_count += int(audit.get("uncited_claims_count") or 0)
-                    conflict_count += (
-                        len(audit.get("conflicts") or ())
-                        + len(audit.get("unresolved_items") or ())
-                        + int(audit.get("extra_warning_markers") or 0)
+                    base_conflicts = int(
+                        audit.get(
+                            "conflict_count",
+                            len(audit.get("conflicts") or ()) + len(audit.get("unresolved_items") or ()),
+                        )
                     )
+                    conflict_count += base_conflicts + int(audit.get("extra_warning_markers") or 0)
         elif target_files:
             missing_files.extend(target_files)
 

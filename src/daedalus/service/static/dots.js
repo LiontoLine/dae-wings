@@ -1145,11 +1145,10 @@
       var an = attrs[i].name;
       var al = String(an || "").toLowerCase();
       var av = String(attrs[i].value || "");
-      if (al.indexOf("on") === 0 || al === "srcdoc") continue;
-      if (al === "href" || al === "src" || al === "action" || al === "formaction") {
-        var trimmed = av.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
-        var low = trimmed.toLowerCase();
-        if (low.indexOf("javascript:") === 0 || low.indexOf("vbscript:") === 0 || low.indexOf("data:text/html") === 0 || trimmed.indexOf("//") === 0) continue;
+      if (al.indexOf("on") === 0 || /^(srcdoc|srcset|imagesrcset|ping)$/.test(al)) continue;
+      if (/^(href|src|action|formaction|xlink:href|poster)$/.test(al)) {
+        av = av.trim();
+        if (/[\u0000-\u001f\u007f\\]/.test(av) || !/^(https?:|obsidian:|mailto:|#|\/(?!\/))/i.test(av)) continue;
       }
       clone.setAttribute(an, av);
     }
@@ -1178,7 +1177,7 @@
       node.appendChild(frag);
       return;
     }
-    node.innerHTML = markup;
+    node.textContent = markup;
   }
   function triggerDownload(filename, content) { var blob = new Blob([String(content || "")], { type: "text/markdown;charset=utf-8" });
     var url = URL.createObjectURL(blob);
@@ -1818,7 +1817,9 @@
         "mission_steered", "approval_parked", "approval_approved", "approval_rejected", "approved_tool_executed",
         "memory_auto_updated", "delivery_verified", "proactive_opportunities", "commitment_reminder_delivered",
         "commitment_reminder_unavailable", "commitment_reminder_failed", "session_finished", "session_failed", "mission_paused",
-        "mission_resumed", "mission_cancelled", "mission_recovered", "taint_cleared", "trigger_fired", "model_thinking", "verification_started", "redteam_started",].forEach(function (evName) { es.addEventListener(evName, function (ev) { try { var data = JSON.parse(ev.data);
+        "mission_resumed", "mission_cancelled", "mission_recovered", "taint_cleared", "trigger_fired", "model_thinking",
+        "verification_started", "redteam_started", "redteam_finished", "redteam_tool_denied", "taint_detected",
+        "policy_blocked", "egress_blocked", "drift_detected", "truth_seal_verified"].forEach(function (evName) { es.addEventListener(evName, function (ev) { try { var data = JSON.parse(ev.data);
             var seq = Number(data.seq || ev.lastEventId || 0);
             if (seq <= state.lastSeq) return;
             state.lastSeq = seq;
@@ -1829,8 +1830,7 @@
                   if (elRevisionBar) elRevisionBar.hidden = true; } else if (finStatus === "AWAITING_APPROVAL") { elComposerStatus.textContent = "等你确认 · 查看右侧抽屉动作"; } else if (finStatus === "PAUSED") { elComposerStatus.textContent = "本轮已暂停（" + (data.stop_reason || "可继续推进") + "）"; } else {
                   elComposerStatus.textContent = "已完成回复（可直接追问或要求修订）";
                   if (elRevisionBar) elRevisionBar.hidden = false; }
-                if (isTerminalMissionStatus(finStatus)) { es.close();
-                  if (state.source === es) state.source = null; } } else if (evName === "session_failed") { elComposerStatus.textContent = "本轮执行出错，请查看上方原因后重试";
+                } else if (evName === "session_failed") { elComposerStatus.textContent = "本轮执行出错，请查看上方原因后重试";
                 es.close();
                 if (state.source === es) state.source = null; } else if (evName === "approval_parked") {
                 elComposerStatus.textContent = "等你确认 · 查看右侧抽屉动作"; } } else if (evName === "preference_save_skipped") { if (elComposerStatus) { elComposerStatus.textContent = "⚠️ 长期偏好未能保存（记忆空间已满或异常，对话不受影响）"; } }
@@ -3103,7 +3103,10 @@
           addBtn.disabled = true;
           api("/api/dots/radar/sources", { method: "POST", body: JSON.stringify({ kind: addBtn.dataset.kind,
               label: addBtn.dataset.label, path: addBtn.dataset.path, agent_type: addBtn.dataset.agentType || "auto", fetch_remote: addBtn.dataset.kind === "git_repo", }), }).then(function () {
-              addBtn.outerHTML = '<span class="dots-pill ok">已加入</span>';
+              var donePill = document.createElement("span");
+              donePill.className = "dots-pill ok";
+              donePill.textContent = "已加入";
+              if (addBtn.parentNode) addBtn.parentNode.replaceChild(donePill, addBtn);
               refreshRadar(true, false); }).catch(function (err) { addBtn.disabled = false;
               if (elRadarStatusMsg) elRadarStatusMsg.textContent = "添加失败：" + err.message; }); }); }
       document.getElementById("wings-radar-add-form").addEventListener("submit", function (ev) { ev.preventDefault();
