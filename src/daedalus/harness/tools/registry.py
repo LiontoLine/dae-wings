@@ -120,6 +120,18 @@ class RegisteredTool:
     handler: ToolHandler
 
 
+def _tool_matches_allowlist(tool_name: str, allowed: set[str]) -> bool:
+    if tool_name in allowed:
+        return True
+    if tool_name.startswith("mcp."):
+        for pat in allowed:
+            if pat == "mcp.*":
+                return True
+            if pat.endswith(".*") and pat.startswith("mcp.") and tool_name.startswith(pat[:-1]):
+                return True
+    return False
+
+
 class ToolRegistry:
     """In-memory catalog of all tools available to a Dots harness runtime."""
 
@@ -148,14 +160,14 @@ class ToolRegistry:
     def retain_only(self, allowed_names: Iterable[str]) -> None:
         keep = set(allowed_names)
         for name in list(self._tools):
-            if name not in keep:
+            if not _tool_matches_allowlist(name, keep):
                 self._tools.pop(name, None)
 
     def describe_for_model(self, allowed_tools: tuple[str, ...] = ()) -> list[dict[str, Any]]:
         specs = self.list_specs()
         if allowed_tools:
             allowed = set(allowed_tools)
-            specs = tuple(s for s in specs if s.name in allowed)
+            specs = tuple(s for s in specs if _tool_matches_allowlist(s.name, allowed))
         return [s.to_dict() for s in specs]
 
 

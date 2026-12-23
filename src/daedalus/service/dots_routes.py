@@ -20,12 +20,14 @@ from daedalus.errors import BoundaryViolation, DaedalusError, IllegalTransition
 from daedalus.harness.contracts import MemoryLayer, MissionConstraints, TriggerKind, WorkspaceKind
 from daedalus.harness.evidence import SourceEvidenceError
 from daedalus.harness.handoff import DailyBudgetExhausted, HandoffDriftError, HandoffError
+from daedalus.harness.mcp_hub import McpHubError
 from daedalus.harness.memory import MemoryError as HarnessMemoryError
 from daedalus.harness.memory import MemoryPoisoningBlocked
 from daedalus.harness.mobile_bridge import MobileBridgeError, MobileConflictError, MobileNotFoundError
 from daedalus.harness.outbox import OutboxError
 from daedalus.harness.proactive_actions import ProactiveActionError
 from daedalus.harness.radar import RadarError, RadarNotFoundError
+from daedalus.harness.recipes import RecipeError, RecipeNotFoundError
 from daedalus.harness.runtime import (
     DotsApprovalNotFound,
     DotsFileNotFound,
@@ -186,6 +188,95 @@ class WebhookFireRequest(BaseModel):
 
 
 class RollbackSnapshotRequest(BaseModel):
+    actor: str = Field(default="owner", min_length=1, max_length=80)
+
+
+class ConnectorUpsertRequest(BaseModel):
+    connector_id: str = Field(min_length=1, max_length=40)
+    name: str = Field(default="", max_length=80)
+    description: str = Field(default="", max_length=240)
+    allowed_tools: list[str] = list_field(min_items=1, max_items=32)
+    allowed_domains: list[str] = list_field(default_factory=list, max_items=32)
+    secret_env: str = Field(default="", max_length=64)
+    header_name: str = Field(default="Authorization", max_length=64)
+    header_prefix: str = Field(default="Bearer ", max_length=32)
+    secret_value: str = Field(default="", max_length=8192)
+    persist_secret: bool = True
+
+
+class McpServerUpsertRequest(BaseModel):
+    server_id: str = Field(min_length=1, max_length=40)
+    name: str = Field(default="", max_length=80)
+    transport: Literal["stdio", "http"]
+    command: list[str] = list_field(default_factory=list, max_items=32)
+    cwd: str = Field(default="", max_length=512)
+    url: str = Field(default="", max_length=512)
+    allowed_domains: list[str] = list_field(default_factory=list, max_items=32)
+    allow_loopback: bool = False
+    connector_id: str = Field(default="", max_length=40)
+    secret_env_name: str = Field(default="", max_length=64)
+    default_risk: Literal["read_only", "reversible_local", "external_mutating", "privileged_irreversible"] = "external_mutating"
+    risk_overrides: dict[str, Literal["read_only", "reversible_local", "external_mutating", "privileged_irreversible"]] = Field(
+        default_factory=dict
+    )
+    tainted_output: bool = True
+    enabled: bool = True
+    timeout_sec: float = Field(default=15.0, ge=1.0, le=120.0)
+
+
+class McpServerToggleRequest(BaseModel):
+    enabled: bool
+
+
+class RecipeStepPayload(BaseModel):
+    step_id: str = Field(default="", max_length=48)
+    title: str = Field(min_length=1, max_length=100)
+    instruction: str = Field(min_length=1, max_length=800)
+    expected_output: str = Field(default="", max_length=240)
+    requires_approval: bool = False
+
+
+class RecipeUpsertRequest(BaseModel):
+    recipe_id: str = Field(default="", max_length=48)
+    name: str = Field(min_length=1, max_length=100)
+    description: str = Field(default="", max_length=400)
+    category: str = Field(default="custom", max_length=32)
+    steps: list[RecipeStepPayload] = list_field(min_items=1, max_items=12)
+    data_sources: list[str] = list_field(default_factory=list, max_items=16)
+    enabled_capabilities: list[str] = list_field(default_factory=lambda: ["files_read", "files_write", "memory"], max_items=12)
+    role_preset: str = Field(default="general", max_length=24)
+    thinking_effort: str = Field(default="medium", max_length=16)
+    output_path: str = Field(default="", max_length=240)
+    completion_criteria: str = Field(default="", max_length=500)
+    schedule_kind: str = Field(default="", max_length=24)
+    schedule_spec: str = Field(default="", max_length=240)
+    token_budget: int = Field(default=40_000, ge=4000, le=200_000)
+
+
+class RecipeRunRequest(BaseModel):
+    mission_id: str = Field(default="", max_length=120)
+    workspace_root: str = Field(default="", max_length=512)
+    extra_input: str = Field(default="", max_length=4000)
+    wait: bool = False
+    actor: str = Field(default="owner", min_length=1, max_length=80)
+
+
+class RecipeScheduleRequest(BaseModel):
+    mission_id: str = Field(default="auto", max_length=120)
+    kind: TriggerKind | None = None
+    schedule_or_pattern: str = Field(default="", max_length=240)
+    max_fires_per_day: int = Field(default=8, ge=1, le=500)
+    timezone: str = Field(default="", max_length=64)
+    require_secret: bool = False
+    actor: str = Field(default="owner", min_length=1, max_length=80)
+
+
+class StaleCitationSyncRequest(BaseModel):
+    draft_path: str = Field(min_length=1, max_length=512)
+    source_path: str = Field(min_length=1, max_length=512)
+    heading: str = Field(default="", max_length=200)
+    expected_hash: str = Field(default="", max_length=64)
+    wait: bool = False
     actor: str = Field(default="owner", min_length=1, max_length=80)
 
 
@@ -352,7 +443,7 @@ class CommitmentUpdateRequest(BaseModel):
 
 
 _STATUS_BUCKETS: tuple[tuple[int, tuple[type[BaseException], ...]], ...] = (
-    (404, (DotsMissionNotFound, DotsApprovalNotFound, DotsFileNotFound, RadarNotFoundError, MobileNotFoundError)),
+    (404, (DotsMissionNotFound, DotsApprovalNotFound, DotsFileNotFound, RadarNotFoundError, MobileNotFoundError, RecipeNotFoundError)),
     (403, (IdentityError, IdentityRequired, MemoryPoisoningBlocked, ConnectorScopeDenied)),
     (409, (OutboxError, HandoffDriftError, DailyBudgetExhausted, IllegalTransition, MobileConflictError)),
     (
@@ -368,6 +459,8 @@ _STATUS_BUCKETS: tuple[tuple[int, tuple[type[BaseException], ...]], ...] = (
             MobileBridgeError,
             TriggerError,
             ConnectorError,
+            McpHubError,
+            RecipeError,
             DotsRuntimeError,
             DaedalusError,
             ValueError,
@@ -477,6 +570,20 @@ def dots_router(state: Any) -> APIRouter:
         expected_hash: str = Query(default="", max_length=64),
     ) -> dict[str, Any]:
         return _dots().get_source_snippet(mission_id, path, heading=heading, expected_hash=expected_hash)
+
+    @router.post("/missions/{mission_id}/citations/sync")
+    @_guarded
+    def sync_mission_stale_citation(mission_id: str, body: StaleCitationSyncRequest) -> JSONResponse:
+        res = _dots().sync_stale_citation(
+            mission_id,
+            draft_path=body.draft_path,
+            source_path=body.source_path,
+            heading=body.heading,
+            expected_hash=body.expected_hash,
+            wait=body.wait,
+            actor=body.actor,
+        )
+        return JSONResponse(status_code=200 if body.wait else 202, content=res)
 
     @router.get("/missions/{mission_id}/blobs/{digest}")
     @_guarded
@@ -865,7 +972,146 @@ def dots_router(state: Any) -> APIRouter:
 
     @router.get("/connectors")
     def list_connectors() -> dict[str, Any]:
-        return {"connectors": _dots().connectors.list_connectors()}
+        return {"connectors": _dots().mcp_hub.list_connectors()}
+
+    @router.post("/connectors", status_code=201)
+    @_guarded
+    def upsert_connector(body: ConnectorUpsertRequest) -> dict[str, Any]:
+        conn = _dots().mcp_hub.upsert_connector(
+            connector_id=body.connector_id,
+            name=body.name,
+            description=body.description,
+            allowed_tools=body.allowed_tools,
+            allowed_domains=body.allowed_domains,
+            secret_env=body.secret_env,
+            header_name=body.header_name,
+            header_prefix=body.header_prefix,
+            secret_value=body.secret_value,
+            persist_secret=body.persist_secret,
+        )
+        return {"connector": conn}
+
+    @router.delete("/connectors/{connector_id}")
+    @_guarded
+    def delete_connector(connector_id: str) -> dict[str, Any]:
+        if not _dots().mcp_hub.delete_connector(connector_id):
+            raise HTTPException(status_code=404, detail=f"unknown connector {connector_id!r}")
+        return {"deleted": True, "connector_id": connector_id}
+
+    @router.get("/mcp/servers")
+    def list_mcp_servers() -> dict[str, Any]:
+        return {"servers": _dots().mcp_hub.list_servers()}
+
+    @router.post("/mcp/servers", status_code=201)
+    @_guarded
+    def upsert_mcp_server(body: McpServerUpsertRequest) -> dict[str, Any]:
+        server = _dots().mcp_hub.upsert_server(
+            {
+                "server_id": body.server_id,
+                "name": body.name,
+                "transport": body.transport,
+                "command": body.command,
+                "cwd": body.cwd,
+                "url": body.url,
+                "allowed_domains": body.allowed_domains,
+                "allow_loopback": body.allow_loopback,
+                "connector_id": body.connector_id,
+                "secret_env_name": body.secret_env_name,
+                "default_risk": body.default_risk,
+                "risk_overrides": body.risk_overrides,
+                "tainted_output": body.tainted_output,
+                "enabled": body.enabled,
+                "timeout_sec": body.timeout_sec,
+            }
+        )
+        return {"server": server}
+
+    @router.post("/mcp/servers/{server_id}/toggle")
+    @_guarded
+    def toggle_mcp_server(server_id: str, body: McpServerToggleRequest) -> dict[str, Any]:
+        return {"server": _dots().mcp_hub.toggle_server(server_id, body.enabled)}
+
+    @router.post("/mcp/servers/{server_id}/probe")
+    @_guarded
+    def probe_mcp_server(server_id: str) -> dict[str, Any]:
+        return _dots().mcp_hub.probe_server(server_id)
+
+    @router.delete("/mcp/servers/{server_id}")
+    @_guarded
+    def delete_mcp_server(server_id: str) -> dict[str, Any]:
+        if not _dots().mcp_hub.delete_server(server_id):
+            raise HTTPException(status_code=404, detail=f"unknown MCP server {server_id!r}")
+        return {"deleted": True, "server_id": server_id}
+
+    @router.get("/recipes")
+    def list_recipes() -> dict[str, Any]:
+        return {"recipes": _dots().recipes.list_recipes()}
+
+    @router.post("/recipes", status_code=201)
+    @_guarded
+    def upsert_recipe(body: RecipeUpsertRequest) -> dict[str, Any]:
+        rec = _dots().recipes.upsert_recipe(
+            {
+                "recipe_id": body.recipe_id,
+                "name": body.name,
+                "description": body.description,
+                "category": body.category,
+                "steps": [
+                    {
+                        "step_id": s.step_id,
+                        "title": s.title,
+                        "instruction": s.instruction,
+                        "expected_output": s.expected_output,
+                        "requires_approval": s.requires_approval,
+                    }
+                    for s in body.steps
+                ],
+                "data_sources": body.data_sources,
+                "enabled_capabilities": body.enabled_capabilities,
+                "role_preset": body.role_preset,
+                "thinking_effort": body.thinking_effort,
+                "output_path": body.output_path,
+                "completion_criteria": body.completion_criteria,
+                "schedule_kind": body.schedule_kind,
+                "schedule_spec": body.schedule_spec,
+                "token_budget": body.token_budget,
+            }
+        )
+        return {"recipe": rec}
+
+    @router.delete("/recipes/{recipe_id}")
+    @_guarded
+    def delete_recipe(recipe_id: str) -> dict[str, Any]:
+        if not _dots().recipes.delete_recipe(recipe_id):
+            raise HTTPException(status_code=404, detail=f"unknown recipe {recipe_id!r}")
+        return {"deleted": True, "recipe_id": recipe_id}
+
+    @router.post("/recipes/{recipe_id}/run")
+    @_guarded
+    def run_recipe_endpoint(recipe_id: str, body: RecipeRunRequest) -> JSONResponse:
+        res = _dots().run_recipe(
+            recipe_id,
+            mission_id=body.mission_id,
+            workspace_root=body.workspace_root,
+            extra_input=body.extra_input,
+            wait=body.wait,
+            actor=body.actor,
+        )
+        return JSONResponse(status_code=200 if body.wait else 202, content=res)
+
+    @router.post("/recipes/{recipe_id}/schedule", status_code=201)
+    @_guarded
+    def schedule_recipe_endpoint(recipe_id: str, body: RecipeScheduleRequest) -> dict[str, Any]:
+        return _dots().bind_recipe_to_trigger(
+            recipe_id,
+            mission_id=body.mission_id,
+            kind=body.kind,
+            schedule_or_pattern=body.schedule_or_pattern,
+            max_fires_per_day=body.max_fires_per_day,
+            timezone=body.timezone,
+            require_secret=body.require_secret,
+            actor=body.actor,
+        )
 
     @router.get("/radar")
     @_guarded

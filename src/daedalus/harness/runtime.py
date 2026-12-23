@@ -70,6 +70,7 @@ from daedalus.harness.handoff import (
     SessionRecord,
 )
 from daedalus.harness.loop import AgentLoop, LoopConfig, LoopResult, build_effort_loop_config
+from daedalus.harness.mcp_hub import LayeredConnectorEnv, McpConnectorHub
 from daedalus.harness.memory import PersonalMemoryStore, register_memory_tools
 from daedalus.harness.memory_auto import run_auto_memory_maintenance
 from daedalus.harness.memory_nebula import (
@@ -84,6 +85,12 @@ from daedalus.harness.policy import ActionPolicyEngine
 from daedalus.harness.proactive_actions import ProactiveActionEngine
 from daedalus.harness.proactive_sources import harvest_proactive_evidence
 from daedalus.harness.radar import ActivityRadar
+from daedalus.harness.recipes import (
+    RecipeCatalog,
+    bind_recipe_to_trigger,
+    execute_stale_citation_sync,
+    run_workflow_recipe,
+)
 from daedalus.harness.share_inbox import ShareInboxStore
 from daedalus.harness.tools.blobs import register_blob_read_tool
 from daedalus.harness.tools.browser import BrowserBackend, register_browser_tools
@@ -208,10 +215,23 @@ def _session_error_hint(error: Exception) -> str:
     return "本轮执行遇到异常，对话已安全恢复，可直接重试或调整配置后再发。"
 
 
+def _tool_matches_fallback(tool_name: str, allowed: set[str]) -> bool:
+    if tool_name in allowed:
+        return True
+    if tool_name.startswith("mcp."):
+        for pat in allowed:
+            if pat == "mcp.*":
+                return True
+            if pat.endswith(".*") and pat.startswith("mcp.") and tool_name.startswith(pat[:-1]):
+                return True
+    return False
+
+
 def resolve_capability_tools(
     capabilities: list[str] | tuple[str, ...] | None,
     *,
     fallback: tuple[str, ...],
+    extra_mcp_tools: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
     """Map high-level UI capability toggles to concrete harness tool names."""
     if capabilities is None:
@@ -219,13 +239,18 @@ def resolve_capability_tools(
     selected: list[str] = []
     for raw in capabilities:
         key = str(raw).strip().lower()
+        if key == "mcp":
+            for mcp_tool in extra_mcp_tools:
+                if mcp_tool not in selected:
+                    selected.append(mcp_tool)
+            continue
         for tool_name in _CAPABILITY_TOOL_MAP.get(key, ()):
             if tool_name not in selected:
                 selected.append(tool_name)
     # Keep only tools permitted by mission constraints when a mission specifies an allowlist.
     if fallback:
         allowed = set(fallback)
-        selected = [t for t in selected if t in allowed]
+        selected = [t for t in selected if _tool_matches_fallback(t, allowed)]
     return tuple(selected)
 
 
@@ -519,7 +544,18 @@ class DotsRuntime:
         self._last_blob_gc_mono: float = 0.0
         self._blob_gc_interval_sec: float = 6 * 3600.0
         self.channels = channels or _build_default_channels()
-        self.connectors = connectors or ConnectorVault(dns_resolver=dns_resolver)
+        self._connector_env = LayeredConnectorEnv()
+        self.connectors = connectors or ConnectorVault(
+            environ=self._connector_env,
+            dns_resolver=dns_resolver,
+        )
+        self.mcp_hub = McpConnectorHub(
+            workspace_root=self.workspace_root,
+            connectors=self.connectors,
+            layered_env=self._connector_env,
+            dns_resolver=dns_resolver,
+        )
+        self.recipes = RecipeCatalog(workspace_root=self.workspace_root)
         self._browser_backend = browser_backend
         self.events = MissionEventBus(store=store, blob_store=self.blob_store)
         self.console_base_url = console_base_url.rstrip("/")
@@ -1454,6 +1490,7 @@ class DotsRuntime:
                 "memory_save",
                 "memory_propose_preference",
                 "coding_repo",
+                "mcp.*",
             )
         )
         mission = self.missions.create_mission(
@@ -1623,6 +1660,7 @@ class DotsRuntime:
             plugins = list(self._tool_plugins)
         for registrar in plugins:
             registrar(registry, mission)
+        self.mcp_hub.register_enabled_tools(registry)
 
         policy = ActionPolicyEngine(
             allow_loopback_egress=self.allow_loopback_egress,
@@ -2016,6 +2054,7 @@ class DotsRuntime:
                     resolve_capability_tools(
                         normalized_caps,
                         fallback=latest.constraints.allowed_tools,
+                        extra_mcp_tools=self.mcp_hub.enabled_tool_names(),
                     )
                     if normalized_caps is not None
                     else None
@@ -3029,6 +3068,72 @@ class DotsRuntime:
 
     def read_authorized_blob(self, mission_id: str, digest: str, *, offset: int = 0, limit: int = 128_000) -> dict[str, Any]:
         return _ws_io.read_authorized_blob(self, mission_id, digest, offset=offset, limit=limit)
+
+    def run_recipe(
+        self,
+        recipe_id: str,
+        *,
+        mission_id: str = "",
+        workspace_root: str = "",
+        extra_input: str = "",
+        wait: bool = False,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        return run_workflow_recipe(
+            self,
+            recipe_id,
+            mission_id=mission_id,
+            workspace_root=workspace_root,
+            extra_input=extra_input,
+            wait=wait,
+            actor=actor,
+        )
+
+    def bind_recipe_to_trigger(
+        self,
+        recipe_id: str,
+        *,
+        mission_id: str = "auto",
+        kind: TriggerKind | None = None,
+        schedule_or_pattern: str = "",
+        max_fires_per_day: int = 8,
+        timezone: str = "",
+        require_secret: bool = False,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        return bind_recipe_to_trigger(
+            self,
+            recipe_id,
+            mission_id=mission_id,
+            kind=kind,
+            schedule_or_pattern=schedule_or_pattern,
+            max_fires_per_day=max_fires_per_day,
+            timezone=timezone,
+            require_secret=require_secret,
+            actor=actor,
+        )
+
+    def sync_stale_citation(
+        self,
+        mission_id: str,
+        *,
+        draft_path: str,
+        source_path: str,
+        heading: str = "",
+        expected_hash: str = "",
+        wait: bool = False,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        return execute_stale_citation_sync(
+            self,
+            mission_id,
+            draft_path=draft_path,
+            source_path=source_path,
+            heading=heading,
+            expected_hash=expected_hash,
+            wait=wait,
+            actor=actor,
+        )
 
     def build_work_brief(self, *, day_iso: str = "") -> dict[str, Any]:
         return _share_service.build_work_brief(self, day_iso=day_iso)

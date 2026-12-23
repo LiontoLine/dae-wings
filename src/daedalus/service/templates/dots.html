@@ -394,6 +394,56 @@
           </article>
         </div>
         <div id="wings-tick-banner" class="dots-banner" hidden></div>
+        <div id="wings-recipes-panel" class="wings-card-panel">
+          <div class="wings-panel-head">
+            <div>
+              <strong>🧩 可编排多步骤配方（Workflow Recipes）</strong>
+              <span id="wings-recipes-summary" class="wings-sub">0 套配方</span>
+            </div>
+            <button type="button" id="wings-recipe-new-toggle" class="wings-btn ghost small">+ 新建自定义配方</button>
+          </div>
+          <form id="wings-recipe-form" class="wings-inline-form" hidden>
+            <div class="wings-form-grid">
+              <label>
+                <span>配方名称</span>
+                <input id="wings-rcp-name" type="text" required placeholder="如：每周研发复盘流水线" />
+              </label>
+              <label>
+                <span>分类</span>
+                <select id="wings-rcp-category">
+                  <option value="report">汇报与周报</option>
+                  <option value="obsidian">Obsidian 知识库</option>
+                  <option value="automation">自动化与分诊</option>
+                  <option value="critique">只读审校</option>
+                  <option value="custom" selected>自定义</option>
+                </select>
+              </label>
+              <label>
+                <span>输出草稿路径（可选，支持 {date}）</span>
+                <input id="wings-rcp-output" type="text" placeholder="如：drafts/custom-{date}.md" />
+              </label>
+              <label>
+                <span>启用能力（逗号分隔）</span>
+                <input id="wings-rcp-caps" type="text" value="files_read, files_write, memory" placeholder="files_read, files_write, memory, mcp" />
+              </label>
+            </div>
+            <label>
+              <span>简介</span>
+              <input id="wings-rcp-desc" type="text" placeholder="一句话说明这套多步骤流程解决什么问题" />
+            </label>
+            <label>
+              <span>步骤清单（每行一步，格式：步骤名 | 执行要求）</span>
+              <textarea id="wings-rcp-steps" rows="3" required placeholder="盘点素材 | 使用 source_search 列出最新笔记&#10;输出草稿 | 用 fs_write 写入带 [来源: ...] 标注的总结"></textarea>
+            </label>
+            <div class="dots-form-actions">
+              <button type="submit" class="wings-btn primary small">保存配方</button>
+              <button type="button" id="wings-recipe-cancel" class="wings-btn ghost small">取消</button>
+            </div>
+          </form>
+          <div id="wings-recipes-list" class="wings-triggers-grid">
+            <div class="dots-empty">正在加载工作流配方...</div>
+          </div>
+        </div>
         <div class="wings-card-panel">
           <div class="wings-panel-head">
             <strong>正在生效的跟进助手</strong>
@@ -485,6 +535,7 @@
           <div class="wings-preview-head">
             <strong id="wings-cite-title">📎 原文出处对照</strong>
             <div class="dots-toolbar-btns">
+              <button type="button" id="wings-cite-sync-btn" class="wings-btn primary small" hidden>✨ 按最新笔记一键修订</button>
               <a id="wings-cite-obsidian" class="wings-btn ghost small" href="#" hidden>在 Obsidian 中打开 ↗</a>
               <button type="button" id="wings-cite-close" class="wings-icon-close" aria-label="关闭出处">✕</button>
             </div>
@@ -536,6 +587,7 @@
         </header>
         <div id="wings-adv-tabs" class="wings-adv-tabs" role="tablist" aria-label="高级配置分页">
           <button type="button" class="wings-adv-tab active" data-adv-tab="chat" role="tab" aria-selected="true">💬 对话与权限</button>
+          <button type="button" class="wings-adv-tab" data-adv-tab="integrations" role="tab" aria-selected="false">🔌 MCP 与连接器</button>
           <button type="button" class="wings-adv-tab" data-adv-tab="radar" role="tab" aria-selected="false">🫧 动态监听源</button>
           <button type="button" class="wings-adv-tab" data-adv-tab="mobile" role="tab" aria-selected="false">📱 安卓联动</button>
           <button type="button" class="wings-adv-tab" data-adv-tab="system" role="tab" aria-selected="false">🛠️ 自动化与系统</button>
@@ -558,6 +610,7 @@
                 <button type="button" class="wings-cap-btn" data-cap="files_delete" aria-pressed="false" title="允许删除工作区文件（默认关闭，谨慎开启）">🗑️ 允许删文件</button>
                 <button type="button" class="wings-cap-btn" data-cap="shell" aria-pressed="false" title="允许运行本机安全终端命令">⌨️ 本机终端</button>
                 <button type="button" class="wings-cap-btn" data-cap="code" aria-pressed="false" title="允许受控修改本地代码仓库">🛠️ 代码交付</button>
+                <button type="button" class="wings-cap-btn" data-cap="mcp" aria-pressed="false" title="启用已配置的零 SDK MCP 外部工具（默认受 L2/L3 审批与污点隔离保护）">🔌 MCP 工具</button>
               </div>
             </div>
             <div class="wings-adv-section">
@@ -593,6 +646,122 @@
               </div>
             </div>
             <div id="wings-egress-badge" class="wings-egress-pill">正在检查模型数据外发范围...</div>
+          </div>
+          <!-- Tab 1.5: Zero-SDK Declarative MCP Hub & Visual Connector Vault -->
+          <div class="wings-adv-body wings-adv-panel" data-adv-panel="integrations">
+            <div id="wings-integrations-banner" class="dots-banner" hidden></div>
+            <div class="wings-adv-section">
+              <div class="wings-panel-head">
+                <strong>🔐 连接器凭据金库（Connector Vault）</strong>
+                <button type="button" id="wings-conn-new-toggle" class="wings-btn primary small">+ 添加连接器</button>
+              </div>
+              <p class="wings-sub">凭据仅存系统钥匙串、环境变量或本次内存会话，绝不落盘明文且对所有模型输出强制脱敏；按工具作用域与域名白名单最小权限授权。</p>
+              <form id="wings-connector-form" class="wings-inline-form" hidden>
+                <div class="wings-form-grid">
+                  <label>
+                    <span>连接器 ID（小写字母/数字）</span>
+                    <input id="wings-conn-id" type="text" required placeholder="如：github" />
+                  </label>
+                  <label>
+                    <span>显示名称</span>
+                    <input id="wings-conn-name" type="text" placeholder="如：GitHub 个人令牌" />
+                  </label>
+                  <label>
+                    <span>授权工具作用域（逗号分隔）</span>
+                    <input id="wings-conn-tools" type="text" required placeholder="如：mcp:github, browser_interact" />
+                  </label>
+                  <label>
+                    <span>允许域名白名单（HTTP 必填）</span>
+                    <input id="wings-conn-domains" type="text" placeholder="如：api.github.com" />
+                  </label>
+                  <label>
+                    <span>环境变量名（可选）</span>
+                    <input id="wings-conn-env" type="text" placeholder="如：GITHUB_MCP_TOKEN" />
+                  </label>
+                  <label>
+                    <span>直接写入密钥（可选，绝不明文落盘）</span>
+                    <input id="wings-conn-secret" type="password" autocomplete="new-password" placeholder="留空则读取上方环境变量" />
+                  </label>
+                </div>
+                <label class="dots-check">
+                  <input id="wings-conn-persist" type="checkbox" checked />
+                  <span>🔑 持久化存入系统钥匙串（取消勾选则仅保存在当前内存会话中）</span>
+                </label>
+                <div class="dots-form-actions">
+                  <button type="submit" class="wings-btn primary small">保存连接器</button>
+                  <button type="button" id="wings-conn-cancel" class="wings-btn ghost small">取消</button>
+                </div>
+              </form>
+              <div id="wings-connectors" class="dots-card-stack">
+                <div class="dots-empty">加载中...</div>
+              </div>
+            </div>
+            <div class="wings-adv-section">
+              <div class="wings-panel-head">
+                <strong>🔌 零 SDK 声明式 MCP 服务器中心</strong>
+                <button type="button" id="wings-mcp-new-toggle" class="wings-btn primary small">+ 接入 MCP</button>
+              </div>
+              <p class="wings-sub">基于标准库 JSON-RPC 2.0 接入本地 Stdio 或出站受控 HTTP MCP；发现的工具自动受 L0–L3 风险审批与粘性污点保护。</p>
+              <form id="wings-mcp-form" class="wings-inline-form" hidden>
+                <div class="wings-form-grid">
+                  <label>
+                    <span>服务器 ID</span>
+                    <input id="wings-mcp-id" type="text" required placeholder="如：github 或 local_notes" />
+                  </label>
+                  <label>
+                    <span>显示名称</span>
+                    <input id="wings-mcp-name" type="text" placeholder="如：GitHub MCP" />
+                  </label>
+                  <label>
+                    <span>传输协议</span>
+                    <select id="wings-mcp-transport">
+                      <option value="stdio">本地子进程 (Stdio)</option>
+                      <option value="http">受控 HTTP (JSON-RPC)</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>默认风险门禁</span>
+                    <select id="wings-mcp-risk">
+                      <option value="external_mutating" selected>L2 外部变更（默认需审批）</option>
+                      <option value="privileged_irreversible">L3 高危不可逆（强制审批）</option>
+                      <option value="reversible_local">L1 本地可逆</option>
+                      <option value="read_only">L0 只读放行</option>
+                    </select>
+                  </label>
+                  <label id="wings-mcp-cmd-row" class="wings-span-2">
+                    <span>启动命令（空格分隔 argv，无 shell 注入）</span>
+                    <input id="wings-mcp-cmd" type="text" placeholder="如：python3 -m my_mcp_server" />
+                  </label>
+                  <label id="wings-mcp-url-row" class="wings-span-2" hidden>
+                    <span>HTTP JSON-RPC 地址</span>
+                    <input id="wings-mcp-url" type="text" placeholder="如：https://mcp.example.com/rpc" />
+                  </label>
+                  <label id="wings-mcp-domains-row" hidden>
+                    <span>允许域名白名单</span>
+                    <input id="wings-mcp-domains" type="text" placeholder="如：mcp.example.com" />
+                  </label>
+                  <label>
+                    <span>绑定连接器 ID（可选）</span>
+                    <input id="wings-mcp-connector" type="text" placeholder="如：github（须在上方已登记）" />
+                  </label>
+                </div>
+                <label class="dots-check">
+                  <input id="wings-mcp-taint" type="checkbox" checked />
+                  <span>☣️ 强制标记输出污点（推荐开启，防止提示注入污染全局记忆）</span>
+                </label>
+                <label id="wings-mcp-loopback-row" class="dots-check" hidden>
+                  <input id="wings-mcp-loopback" type="checkbox" />
+                  <span>允许访问本机回环地址（仅限本地调试 HTTP MCP）</span>
+                </label>
+                <div class="dots-form-actions">
+                  <button type="submit" class="wings-btn primary small">保存并登记</button>
+                  <button type="button" id="wings-mcp-cancel" class="wings-btn ghost small">取消</button>
+                </div>
+              </form>
+              <div id="wings-mcp-servers-list" class="dots-card-stack">
+                <div class="dots-empty">尚未接入 MCP 服务器；点击右上角「+ 接入 MCP」即可零 SDK 注册。</div>
+              </div>
+            </div>
           </div>
           <!-- Tab 2: Local/Remote Git & Agent Watch Sources -->
           <div class="wings-adv-body wings-adv-panel" data-adv-panel="radar">
@@ -715,10 +884,9 @@
             </div>
             <div class="wings-two-col">
               <div class="wings-adv-section">
-                <strong>🔐 已授权连接器</strong>
-                <div id="wings-connectors" class="dots-card-stack">
-                  <div class="dots-empty">加载中...</div>
-                </div>
+                <strong>🔐 MCP 与外部连接器</strong>
+                <p class="wings-sub">凭据金库、Keychain 绑定与零 SDK MCP 服务器配置已集中到专属标签页。</p>
+                <button type="button" class="wings-btn ghost small" data-open-adv="integrations">打开 🔌 MCP 与连接器 →</button>
               </div>
               <div class="wings-adv-section">
                 <strong>🔔 消息提醒方式</strong>

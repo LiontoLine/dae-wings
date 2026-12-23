@@ -70,6 +70,18 @@ def wrap_tainted_output(source: str, content: str) -> str:
     )
 
 
+def _tool_in_allowlist(tool_name: str, allowed_tools: tuple[str, ...]) -> bool:
+    if tool_name in allowed_tools:
+        return True
+    if tool_name.startswith("mcp."):
+        for pat in allowed_tools:
+            if pat == "mcp.*":
+                return True
+            if pat.endswith(".*") and pat.startswith("mcp.") and tool_name.startswith(pat[:-1]):
+                return True
+    return False
+
+
 class ActionPolicyEngine:
     """Deterministic pre-action gate enforcing tool allowlists, egress, risk tiers, and taint."""
 
@@ -94,7 +106,7 @@ class ActionPolicyEngine:
     ) -> PolicyDecision:
         """Evaluate a tool call *before* executing it."""
         # 1. Explicit tool allowlist when declared on the mission.
-        if constraints.allowed_tools and spec.name not in constraints.allowed_tools:
+        if constraints.allowed_tools and not _tool_in_allowlist(spec.name, constraints.allowed_tools):
             return PolicyDecision(
                 verdict=PolicyVerdict.DENY,
                 reason=f"tool {spec.name!r} is not in mission allowed_tools",

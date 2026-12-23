@@ -458,10 +458,44 @@
           '</strong><span class="dots-pill ' + (ch.enabled ? "ok" : "neutral") + '">' + (ch.enabled ? "已启用" : "未启用") + "</span></div></article>"); }).join(""); }
   function renderConnectors(payload) { var list = (payload && payload.connectors) || [];
     if (!list.length) { return '<div class="dots-empty">尚未登记外部连接器，当前处于本地隔离模式。</div>'; }
+    var storageLabels = { keychain: "🔑 系统钥匙串", session_memory: "🧠 内存会话", env: "🌿 环境变量", unconfigured: "⚠️ 待配置凭据" };
     return list.map(function (c) { var domains = (c.allowed_domains || []).join(", ") || "仅本地";
         var tools = (c.allowed_tools || []).join(", ") || "无";
-        return ('<article class="dots-card"><div class="dots-card-head"><strong>' + esc(c.name || c.connector_id) + '</strong><span class="dots-pill ' + (c.credential_present ? "ok" : "warn") + '">' +
-          (c.credential_present ? "凭据就绪" : "未配置凭据") + '</span></div><div class="dots-kv">' + "<span>工具作用域：" + esc(tools) + "</span><span>域名白名单：" + esc(domains) + "</span></div></article>"); }).join(""); }
+        var ready = Boolean(c.available || c.credential_present);
+        var stLbl = storageLabels[c.storage] || (ready ? "凭据就绪" : "未配置凭据");
+        return ('<article class="dots-card"><div class="dots-card-head"><strong>' + esc(c.name || c.connector_id) + ' <span class="mono wings-sub">(' + esc(c.connector_id) + ')</span></strong><span class="dots-pill ' + (ready ? "ok" : "warn") + '">' +
+          esc(stLbl) + '</span></div><div class="dots-kv">' + "<span>工具作用域：" + esc(tools) + "</span><span>域名白名单：" + esc(domains) + "</span>" +
+          (c.secret_env ? "<span>环境变量：" + esc(c.secret_env) + "</span>" : "") + '</div>' +
+          (c.managed ? '<div class="dots-card-actions"><button type="button" class="wings-btn danger-soft small" data-conn-delete="' + esc(c.connector_id) + '">移除</button></div>' : "") + "</article>"); }).join(""); }
+  function renderMcpServers(payload) { var list = (payload && payload.servers) || [];
+    if (!list.length) { return '<div class="dots-empty">尚未接入 MCP 服务器；点击右上角「+ 接入 MCP」即可零 SDK 接入。</div>'; }
+    var riskLabels = { read_only: "L0 只读", reversible_local: "L1 可逆本地", external_mutating: "L2 外部变更", privileged_irreversible: "L3 高危审批" };
+    return list.map(function (s) {
+      var target = s.transport === "http" ? (s.url || "") : ((s.command || []).join(" "));
+      var toolsHtml = (s.tools || []).length
+        ? '<div class="dots-badges">' + s.tools.slice(0, 12).map(function (t) { return '<span class="dots-pill neutral mono" title="' + esc(t.description || "") + '">' + esc(t.registered_name) + " · " + esc(riskLabels[t.risk_level] || t.risk_level) + "</span>"; }).join("") + "</div>"
+        : '<div class="wings-sub">尚未探测工具，点击下方「🔎 探测工具」发现并缓存能力。</div>';
+      return ('<article class="dots-card"><div class="dots-card-head"><strong>🔌 ' + esc(s.name || s.server_id) + ' <span class="mono wings-sub">(' + esc(s.server_id) + ')</span></strong><div class="dots-badges"><span class="dots-pill ' +
+        (s.enabled ? "ok" : "neutral") + '">' + (s.enabled ? "已启用" : "已停用") + '</span><span class="dots-pill accent">' + esc(riskLabels[s.default_risk] || s.default_risk) + "</span>" +
+        (s.tainted_output ? '<span class="dots-pill warn">☣️ 强制污点</span>' : "") + '</div></div><div class="dots-kv"><span>协议：' + esc(String(s.transport || "").toUpperCase()) + '</span><span class="mono">' + esc(target) + "</span>" +
+        (s.connector_id ? "<span>金库绑定：" + esc(s.connector_id) + "</span>" : "") + "</div>" +
+        (s.last_error ? '<div class="dots-pill bad">最近探测异常：' + esc(s.last_error) + "</div>" : "") + toolsHtml +
+        '<div class="dots-card-actions"><button type="button" class="wings-btn primary small" data-mcp-probe="' + esc(s.server_id) + '">🔎 探测工具</button><button type="button" class="wings-btn ghost small" data-mcp-toggle="' +
+        esc(s.server_id) + '" data-next-enabled="' + (s.enabled ? "false" : "true") + '">' + (s.enabled ? "停用" : "启用") +
+        '</button><button type="button" class="wings-btn danger-soft small" data-mcp-delete="' + esc(s.server_id) + '">删除</button></div></article>');
+    }).join(""); }
+  function renderRecipesList(recipes) { var list = Array.isArray(recipes) ? recipes : [];
+    if (!list.length) { return '<div class="dots-empty">暂无可用配方。</div>'; }
+    return list.map(function (r) {
+      var stepLine = (r.steps || []).map(function (s, idx) { return (idx + 1) + ". " + s.title; }).join(" → ");
+      var capsText = (r.enabled_capabilities || []).join(", ");
+      return ('<article class="dots-card" data-recipe-id="' + esc(r.recipe_id) + '"><div class="dots-card-head"><strong>🧩 ' + esc(r.name) + '</strong><span class="dots-pill ' +
+        (r.builtin ? "accent" : "neutral") + '">' + (r.builtin ? "内置配方" : "自定义") + '</span></div><div class="wings-sub">' + esc(r.description || "") + '</div><div class="dots-kv"><span>步骤：' +
+        esc(stepLine) + '</span></div><div class="dots-kv"><span>权限：' + esc(capsText) + "</span>" +
+        (r.output_path ? '<span class="mono">产物：' + esc(r.output_path) + "</span>" : "") + '</div><div class="dots-card-actions"><button type="button" class="wings-btn primary small" data-recipe-run="' +
+        esc(r.recipe_id) + '">▶ 立即运行</button><button type="button" class="wings-btn ghost small" data-recipe-schedule="' + esc(r.recipe_id) + '">⏰ 绑定为跟进规则</button>' +
+        (!r.builtin ? '<button type="button" class="wings-btn danger-soft small" data-recipe-delete="' + esc(r.recipe_id) + '">删除</button>' : "") + "</div></article>");
+    }).join(""); }
   function humanizeSchedule(kind, spec) { var k = String(kind || "");
     var raw = String(spec || "").trim();
     if (k === "cron") { if (raw === "0 9 * * 1-5") return "每个工作日 09:00";
@@ -555,10 +589,15 @@
           (item.kind === "approval" ? "approvals" : "artifacts") + '">去处理 →</button></div></article>'); }).join(""); }
   function renderWorkBriefGaps(gaps) { if (!Array.isArray(gaps) || !gaps.length) { return '<div class="dots-empty">已检查草稿中暂未发现缺出处、失效引用或未明确项。</div>'; }
     return gaps.map(function (g) { var tone = g.kind === "broken_citation" || g.kind === "stale_citation" ? "bad" : "warn";
+        var syncBtn = g.kind === "stale_citation" && g.source_path
+          ? '<button type="button" class="wings-btn primary small" data-brief-sync-mission="' + esc(g.mission_id) + '" data-brief-sync-draft="' + esc(g.draft_path || "") +
+            '" data-brief-sync-source="' + esc(g.source_path) + '" data-brief-sync-heading="' + esc(g.heading || "") + '" data-brief-sync-hash="' + esc(g.expected_hash || "") +
+            '">✨ 按最新原文一键同步</button>'
+          : "";
         return ('<article class="dots-card wings-brief-item">' + '<div class="dots-card-head"><strong>' +
           esc(g.draft_path || "") + (g.line ? " · L" + esc(g.line) : "") + '</strong><span class="dots-pill ' + tone + '">' +
           esc(g.reason || "待核验") + "</span></div>" + '<div class="dots-kv">' + esc(g.text || "") + "</div>" +
-          '<div class="dots-card-actions">' + '<button type="button" class="wings-btn ghost small" data-brief-open-mission="' +
+          '<div class="dots-card-actions">' + syncBtn + '<button type="button" class="wings-btn ghost small" data-brief-open-mission="' +
           esc(g.mission_id) + '" data-brief-open-file="' + esc(g.draft_path || "") + '">定位草稿核对</button></div></article>'); }).join(""); }
   function renderWorkBriefSources(sources) { if (!Array.isArray(sources) || !sources.length) { return '<div class="dots-empty">暂无已挂载的只读素材；在对话框点「📎 添素材」或直接拖拽文件即可入库。</div>'; }
     return sources.map(function (s) { return ('<article class="dots-card wings-brief-item">' + '<div class="dots-card-head"><strong>🔒 ' + esc(s.path || "") + '</strong><span class="dots-pill ' +
@@ -1075,7 +1114,7 @@
     formatModelDiscoverResult: formatModelDiscoverResult, inferProviderFromInput: inferProviderFromInput, formatEgressBadge: formatEgressBadge, riskBadge: riskBadge, temperatureMeta: temperatureMeta,
     renderMissionList: renderMissionList, groupProactiveOpportunities: groupProactiveOpportunities, resolveProactiveGroupState: resolveProactiveGroupState, renderTimelineEvent: renderTimelineEvent,
     renderApprovalCards: renderApprovalCards, renderMemorySuggestions: renderMemorySuggestions, renderMemoryCards: renderMemoryCards, renderProgressCard: renderProgressCard, renderChannels: renderChannels,
-    renderConnectors: renderConnectors, renderTriggersList: renderTriggersList, renderBriefKpis: renderBriefKpis, renderWorkBriefKpis: renderWorkBriefKpis, renderWorkBriefDrafts: renderWorkBriefDrafts,
+    renderConnectors: renderConnectors, renderMcpServers: renderMcpServers, renderRecipesList: renderRecipesList, renderTriggersList: renderTriggersList, renderBriefKpis: renderBriefKpis, renderWorkBriefKpis: renderWorkBriefKpis, renderWorkBriefDrafts: renderWorkBriefDrafts,
     renderWorkBriefDecisions: renderWorkBriefDecisions, renderWorkBriefGaps: renderWorkBriefGaps, renderWorkBriefSources: renderWorkBriefSources, renderSourceSnippetMeta: renderSourceSnippetMeta,
     renderSourceSnippetBody: renderSourceSnippetBody, isNearBottom: isNearBottom, summarizeTaskRun: summarizeTaskRun,
     renderTaskCard: renderTaskCard, computeNavIndicatorRect: computeNavIndicatorRect, groupTimelineItems: groupTimelineItems,
@@ -1106,7 +1145,7 @@
       coder: "描述本地仓库路径、修改范围与验收命令，受控安全交付（Enter 发送）...", };
     var state = { activeMissionId: shell.dataset.initialMission || "", activeView: "chat", activeRole: "general",
       thinkingEffort: "medium", capabilities: { files_read: true, files_write: true, files_delete: false, memory: true,
-        web: false, shell: false, code: false, }, attachments: [], activeFilePath: "", activeFileContent: "", lastDigest: null,
+        web: false, shell: false, code: false, mcp: false, }, attachments: [], activeFilePath: "", activeFileContent: "", workspaceFiles: [], lastCiteSnippet: null, lastDigest: null,
       lastWorkBrief: null, allMemories: [], promotionCandidates: [], memBand: "", memQuery: "", killSwitchActive: false,
       daemonRunning: false, providerCatalog: [], discoveredModels: [], activeModelConfig: null, activeModelRole: "",
       activeModelApiKeyEnv: "", activeModelBaseUrl: "", activeModelFormat: "", source: null, lastSeq: 0, missions: [],
@@ -1127,6 +1166,11 @@
     var elProgress = document.getElementById("dots-progress");
     var elChannels = document.getElementById("dots-channels");
     var elConnectors = document.getElementById("wings-connectors");
+    var elMcpServersList = document.getElementById("wings-mcp-servers-list");
+    var elIntegrationsBanner = document.getElementById("wings-integrations-banner");
+    var elRecipesList = document.getElementById("wings-recipes-list");
+    var elRecipesSummary = document.getElementById("wings-recipes-summary");
+    var elCiteSyncBtn = document.getElementById("wings-cite-sync-btn");
     var elFilesList = document.getElementById("wings-files-list");
     var elPreviewWrap = document.getElementById("wings-file-preview-wrap");
     var elPreviewName = document.getElementById("wings-file-preview-name");
@@ -1240,6 +1284,7 @@
           if (elJumpBottom) { elJumpBottom.hidden = targetFollow || state.unreadBelowCount === 0; } }); }
       if (viewName === "brief") refreshBrief(false);
       if (viewName === "followups") { refreshTriggers();
+        refreshRecipes();
         refreshCommitments(); }
       if (viewName === "about") { refreshMemories();
         refreshConnectors();
@@ -1426,12 +1471,14 @@
     function openAdvancedDialog(tabName) { var target = typeof tabName === "string" ? tabName : "chat";
       switchAdvancedTab(target);
       if (target === "mobile") refreshMobileBridge();
+      if (target === "integrations") { refreshConnectors(); refreshMcpServers(); }
       if (advDialog && typeof advDialog.showModal === "function") { advDialog.showModal(); } }
     function closeAdvancedDialog() { if (advDialog && advDialog.open) advDialog.close();
       syncAdvancedBadge(); }
     moreBtn.addEventListener("click", function () { openAdvancedDialog("chat"); });
     document.querySelectorAll(".wings-adv-tab").forEach(function (tab) { tab.addEventListener("click", function () { switchAdvancedTab(tab.dataset.advTab);
-        if (tab.dataset.advTab === "mobile") refreshMobileBridge(); }); });
+        if (tab.dataset.advTab === "mobile") refreshMobileBridge();
+        if (tab.dataset.advTab === "integrations") { refreshConnectors(); refreshMcpServers(); } }); });
     document.addEventListener("click", function (ev) { var trigger = ev.target.closest("[data-open-adv]");
       if (!trigger) return;
       openAdvancedDialog(trigger.dataset.openAdv || "chat"); });
@@ -1954,7 +2001,8 @@
         refreshWorkspaceFiles(missionId); }); }
     function refreshWorkspaceFiles(missionId) { if (!missionId) return Promise.resolve();
       return api("/api/dots/missions/" + encodeURIComponent(missionId) + "/files").then(function (data) {
-          elFilesList.innerHTML = renderWorkspaceFiles(data.files || [], state.activeFilePath); }).catch(function () { elFilesList.innerHTML = '<div class="dots-empty">无法读取工作区文件列表。</div>'; }); }
+          state.workspaceFiles = data.files || [];
+          elFilesList.innerHTML = renderWorkspaceFiles(state.workspaceFiles, state.activeFilePath); }).catch(function () { elFilesList.innerHTML = '<div class="dots-empty">无法读取工作区文件列表。</div>'; }); }
     function refreshFileSnapshots(missionId, relPath) {
       if (!elFileHistoryBtn || !elFileHistoryBox) return;
       elFileHistoryBtn.hidden = true;
@@ -2073,7 +2121,11 @@
         renderFilteredMemories();
         refreshMascotHintNotice(); }); }
     function refreshChannels() { return api("/api/dots/channels").then(function (data) { elChannels.innerHTML = renderChannels(data); }); }
-    function refreshConnectors() { return api("/api/dots/connectors").then(function (data) { elConnectors.innerHTML = renderConnectors(data); }); }
+    function refreshConnectors() { return api("/api/dots/connectors").then(function (data) { if (elConnectors) elConnectors.innerHTML = renderConnectors(data); }); }
+    function refreshMcpServers() { return api("/api/dots/mcp/servers").then(function (data) { if (elMcpServersList) elMcpServersList.innerHTML = renderMcpServers(data); }); }
+    function refreshRecipes() { return api("/api/dots/recipes").then(function (data) { var list = (data && data.recipes) || [];
+      if (elRecipesList) elRecipesList.innerHTML = renderRecipesList(list);
+      if (elRecipesSummary) elRecipesSummary.textContent = list.length + " 套配方"; }); }
     function updateKillSwitchUI(ks, daemonRunning) { var active = Boolean(ks && ks.active);
       if (typeof daemonRunning === "boolean") { state.daemonRunning = daemonRunning; }
       var running = state.daemonRunning;
@@ -2136,18 +2188,53 @@
       if (elCiteMeta) elCiteMeta.innerHTML = '<span class="dots-pill">加载原文片段...</span>';
       if (elCiteBody) elCiteBody.innerHTML = "";
       if (elCiteObsidian) elCiteObsidian.hidden = true;
+      if (elCiteSyncBtn) elCiteSyncBtn.hidden = true;
+      state.lastCiteSnippet = null;
       var qs = "?path=" + encodeURIComponent(citePath) + "&heading=" + encodeURIComponent(citeHeading || "") + "&expected_hash=" + encodeURIComponent(citeHash || "");
       api("/api/dots/missions/" + encodeURIComponent(state.activeMissionId) + "/source-snippet" + qs).then(function (snip) { if (reqSeq !== state.citeRequestSeq) return;
+          state.lastCiteSnippet = snip;
           var isExact = Boolean(!snip.version_changed && snip.heading && snip.heading_found === true && snip.heading_exact === true);
           if (elCiteBox) elCiteBox.classList.toggle("is-exact", isExact);
           if (elCiteTitle) { elCiteTitle.textContent = "📎 " + (snip.path || citePath) + (snip.heading ? " · #" + snip.heading : ""); }
           if (elCiteMeta) elCiteMeta.innerHTML = renderSourceSnippetMeta(snip);
           if (elCiteBody) { elCiteBody.innerHTML = renderSourceSnippetBody(snip);
             elCiteBody.scrollTop = 0; }
+          if (elCiteSyncBtn) elCiteSyncBtn.hidden = !Boolean(snip.version_changed);
           if (elCiteObsidian) { var safeCiteObs = safeObsidianUri(snip.obsidian_uri);
             if (safeCiteObs) { elCiteObsidian.href = safeCiteObs;
               elCiteObsidian.hidden = false; } else { elCiteObsidian.hidden = true; } } }).catch(function (err) { if (reqSeq !== state.citeRequestSeq) return;
           if (elCiteMeta) { elCiteMeta.innerHTML = '<span class="dots-pill bad">无法定位原文：' + esc(err.message) + "</span>"; } }); }
+    function triggerStaleCitationSync(missionId, draftPath, sourcePath, heading, expectedHash) {
+      if (!missionId || !draftPath || !sourcePath) return Promise.resolve();
+      elComposerStatus.textContent = "正在按最新原文增量修订草稿 " + draftPath + "...";
+      return api("/api/dots/missions/" + encodeURIComponent(missionId) + "/citations/sync", {
+        method: "POST",
+        body: JSON.stringify({ draft_path: draftPath, source_path: sourcePath, heading: heading || "", expected_hash: expectedHash || "", wait: false, actor: "owner" }),
+      }).then(function (res) {
+        elComposerStatus.textContent = "已启动增量同步（@" + (res.old_hash || "旧") + " → @" + (res.new_hash || "新") + "），修订前会自动留存可回滚快照";
+        switchView("chat");
+        return loadMissionDetail(missionId, false).then(function () { connectStream(missionId); });
+      }).catch(function (err) {
+        elComposerStatus.textContent = "增量同步启动失败：" + err.message;
+      });
+    }
+    if (elCiteSyncBtn) {
+      elCiteSyncBtn.addEventListener("click", function () {
+        var snip = state.lastCiteSnippet;
+        if (!state.activeMissionId || !snip) return;
+        var candidateDraft = state.activeFilePath && state.activeFilePath.indexOf("sources/") !== 0 && state.activeFilePath !== snip.path ? state.activeFilePath : "";
+        if (!candidateDraft && Array.isArray(state.workspaceFiles)) {
+          var found = state.workspaceFiles.find(function (f) { return f.path && f.path.indexOf("drafts/") === 0 && f.is_markdown; });
+          if (found) candidateDraft = found.path;
+        }
+        if (!candidateDraft) {
+          elComposerStatus.textContent = "请先在右侧「产出文件」点选要修订的草稿文件，再点击一键修订。";
+          return;
+        }
+        elCiteSyncBtn.disabled = true;
+        triggerStaleCitationSync(state.activeMissionId, candidateDraft, snip.path, snip.heading, snip.expected_hash).finally(function () { elCiteSyncBtn.disabled = false; });
+      });
+    }
     document.getElementById("wings-cite-close").addEventListener("click", function () { closeCitationPreview(true); });
     document.addEventListener("keydown", function (ev) { if (ev.key !== "Escape") return;
       if ((modelDialog && modelDialog.open) || (advDialog && advDialog.open)) return;
@@ -2564,7 +2651,13 @@
     if (elBriefBody) { elBriefBody.addEventListener("click", function (ev) { var copyCodeBtn = ev.target.closest("[data-md-copy]");
         if (copyCodeBtn) { copyToClipboard(copyCodeBtn.dataset.mdCopy, copyCodeBtn); } }); }
     var briefPanel = document.querySelector('.wings-view[data-view-panel="brief"]');
-    if (briefPanel) { briefPanel.addEventListener("click", function (ev) { var btn = ev.target.closest("[data-brief-open-mission]");
+    if (briefPanel) { briefPanel.addEventListener("click", function (ev) { var syncBtn = ev.target.closest("[data-brief-sync-mission]");
+        if (syncBtn) {
+          syncBtn.disabled = true;
+          triggerStaleCitationSync(syncBtn.dataset.briefSyncMission, syncBtn.dataset.briefSyncDraft, syncBtn.dataset.briefSyncSource, syncBtn.dataset.briefSyncHeading, syncBtn.dataset.briefSyncHash).finally(function () { syncBtn.disabled = false; });
+          return;
+        }
+        var btn = ev.target.closest("[data-brief-open-mission]");
         if (!btn) return;
         var targetMid = btn.dataset.briefOpenMission;
         var targetFile = btn.dataset.briefOpenFile || "";
@@ -2985,14 +3078,223 @@
         if (recBtn) { api("/api/dots/mobile/actions/" + encodeURIComponent(recBtn.dataset.maReconcile) + "/reconcile", {
             method: "POST", body: JSON.stringify({ outcome: recBtn.dataset.maOutcome || "FAILED", actor: "owner", note: "reconciled_in_workbench", expected_claim_token: recBtn.dataset.maClaimToken || "", }),
           }).then(refreshMobileBridge).catch(onErr); } }); }
+    var connForm = document.getElementById("wings-connector-form");
+    var connToggle = document.getElementById("wings-conn-new-toggle");
+    var connCancel = document.getElementById("wings-conn-cancel");
+    if (connToggle && connForm) connToggle.addEventListener("click", function () { connForm.hidden = !connForm.hidden; });
+    if (connCancel && connForm) connCancel.addEventListener("click", function () { connForm.hidden = true; });
+    if (connForm) {
+      connForm.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var tools = document.getElementById("wings-conn-tools").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+        var domains = document.getElementById("wings-conn-domains").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+        api("/api/dots/connectors", {
+          method: "POST",
+          body: JSON.stringify({
+            connector_id: document.getElementById("wings-conn-id").value.trim(),
+            name: document.getElementById("wings-conn-name").value.trim(),
+            allowed_tools: tools,
+            allowed_domains: domains,
+            secret_env: document.getElementById("wings-conn-env").value.trim(),
+            secret_value: document.getElementById("wings-conn-secret").value,
+            persist_secret: Boolean(document.getElementById("wings-conn-persist").checked),
+          }),
+        }).then(function (res) {
+          connForm.reset();
+          connForm.hidden = true;
+          if (elIntegrationsBanner) { elIntegrationsBanner.hidden = false; elIntegrationsBanner.textContent = "已保存连接器「" + ((res.connector && res.connector.name) || "") + "」（凭据绝不明文落盘）。"; }
+          refreshConnectors();
+        }).catch(function (err) {
+          if (elIntegrationsBanner) { elIntegrationsBanner.hidden = false; elIntegrationsBanner.textContent = "保存连接器失败：" + err.message; }
+        });
+      });
+    }
+    if (elConnectors) {
+      elConnectors.addEventListener("click", function (ev) {
+        var delBtn = ev.target.closest("[data-conn-delete]");
+        if (!delBtn) return;
+        api("/api/dots/connectors/" + encodeURIComponent(delBtn.dataset.connDelete), { method: "DELETE" }).then(refreshConnectors).catch(function (err) {
+          if (elIntegrationsBanner) { elIntegrationsBanner.hidden = false; elIntegrationsBanner.textContent = "移除失败：" + err.message; }
+        });
+      });
+    }
+    var mcpForm = document.getElementById("wings-mcp-form");
+    var mcpToggle = document.getElementById("wings-mcp-new-toggle");
+    var mcpCancel = document.getElementById("wings-mcp-cancel");
+    var mcpTransportSel = document.getElementById("wings-mcp-transport");
+    function syncMcpTransportUI() {
+      var isHttp = mcpTransportSel && mcpTransportSel.value === "http";
+      var cmdRow = document.getElementById("wings-mcp-cmd-row");
+      var urlRow = document.getElementById("wings-mcp-url-row");
+      var domRow = document.getElementById("wings-mcp-domains-row");
+      var lbRow = document.getElementById("wings-mcp-loopback-row");
+      if (cmdRow) cmdRow.hidden = Boolean(isHttp);
+      if (urlRow) urlRow.hidden = !isHttp;
+      if (domRow) domRow.hidden = !isHttp;
+      if (lbRow) lbRow.hidden = !isHttp;
+    }
+    if (mcpTransportSel) { mcpTransportSel.addEventListener("change", syncMcpTransportUI); syncMcpTransportUI(); }
+    if (mcpToggle && mcpForm) mcpToggle.addEventListener("click", function () { mcpForm.hidden = !mcpForm.hidden; syncMcpTransportUI(); });
+    if (mcpCancel && mcpForm) mcpCancel.addEventListener("click", function () { mcpForm.hidden = true; });
+    if (mcpForm) {
+      mcpForm.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var tr = mcpTransportSel ? mcpTransportSel.value : "stdio";
+        var cmdParts = document.getElementById("wings-mcp-cmd").value.trim().split(/\s+/).filter(Boolean);
+        var domParts = document.getElementById("wings-mcp-domains").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+        api("/api/dots/mcp/servers", {
+          method: "POST",
+          body: JSON.stringify({
+            server_id: document.getElementById("wings-mcp-id").value.trim(),
+            name: document.getElementById("wings-mcp-name").value.trim(),
+            transport: tr,
+            command: tr === "stdio" ? cmdParts : [],
+            url: tr === "http" ? document.getElementById("wings-mcp-url").value.trim() : "",
+            allowed_domains: tr === "http" ? domParts : [],
+            allow_loopback: tr === "http" && Boolean(document.getElementById("wings-mcp-loopback").checked),
+            connector_id: document.getElementById("wings-mcp-connector").value.trim(),
+            default_risk: document.getElementById("wings-mcp-risk").value,
+            tainted_output: Boolean(document.getElementById("wings-mcp-taint").checked),
+            enabled: true,
+          }),
+        }).then(function (res) {
+          mcpForm.reset();
+          syncMcpTransportUI();
+          mcpForm.hidden = true;
+          if (elIntegrationsBanner) { elIntegrationsBanner.hidden = false; elIntegrationsBanner.textContent = "已登记 MCP 服务器「" + ((res.server && res.server.name) || "") + "」，请点「🔎 探测工具」发现能力并在对话中开启「🔌 MCP 工具」。"; }
+          refreshMcpServers();
+        }).catch(function (err) {
+          if (elIntegrationsBanner) { elIntegrationsBanner.hidden = false; elIntegrationsBanner.textContent = "登记 MCP 失败：" + err.message; }
+        });
+      });
+    }
+    if (elMcpServersList) {
+      elMcpServersList.addEventListener("click", function (ev) {
+        var probeBtn = ev.target.closest("[data-mcp-probe]");
+        if (probeBtn) {
+          probeBtn.disabled = true;
+          api("/api/dots/mcp/servers/" + encodeURIComponent(probeBtn.dataset.mcpProbe) + "/probe", { method: "POST" }).then(function (res) {
+            if (elIntegrationsBanner) {
+              elIntegrationsBanner.hidden = false;
+              elIntegrationsBanner.textContent = res.ok
+                ? "探测成功：发现 " + ((res.server && res.server.tools_count) || 0) + " 个受控 MCP 工具。"
+                : "探测失败：" + (res.error || "连接异常");
+            }
+            refreshMcpServers();
+          }).catch(function (err) {
+            if (elIntegrationsBanner) { elIntegrationsBanner.hidden = false; elIntegrationsBanner.textContent = "探测异常：" + err.message; }
+          }).finally(function () { probeBtn.disabled = false; });
+          return;
+        }
+        var togBtn = ev.target.closest("[data-mcp-toggle]");
+        if (togBtn) {
+          api("/api/dots/mcp/servers/" + encodeURIComponent(togBtn.dataset.mcpToggle) + "/toggle", {
+            method: "POST",
+            body: JSON.stringify({ enabled: togBtn.dataset.nextEnabled === "true" }),
+          }).then(refreshMcpServers);
+          return;
+        }
+        var delBtn = ev.target.closest("[data-mcp-delete]");
+        if (delBtn) {
+          api("/api/dots/mcp/servers/" + encodeURIComponent(delBtn.dataset.mcpDelete), { method: "DELETE" }).then(refreshMcpServers);
+        }
+      });
+    }
+    var rcpForm = document.getElementById("wings-recipe-form");
+    var rcpToggle = document.getElementById("wings-recipe-new-toggle");
+    var rcpCancel = document.getElementById("wings-recipe-cancel");
+    if (rcpToggle && rcpForm) rcpToggle.addEventListener("click", function () { rcpForm.hidden = !rcpForm.hidden; });
+    if (rcpCancel && rcpForm) rcpCancel.addEventListener("click", function () { rcpForm.hidden = true; });
+    if (rcpForm) {
+      rcpForm.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var rawLines = document.getElementById("wings-rcp-steps").value.split("\n").map(function (s) { return s.trim(); }).filter(Boolean);
+        var steps = rawLines.map(function (ln, idx) {
+          var parts = ln.split("|");
+          return {
+            step_id: "step_" + (idx + 1),
+            title: (parts[0] || ("步骤 " + (idx + 1))).trim(),
+            instruction: (parts.slice(1).join("|") || parts[0] || ln).trim(),
+          };
+        });
+        var caps = document.getElementById("wings-rcp-caps").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+        api("/api/dots/recipes", {
+          method: "POST",
+          body: JSON.stringify({
+            name: document.getElementById("wings-rcp-name").value.trim(),
+            description: document.getElementById("wings-rcp-desc").value.trim(),
+            category: document.getElementById("wings-rcp-category").value,
+            output_path: document.getElementById("wings-rcp-output").value.trim(),
+            enabled_capabilities: caps.length ? caps : ["files_read", "files_write", "memory"],
+            steps: steps,
+          }),
+        }).then(function () {
+          rcpForm.reset();
+          rcpForm.hidden = true;
+          elTickBanner.hidden = false;
+          elTickBanner.textContent = "自定义多步骤配方已保存，可随时一键运行或绑定定时任务。";
+          refreshRecipes();
+        }).catch(function (err) {
+          elTickBanner.hidden = false;
+          elTickBanner.textContent = "保存配方失败：" + err.message;
+        });
+      });
+    }
+    if (elRecipesList) {
+      elRecipesList.addEventListener("click", function (ev) {
+        var runBtn = ev.target.closest("[data-recipe-run]");
+        if (runBtn) {
+          runBtn.disabled = true;
+          api("/api/dots/recipes/" + encodeURIComponent(runBtn.dataset.recipeRun) + "/run", {
+            method: "POST",
+            body: JSON.stringify({ mission_id: "auto", wait: false, actor: "owner" }),
+          }).then(function (res) {
+            if (res && res.mission_id) {
+              state.activeMissionId = res.mission_id;
+              switchView("chat");
+              refreshMissions().then(function () { loadMissionDetail(res.mission_id, false).then(function () { connectStream(res.mission_id); }); });
+            }
+          }).catch(function (err) {
+            elTickBanner.hidden = false;
+            elTickBanner.textContent = "运行配方失败：" + err.message;
+          }).finally(function () { runBtn.disabled = false; });
+          return;
+        }
+        var schedBtn = ev.target.closest("[data-recipe-schedule]");
+        if (schedBtn) {
+          schedBtn.disabled = true;
+          var tz = "";
+          try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (_e) { tz = ""; }
+          api("/api/dots/recipes/" + encodeURIComponent(schedBtn.dataset.recipeSchedule) + "/schedule", {
+            method: "POST",
+            body: JSON.stringify({ mission_id: "auto", timezone: tz, actor: "owner" }),
+          }).then(function (res) {
+            elTickBanner.hidden = false;
+            elTickBanner.textContent = "已将配方绑定为自动化跟进规则（" + ((res.trigger && res.trigger.schedule_or_pattern) || "") + "）。";
+            refreshTriggers();
+            refreshMissions();
+          }).catch(function (err) {
+            elTickBanner.hidden = false;
+            elTickBanner.textContent = "绑定定时规则失败：" + err.message;
+          }).finally(function () { schedBtn.disabled = false; });
+          return;
+        }
+        var delBtn = ev.target.closest("[data-recipe-delete]");
+        if (delBtn) {
+          api("/api/dots/recipes/" + encodeURIComponent(delBtn.dataset.recipeDelete), { method: "DELETE" }).then(refreshRecipes);
+        }
+      });
+    }
     bindWelcomeMascotParallax();
     refreshMissions().then(function () { if (state.activeMissionId) loadMissionDetail(state.activeMissionId, false); });
     refreshApprovals();
     refreshMemories();
     refreshCommitments();
     refreshTriggers();
+    refreshRecipes();
     refreshChannels();
     refreshConnectors();
+    refreshMcpServers();
     refreshModelStatus();
     refreshRadar(false, false);
     setInterval(function () { if (document.visibilityState === "visible") { refreshRadar(true, false); } }, 45000); }); })(typeof window !== "undefined" ? window : globalThis);

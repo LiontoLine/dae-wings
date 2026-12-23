@@ -49,6 +49,8 @@ PATHS = (
     "/api/dots/digest",
     "/api/dots/work-brief",
     "/api/dots/connectors",
+    "/api/dots/mcp/servers",
+    "/api/dots/recipes",
 )
 
 

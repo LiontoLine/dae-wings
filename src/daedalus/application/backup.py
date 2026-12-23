@@ -246,12 +246,16 @@ def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
             except sqlite3.Error:
                 st = fp.stat()
                 extra_parts.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
-    dev_fp = root / ".service" / "mobile_devices.json"
-    if dev_fp.is_file():
-        extra_parts.append(f".service/mobile_devices.json:{_sha256_file(dev_fp)[:16]}")
-    wh_fp = root / ".service" / "webhook_secrets.json"
-    if wh_fp.is_file():
-        extra_parts.append(f".service/webhook_secrets.json:{_sha256_file(wh_fp)[:16]}")
+    for svc_rel in (
+        ".service/mobile_devices.json",
+        ".service/webhook_secrets.json",
+        ".service/connectors.json",
+        ".service/mcp_servers.json",
+        ".service/recipes.json",
+    ):
+        svc_fp = root / svc_rel
+        if svc_fp.is_file():
+            extra_parts.append(f"{svc_rel}:{_sha256_file(svc_fp)[:16]}")
     blobs_dir = root / "blobs"
     if blobs_dir.is_dir():
         blob_hasher = hashlib.sha256()
@@ -339,19 +343,25 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
         shutil.copy2(dev_file, dst)
         _chmod_private(dst, 0o600)
         recorded["mobile_devices"] = {"rel": ".service/mobile_devices.json", "bytes": dst.stat().st_size, "sha256": _sha256_file(dst)}
-    wh_file = root / ".service" / "webhook_secrets.json"
-    if wh_file.is_file():
-        try:
-            parsed_wh = json.loads(wh_file.read_text(encoding="utf-8") or "{}")
-            if not isinstance(parsed_wh, dict):
-                raise ValueError("webhook_secrets.json must be a JSON object")
-        except (OSError, ValueError) as err:
-            raise BackupError(f"webhook_secrets.json is corrupted and cannot be backed up: {err}", path=str(wh_file)) from err
-        dst_wh = comp_root / ".service" / "webhook_secrets.json"
-        dst_wh.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(wh_file, dst_wh)
-        _chmod_private(dst_wh, 0o600)
-        recorded["webhook_secrets"] = {"rel": ".service/webhook_secrets.json", "bytes": dst_wh.stat().st_size, "sha256": _sha256_file(dst_wh)}
+    for key, rel, expected_type in (
+        ("webhook_secrets", ".service/webhook_secrets.json", dict),
+        ("connectors", ".service/connectors.json", list),
+        ("mcp_servers", ".service/mcp_servers.json", list),
+        ("recipes", ".service/recipes.json", list),
+    ):
+        svc_file = root / rel
+        if svc_file.is_file():
+            try:
+                parsed_svc = json.loads(svc_file.read_text(encoding="utf-8") or ("{}" if expected_type is dict else "[]"))
+                if not isinstance(parsed_svc, expected_type):
+                    raise ValueError(f"{rel} must be a JSON {expected_type.__name__}")
+            except (OSError, ValueError) as err:
+                raise BackupError(f"{rel} is corrupted and cannot be backed up: {err}", path=str(svc_file)) from err
+            dst_svc = comp_root / rel
+            dst_svc.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(svc_file, dst_svc)
+            _chmod_private(dst_svc, 0o600)
+            recorded[key] = {"rel": rel, "bytes": dst_svc.stat().st_size, "sha256": _sha256_file(dst_svc)}
     for key, rel in (("blobs", "blobs"), ("dots_pending", ".dots_pending"), ("dots_snapshots", ".dots_snapshots")):
         dir_src = root / rel
         if dir_src.is_dir():
@@ -426,13 +436,14 @@ def _verify_companions(snapshot_dir: Path) -> None:
                         raise ValueError("mobile_devices.json must be a JSON list")
                 except (OSError, ValueError) as err:
                     raise BackupError(f"backup companion 'mobile_devices' is corrupted JSON: {err}", path=str(expected)) from err
-            elif key == "webhook_secrets":
+            elif key in {"webhook_secrets", "connectors", "mcp_servers", "recipes"}:
+                exp_t = dict if key == "webhook_secrets" else list
                 try:
-                    parsed_wh = json.loads(expected.read_text(encoding="utf-8") or "{}")
-                    if not isinstance(parsed_wh, dict):
-                        raise ValueError("webhook_secrets.json must be a JSON object")
+                    parsed_svc = json.loads(expected.read_text(encoding="utf-8") or ("{}" if exp_t is dict else "[]"))
+                    if not isinstance(parsed_svc, exp_t):
+                        raise ValueError(f"{key} must be a JSON {exp_t.__name__}")
                 except (OSError, ValueError) as err:
-                    raise BackupError(f"backup companion 'webhook_secrets' is corrupted JSON: {err}", path=str(expected)) from err
+                    raise BackupError(f"backup companion {key!r} is corrupted JSON: {err}", path=str(expected)) from err
 
     if not comp_root.is_dir():
         return
@@ -582,12 +593,18 @@ def _stage_restore_bundle(
                 ]
             dev_dst.write_text(json.dumps(loaded_devs, ensure_ascii=False, indent=2), encoding="utf-8")
             _chmod_private(dev_dst, 0o600)
-        wh_src = comp_root / ".service" / "webhook_secrets.json"
-        if wh_src.is_file():
-            wh_dst = staging_root / ".service" / "webhook_secrets.json"
-            wh_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(wh_src, wh_dst)
-            _chmod_private(wh_dst, 0o600)
+        for svc_rel in (
+            ".service/webhook_secrets.json",
+            ".service/connectors.json",
+            ".service/mcp_servers.json",
+            ".service/recipes.json",
+        ):
+            svc_src = comp_root / svc_rel
+            if svc_src.is_file():
+                svc_dst = staging_root / svc_rel
+                svc_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(svc_src, svc_dst)
+                _chmod_private(svc_dst, 0o600)
         for rel in ("blobs", ".dots_pending", ".dots_snapshots"):
             dir_src = comp_root / rel
             if dir_src.is_dir():
@@ -776,15 +793,21 @@ def _swap_staged_into_workspace(
                 dev_staged if dev_staged.is_file() else None,
             )
         )
-        wh_live = root / ".service" / "webhook_secrets.json"
-        wh_staged = staging_root / ".service" / "webhook_secrets.json"
-        plan.append(
-            (
-                wh_live,
-                wh_live.with_name(f"{wh_live.name}.replaced-{stamp}"),
-                wh_staged if wh_staged.is_file() else None,
+        for svc_rel in (
+            ".service/webhook_secrets.json",
+            ".service/connectors.json",
+            ".service/mcp_servers.json",
+            ".service/recipes.json",
+        ):
+            svc_live = root / svc_rel
+            svc_staged = staging_root / svc_rel
+            plan.append(
+                (
+                    svc_live,
+                    svc_live.with_name(f"{svc_live.name}.replaced-{stamp}"),
+                    svc_staged if svc_staged.is_file() else None,
+                )
             )
-        )
         for rel in ("blobs", ".dots_pending", ".dots_snapshots"):
             dir_live = root / rel
             dir_staged = staging_root / rel
