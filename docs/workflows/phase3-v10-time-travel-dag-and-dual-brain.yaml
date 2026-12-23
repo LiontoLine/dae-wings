@@ -1,0 +1,335 @@
+format: 2
+name: "Dae-Wings Phase 3 (v1.0.0+) 强粘性壁垒与双端接力工作流"
+short_name: "Phase3-v1.0"
+description: "驱动 Dae-Wings 长期阶段（C17-C21 + 运行时模块化减重）的独立隔离工作流：先过运行时减重等价闸门，再由盲测编者与三条互不相交实现轨道并行隔离开发，经代码/Android/安全/盲测三方独立终审后发布 v1.0。"
+when: "Phase 2 签收后，推进 Phase 3（v1.0.0+：运行时减重、时间旅行黑匣子分叉、确定性阶段 DAG 引擎、口袋×桌面双脑接力、认知时间胶囊、开放迁移与 .daepack 团队 SOP 包）时使用。"
+limits:
+  send_back: 3
+  max_rounds: 14
+  max_minutes: 720
+steps:
+  - id: p3-scope-confirm
+    name: "v1.0 范围与发布目标确认"
+    prefix: "01 范围确认"
+    mode: input
+    prompt: "请选择本次 Phase 3 执行的里程碑范围，并确认 Android 真机/模拟器环境与发布约束。"
+    input:
+      placeholder: "输入本批次关注点或发版要求（可留空使用默认规划）"
+      required: false
+      choices:
+        - "M3.1 减重 + 时间旅行与 DAG (C17+C18)"
+        - "M3.2 口袋×桌面双脑接力 (C19)"
+        - "M3.3 时间胶囊与开放生态 (C20+C21)"
+        - "Phase 3 全量发布 (C17-C21)"
+    next: p3-design-spec
+
+  - id: p3-design-spec
+    name: "v1.0 架构、DAG 与双端契约冻结"
+    prefix: "02 设计冻结"
+    mode: review
+    output: document
+    prompt: |
+      基于规划文档 Phase 3（C17-C21）与 docs/roadmap.md §2.1，编写《Phase 3 公开行为契约与 v1.0 发布规格书》：
+      1. 冻结 DotsRuntime / AgentLoop / dots_routes / proactive_sources 子域减重拆分边界与等价回归要求；
+      2. 冻结确定性时间旅行回放与 FSM 分叉重演协议（严禁篡改既有 events 日志，精确复原工作区哈希，C17）；
+      3. 冻结 WorkflowRecipe 确定性阶段 DAG 规范（depends_on、BlobStore 阶段缓存键、控制面硬检查点、向后兼容线性配方，C18）；
+      4. 冻结口袋×桌面 3 秒二维码配对、离线幂等投喂、手机 3 分钟决策收件箱与 dwdev_/claim_token 掌上审批边界（L3 禁静默放行，C19）；
+      5. 冻结工作复盘 2.0、认知时间胶囊（100% 确定性事件统计零玄学估算）、ChatGPT/Claude/Notion 迁入与 .daepack 签章归零重绑规范（C20/C21）；
+      6. 列出全部公开需求 ID（P3-REQ-xx）与发布门禁指标。
+
+      【隔离纪律】仅声明公开接口、状态契约、安全边界与量化指标，不预写实现代码或盲测夹具。
+    options:
+      role: "v1.0 Architecture Spec Author"
+      permission: read-only
+    branches:
+      - label: "冻结并进入减重前置闸门"
+        to: p3-runtime-modular-prep
+      - label: "补充修订设计"
+        to: p3-design-spec
+        limit: 3
+      - label: "中止阶段"
+        end: dropped
+
+  - id: p3-runtime-modular-prep
+    name: "前置闸门：运行时模块化减重"
+    prefix: "03 减重前置"
+    mode: auto
+    prompt: |
+      严格落实 docs/roadmap.md §2.1 前置依赖：在不改变公共 API 与不引入任何功能漂移的前提下，将 DotsRuntime、AgentLoop、dots_routes.py 与 proactive_sources.py 按子域减重拆分，并运行 python3 scripts/benchmark_equivalence.py 验证确定性等价零退化。
+
+      【隔离纪律】只完成结构减重与等价校验，不提前实现 C17-C21 新功能，不接触任何 tests/blind/** 目录。
+    options:
+      role: "Runtime Modularization Engineer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/harness/runtime.py"
+        - "src/daedalus/harness/loop.py"
+        - "src/daedalus/harness/proactive_sources.py"
+        - "src/daedalus/service/dots_routes.py"
+    branches:
+      - label: "减重完成并等价通过，启动四路并行"
+        to:
+          - p3-blind-test-author
+          - p3-impl-timetravel-dag
+          - p3-impl-dual-brain
+          - p3-impl-capsule-eco
+      - label: "等价基准退化，退回重审设计"
+        to: p3-design-spec
+        limit: 2
+
+  - id: p3-blind-test-author
+    name: "独立盲测与跨端对抗套件冻结"
+    prefix: "04A 盲测编者"
+    mode: auto
+    prompt: |
+      你是与实现完全隔离的独立盲测编者。仅依据《Phase 3 公开行为契约与 v1.0 发布规格书》的公开需求 ID（P3-REQ-xx），在 tests/blind/phase3/ 编写并冻结独立黑盒与对抗测试集：
+      - 覆盖历史事件零篡改分叉验证、DAG 阶段缓存命中与控制面硬检查点阻断、普通 dwdev_ 伴侣令牌越权放行 L3 拒绝、离线重复投递幂等去重、.daepack 供应链投毒拦截（外部绑定归零、规则默认 verified=0）与主权导出零密钥校验。
+
+      【严格隔离红线】
+      1. 严禁查看实现轨道的任何源码改动、diff 或会话；
+      2. 严禁修改 src/ 或 android/ 下任何产品代码；
+      3. note 中仅汇报「冻结路径清单、SHA-256 哈希与覆盖的 P3-REQ-xx 列表」，严禁泄露测试源码、输入夹具或预期答案！
+    options:
+      role: "Independent v1.0 Blind Test Author"
+      permission: accept-edits
+      review_of:
+        - p3-design-spec
+        - p3-runtime-modular-prep
+      allowed_paths:
+        - "tests/blind/phase3/**"
+    next: p3-integration-sync
+
+  - id: p3-impl-timetravel-dag
+    name: "轨道A：时间旅行分叉与 DAG 引擎"
+    prefix: "04B 时光与DAG"
+    mode: auto
+    prompt: |
+      仅依据冻结设计文档实现：
+      - C17：确定性时间旅行黑匣子回放与 FSM 历史节点分叉重演（不篡改原事件日志，按 BlobStore 快照精确还原工作区）及 timeline.js 视图；
+      - C18：复用 domain/spec.py DAG 校验，将 WorkflowRecipe 升级为确定性多节点 DAG 引擎（并行执行、BlobStore 阶段缓存、控制面硬检查点、向后兼容线性配方）及 dag.js 视图。
+
+      【严格隔离红线】仅在 allowed_paths 内改动，严禁触碰移动端桥接或复盘生态模块，严禁读取 tests/blind/**。
+    options:
+      role: "Time-Travel & DAG Track Implementer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/domain/spec.py"
+        - "src/daedalus/domain/fsm.py"
+        - "src/daedalus/infrastructure/store/**"
+        - "src/daedalus/infrastructure/blob_store.py"
+        - "src/daedalus/harness/recipes.py"
+        - "src/daedalus/service/static/js/views/timeline.js"
+        - "src/daedalus/service/static/js/views/dag.js"
+        - "tests/harness/test_dag*.py"
+        - "tests/test_fsm*.py"
+    next: p3-integration-sync
+
+  - id: p3-impl-dual-brain
+    name: "轨道B：口袋×桌面双脑瞬时接力"
+    prefix: "04C 双端接力"
+    mode: auto
+    prompt: |
+      仅依据冻结设计文档实现 C19：
+      - 3 秒安全二维码配对（局域网/Tailscale 探测 + 限时最小权限 dwdev_ 签发）；
+      - Android 同构内核离线通勤投喂（脱敏建档 + 幂等 client_share_id 同步）；
+      - 移动端大触控「3 分钟决策收件箱」与掌上审批遥控器（严守 claim_token 防重放，L3 严禁普通伴侣令牌静默放行）。
+
+      【严格隔离红线】仅在 allowed_paths 内改动，严禁引入多主锁假设，严禁读取 tests/blind/**。
+    options:
+      role: "Desktop-Android Dual-Brain Implementer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/harness/mobile_bridge.py"
+        - "src/daedalus/harness/share_inbox.py"
+        - "src/daedalus/service/access.py"
+        - "android/**"
+        - "src/daedalus/service/templates/mobile_preview.html"
+        - "tests/test_access*.py"
+        - "tests/harness/test_mobile*.py"
+    next: p3-integration-sync
+
+  - id: p3-impl-capsule-eco
+    name: "轨道C：时间胶囊、迁移与 daepack"
+    prefix: "04D 胶囊生态"
+    mode: auto
+    prompt: |
+      仅依据冻结设计文档实现：
+      - C20：新建只读聚合器 compounding_report.py，升级工作复盘 2.0（接入 /shares 与 /coding-receipts）、周/月本地主权战报与跨季认知时间胶囊（100% 确定性事件统计）及 digest.js；
+      - C21：ChatGPT/Claude/Notion 资产双向迁移向导、人类可读脱敏主权导出包与可签章 .daepack 团队 SOP 包（assert_outbound_clean 零密钥校验，导入归零重绑且规则默认 verified=0）及 migration.js。
+
+      【严格隔离红线】仅在 allowed_paths 内改动，严禁读取 tests/blind/**。
+    options:
+      role: "Cognitive Capsule & Ecosystem Implementer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/harness/compounding_report.py"
+        - "src/daedalus/harness/memory.py"
+        - "src/daedalus/security/outbound.py"
+        - "src/daedalus/service/dots_routes.py"
+        - "src/daedalus/service/static/js/views/digest.js"
+        - "src/daedalus/service/static/js/views/migration.js"
+        - "tests/harness/test_compounding*.py"
+        - "tests/harness/test_daepack*.py"
+    next: p3-integration-sync
+
+  - id: p3-integration-sync
+    name: "v1.0 清单、备份与架构文档封板"
+    prefix: "05 联调封板"
+    mode: auto
+    prompt: |
+      完成 v1.0 发布前受管清单同步：
+      1. 更新 application/backup.py 覆盖新表与恢复一致性；
+      2. 更新 service/startup_manifest.py 覆盖新增核心源码与前端视图；
+      3. 同步更新 docs/roadmap.md 与 docs/architecture.md 的已落地能力与边界披露。
+
+      【严格隔离红线】严禁读取或触碰 tests/blind/**，提交候选封板哈希后进入三方独立终审。
+    options:
+      role: "v1.0 Release Integration Synchronizer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/application/backup.py"
+        - "src/daedalus/service/startup_manifest.py"
+        - "docs/roadmap.md"
+        - "docs/architecture.md"
+    next:
+      - p3-code-review
+      - p3-security-audit
+      - p3-blind-runner
+
+  - id: p3-code-review
+    name: "独立代码、类型与四端兼容终审"
+    prefix: "06A 代码终审"
+    mode: auto
+    prompt: |
+      只读独立审查 Phase 3 / v1.0 全量改动：
+      1. 核查单向分层、零 SDK、Android Chaquopy 兼容与前端零构建规范；
+      2. 核查 domain/ 与 security/ 是否达到 mypy --strict 零错误要求；
+      3. 核查时间旅行、DAG 缓存失效键与复盘聚合器不存在隐蔽竞态或玄学估算。
+
+      【严格隔离红线】只读、严禁读取 tests/blind/**、与安全终审和盲测运行器完全独立并行。
+    options:
+      role: "Independent v1.0 Code & Architecture Reviewer"
+      permission: read-only
+      review_of:
+        - p3-runtime-modular-prep
+        - p3-impl-timetravel-dag
+        - p3-impl-dual-brain
+        - p3-impl-capsule-eco
+        - p3-integration-sync
+    next: p3-gate-verdict
+
+  - id: p3-security-audit
+    name: "独立 v1.0 安全与主权终审"
+    prefix: "06B 安全终审"
+    mode: auto
+    prompt: |
+      只读独立执行 v1.0 终审安全审计：
+      1. 核查时间旅行分叉是否绝对保留既有 events 历史不篡改；
+      2. 核查 DAG gate_approval 是否由控制面硬门禁强制执行且不可由模型跳过；
+      3. 核查二维码配对短 TTL、dwdev_ 能力位白名单、L3 严禁伴侣静默放行与 claim_token 防重放；
+      4. 核查 .daepack 供应链静态扫描、归零重绑、verified=0 默认态与主权导出 100% 脱敏 fail-closed。
+
+      【严格隔离红线】只读、与代码终审及盲测运行器互不查看结论，独立输出安全终审裁决。
+    options:
+      role: "Independent v1.0 Security & Sovereignty Auditor"
+      permission: read-only
+      review_of:
+        - p3-impl-timetravel-dag
+        - p3-impl-dual-brain
+        - p3-impl-capsule-eco
+        - p3-integration-sync
+        - p3-code-review
+    next: p3-gate-verdict
+
+  - id: p3-blind-runner
+    name: "独立盲测与 v1.0 发布门禁运行器"
+    prefix: "06C 盲测终验"
+    mode: auto
+    prompt: |
+      只读执行 v1.0 全量发布门禁与冻结盲测套件：
+      1. python3 -m pytest
+      2. python3 -m ruff check .
+      3. python3 -m mypy --strict src/daedalus/domain src/daedalus/security
+      4. python3 scripts/benchmark_equivalence.py
+      5. python3 -m pytest tests/harness/test_policy_adversarial.py -q
+      6. python3 -m pytest tests/blind/phase3/ -q
+
+      【严格盲测脱敏红线】
+      - 只读执行，严禁篡改任何源码或测试；
+      - 严禁泄露 tests/blind/phase3/ 测试源码、方法名、输入夹具、预期答案或原始堆栈；
+      - 仅输出脱敏回执（commit 哈希、套件哈希、各 P3-REQ-xx PASS/FAIL 状态、DAG 缓存省 Token 率与门禁全绿汇总）。
+    options:
+      role: "Independent v1.0 Release & Blind Runner"
+      permission: read-only
+      review_of:
+        - p3-runtime-modular-prep
+        - p3-impl-timetravel-dag
+        - p3-impl-dual-brain
+        - p3-impl-capsule-eco
+        - p3-blind-test-author
+    next: p3-gate-verdict
+
+  - id: p3-gate-verdict
+    name: "v1.0 三方裁决汇总与发布闸门"
+    prefix: "07 裁决闸门"
+    mode: review
+    output: document
+    prompt: |
+      汇总代码终审、安全终审与盲测终验三方独立报告，产出《Dae-Wings v1.0.0 独立发布裁决单》：
+      - 清晰区分离线回归通过、安全审计通过与独立盲测通过，绝不混用指标；
+      - 若需返修，仅输出脱敏公开需求缺口与安全阻塞项，不泄露隐藏盲测细节。
+    options:
+      role: "v1.0 Release Gate Arbitrator"
+      permission: read-only
+      review_of:
+        - p3-impl-timetravel-dag
+        - p3-impl-dual-brain
+        - p3-impl-capsule-eco
+    branches:
+      - label: "三方全绿，进入 v1.0 发布签收"
+        to: p3-human-signoff
+      - label: "缺陷退回定向修复"
+        to: p3-targeted-fix
+        limit: 3
+      - label: "架构缺陷，退回重审设计"
+        to: p3-design-spec
+        limit: 2
+
+  - id: p3-targeted-fix
+    name: "隔离定向修复（盲盒返工）"
+    prefix: "08 定向修复"
+    mode: auto
+    prompt: |
+      仅依据《Dae-Wings v1.0.0 独立发布裁决单》中的脱敏缺陷、安全阻塞项与公开需求修复源码及普通回归测试：
+      - 严禁读取、搜索或修改 tests/blind/** 下任何盲测文件；
+      - 修复完成并跑通本地普通测试与 ruff 后重新送交三方独立终审。
+    options:
+      role: "Isolated v1.0 Defect Fixer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/**"
+        - "android/**"
+        - "tests/test_*.py"
+        - "tests/harness/**"
+    next:
+      - p3-code-review
+      - p3-security-audit
+      - p3-blind-runner
+
+  - id: p3-human-signoff
+    name: "Phase 3 / v1.0.0 最终发布签收"
+    prefix: "09 发布签收"
+    mode: input
+    prompt: "请复核《Dae-Wings v1.0.0 独立发布裁决单》及双机同框 Demo 验收结果，决定是否正式签收并发布 Dae-Wings v1.0.0。"
+    input:
+      choices:
+        - "签收通过并发布 v1.0.0"
+        - "退回补充修复"
+        - "挂起中止"
+    branches:
+      - label: "签收通过并发布 v1.0.0"
+        end: done
+      - label: "退回补充修复"
+        to: p3-targeted-fix
+      - label: "挂起中止"
+        end: dropped

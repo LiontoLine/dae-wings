@@ -1,0 +1,319 @@
+format: 2
+name: "Dae-Wings Phase 1 (v0.8.0-v0.8.2) 筑底与破冰驱动工作流"
+short_name: "Phase1-v0.8"
+description: "驱动 Dae-Wings 短期阶段（C01-C08）的端到端独立隔离工作流：冻结公开契约后，盲测编者与三条互不相交实现轨道并行隔离开发，再经代码审查、安全审计与独立盲测运行器三方盲评裁决，最后由人工签收放行。"
+when: "按规划时间线推进 Phase 1（v0.8.0-v0.8.2：前端重构止血、引擎提速、免 Key 沙盒靶场、多格式 FTS5、双栏真相印章、只读红队挑刺官）时使用。"
+limits:
+  send_back: 3
+  max_rounds: 12
+  max_minutes: 480
+steps:
+  - id: p1-scope-confirm
+    name: "阶段范围与里程碑确认"
+    prefix: "01 范围确认"
+    mode: input
+    prompt: "请选择本次 Phase 1 执行的里程碑范围，并补充任何额外约束或截止目标（如聚焦 M1.1 筑底提速，或全量推进 C01-C08）。"
+    input:
+      placeholder: "输入本批次关注点或特殊约束（可留空使用默认规划）"
+      required: false
+      choices:
+        - "M1.1 筑底提速 (C01+C03)"
+        - "M1.2 破冰与摄取 (C02+C05+C06)"
+        - "M1.3 招牌交付体验 (C04+C07+C08)"
+        - "Phase 1 全量 (C01-C08)"
+    next: p1-design-spec
+
+  - id: p1-design-spec
+    name: "契约设计与红线冻结"
+    prefix: "02 设计冻结"
+    mode: review
+    output: document
+    prompt: |
+      基于《Dae-Wings 下一步能力扩展规划与时间线》Phase 1（C01-C08）及用户选定范围，编写《Phase 1 公开行为契约与验收规格书》并交用户审阅冻结：
+      1. 明确 ES Modules 模块拆分边界与 CSP（script-src 'self'）响应头规范（C01）；
+      2. 明确 L0 并发归并顺序、MCP 连接池键与轮换失效、429 退避与 Failover 行为契约（C03）；
+      3. 明确 OOXML/EML/SRT 提取锚点、Zip-bomb 上限与 FTS5 增量索引口径（C05）；
+      4. 明确免 Key 沙盒三幕与防投毒靶场 5 组攻击、真相印章指标、只读红队零写沙箱边界（C02/C07/C08）；
+      5. 输出每条公开需求的编号（P1-REQ-xx）与可观测量化阈值。
+
+      【隔离纪律】只写公开接口、状态契约、边界约束与验收阈值，不提前编造实现补丁，也不预设隐藏盲测夹具细节。
+    options:
+      role: "Architecture Spec Author"
+      permission: read-only
+    branches:
+      - label: "冻结并启动并行轨道"
+        to:
+          - p1-blind-test-author
+          - p1-impl-frontend
+          - p1-impl-engine
+          - p1-impl-ingest-delivery
+      - label: "补充修订设计"
+        to: p1-design-spec
+        limit: 3
+      - label: "中止阶段"
+        end: dropped
+
+  - id: p1-blind-test-author
+    name: "独立盲测用例编写与冻结"
+    prefix: "03A 盲测编者"
+    mode: auto
+    prompt: |
+      你是与实现完全隔离的独立测试编者。仅依据《Phase 1 公开行为契约与验收规格书》中的公开需求编号（P1-REQ-xx）、公共接口与资源上限，在 tests/blind/phase1/ 编写并冻结独立黑盒验证与安全对抗测试集：
+      - 覆盖 CSP 严格头与零内联脚本、小屏无断链、OOXML Zip-bomb 熔断、MCP 密钥轮换旧进程销毁、只读红队越权写拦截、免 Key 沙盒一键无痕清空与 FTS5 检索延迟阈值。
+
+      【严格隔离红线】
+      1. 严禁查看实现轨道的任何改动、diff、分支或会话内容；
+      2. 严禁修改 src/ 下任何产品代码；
+      3. 上报 note 时仅报告「冻结文件路径清单、SHA-256 摘要、覆盖的公开需求 ID 列表」，绝不在 note 中贴出测试源码、输入夹具或预期答案！
+    options:
+      role: "Independent Blind Test Author"
+      permission: accept-edits
+      review_of:
+        - p1-design-spec
+      allowed_paths:
+        - "tests/blind/phase1/**"
+    next: p1-integration-sync
+
+  - id: p1-impl-frontend
+    name: "轨道A：前端重构与主舞台实现"
+    prefix: "03B 前端轨道"
+    mode: auto
+    prompt: |
+      仅依据冻结设计文档实现 Phase 1 前端能力：
+      - C01：拆分 dots.js 为原生 ES Modules、落地安全 DOM 构造层、外置 android_preview 内联脚本、修复 <=820px 与 <=600px 断链并启用 script-src 'self'；
+      - C04：落地 Cmd/Ctrl+K、/ 与 @ 瞬时引用、SVG Sprite 去 Emoji 化、Toast+Undo、自定义 Persona 切换与活体小鸮 SSE 共振；
+      - C07 UI：落地双栏证据与修订工作室、真相验真印章视图。
+
+      【严格隔离红线】
+      1. 仅在 allowed_paths 白名单内改动，严禁触碰后端引擎/摄取模块；
+      2. 严禁读取、搜索或引用 tests/blind/** 中任何盲测文件；
+      3. 完成本轨道自带普通单测与 14+ 前端 Node 契约校验后提交说明。
+    options:
+      role: "Frontend Track Implementer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/service/static/**"
+        - "src/daedalus/service/templates/**"
+        - "src/daedalus/service/app.py"
+        - "src/daedalus/service/console_routes.py"
+        - "tests/test_frontend*.py"
+        - "tests/test_ui*.py"
+    next: p1-integration-sync
+
+  - id: p1-impl-engine
+    name: "轨道B：执行引擎提速与红队核心"
+    prefix: "03C 引擎轨道"
+    mode: auto
+    prompt: |
+      仅依据冻结设计文档实现 Phase 1 执行引擎能力：
+      - C03：AgentLoop 同轮纯 L0 有界并发扇出与粘性污点保守归并、McpHub 按 (server_id, auth_digest) 常驻池与轮换销毁、快/深双模型路由与静态前缀缓存亲和、multi_provider 429/5xx 智能退避与主备 Failover；
+      - C08：后台异步只读红队挑刺官（零写权限、防递归、独立 Token 预算）与可回滚局部修订接口。
+
+      【严格隔离红线】
+      1. 仅在 allowed_paths 白名单内改动，严禁跨界修改前端或摄取模块；
+      2. 严禁读取、搜索或引用 tests/blind/** 中任何盲测文件；
+      3. 严守零重型第三方 SDK 与 L0-L3 门禁红线。
+    options:
+      role: "Engine Track Implementer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/harness/loop.py"
+        - "src/daedalus/harness/mcp_hub.py"
+        - "src/daedalus/harness/context_engine.py"
+        - "src/daedalus/model/**"
+        - "tests/harness/test_loop*.py"
+        - "tests/harness/test_mcp*.py"
+    next: p1-integration-sync
+
+  - id: p1-impl-ingest-delivery
+    name: "轨道C：多格式摄取、沙盒与导出"
+    prefix: "03D 摄取交付"
+    mode: auto
+    prompt: |
+      仅依据冻结设计文档实现 Phase 1 摄取、破冰与交付能力：
+      - C02：基于 fake_gateway 与隔离域实现 30 秒免 Key 三幕剧场与防投毒实弹靶场后端接口；
+      - C05：stdlib 零依赖 OOXML/EML/SRT 提取（含 Zip-bomb 上限与超 512KB 分片）与 SQLite FTS5 增量源码索引；
+      - C06：web_fetch 正文净化、书签剪藏、inbox/ 投递与实用 CLI（doctor/brief/ingest/recipe/approvals）；
+      - C07 后端：真相印章核验清单与 HTML/净化 MD/.docx/.xlsx/批量 .ics/.zip 证据包导出。
+
+      【严格隔离红线】
+      1. 仅在 allowed_paths 白名单内改动，严禁跨界修改前端静态资产或循环引擎；
+      2. 严禁读取、搜索或引用 tests/blind/** 中任何盲测文件；
+      3. 全部依赖必须兼容 Android Chaquopy（Python 3.12 + pydantic==1.10.22）。
+    options:
+      role: "Ingestion & Delivery Implementer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/harness/evidence.py"
+        - "src/daedalus/harness/verifier.py"
+        - "src/daedalus/harness/tools/sources.py"
+        - "src/daedalus/harness/tools/web.py"
+        - "src/daedalus/harness/share_service.py"
+        - "src/daedalus/service/dots_routes.py"
+        - "src/daedalus/cli.py"
+        - "tests/fake_gateway.py"
+        - "tests/harness/test_evidence*.py"
+        - "tests/harness/test_sources*.py"
+    next: p1-integration-sync
+
+  - id: p1-integration-sync
+    name: "受管清单同步与候选封板"
+    prefix: "04 联调封板"
+    mode: auto
+    prompt: |
+      汇总三条实现轨道产出的改动，仅执行跨模块清单对齐：
+      1. 同步更新 src/daedalus/service/startup_manifest.py（新增前端 ES Modules 静态文件）；
+      2. 同步更新 src/daedalus/application/backup.py（纳入新增 FTS5/索引表校验或重建声明）；
+      3. 确认 src/daedalus/domain/spec.py 中 MetaSpec 受保护前端路径同步且未放宽任何不变量。
+
+      【严格隔离红线】严禁查看、读取或修改 tests/blind/** 目录，只记录当前候选 commit 哈希并交付三方独立检查。
+    options:
+      role: "Integration Manifest Synchronizer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/service/startup_manifest.py"
+        - "src/daedalus/application/backup.py"
+        - "src/daedalus/domain/spec.py"
+    next:
+      - p1-code-review
+      - p1-security-audit
+      - p1-blind-runner
+
+  - id: p1-code-review
+    name: "独立代码与架构审查"
+    prefix: "05A 代码审查"
+    mode: auto
+    prompt: |
+      对本阶段所有产品代码改动执行独立只读代码与架构审查：
+      1. 核查单向分层（domain 零 I/O、infrastructure 不依赖 security、application 不依赖 harness/service）；
+      2. 核查零重型第三方 SDK、Android Chaquopy 兼容性与前端零构建原生 ES Modules 质量；
+      3. 核查错误处理、资源释放（线程池与 MCP 子进程）与代码可维护性。
+
+      【严格隔离红线】
+      - 只读模式，不得改代码；
+      - 严禁读取 tests/blind/**；
+      - 与安全审计官、盲测运行器完全独立并行，不得依赖对方结论；按「通过 / 阻塞缺陷清单」结构输出独立报告。
+    options:
+      role: "Independent Code & Architecture Reviewer"
+      permission: read-only
+      review_of:
+        - p1-impl-frontend
+        - p1-impl-engine
+        - p1-impl-ingest-delivery
+        - p1-integration-sync
+    next: p1-gate-verdict
+
+  - id: p1-security-audit
+    name: "独立安全与红线审计"
+    prefix: "05B 安全审计"
+    mode: auto
+    prompt: |
+      对本阶段所有改动执行独立只读安全与信任边界审计：
+      1. 检查前端是否清零高危 .innerHTML 拼接并严格生效 CSP（script-src 'self'）；
+      2. 检查 L0 并发是否严防 L1/L2/L3 偷渡、粘性污点归并是否 fail-closed；
+      3. 检查 MCP 热池密钥轮换销毁与 assert_clean 脱敏、OOXML Zip-bomb 熔断与 PathBoundary、只读红队零写越权、MetaSpec 未放松与备份原子恢复一致性。
+
+      【严格隔离红线】
+      - 只读模式，不得改代码；
+      - 与代码审查官、盲测运行器完全独立并行，互不查看报告；独立给出「安全通过 / 高危阻塞项」裁决。
+    options:
+      role: "Independent Security & Redline Auditor"
+      permission: read-only
+      review_of:
+        - p1-impl-frontend
+        - p1-impl-engine
+        - p1-impl-ingest-delivery
+        - p1-integration-sync
+        - p1-code-review
+    next: p1-gate-verdict
+
+  - id: p1-blind-runner
+    name: "独立盲测与全量回归运行器"
+    prefix: "05C 盲测运行"
+    mode: auto
+    prompt: |
+      在当前候选版本上只读执行全量校验门禁与冻结盲测套件：
+      1. python3 -m pytest
+      2. python3 -m ruff check .
+      3. python3 scripts/benchmark_equivalence.py
+      4. python3 -m pytest tests/harness/test_policy_adversarial.py -q
+      5. python3 -m pytest tests/blind/phase1/ -q
+
+      【严格盲测脱敏红线】
+      - 只读运行，不得修改任何源码或测试；
+      - 对于 tests/blind/phase1/ 的运行结果，**严禁在输出中暴露测试源码、测试函数名、输入夹具内容、预期答案或原始堆栈**；
+      - 仅输出脱敏回执（候选 commit 哈希、盲测套件哈希、每条公开需求 ID P1-REQ-xx 的 PASS/FAIL 状态、脱敏失败类别与关键性能指标实测值）。
+    options:
+      role: "Independent Verification & Blind Runner"
+      permission: read-only
+      review_of:
+        - p1-impl-frontend
+        - p1-impl-engine
+        - p1-impl-ingest-delivery
+        - p1-blind-test-author
+    next: p1-gate-verdict
+
+  - id: p1-gate-verdict
+    name: "三方裁决汇总与分流闸门"
+    prefix: "06 裁决闸门"
+    mode: review
+    output: document
+    prompt: |
+      独立汇总「代码审查」「安全审计」「盲测运行器」三方报告，产出《Phase 1 独立验收裁决单》：
+      - 明确列出三方各自独立结论、未过关的公开需求 ID 与脱敏返修清单；
+      - 严禁将任何盲测隐藏细节写入面向修复者的说明；
+      - 仅当三方 100% 全绿时才可选择「三方全绿，进入阶段签收」；任一不通过则选择「缺陷退回定向修复」或「架构偏差，退回重审设计」。
+    options:
+      role: "Release Gate Arbitrator"
+      permission: read-only
+      review_of:
+        - p1-impl-frontend
+        - p1-impl-engine
+        - p1-impl-ingest-delivery
+    branches:
+      - label: "三方全绿，进入阶段签收"
+        to: p1-human-signoff
+      - label: "缺陷退回定向修复"
+        to: p1-targeted-fix
+        limit: 3
+      - label: "架构偏差，退回重审设计"
+        to: p1-design-spec
+        limit: 2
+
+  - id: p1-targeted-fix
+    name: "隔离定向修复（盲盒返工）"
+    prefix: "07 定向修复"
+    mode: auto
+    prompt: |
+      仅依据《Phase 1 独立验收裁决单》中的脱敏公开需求缺陷、架构问题与安全阻塞项修复产品源码与普通回归测试：
+      - 严禁查看、搜索或修改 tests/blind/** 目录下任何盲测文件；
+      - 修复后自跑普通回归测试与 ruff check，提交后重新进入三方独立检查。
+    options:
+      role: "Isolated Defect Fixer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/**"
+        - "tests/test_*.py"
+        - "tests/harness/**"
+    next:
+      - p1-code-review
+      - p1-security-audit
+      - p1-blind-runner
+
+  - id: p1-human-signoff
+    name: "Phase 1 最终签收与版本放行"
+    prefix: "08 阶段签收"
+    mode: input
+    prompt: "请复核《Phase 1 独立验收裁决单》及实机 Killer Demo 效果，决定是否正式签收 Phase 1（v0.8.0-v0.8.2）并准备进入 Phase 2。"
+    input:
+      choices:
+        - "签收通过并结束 Phase 1"
+        - "退回补充修复"
+        - "挂起中止"
+    branches:
+      - label: "签收通过并结束 Phase 1"
+        end: done
+      - label: "退回补充修复"
+        to: p1-targeted-fix
+      - label: "挂起中止"
+        end: dropped

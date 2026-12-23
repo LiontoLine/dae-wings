@@ -1,0 +1,312 @@
+format: 2
+name: "Dae-Wings Phase 2 (v0.9.0-v0.9.2) 安全协作与认知复利工作流"
+short_name: "Phase2-v0.9"
+description: "驱动 Dae-Wings 中期阶段（C09-C16 + 桌面托盘）的独立隔离工作流：冻结流式、安全态势台、协作回执与复利记忆契约后，盲测编者与三条互不相交实现轨道并行隔离开发，经三方独立盲评与专项安全审计后放行。"
+when: "Phase 1 签收后，推进 Phase 2（v0.9.0-v0.9.2：SSE 流式止损、安全态势台与批量审批、Win/Linux 凭据、飞书/钉钉闭环、配方工作室胶囊、改稿即驯化、星云 2.0 活体档案、渐进式信任契约）时使用。"
+limits:
+  send_back: 3
+  max_rounds: 12
+  max_minutes: 600
+steps:
+  - id: p2-scope-confirm
+    name: "阶段范围与里程碑确认"
+    prefix: "01 范围确认"
+    mode: input
+    prompt: "请选择本次 Phase 2 执行的里程碑范围，并注明目标平台或优先打通的外部协作渠道（默认优先飞书 + 通用 Webhook）。"
+    input:
+      placeholder: "输入目标渠道、系统范围或约束（可留空使用默认规划）"
+      required: false
+      choices:
+        - "M2.1 实时流与信任中枢 (C09+C10+C11+托盘)"
+        - "M2.2 自动化与职场闭环 (C12+C13)"
+        - "M2.3 认知复利引擎 (C14+C15+C16)"
+        - "Phase 2 全量 (C09-C16)"
+    next: p2-design-spec
+
+  - id: p2-design-spec
+    name: "安全态势、协作与复利契约冻结"
+    prefix: "02 设计冻结"
+    mode: review
+    output: document
+    prompt: |
+      基于规划文档 Phase 2（C09-C16）与 Phase 1 既有基线，编写《Phase 2 公开行为契约与安全红线规格书》：
+      1. 冻结 stdlib SSE 流式协议（逐片脱敏、半截 JSON 禁触发工具、中途 steer_mission 止损，C09）；
+      2. 冻结安全态势台对 8 个隐藏后端接口的完整曝光协议、原子批量签批 Manifest 绑定、死信三态对账、脱敏副本入库（C10）；
+      3. 冻结 Win DPAPI/CredMan 与 Linux Secret Service 无头降级契约、Quiet Hours、只增不减自定义脱敏（防 ReDoS）与 Profile 隔离（C11）；
+      4. 冻结飞书/钉钉/企微/Slack/SMTP 卡片与 HMAC 防重放回执、MCP/RSS/IMAP 强制标毒采集、轨迹炼金与零密钥胶囊 Schema（C12/C13）；
+      5. 冻结 Edit-Diff 改稿驯化复现阈值（>=2 独立洁净任务 + 人工确认）、星云 2.0 活体档案与 2K 脱敏名片、StandingGrant（L3 永久禁授 + 染毒瞬时熔断，C14/C15/C16）；
+      6. 给出全部公开需求 ID（P2-REQ-xx）与可观测量化阈值。
+
+      【隔离纪律】只定义公开接口、状态迁移、红线规则与阈值，不夹带实现补丁或隐藏测试夹具。
+    options:
+      role: "Architecture & Security Spec Author"
+      permission: read-only
+    branches:
+      - label: "冻结并启动并行轨道"
+        to:
+          - p2-blind-test-author
+          - p2-impl-trust-stream
+          - p2-impl-collab-recipes
+          - p2-impl-compounding-ui
+      - label: "补充修订设计"
+        to: p2-design-spec
+        limit: 3
+      - label: "中止阶段"
+        end: dropped
+
+  - id: p2-blind-test-author
+    name: "独立盲测与对抗套件编写冻结"
+    prefix: "03A 盲测编者"
+    mode: auto
+    prompt: |
+      你是与实现完全隔离的独立测试与对抗用例编者。仅依据《Phase 2 公开行为契约与安全红线规格书》的公开需求 ID（P2-REQ-xx），在 tests/blind/phase2/ 编写并冻结独立黑盒与安全对抗套件：
+      - 覆盖 SSE 半截 JSON 拒执行与流式敏感词脱敏、StandingGrant 染毒瞬时熔断与 L3 永久禁授、批量审批 Manifest 篡改拒绝、Webhook 伪造签名/重放攻击拦截、外部采集源与回执 100% tainted=True 继承、自定义脱敏防 ReDoS 且无法关闭内置规则、改稿驯化对染毒草稿与一次性改动阻断。
+
+      【严格隔离红线】
+      1. 严禁查看三条实现轨道的源码改动、diff 或会话记录；
+      2. 严禁修改 src/ 下任何产品代码；
+      3. note 中仅汇报「冻结路径清单、SHA-256 哈希、覆盖的 P2-REQ-xx 列表」，严禁泄露测试源码、输入载荷或预期答案！
+    options:
+      role: "Independent Blind & Adversarial Test Author"
+      permission: accept-edits
+      review_of:
+        - p2-design-spec
+      allowed_paths:
+        - "tests/blind/phase2/**"
+    next: p2-integration-sync
+
+  - id: p2-impl-trust-stream
+    name: "轨道A：流式、信任契约与凭据治理"
+    prefix: "03B 流与安全"
+    mode: auto
+    prompt: |
+      仅依据冻结设计文档实现 Phase 2 流式引擎、信任门禁与系统治理能力：
+      - C09：ModelClient stdlib SSE 流式输出（complete_stream）、event_bus 实时推送与 steer_mission 中途止损；
+      - C10 后端：原子批量签批、Outbox 死信三态对账；
+      - C11：Windows ctypes CredMan/DPAPI 与 Linux secret-tool 零 SDK 凭据持久化、只增不减自定义脱敏（防 ReDoS）；
+      - C16：policy.py StandingGrantEvaluator（洁净态窄域 L2 限时限次常驻授权，L3 永久禁授，污点瞬时熔断，OwnerRegistry HMAC 签发）；
+      - C06 托盘：wings_launcher.py 轻量系统托盘与用户主动热键快捕（严禁静默轮询剪贴板）。
+
+      【严格隔离红线】严禁越界修改协作通道或前端资产，严禁读取或引用 tests/blind/**。
+    options:
+      role: "Trust & Streaming Track Implementer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/model/**"
+        - "src/daedalus/harness/event_bus.py"
+        - "src/daedalus/harness/policy.py"
+        - "src/daedalus/harness/outbox.py"
+        - "src/daedalus/infrastructure/keychain.py"
+        - "src/daedalus/infrastructure/redact.py"
+        - "src/daedalus/application/identity.py"
+        - "scripts/wings_launcher.py"
+        - "tests/harness/test_policy*.py"
+        - "tests/test_keychain*.py"
+    next: p2-integration-sync
+
+  - id: p2-impl-collab-recipes
+    name: "轨道B：协作通道闭环与配方炼金"
+    prefix: "03C 协作配方"
+    mode: auto
+    prompt: |
+      仅依据冻结设计文档实现 Phase 2 外部协作与自动化编排后端：
+      - C12 后端：EventStore/TurnTrace 轨迹炼金（Trace-to-Recipe）、周期配方跨期连续基线（recipe:last_verified）、零密钥技能胶囊导出导入（经 assert_outbound_clean）；
+      - C13：channels/ 零 SDK 飞书/钉钉/企微/Slack/SMTP 卡片适配器、Win/Linux 桌面通知、Quiet Hours 通知分流、带签名与防重放的远端审批回调、proactive_sources.py 只读 MCP/RSS/IMAP 强制标毒采集与 Webhook 调试日志。
+
+      【严格隔离红线】严禁越界修改安全门禁内核或前端视图，严禁读取或引用 tests/blind/**。
+    options:
+      role: "Collaboration & Recipes Track Implementer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/harness/channels/**"
+        - "src/daedalus/harness/recipes.py"
+        - "src/daedalus/harness/proactive_sources.py"
+        - "src/daedalus/harness/triggers.py"
+        - "src/daedalus/security/egress.py"
+        - "src/daedalus/security/outbound.py"
+        - "tests/harness/test_channel*.py"
+        - "tests/harness/test_recipe*.py"
+    next: p2-integration-sync
+
+  - id: p2-impl-compounding-ui
+    name: "轨道C：复利记忆与安全/星云UI"
+    prefix: "03D 复利与UI"
+    mode: auto
+    prompt: |
+      仅依据冻结设计文档实现 Phase 2 记忆复利与三大核心展示页：
+      - C14：持久化草稿快照栈与 memory_auto.py「改稿即驯化」Edit-Diff 蒸馏与主题键单活演化；
+      - C15：记忆星云 2.0（同源无缝切换不中断 SSE、活体主题档案与决策冲突预警、30 天时光机与 2K 脱敏星云名片）；
+      - C10/C12 UI：新增「安全与主权态势台」一级视图（100% 曝光 8 个隐藏后端接口 + 批量审批 + 信任契约管理）与「配方与自动化工作室」（纯 HTML/SVG 管线图 + triggers/runs 核验台账 + Webhook 调试卡）。
+
+      【严格隔离红线】仅在 allowed_paths 内改动，严禁引入外部 CDN/构建器或新增不安全 .innerHTML，严禁读取 tests/blind/**。
+    options:
+      role: "Compounding Memory & UI Track Implementer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/harness/memory.py"
+        - "src/daedalus/harness/memory_auto.py"
+        - "src/daedalus/harness/memory_nebula.py"
+        - "src/daedalus/harness/proactive_actions.py"
+        - "src/daedalus/harness/tools/filesystem.py"
+        - "src/daedalus/service/dots_routes.py"
+        - "src/daedalus/service/static/**"
+        - "src/daedalus/service/templates/**"
+        - "tests/harness/test_memory*.py"
+    next: p2-integration-sync
+
+  - id: p2-integration-sync
+    name: "Schema 迁移、备份与清单封板"
+    prefix: "04 联调封板"
+    mode: auto
+    prompt: |
+      统一对齐三条实现轨道的持久化与受管清单：
+      1. 合并并幂等验证 infrastructure/store/schema.py 新增表结构（快照栈、常驻契约、决策账本、Profile 标签）；
+      2. 同步更新 application/backup.py（含备份恢复时强制围栏/过期旧常驻契约）；
+      3. 同步更新 service/startup_manifest.py 新增静态模块清单。
+
+      【严格隔离红线】严禁读取或触碰 tests/blind/**，完成封板后交由三方独立审查与盲测。
+    options:
+      role: "Schema & Backup Integration Synchronizer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/infrastructure/store/schema.py"
+        - "src/daedalus/application/backup.py"
+        - "src/daedalus/service/startup_manifest.py"
+    next:
+      - p2-code-review
+      - p2-security-audit
+      - p2-blind-runner
+
+  - id: p2-code-review
+    name: "独立代码、UI契约与性能审查"
+    prefix: "05A 代码审查"
+    mode: auto
+    prompt: |
+      只读独立审查 Phase 2 全量代码变更：
+      1. 核查 8 个既有隐藏后端接口是否在安全态势台/配方/复盘视图 100% 真实接入；
+      2. 核查星云 2.0 保持零空闲 rAF 与同源无缝切换零 SSE 断流；
+      3. 核查单向分层、零第三方 SDK、Android Chaquopy 兼容与数据库迁移幂等性。
+
+      【严格隔离红线】只读、不碰 tests/blind/**、与安全审计和盲测运行器完全独立并行。
+    options:
+      role: "Independent Code & Performance Reviewer"
+      permission: read-only
+      review_of:
+        - p2-impl-trust-stream
+        - p2-impl-collab-recipes
+        - p2-impl-compounding-ui
+        - p2-integration-sync
+    next: p2-gate-verdict
+
+  - id: p2-security-audit
+    name: "独立安全红线与对抗审计"
+    prefix: "05B 安全审计"
+    mode: auto
+    prompt: |
+      只读独立执行 Phase 2 深度安全审计：
+      1. 审计 StandingGrant：L3/shell/files_delete 是否物理禁授、染毒瞬时熔断是否绝对优先、恢复备份是否自动围栏；
+      2. 审计协作回调与采集源：HMAC 验签、防重放、SSRF check_egress 与强制 tainted=True 是否无旁路；
+      3. 审计流式脱敏、桌面托盘零静默剪贴板读取、Win/Linux 零明文凭据与自定义脱敏“只增不减”防 ReDoS。
+
+      【严格隔离红线】只读、与代码审查及盲测运行器互不查看结论，独立输出安全裁决。
+    options:
+      role: "Independent Security & Adversarial Auditor"
+      permission: read-only
+      review_of:
+        - p2-impl-trust-stream
+        - p2-impl-collab-recipes
+        - p2-impl-compounding-ui
+        - p2-integration-sync
+        - p2-code-review
+    next: p2-gate-verdict
+
+  - id: p2-blind-runner
+    name: "独立盲测与全量回归运行器"
+    prefix: "05C 盲测运行"
+    mode: auto
+    prompt: |
+      只读执行 Phase 2 全量离线回归与冻结盲测对抗套件：
+      1. python3 -m pytest
+      2. python3 -m ruff check .
+      3. python3 scripts/benchmark_equivalence.py
+      4. python3 -m pytest tests/harness/test_policy_adversarial.py -q
+      5. python3 -m pytest tests/blind/phase2/ -q
+
+      【严格盲测脱敏红线】
+      - 只读运行，不得篡改任何代码或用例；
+      - 严禁泄露 tests/blind/phase2/ 源码、方法名、输入夹具或原始报错堆栈；
+      - 仅输出脱敏回执（commit 哈希、套件哈希、各 P2-REQ-xx 的 PASS/FAIL 状态、TTFT/拦截率/接口覆盖率实测值）。
+    options:
+      role: "Independent Verification & Blind Runner"
+      permission: read-only
+      review_of:
+        - p2-impl-trust-stream
+        - p2-impl-collab-recipes
+        - p2-impl-compounding-ui
+        - p2-blind-test-author
+    next: p2-gate-verdict
+
+  - id: p2-gate-verdict
+    name: "三方裁决汇总与分流闸门"
+    prefix: "06 裁决闸门"
+    mode: review
+    output: document
+    prompt: |
+      汇总代码审查、安全审计与独立盲测运行器三方结论，产出《Phase 2 独立验收裁决单》：
+      - 核验 8 个接口曝光率、安全对抗全绿与盲测需求全绿；
+      - 如需返工，仅下发脱敏后的公开需求缺口与安全阻塞项，绝不泄漏盲测内部实现。
+    options:
+      role: "Release Gate Arbitrator"
+      permission: read-only
+      review_of:
+        - p2-impl-trust-stream
+        - p2-impl-collab-recipes
+        - p2-impl-compounding-ui
+    branches:
+      - label: "三方全绿，进入阶段签收"
+        to: p2-human-signoff
+      - label: "缺陷退回定向修复"
+        to: p2-targeted-fix
+        limit: 3
+      - label: "设计需调整，退回重审"
+        to: p2-design-spec
+        limit: 2
+
+  - id: p2-targeted-fix
+    name: "隔离定向修复（盲盒返工）"
+    prefix: "07 定向修复"
+    mode: auto
+    prompt: |
+      仅依据《Phase 2 独立验收裁决单》的脱敏缺陷与安全阻塞项修复源码及普通单测：
+      - 严禁读取、检索或修改 tests/blind/** 下任何盲测文件；
+      - 修复完成并跑通普通单测与 ruff 后重新送交三方独立审查。
+    options:
+      role: "Isolated Defect Fixer"
+      permission: accept-edits
+      allowed_paths:
+        - "src/daedalus/**"
+        - "scripts/wings_launcher.py"
+        - "tests/test_*.py"
+        - "tests/harness/**"
+    next:
+      - p2-code-review
+      - p2-security-audit
+      - p2-blind-runner
+
+  - id: p2-human-signoff
+    name: "Phase 2 最终签收与 v0.9 放行"
+    prefix: "08 阶段签收"
+    mode: input
+    prompt: "请复核《Phase 2 独立验收裁决单》，决定是否正式签收 Phase 2（v0.9.0-v0.9.2）并开启 Phase 3（v1.0.0+）。"
+    input:
+      choices:
+        - "签收通过并结束 Phase 2"
+        - "退回补充修复"
+        - "挂起中止"
+    branches:
+      - label: "签收通过并结束 Phase 2"
+        end: done
+      - label: "退回补充修复"
+        to: p2-targeted-fix
+      - label: "挂起中止"
+        end: dropped
