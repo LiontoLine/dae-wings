@@ -10,11 +10,11 @@ from typing import Any
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
 from daedalus.harness.evidence import (
     MAX_SOURCE_UPLOAD_BYTES,
+    SourceIndex,
+    extract_source_document,
     extract_source_snippet,
     index_workspace_sources,
     parse_markdown_document,
-    sha256_text,
-    short_hash,
 )
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.harness.workspace import ExecutionWorkspace
@@ -80,7 +80,8 @@ def register_source_tools(
                     ok=False,
                     error="source_search(action='snippet') requires 'path'",
                 )
-            snip = extract_source_snippet(workspace.root, path, heading=heading)
+            blob_store = getattr(workspace, "blob_store", None)
+            snip = extract_source_snippet(workspace.root, path, heading=heading, blob_store=blob_store)
             _archive_path(str(snip.get("path") or path))
             return ToolResult(
                 call_id="",
@@ -104,13 +105,44 @@ def register_source_tools(
                 ),
             )
 
+        if action == "search":
+            if not query:
+                return ToolResult(
+                    call_id="",
+                    tool_name="source_search",
+                    ok=False,
+                    error="source_search(action='search') requires non-empty 'query'",
+                )
+            blob_store = getattr(workspace, "blob_store", None)
+            with SourceIndex(workspace.root, blob_store=blob_store) as sidx:
+                sidx.sync(include_drafts=False)
+                res = sidx.search(query, max_results=max_results)
+            for hit in res["hits"]:
+                _archive_path(str(hit.get("path") or ""))
+            return ToolResult(
+                call_id="",
+                tool_name="source_search",
+                ok=True,
+                output=json.dumps(
+                    {
+                        "query": query,
+                        "index_engine": res["index_engine"],
+                        "count": res["count"],
+                        "hits": res["hits"],
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+
         idx = index_workspace_sources(workspace.root, include_drafts=False, max_files=100)
 
         if action == "tasks":
             tasks: list[dict[str, Any]] = []
             for item in idx["sources"]:
                 try:
-                    text = workspace.read_text(item["path"], max_bytes=MAX_SOURCE_UPLOAD_BYTES)
+                    resolved = workspace.resolve_path(item["path"], for_write=False)
+                    doc = extract_source_document(resolved, filename=resolved.name, scan_secrets=False)
+                    text = doc["text"]
                 except Exception:  # noqa: BLE001
                     continue
                 _archive_path(str(item["path"]), text)
@@ -135,58 +167,6 @@ def register_source_tools(
                 tool_name="source_search",
                 ok=True,
                 output=json.dumps({"count": len(tasks), "open_tasks": tasks}, ensure_ascii=False),
-            )
-
-        if action == "search":
-            if not query:
-                return ToolResult(
-                    call_id="",
-                    tool_name="source_search",
-                    ok=False,
-                    error="source_search(action='search') requires non-empty 'query'",
-                )
-            needle = query.lower()
-            hits: list[dict[str, Any]] = []
-            for item in idx["sources"]:
-                try:
-                    text = workspace.read_text(item["path"], max_bytes=MAX_SOURCE_UPLOAD_BYTES)
-                except Exception:  # noqa: BLE001
-                    continue
-                _archive_path(str(item["path"]), text)
-                sh = str(item.get("short_hash") or short_hash(sha256_text(text)))
-                parsed = parse_markdown_document(text)
-                headings = parsed["headings"]
-                lines = text.replace("\r\n", "\n").split("\n")
-                for line_idx, line in enumerate(lines):
-                    if needle not in line.lower():
-                        continue
-                    line_no = line_idx + 1
-                    enclosing = ""
-                    for h in headings:
-                        if h["line_start"] <= line_no <= h["line_end"]:
-                            enclosing = h["text"]
-                    cite_target = f"{item['path']}#{enclosing}" if enclosing else item["path"]
-                    hits.append(
-                        {
-                            "path": item["path"],
-                            "heading": enclosing,
-                            "line": line_no,
-                            "excerpt": line.strip()[:260],
-                            "cite_tag": f"[来源: {cite_target} @{sh}]",
-                        }
-                    )
-                    if len(hits) >= max_results:
-                        break
-                if len(hits) >= max_results:
-                    break
-            return ToolResult(
-                call_id="",
-                tool_name="source_search",
-                ok=True,
-                output=json.dumps(
-                    {"query": query, "count": len(hits), "hits": hits},
-                    ensure_ascii=False,
-                ),
             )
 
         return ToolResult(

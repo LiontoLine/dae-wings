@@ -8,6 +8,7 @@ auto-pauses active/waiting missions, logs an immutable event, and alerts the ope
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable, Sequence
@@ -1130,3 +1131,269 @@ class PeriodicVerifier:
                 )
             )
         return digest
+
+    def compute_truth_seal(
+        self,
+        mission_id: str,
+        *,
+        draft_path: str = "",
+        expected_files: Sequence[str] = (),
+        workspace_root: Path | None = None,
+    ) -> dict[str, Any]:
+        """Compute the deterministic C07 Truth Seal (`truth_seal`) for a mission and primary draft."""
+        mission = self.missions.get_mission(mission_id)
+        if mission is None:
+            return build_truth_seal(
+                mission_id=mission_id,
+                draft_path=draft_path,
+                seal_grade=DeliveryGrade.PARTIAL,
+                verification_status=VerificationStatus.INCONCLUSIVE,
+                missing_files=tuple(expected_files),
+            )
+
+        ws_root = workspace_root
+        if ws_root is None and mission.workspace_root:
+            ws_root = Path(mission.workspace_root).expanduser().resolve()
+
+        sessions = self.missions.list_sessions(mission_id)
+        latest_session = sessions[-1] if sessions else None
+        session_id = latest_session.session_id if latest_session is not None else ""
+        tainted_context = bool(
+            getattr(mission, "tainted", False)
+            or (latest_session is not None and getattr(latest_session, "tainted", False))
+        )
+
+        prior_delivery = self._latest_session_delivery_event(mission_id, session_id)
+        target_files: list[str] = []
+        for p in expected_files:
+            clean = str(p or "").strip().replace("\\", "/")
+            if clean and clean not in target_files:
+                target_files.append(clean)
+        clean_draft = str(draft_path or "").strip().replace("\\", "/")
+        if clean_draft and clean_draft not in target_files:
+            target_files.insert(0, clean_draft)
+        if prior_delivery is not None:
+            for p in prior_delivery.get("verified_files") or ():
+                ps = str(p or "").strip().replace("\\", "/")
+                if ps and ps not in target_files:
+                    target_files.append(ps)
+            for p in prior_delivery.get("missing_files") or ():
+                ps = str(p or "").strip().replace("\\", "/")
+                if ps and ps not in target_files:
+                    target_files.append(ps)
+
+        # Fallback: discover newest draft in drafts/ when no explicit draft_path or prior delivery exists.
+        if not target_files and ws_root is not None and (ws_root / "drafts").is_dir():
+            draft_files = sorted(
+                (p for p in (ws_root / "drafts").rglob("*") if p.is_file() and not p.is_symlink() and not p.name.startswith(".")),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if draft_files:
+                target_files.append(draft_files[0].relative_to(ws_root).as_posix())
+
+        verified_files: list[str] = []
+        missing_files: list[str] = []
+        weak_files: list[str] = []
+        stale_unwritten_files: list[str] = (
+            [str(p).strip() for p in (prior_delivery.get("stale_unwritten_files") or ()) if str(p).strip()]
+            if prior_delivery is not None
+            else []
+        )
+        file_hashes: dict[str, str] = {}
+
+        total_citations = 0
+        verified_citations = 0
+        cited_claims = 0
+        total_checked_claims = 0
+        broken_citations_count = 0
+        stale_citations_count = 0
+        missing_heading_count = 0
+        uncited_claims_count = 0
+        conflict_count = 0
+
+        if target_files and ws_root is not None:
+            for rel in target_files:
+                status_flag, _detail, audit = _inspect_deliverable_once(ws_root, rel)
+                if status_flag == "missing":
+                    missing_files.append(rel)
+                    continue
+                if status_flag == "weak":
+                    weak_files.append(rel)
+                    continue
+                verified_files.append(rel)
+                try:
+                    file_hashes[rel] = hashlib.sha256((ws_root / rel).read_bytes()).hexdigest()
+                except OSError:
+                    file_hashes[rel] = ""
+                if audit is not None and not rel.startswith("sources/"):
+                    total_citations += int(audit.get("citations_count") or 0)
+                    broken_n = len(audit.get("broken_citations") or ())
+                    stale_n = len(audit.get("stale_citations") or ())
+                    head_n = len(audit.get("missing_heading_citations") or ())
+                    valid_cites_file = max(
+                        0,
+                        int(audit.get("citations_count") or 0) - broken_n - stale_n - head_n,
+                    )
+                    verified_citations += valid_cites_file
+                    cited_claims += int(audit.get("cited_claims") or 0)
+                    total_checked_claims += int(audit.get("total_checked_claims") or 0)
+                    broken_citations_count += broken_n
+                    stale_citations_count += stale_n
+                    missing_heading_count += head_n
+                    uncited_claims_count += int(audit.get("uncited_claims_count") or 0)
+                    conflict_count += (
+                        len(audit.get("conflicts") or ())
+                        + len(audit.get("unresolved_items") or ())
+                        + int(audit.get("extra_warning_markers") or 0)
+                    )
+        elif target_files:
+            missing_files.extend(target_files)
+
+        primary_draft = clean_draft or (verified_files[0] if verified_files else (target_files[0] if target_files else ""))
+        tools_succeeded = int((prior_delivery or {}).get("tools_succeeded") or 0)
+        grade, eff_status, _ = classify_delivery_grade(
+            session_status=mission.status if mission.status is not RunState.PENDING else RunState.COMPLETED,
+            missing_files=missing_files,
+            weak_files=weak_files,
+            stale_unwritten_files=stale_unwritten_files,
+            verified_files=verified_files,
+            tools_succeeded=tools_succeeded,
+            total_valid_cites=verified_citations or cited_claims,
+            total_broken_cites=broken_citations_count,
+            total_stale_cites=stale_citations_count,
+            total_missing_heading_cites=missing_heading_count,
+            total_uncited_claims=uncited_claims_count,
+            total_conflicts=conflict_count,
+        )
+
+        return build_truth_seal(
+            mission_id=mission_id,
+            draft_path=primary_draft,
+            seal_grade=grade,
+            verification_status=eff_status,
+            cited_claims=cited_claims,
+            total_checked_claims=total_checked_claims,
+            verified_citations=verified_citations,
+            total_citations=total_citations,
+            broken_citations_count=broken_citations_count,
+            stale_citations_count=stale_citations_count,
+            missing_heading_count=missing_heading_count,
+            uncited_claims_count=uncited_claims_count,
+            conflict_count=conflict_count,
+            tainted_context=tainted_context,
+            verified_files=tuple(verified_files),
+            missing_files=tuple(missing_files),
+            weak_files=tuple(weak_files),
+            stale_unwritten_files=tuple(stale_unwritten_files),
+            verified_file_hashes=file_hashes,
+        )
+
+
+def build_truth_seal(
+    *,
+    mission_id: str,
+    draft_path: str = "",
+    seal_grade: DeliveryGrade | str = DeliveryGrade.REPLIED,
+    verification_status: VerificationStatus | str = VerificationStatus.VERIFIED,
+    cited_claims: int = 0,
+    total_checked_claims: int = 0,
+    verified_citations: int = 0,
+    total_citations: int = 0,
+    broken_citations_count: int = 0,
+    stale_citations_count: int = 0,
+    missing_heading_count: int = 0,
+    uncited_claims_count: int = 0,
+    conflict_count: int = 0,
+    tainted_context: bool = False,
+    verified_files: Sequence[str] = (),
+    missing_files: Sequence[str] = (),
+    weak_files: Sequence[str] = (),
+    stale_unwritten_files: Sequence[str] = (),
+    verified_file_hashes: dict[str, str] | None = None,
+    verified_at: str = "",
+) -> dict[str, Any]:
+    """Construct a deterministic C07 Truth Seal enforcing strict anti-bluff degradation invariants."""
+    grade = seal_grade if isinstance(seal_grade, DeliveryGrade) else DeliveryGrade(str(seal_grade))
+    v_status = (
+        verification_status
+        if isinstance(verification_status, VerificationStatus)
+        else VerificationStatus(str(verification_status))
+    )
+
+    v_files = [str(f) for f in verified_files if str(f)]
+    m_files = [str(f) for f in missing_files if str(f)]
+    w_files = [str(f) for f in weak_files if str(f)]
+    s_files = [str(f) for f in stale_unwritten_files if str(f)]
+
+    # Hard Invariant 1: Any missing/weak/stale-unwritten file or broken citation ALWAYS downgrades to DRIFT_DETECTED + PARTIAL.
+    if m_files or w_files or s_files or broken_citations_count > 0:
+        v_status = VerificationStatus.DRIFT_DETECTED
+        grade = DeliveryGrade.PARTIAL
+    # Hard Invariant 2: Any stale/missing-heading/uncited/conflict issue caps seal_grade at NEEDS_CONFIRMATION.
+    elif (
+        stale_citations_count > 0
+        or missing_heading_count > 0
+        or uncited_claims_count > 0
+        or conflict_count > 0
+    ):
+        if grade in {DeliveryGrade.VERIFIED, DeliveryGrade.GENERATED, DeliveryGrade.EXECUTED, DeliveryGrade.REPLIED}:
+            grade = DeliveryGrade.NEEDS_CONFIRMATION
+        if v_status is VerificationStatus.VERIFIED:
+            v_status = VerificationStatus.INCONCLUSIVE
+
+    if total_checked_claims > 0:
+        coverage_ratio = round(min(1.0, max(0.0, cited_claims / total_checked_claims)), 4)
+    elif total_citations > 0:
+        coverage_ratio = round(min(1.0, max(0.0, verified_citations / total_citations)), 4)
+    else:
+        coverage_ratio = 0.0
+
+    canonical_core = {
+        "mission_id": str(mission_id),
+        "draft_path": str(draft_path),
+        "seal_grade": grade.value,
+        "verification_status": v_status.value,
+        "evidence_coverage_ratio": coverage_ratio,
+        "cited_claims": int(cited_claims),
+        "total_checked_claims": int(total_checked_claims),
+        "verified_citations": int(verified_citations),
+        "total_citations": int(total_citations),
+        "broken_citations_count": int(broken_citations_count),
+        "stale_citations_count": int(stale_citations_count),
+        "missing_heading_count": int(missing_heading_count),
+        "uncited_claims_count": int(uncited_claims_count),
+        "conflict_count": int(conflict_count),
+        "tainted_context": bool(tainted_context),
+        "verified_files": v_files,
+        "missing_files": m_files,
+        "stale_unwritten_files": s_files,
+        "verified_file_hashes": {k: str(v) for k, v in sorted((verified_file_hashes or {}).items())},
+    }
+    seal_digest = hashlib.sha256(
+        json.dumps(canonical_core, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "mission_id": str(mission_id),
+        "draft_path": str(draft_path),
+        "seal_grade": grade.value,
+        "seal_label": DELIVERY_GRADE_LABELS.get(grade.value, grade.value),
+        "verification_status": v_status.value,
+        "evidence_coverage_ratio": coverage_ratio,
+        "cited_claims": int(cited_claims),
+        "total_checked_claims": int(total_checked_claims),
+        "verified_citations": int(verified_citations),
+        "total_citations": int(total_citations),
+        "broken_citations_count": int(broken_citations_count),
+        "stale_citations_count": int(stale_citations_count),
+        "missing_heading_count": int(missing_heading_count),
+        "uncited_claims_count": int(uncited_claims_count),
+        "conflict_count": int(conflict_count),
+        "tainted_context": bool(tainted_context),
+        "verified_files": v_files,
+        "missing_files": m_files,
+        "stale_unwritten_files": s_files,
+        "seal_digest": seal_digest,
+        "verified_at": verified_at or utc_now(),
+    }

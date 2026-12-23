@@ -243,3 +243,52 @@ def coder_escape_reply(*, path: str, content: str, escape_path: str) -> Reply:
             }
         )
     )
+
+
+def agent_tool_call_reply(
+    tool_calls: list[dict[str, Any]],
+    *,
+    thought: str = "executing tool calls",
+    prompt_tokens: int = 24,
+    completion_tokens: int = 18,
+) -> Reply:
+    """Build a valid `AgentLoop` `action='tool_calls'` turn reply."""
+    return Reply(
+        content=json.dumps(
+            {
+                "action": "tool_calls",
+                "thought": thought,
+                "tool_calls": tool_calls,
+            },
+            ensure_ascii=False,
+        ),
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
+
+
+def agent_final_reply(
+    answer: str,
+    *,
+    thought: str = "finalizing answer",
+    completed_items: list[str] | None = None,
+    verified_facts: list[str] | None = None,
+    prompt_tokens: int = 24,
+    completion_tokens: int = 22,
+) -> Reply:
+    """Build a valid `AgentLoop` `action='final'` turn reply."""
+    payload: dict[str, Any] = {
+        "action": "final",
+        "thought": thought,
+        "answer": answer,
+    }
+    if completed_items is not None or verified_facts is not None:
+        payload["progress"] = {
+            "completed_items": list(completed_items or []),
+            "verified_facts": list(verified_facts or []),
+        }
+    return Reply(
+        content=json.dumps(payload, ensure_ascii=False),
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
