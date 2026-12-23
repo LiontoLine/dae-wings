@@ -11,6 +11,20 @@ from daedalus import __version__
 from daedalus.application.observability import log_context
 from daedalus.service.access import loopback
 
+_STRICT_CSP_BASE = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+)
+STRICT_CSP_STANDARD = _STRICT_CSP_BASE + "frame-ancestors 'none'"
+STRICT_CSP_PREVIEW = _STRICT_CSP_BASE + "frame-ancestors 'self'"
+
 
 def _allow_local_preview_framing(request: Request, enabled: bool) -> bool:
     if not enabled or request.client is None:
@@ -18,9 +32,14 @@ def _allow_local_preview_framing(request: Request, enabled: bool) -> bool:
     return bool(loopback(request.client.host))
 
 
-def _apply_preview_frame_headers(response: HTMLResponse) -> None:
-    response.headers["X-Frame-Options"] = "SAMEORIGIN"
-    response.headers["Content-Security-Policy"] = "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
+def _apply_strict_security_headers(response: HTMLResponse, *, allow_self_frame: bool = False) -> None:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if allow_self_frame:
+        response.headers["X-Frame-Options"] = "SAMEORIGIN"
+        response.headers["Content-Security-Policy"] = STRICT_CSP_PREVIEW
+    else:
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = STRICT_CSP_STANDARD
 
 
 def console_router(state: Any, templates: Any) -> APIRouter:
@@ -46,8 +65,7 @@ def console_router(state: Any, templates: Any) -> APIRouter:
                 "android_preview": is_preview,
             },
         )
-        if is_preview:
-            _apply_preview_frame_headers(response)
+        _apply_strict_security_headers(response, allow_self_frame=is_preview)
         return response
 
     @router.get("/", response_class=HTMLResponse)
@@ -82,8 +100,7 @@ def console_router(state: Any, templates: Any) -> APIRouter:
                     "workspace": str(state.settings.workspace.root_path),
                 },
             )
-            if is_preview:
-                _apply_preview_frame_headers(response)
+            _apply_strict_security_headers(response, allow_self_frame=is_preview)
             return response
 
     @router.get("/wings/mobile-preview", response_class=HTMLResponse)
@@ -92,11 +109,13 @@ def console_router(state: Any, templates: Any) -> APIRouter:
         if not (request.client and loopback(request.client.host)):
             raise HTTPException(status_code=403, detail="手机多尺寸调试台仅限本机访问")
         with log_context(component="wings_mobile_preview"):
-            return templates.TemplateResponse(
+            response = templates.TemplateResponse(
                 request,
                 "mobile_preview.html",
                 {"version": __version__},
             )
+            _apply_strict_security_headers(response, allow_self_frame=True)
+            return response
 
     @router.get("/wings/mascot-preview", response_class=HTMLResponse)
     def console_mascot_preview(request: Request) -> HTMLResponse:
@@ -104,10 +123,12 @@ def console_router(state: Any, templates: Any) -> APIRouter:
         if not (request.client and loopback(request.client.host)):
             raise HTTPException(status_code=403, detail="形象设计预览页仅限本机访问")
         with log_context(component="wings_mascot_preview"):
-            return templates.TemplateResponse(
+            response = templates.TemplateResponse(
                 request,
                 "mascot_preview.html",
                 {"version": __version__},
             )
+            _apply_strict_security_headers(response, allow_self_frame=True)
+            return response
 
     return router
