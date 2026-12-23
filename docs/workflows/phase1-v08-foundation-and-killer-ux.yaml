@@ -38,7 +38,6 @@ steps:
 
       【隔离纪律】只写公开接口、状态契约、边界约束与验收阈值，不提前编造实现补丁，也不预设隐藏盲测夹具细节。
     options:
-      role: "Architecture Spec Author"
       permission: read-only
     branches:
       - label: "冻结并启动并行轨道"
@@ -66,7 +65,6 @@ steps:
       2. 严禁修改 src/ 下任何产品代码；
       3. 上报 note 时仅报告「冻结文件路径清单、SHA-256 摘要、覆盖的公开需求 ID 列表」，绝不在 note 中贴出测试源码、输入夹具或预期答案！
     options:
-      role: "Independent Blind Test Author"
       permission: accept-edits
       review_of:
         - p1-design-spec
@@ -89,7 +87,6 @@ steps:
       2. 严禁读取、搜索或引用 tests/blind/** 中任何盲测文件；
       3. 完成本轨道自带普通单测与 14+ 前端 Node 契约校验后提交说明。
     options:
-      role: "Frontend Track Implementer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/service/static/**"
@@ -114,7 +111,6 @@ steps:
       2. 严禁读取、搜索或引用 tests/blind/** 中任何盲测文件；
       3. 严守零重型第三方 SDK 与 L0-L3 门禁红线。
     options:
-      role: "Engine Track Implementer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/harness/loop.py"
@@ -141,7 +137,6 @@ steps:
       2. 严禁读取、搜索或引用 tests/blind/** 中任何盲测文件；
       3. 全部依赖必须兼容 Android Chaquopy（Python 3.12 + pydantic==1.10.22）。
     options:
-      role: "Ingestion & Delivery Implementer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/harness/evidence.py"
@@ -161,14 +156,13 @@ steps:
     prefix: "04 联调封板"
     mode: auto
     prompt: |
-      汇总三条实现轨道产出的改动，仅执行跨模块清单对齐：
+      汇总实现轨道或定向修复产出的改动，仅执行跨模块清单对齐：
       1. 同步更新 src/daedalus/service/startup_manifest.py（新增前端 ES Modules 静态文件）；
       2. 同步更新 src/daedalus/application/backup.py（纳入新增 FTS5/索引表校验或重建声明）；
       3. 确认 src/daedalus/domain/spec.py 中 MetaSpec 受保护前端路径同步且未放宽任何不变量。
 
       【严格隔离红线】严禁查看、读取或修改 tests/blind/** 目录，只记录当前候选 commit 哈希并交付三方独立检查。
     options:
-      role: "Integration Manifest Synchronizer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/service/startup_manifest.py"
@@ -194,7 +188,6 @@ steps:
       - 严禁读取 tests/blind/**；
       - 与安全审计官、盲测运行器完全独立并行，不得依赖对方结论；按「通过 / 阻塞缺陷清单」结构输出独立报告。
     options:
-      role: "Independent Code & Architecture Reviewer"
       permission: read-only
       review_of:
         - p1-impl-frontend
@@ -217,7 +210,6 @@ steps:
       - 只读模式，不得改代码；
       - 与代码审查官、盲测运行器完全独立并行，互不查看报告；独立给出「安全通过 / 高危阻塞项」裁决。
     options:
-      role: "Independent Security & Redline Auditor"
       permission: read-only
       review_of:
         - p1-impl-frontend
@@ -244,7 +236,6 @@ steps:
       - 对于 tests/blind/phase1/ 的运行结果，**严禁在输出中暴露测试源码、测试函数名、输入夹具内容、预期答案或原始堆栈**；
       - 仅输出脱敏回执（候选 commit 哈希、盲测套件哈希、每条公开需求 ID P1-REQ-xx 的 PASS/FAIL 状态、脱敏失败类别与关键性能指标实测值）。
     options:
-      role: "Independent Verification & Blind Runner"
       permission: read-only
       review_of:
         - p1-impl-frontend
@@ -264,7 +255,6 @@ steps:
       - 严禁将任何盲测隐藏细节写入面向修复者的说明；
       - 仅当三方 100% 全绿时才可选择「三方全绿，进入阶段签收」；任一不通过则选择「缺陷退回定向修复」或「架构偏差，退回重审设计」。
     options:
-      role: "Release Gate Arbitrator"
       permission: read-only
       review_of:
         - p1-impl-frontend
@@ -275,7 +265,6 @@ steps:
         to: p1-human-signoff
       - label: "缺陷退回定向修复"
         to: p1-targeted-fix
-        limit: 3
       - label: "架构偏差，退回重审设计"
         to: p1-design-spec
         limit: 2
@@ -287,18 +276,14 @@ steps:
     prompt: |
       仅依据《Phase 1 独立验收裁决单》中的脱敏公开需求缺陷、架构问题与安全阻塞项修复产品源码与普通回归测试：
       - 严禁查看、搜索或修改 tests/blind/** 目录下任何盲测文件；
-      - 修复后自跑普通回归测试与 ruff check，提交后重新进入三方独立检查。
+      - 修复后自跑普通回归测试与 ruff check，提交后返回联调封板并重新进入三方独立检查。
     options:
-      role: "Isolated Defect Fixer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/**"
         - "tests/test_*.py"
         - "tests/harness/**"
-    next:
-      - p1-code-review
-      - p1-security-audit
-      - p1-blind-runner
+    next: p1-integration-sync
 
   - id: p1-human-signoff
     name: "Phase 1 最终签收与版本放行"

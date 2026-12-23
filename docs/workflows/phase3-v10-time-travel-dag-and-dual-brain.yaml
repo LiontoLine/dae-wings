@@ -39,7 +39,6 @@ steps:
 
       【隔离纪律】仅声明公开接口、状态契约、安全边界与量化指标，不预写实现代码或盲测夹具。
     options:
-      role: "v1.0 Architecture Spec Author"
       permission: read-only
     branches:
       - label: "冻结并进入减重前置闸门"
@@ -59,7 +58,6 @@ steps:
 
       【隔离纪律】只完成结构减重与等价校验，不提前实现 C17-C21 新功能，不接触任何 tests/blind/** 目录。
     options:
-      role: "Runtime Modularization Engineer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/harness/runtime.py"
@@ -90,7 +88,6 @@ steps:
       2. 严禁修改 src/ 或 android/ 下任何产品代码；
       3. note 中仅汇报「冻结路径清单、SHA-256 哈希与覆盖的 P3-REQ-xx 列表」，严禁泄露测试源码、输入夹具或预期答案！
     options:
-      role: "Independent v1.0 Blind Test Author"
       permission: accept-edits
       review_of:
         - p3-design-spec
@@ -110,7 +107,6 @@ steps:
 
       【严格隔离红线】仅在 allowed_paths 内改动，严禁触碰移动端桥接或复盘生态模块，严禁读取 tests/blind/**。
     options:
-      role: "Time-Travel & DAG Track Implementer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/domain/spec.py"
@@ -136,7 +132,6 @@ steps:
 
       【严格隔离红线】仅在 allowed_paths 内改动，严禁引入多主锁假设，严禁读取 tests/blind/**。
     options:
-      role: "Desktop-Android Dual-Brain Implementer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/harness/mobile_bridge.py"
@@ -159,7 +154,6 @@ steps:
 
       【严格隔离红线】仅在 allowed_paths 内改动，严禁读取 tests/blind/**。
     options:
-      role: "Cognitive Capsule & Ecosystem Implementer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/harness/compounding_report.py"
@@ -177,14 +171,13 @@ steps:
     prefix: "05 联调封板"
     mode: auto
     prompt: |
-      完成 v1.0 发布前受管清单同步：
+      完成 v1.0 发布前受管清单同步（涵盖并行轨道或定向修复改动）：
       1. 更新 application/backup.py 覆盖新表与恢复一致性；
       2. 更新 service/startup_manifest.py 覆盖新增核心源码与前端视图；
       3. 同步更新 docs/roadmap.md 与 docs/architecture.md 的已落地能力与边界披露。
 
       【严格隔离红线】严禁读取或触碰 tests/blind/**，提交候选封板哈希后进入三方独立终审。
     options:
-      role: "v1.0 Release Integration Synchronizer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/application/backup.py"
@@ -208,7 +201,6 @@ steps:
 
       【严格隔离红线】只读、严禁读取 tests/blind/**、与安全终审和盲测运行器完全独立并行。
     options:
-      role: "Independent v1.0 Code & Architecture Reviewer"
       permission: read-only
       review_of:
         - p3-runtime-modular-prep
@@ -231,7 +223,6 @@ steps:
 
       【严格隔离红线】只读、与代码终审及盲测运行器互不查看结论，独立输出安全终审裁决。
     options:
-      role: "Independent v1.0 Security & Sovereignty Auditor"
       permission: read-only
       review_of:
         - p3-impl-timetravel-dag
@@ -259,7 +250,6 @@ steps:
       - 严禁泄露 tests/blind/phase3/ 测试源码、方法名、输入夹具、预期答案或原始堆栈；
       - 仅输出脱敏回执（commit 哈希、套件哈希、各 P3-REQ-xx PASS/FAIL 状态、DAG 缓存省 Token 率与门禁全绿汇总）。
     options:
-      role: "Independent v1.0 Release & Blind Runner"
       permission: read-only
       review_of:
         - p3-runtime-modular-prep
@@ -279,7 +269,6 @@ steps:
       - 清晰区分离线回归通过、安全审计通过与独立盲测通过，绝不混用指标；
       - 若需返修，仅输出脱敏公开需求缺口与安全阻塞项，不泄露隐藏盲测细节。
     options:
-      role: "v1.0 Release Gate Arbitrator"
       permission: read-only
       review_of:
         - p3-impl-timetravel-dag
@@ -290,7 +279,6 @@ steps:
         to: p3-human-signoff
       - label: "缺陷退回定向修复"
         to: p3-targeted-fix
-        limit: 3
       - label: "架构缺陷，退回重审设计"
         to: p3-design-spec
         limit: 2
@@ -302,19 +290,15 @@ steps:
     prompt: |
       仅依据《Dae-Wings v1.0.0 独立发布裁决单》中的脱敏缺陷、安全阻塞项与公开需求修复源码及普通回归测试：
       - 严禁读取、搜索或修改 tests/blind/** 下任何盲测文件；
-      - 修复完成并跑通本地普通测试与 ruff 后重新送交三方独立终审。
+      - 修复完成并跑通本地普通测试与 ruff 后返回联调封板并重新送交三方独立终审。
     options:
-      role: "Isolated v1.0 Defect Fixer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/**"
         - "android/**"
         - "tests/test_*.py"
         - "tests/harness/**"
-    next:
-      - p3-code-review
-      - p3-security-audit
-      - p3-blind-runner
+    next: p3-integration-sync
 
   - id: p3-human-signoff
     name: "Phase 3 / v1.0.0 最终发布签收"

@@ -39,7 +39,6 @@ steps:
 
       【隔离纪律】只定义公开接口、状态迁移、红线规则与阈值，不夹带实现补丁或隐藏测试夹具。
     options:
-      role: "Architecture & Security Spec Author"
       permission: read-only
     branches:
       - label: "冻结并启动并行轨道"
@@ -67,7 +66,6 @@ steps:
       2. 严禁修改 src/ 下任何产品代码；
       3. note 中仅汇报「冻结路径清单、SHA-256 哈希、覆盖的 P2-REQ-xx 列表」，严禁泄露测试源码、输入载荷或预期答案！
     options:
-      role: "Independent Blind & Adversarial Test Author"
       permission: accept-edits
       review_of:
         - p2-design-spec
@@ -89,7 +87,6 @@ steps:
 
       【严格隔离红线】严禁越界修改协作通道或前端资产，严禁读取或引用 tests/blind/**。
     options:
-      role: "Trust & Streaming Track Implementer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/model/**"
@@ -115,7 +112,6 @@ steps:
 
       【严格隔离红线】严禁越界修改安全门禁内核或前端视图，严禁读取或引用 tests/blind/**。
     options:
-      role: "Collaboration & Recipes Track Implementer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/harness/channels/**"
@@ -140,7 +136,6 @@ steps:
 
       【严格隔离红线】仅在 allowed_paths 内改动，严禁引入外部 CDN/构建器或新增不安全 .innerHTML，严禁读取 tests/blind/**。
     options:
-      role: "Compounding Memory & UI Track Implementer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/harness/memory.py"
@@ -159,14 +154,13 @@ steps:
     prefix: "04 联调封板"
     mode: auto
     prompt: |
-      统一对齐三条实现轨道的持久化与受管清单：
+      统一对齐实现轨道或定向修复产出的持久化与受管清单：
       1. 合并并幂等验证 infrastructure/store/schema.py 新增表结构（快照栈、常驻契约、决策账本、Profile 标签）；
       2. 同步更新 application/backup.py（含备份恢复时强制围栏/过期旧常驻契约）；
       3. 同步更新 service/startup_manifest.py 新增静态模块清单。
 
       【严格隔离红线】严禁读取或触碰 tests/blind/**，完成封板后交由三方独立审查与盲测。
     options:
-      role: "Schema & Backup Integration Synchronizer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/infrastructure/store/schema.py"
@@ -189,7 +183,6 @@ steps:
 
       【严格隔离红线】只读、不碰 tests/blind/**、与安全审计和盲测运行器完全独立并行。
     options:
-      role: "Independent Code & Performance Reviewer"
       permission: read-only
       review_of:
         - p2-impl-trust-stream
@@ -210,7 +203,6 @@ steps:
 
       【严格隔离红线】只读、与代码审查及盲测运行器互不查看结论，独立输出安全裁决。
     options:
-      role: "Independent Security & Adversarial Auditor"
       permission: read-only
       review_of:
         - p2-impl-trust-stream
@@ -237,7 +229,6 @@ steps:
       - 严禁泄露 tests/blind/phase2/ 源码、方法名、输入夹具或原始报错堆栈；
       - 仅输出脱敏回执（commit 哈希、套件哈希、各 P2-REQ-xx 的 PASS/FAIL 状态、TTFT/拦截率/接口覆盖率实测值）。
     options:
-      role: "Independent Verification & Blind Runner"
       permission: read-only
       review_of:
         - p2-impl-trust-stream
@@ -256,7 +247,6 @@ steps:
       - 核验 8 个接口曝光率、安全对抗全绿与盲测需求全绿；
       - 如需返工，仅下发脱敏后的公开需求缺口与安全阻塞项，绝不泄漏盲测内部实现。
     options:
-      role: "Release Gate Arbitrator"
       permission: read-only
       review_of:
         - p2-impl-trust-stream
@@ -267,7 +257,6 @@ steps:
         to: p2-human-signoff
       - label: "缺陷退回定向修复"
         to: p2-targeted-fix
-        limit: 3
       - label: "设计需调整，退回重审"
         to: p2-design-spec
         limit: 2
@@ -279,19 +268,15 @@ steps:
     prompt: |
       仅依据《Phase 2 独立验收裁决单》的脱敏缺陷与安全阻塞项修复源码及普通单测：
       - 严禁读取、检索或修改 tests/blind/** 下任何盲测文件；
-      - 修复完成并跑通普通单测与 ruff 后重新送交三方独立审查。
+      - 修复完成并跑通普通单测与 ruff 后返回联调封板并重新送交三方独立审查。
     options:
-      role: "Isolated Defect Fixer"
       permission: accept-edits
       allowed_paths:
         - "src/daedalus/**"
         - "scripts/wings_launcher.py"
         - "tests/test_*.py"
         - "tests/harness/**"
-    next:
-      - p2-code-review
-      - p2-security-audit
-      - p2-blind-runner
+    next: p2-integration-sync
 
   - id: p2-human-signoff
     name: "Phase 2 最终签收与 v0.9 放行"
