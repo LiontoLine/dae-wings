@@ -10,6 +10,24 @@ from typing import Any
 from daedalus.model.base import token_usage_details
 
 
+def _extract_cache_metrics(usage_details: dict[str, Any], prompt_tokens: int) -> tuple[int, float | None]:
+    """Extract normalized prompt cache read tokens and hit ratio from provider usage details."""
+    cache_read = 0
+    for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens"):
+        val = usage_details.get(key)
+        if type(val) is int and val > 0:
+            cache_read = max(cache_read, val)
+    for nested_key in ("prompt_tokens_details", "input_tokens_details"):
+        nested = usage_details.get(nested_key)
+        if isinstance(nested, dict):
+            cached = nested.get("cached_tokens")
+            if type(cached) is int and cached > 0:
+                cache_read = max(cache_read, cached)
+    if prompt_tokens > 0 and (cache_read > 0 or "prompt_cache_miss_tokens" in usage_details or "cache_creation_input_tokens" in usage_details):
+        return cache_read, round(min(1.0, cache_read / prompt_tokens), 4)
+    return cache_read, None
+
+
 class ObservedClient:
     def __init__(self, inner: Any, report: Callable[[dict], None]):
         self.inner = inner
@@ -46,13 +64,18 @@ class ObservedClient:
         try:
             completion = self.inner.complete(messages, **kwargs)
             known = bool(completion.raw.get("usage_reported") or completion.total_tokens)
+            usage_details = token_usage_details(completion.raw.get("usage"))
+            cache_read_tokens, cache_hit_ratio = _extract_cache_metrics(usage_details, completion.prompt_tokens if known else 0)
             record.update(
                 ok=True,
                 usage_known=known,
                 tokens=completion.total_tokens if known else None,
                 prompt_tokens=completion.prompt_tokens if known else None,
                 completion_tokens=completion.completion_tokens if known else None,
-                usage_details=token_usage_details(completion.raw.get("usage")),
+                usage_details=usage_details,
+                cache_read_tokens=cache_read_tokens,
+                cache_hit_ratio=cache_hit_ratio,
+                failover_used=bool(completion.raw.get("failover_used", False)),
             )
             return completion
         except Exception as error:

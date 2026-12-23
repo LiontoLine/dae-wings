@@ -6,13 +6,17 @@ are never treated as candidate code. Credentials are resolved at call time.
 
 from __future__ import annotations
 
+import email.utils
 import json
+import random
 import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import UTC
 
 from daedalus.errors import ModelResponseIncomplete
 from daedalus.infrastructure.redact import redact_text
@@ -26,7 +30,12 @@ from daedalus.model.base import (
 )
 from daedalus.model.http_response import read_json_response, reported_usage
 from daedalus.model.openai_compatible import OpenAICompatibleClient
-from daedalus.model.tls import create_tls_context, verification_failure
+from daedalus.model.tls import (
+    ModelTLSConfigurationError,
+    ModelTLSVerificationError,
+    create_tls_context,
+    verification_failure,
+)
 
 FORMATS = ("openai_chat", "openai_responses", "anthropic", "gemini")
 OPTION_KEYS = {"send_temperature", "send_json_mode", "token_limit_field", "extra_body", "auth_mode"}
@@ -107,12 +116,108 @@ def normalize_base_url(base_url: str, api_format: str) -> str:
     return value
 
 
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
+_NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 401, 403, 404, 413, 422})
+_NO_FAILOVER_HTTP_STATUSES = frozenset({400, 413, 422})
+
+
+def _extract_retry_after_header(error: urllib.error.HTTPError) -> str | None:
+    headers = getattr(error, "headers", None)
+    if headers is None:
+        return None
+    if hasattr(headers, "items"):
+        for k, v in headers.items():
+            if str(k).strip().lower() == "retry-after":
+                return str(v).strip()
+    if hasattr(headers, "get"):
+        val = headers.get("Retry-After") or headers.get("retry-after")
+        if val is not None:
+            return str(val).strip()
+    return None
+
+
+def parse_retry_after_seconds(raw: str | None, *, now_ts: float | None = None) -> float | None:
+    """Parse HTTP `Retry-After` header (delta-seconds or RFC 7231 HTTP-date)."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+    except ValueError:
+        secs = None
+    if secs is not None:
+        if secs != secs or secs in (float("inf"), float("-inf")):  # NaN / inf guard
+            return None
+        return max(0.0, secs)
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    ref = time.time() if now_ts is None else float(now_ts)
+    return max(0.0, dt.timestamp() - ref)
+
+
+def _is_tls_verification_error(error: Exception) -> bool:
+    if isinstance(error, (ssl.SSLCertVerificationError, ModelTLSVerificationError, ModelTLSConfigurationError)):
+        return True
+    if isinstance(error, urllib.error.URLError) and isinstance(error.reason, ssl.SSLCertVerificationError):
+        return True
+    ctx = getattr(error, "context", None)
+    if isinstance(ctx, dict) and ctx.get("tls_verification_failed") is True:
+        return True
+    msg = str(error)
+    return "TLS 证书校验失败" in msg or "证书链校验失败" in msg or "CERTIFICATE_VERIFY_FAILED" in msg
+
+
 @dataclass
 class MultiProviderClient(OpenAICompatibleClient):
     api_format: str = "openai_chat"
     request_options: dict = field(default_factory=dict)
     retrieval_profile: str = "configured"
     inference_profile: str = "configured"
+    max_retries: int = 3
+    base_backoff_sec: float = 0.5
+    max_backoff_sec: float = 15.0
+    sleep_fn: Callable[[float], None] = time.sleep
+    fallback_clients: tuple[MultiProviderClient, ...] = ()
+    jitter_fn: Callable[[], float] | None = None
+
+    def _compute_backoff_delay(self, attempt: int, retry_after_raw: str | None = None) -> float:
+        cap = max(0.0, float(self.max_backoff_sec))
+        parsed_ra = parse_retry_after_seconds(retry_after_raw)
+        if parsed_ra is not None:
+            return min(cap, max(0.0, parsed_ra))
+        base = max(0.0, float(self.base_backoff_sec))
+        exp_delay = min(cap, base * (2**attempt))
+        if exp_delay <= 0.0:
+            return 0.0
+        jitter = self.jitter_fn() if callable(self.jitter_fn) else random.random()
+        clamped_jitter = min(1.0, max(0.0, float(jitter)))
+        return min(cap, exp_delay * (1.0 + 0.25 * clamped_jitter))
+
+    @staticmethod
+    def _is_retryable_status(status_code: int) -> bool:
+        return status_code in _RETRYABLE_HTTP_STATUSES or 500 <= status_code <= 599
+
+    @staticmethod
+    def _should_failover(error: Exception) -> bool:
+        if _is_tls_verification_error(error):
+            return False
+        if isinstance(error, (ModelUnavailable, ModelTimeout)):
+            return True
+        if isinstance(error, ModelError):
+            status = getattr(error, "context", {}).get("status")
+            if isinstance(status, int) and status in _NO_FAILOVER_HTTP_STATUSES:
+                return False
+            if isinstance(status, int) and status in {401, 403, 404}:
+                return True
+        return False
 
     def for_profile(self, profile: str):
         """Derive request-only settings; endpoint, credential resolver and saved data stay bound."""
@@ -199,35 +304,116 @@ class MultiProviderClient(OpenAICompatibleClient):
             }[auth_mode]
             if key:
                 headers[header] = f"Bearer {key}" if auth_mode == "bearer" else key
-        request = urllib.request.Request(
-            normalize_base_url(self.base_url, self.api_format) + suffix,
-            data=json.dumps(body, allow_nan=False).encode() if body is not None else None,
-            headers=headers,
-            method="POST" if body is not None else "GET",
-        )
-        try:
-            with self._open(request, timeout=self.timeout_sec) as response:
-                payload, recovered = read_json_response(response)
-            if recovered and reported_usage(payload, self.api_format) is None:
-                raise ModelError("incomplete HTTP framing without complete provider usage", transport_incomplete=True)
-            self.requests_made += 1
-            return payload, safe, recovered
-        except urllib.error.HTTPError as error:
-            detail = safe(error.read(2000).decode("utf-8", "replace"))[:700]
-            kind = ModelUnavailable if error.code in {408, 409, 429} or error.code >= 500 else ModelError
-            raise kind(f"模型接口 HTTP {error.code}: {detail}", status=error.code) from None
-        except TimeoutError:
-            raise ModelTimeout(f"模型调用超过 {self.timeout_sec} 秒") from None
-        except ssl.SSLCertVerificationError:
-            raise verification_failure() from None
-        except urllib.error.URLError as error:
-            if isinstance(error.reason, ssl.SSLCertVerificationError):
-                raise verification_failure() from None
-            raise ModelUnavailable("模型接口不可达：" + safe(error.reason)) from None
-        except (ValueError, UnicodeError):
-            raise ModelError("模型接口返回了无法解析的 JSON，请检查 API 地址与协议") from None
+
+        encoded_body = json.dumps(body, allow_nan=False).encode() if body is not None else None
+        target_url = normalize_base_url(self.base_url, self.api_format) + suffix
+        retries_allowed = max(0, int(self.max_retries))
+
+        for attempt in range(retries_allowed + 1):
+            request = urllib.request.Request(
+                target_url,
+                data=encoded_body,
+                headers=headers,
+                method="POST" if body is not None else "GET",
+            )
+            try:
+                with self._open(request, timeout=self.timeout_sec) as response:
+                    payload, recovered = read_json_response(response)
+                if recovered and reported_usage(payload, self.api_format) is None:
+                    raise ModelError("incomplete HTTP framing without complete provider usage", transport_incomplete=True)
+                self.requests_made += 1
+                return payload, safe, recovered
+            except urllib.error.HTTPError as error:
+                detail = safe(error.read(2000).decode("utf-8", "replace"))[:700]
+                code = int(error.code)
+                is_retryable = self._is_retryable_status(code)
+                if is_retryable and attempt < retries_allowed:
+                    ra_raw = _extract_retry_after_header(error) if code in {429, 503} else None
+                    delay = self._compute_backoff_delay(attempt, ra_raw)
+                    if delay > 0.0:
+                        self.sleep_fn(delay)
+                    continue
+                kind = ModelUnavailable if is_retryable else ModelError
+                raise kind(f"模型接口 HTTP {code}: {detail}", status=code) from None
+            except TimeoutError:
+                if attempt < retries_allowed:
+                    delay = self._compute_backoff_delay(attempt)
+                    if delay > 0.0:
+                        self.sleep_fn(delay)
+                    continue
+                raise ModelTimeout(f"模型调用超过 {self.timeout_sec} 秒") from None
+            except ssl.SSLCertVerificationError:
+                err = verification_failure()
+                err.context["tls_verification_failed"] = True
+                raise err from None
+            except urllib.error.URLError as error:
+                if isinstance(error.reason, ssl.SSLCertVerificationError):
+                    err = verification_failure()
+                    err.context["tls_verification_failed"] = True
+                    raise err from None
+                if attempt < retries_allowed:
+                    delay = self._compute_backoff_delay(attempt)
+                    if delay > 0.0:
+                        self.sleep_fn(delay)
+                    continue
+                raise ModelUnavailable("模型接口不可达：" + safe(error.reason)) from None
+            except (ValueError, UnicodeError):
+                raise ModelError("模型接口返回了无法解析的 JSON，请检查 API 地址与协议") from None
+
+        raise ModelUnavailable("模型接口重试次数耗尽")
 
     def complete(
+        self,
+        messages: list[Message],
+        *,
+        temperature=0.0,
+        max_tokens=4096,
+        response_format_json=False,
+        _visited: frozenset[int] = frozenset(),
+    ):
+        visited = _visited | {id(self)}
+        try:
+            return self._complete_once(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format_json=response_format_json,
+            )
+        except Exception as primary_error:
+            if not self.fallback_clients or not self._should_failover(primary_error):
+                raise
+            last_error: Exception = primary_error
+            for fb in self.fallback_clients:
+                if id(fb) in visited:
+                    continue
+                try:
+                    if isinstance(fb, MultiProviderClient):
+                        comp = fb.complete(
+                            messages,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            response_format_json=response_format_json,
+                            _visited=visited,
+                        )
+                    else:
+                        comp = fb.complete(
+                            messages,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            response_format_json=response_format_json,
+                        )
+                    raw_meta = dict(comp.raw)
+                    raw_meta["failover_used"] = True
+                    raw_meta["failover_from"] = self.name
+                    raw_meta["failover_to"] = getattr(fb, "name", fb.model)
+                    return replace(comp, raw=raw_meta)
+                except Exception as fb_error:
+                    if _is_tls_verification_error(fb_error):
+                        raise
+                    last_error = fb_error
+            raise last_error from None
+
+    def _complete_once(
         self,
         messages: list[Message],
         *,
