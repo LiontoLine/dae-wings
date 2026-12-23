@@ -531,7 +531,7 @@ class ColdStartBundle:
     pending_outbox: tuple[OutboxRecord, ...]
     remaining_daily_tokens: int | None
 
-    def render_system_brief(self, *, max_chars: int = 8000) -> str:
+    def render_system_brief(self, *, max_chars: int = 8000, sandbox_summary: str = "") -> str:
         """Render a compact deterministic briefing immune to multi-session context bloat."""
         m = self.mission
         c = m.constraints
@@ -547,6 +547,8 @@ class ColdStartBundle:
             ),
             f"ALLOWED_TOOLS: {', '.join(c.allowed_tools) or '(any registered)'}",
         ]
+        if sandbox_summary.strip():
+            lines.append(f"SANDBOX: {sandbox_summary.strip()}")
         if c.writable_paths:
             lines.append(f"WRITABLE_PATHS: {', '.join(c.writable_paths)} (sources/ is always read-only)")
         if c.allowed_egress_domains:

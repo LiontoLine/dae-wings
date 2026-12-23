@@ -384,6 +384,61 @@ def mount_shared_sources_to_mission(
     return results
 
 
+def archive_workspace_source(runtime: Any, mission_id: str, rel_path: str, text: str) -> str:
+    """Persist content-addressed historical copy of a local workspace/Obsidian source on first sight.
+
+    Deduplicated in-memory and against the mission event log so repeated reads of unchanged notes
+    emit zero redundant events while enabling historical diff when the note changes externally.
+    """
+    norm_rel = normalize_path(str(rel_path or "").strip().replace("\\", "/").lstrip("/"))
+    if not norm_rel or not text or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
+        return ""
+    raw_bytes = text.encode("utf-8")
+    if len(raw_bytes) > MAX_SOURCE_UPLOAD_BYTES:
+        return ""
+    full_sha = sha256_text(text)
+    cache = getattr(runtime, "_archived_source_versions", None)
+    lock = getattr(runtime, "_lock", None)
+    key = (str(mission_id), norm_rel, full_sha)
+    if cache is not None and lock is not None:
+        with lock:
+            if key in cache:
+                return full_sha
+    # Always ensure content-addressed bytes exist in BlobStore (O(1) no-op if already stored).
+    runtime.blob_store.put_bytes(raw_bytes, media_type="text/plain; charset=utf-8")
+    already_logged = False
+    for evt in runtime.events.events_after(mission_id, 0):
+        if evt.event_type == "source_snapshot_archived":
+            if str(evt.payload.get("path") or "") == norm_rel and str(evt.payload.get("sha256") or "").lower() == full_sha:
+                already_logged = True
+                break
+        elif evt.event_type == "sources_ingested":
+            for src in evt.payload.get("sources") or ():
+                if isinstance(src, dict) and str(src.get("path") or "") == norm_rel and str(src.get("sha256") or "").lower() == full_sha:
+                    already_logged = True
+                    break
+            if already_logged:
+                break
+    if not already_logged:
+        runtime.events.publish(
+            mission_id,
+            "source_snapshot_archived",
+            {
+                "path": norm_rel,
+                "sha256": full_sha,
+                "short_hash": short_hash(full_sha),
+                "size_bytes": len(raw_bytes),
+            },
+            actor="source_archiver",
+        )
+    if cache is not None and lock is not None:
+        with lock:
+            if len(cache) > 4096:
+                cache.clear()
+            cache.add(key)
+    return full_sha
+
+
 def resolve_historical_source_text(runtime: Any, mission_id: str, rel_path: str, expected_hash: str) -> str:
     prefix = expected_hash.strip().lower()
     if len(prefix) < 6 or any(c not in "0123456789abcdef" for c in prefix):
@@ -391,16 +446,20 @@ def resolve_historical_source_text(runtime: Any, mission_id: str, rel_path: str,
     norm_rel = rel_path.strip().replace("\\", "/").lstrip("/")
     preferred, fallback = [], []
     for evt in runtime.events.events_after(mission_id, 0):
-        if evt.event_type != "sources_ingested":
-            continue
-        for src in evt.payload.get("sources") or ():
-            if not isinstance(src, dict):
-                continue
-            src_path = str(src.get("path") or "").strip().replace("\\", "/").lstrip("/")
-            for key in ("sha256", "previous_sha256"):
-                cand = str(src.get(key) or "").strip().lower()
-                if len(cand) == 64 and cand.startswith(prefix):
-                    (preferred if src_path == norm_rel else fallback).append(cand)
+        if evt.event_type == "sources_ingested":
+            for src in evt.payload.get("sources") or ():
+                if not isinstance(src, dict):
+                    continue
+                src_path = str(src.get("path") or "").strip().replace("\\", "/").lstrip("/")
+                for key in ("sha256", "previous_sha256"):
+                    cand = str(src.get(key) or "").strip().lower()
+                    if len(cand) == 64 and cand.startswith(prefix):
+                        (preferred if src_path == norm_rel else fallback).append(cand)
+        elif evt.event_type == "source_snapshot_archived":
+            src_path = str(evt.payload.get("path") or "").strip().replace("\\", "/").lstrip("/")
+            cand = str(evt.payload.get("sha256") or "").strip().lower()
+            if len(cand) == 64 and cand.startswith(prefix):
+                (preferred if src_path == norm_rel else fallback).append(cand)
     for full_sha in (*preferred, *fallback):
         try:
             return runtime.blob_store.get_text(full_sha)
@@ -418,6 +477,23 @@ def get_source_snippet(runtime: Any, mission_id: str, rel_path: str, *, heading:
         raise DotsFileNotFound(str(error)) from error
     except BoundaryViolation as error:
         raise DotsRuntimeError(str(error)) from error
+    # Opportunistically archive current version of read-only / Obsidian workspace notes
+    # so future external edits can display side-by-side historical diff.
+    snip_path = str(snip.get("path") or "")
+    if snip_path and not (snip_path.startswith("drafts/") or snip_path.startswith("reports/")):
+        try:
+            resolved = (root / snip_path).resolve()
+            if (
+                resolved.is_relative_to(root)
+                and resolved.is_file()
+                and not resolved.is_symlink()
+                and resolved.stat().st_size <= MAX_SOURCE_UPLOAD_BYTES
+            ):
+                raw_bytes = resolved.read_bytes()
+                if b"\x00" not in raw_bytes:
+                    archive_workspace_source(runtime, mission_id, snip_path, raw_bytes.decode("utf-8", errors="replace"))
+        except OSError:
+            pass
     return {"mission_id": mission_id, **snip}
 
 

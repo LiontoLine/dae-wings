@@ -11,9 +11,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
-from daedalus.domain.ids import new_id
+from daedalus.domain.ids import new_id, utc_now
 from daedalus.domain.pathglob import matches_any, normalize_path
 from daedalus.errors import BoundaryViolation
 from daedalus.harness.contracts import WorkspaceKind
@@ -30,6 +30,26 @@ class SnapshotRecord:
     relative_path: str
     existed: bool
     previous_blob_sha256: str = ""
+    created_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "snapshot_id": self.snapshot_id,
+            "relative_path": self.relative_path,
+            "existed": bool(self.existed),
+            "previous_blob_sha256": self.previous_blob_sha256,
+            "created_at": self.created_at,
+        }
+
+    @staticmethod
+    def from_dict(raw: dict[str, Any]) -> SnapshotRecord:
+        return SnapshotRecord(
+            snapshot_id=str(raw.get("snapshot_id") or ""),
+            relative_path=normalize_path(str(raw.get("relative_path") or "")),
+            existed=bool(raw.get("existed", False)),
+            previous_blob_sha256=str(raw.get("previous_blob_sha256") or "").strip().lower(),
+            created_at=str(raw.get("created_at") or ""),
+        )
 
 
 @runtime_checkable
@@ -138,6 +158,7 @@ class LocalDirWorkspace:
 
     def _capture_snapshot(self, path: Path, relative_path: str) -> SnapshotRecord:
         snap_id = new_id("snap")
+        now = utc_now()
         if path.is_file():
             ref = self.blob_store.put_bytes(path.read_bytes())
             return SnapshotRecord(
@@ -145,12 +166,14 @@ class LocalDirWorkspace:
                 relative_path=normalize_path(relative_path),
                 existed=True,
                 previous_blob_sha256=ref.sha256,
+                created_at=now,
             )
         return SnapshotRecord(
             snapshot_id=snap_id,
             relative_path=normalize_path(relative_path),
             existed=False,
             previous_blob_sha256="",
+            created_at=now,
         )
 
     def write_text(self, relative_path: str, content: str) -> SnapshotRecord:

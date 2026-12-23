@@ -177,11 +177,16 @@ class CreateTriggerRequest(BaseModel):
     completion_criteria: str = Field(default="", max_length=400)
     notify_mode: str = Field(default="", max_length=24)
     token_budget: int = Field(default=0, ge=0, le=10_000_000)
+    require_secret: bool = False
 
 
 class WebhookFireRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     dedup_key: str = Field(default="", max_length=128)
+
+
+class RollbackSnapshotRequest(BaseModel):
+    actor: str = Field(default="owner", min_length=1, max_length=80)
 
 
 class KillSwitchRequest(BaseModel):
@@ -430,6 +435,25 @@ def dots_router(state: Any) -> APIRouter:
     def read_mission_file(mission_id: str, path: str = Query(min_length=1, max_length=512)) -> dict[str, Any]:
         return _dots().read_workspace_file(mission_id, path)
 
+    @router.get("/missions/{mission_id}/snapshots")
+    @_guarded
+    def list_mission_snapshots(
+        mission_id: str,
+        path: str = Query(default="", max_length=512),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return _dots().list_mission_snapshots(mission_id, rel_path=path, limit=limit)
+
+    @router.post("/missions/{mission_id}/snapshots/{snapshot_id}/rollback")
+    @_guarded
+    def rollback_mission_snapshot(
+        mission_id: str,
+        snapshot_id: str,
+        body: RollbackSnapshotRequest | None = None,
+    ) -> dict[str, Any]:
+        actor = body.actor if body is not None else "owner"
+        return _dots().rollback_mission_snapshot(mission_id, snapshot_id, actor=actor)
+
     @router.get("/missions/{mission_id}/sources")
     @_guarded
     def list_mission_sources(mission_id: str, max_files: int = Query(default=120, ge=1, le=400)) -> dict[str, Any]:
@@ -633,13 +657,17 @@ def dots_router(state: Any) -> APIRouter:
 
     @router.get("/memories/recall")
     def recall_memories(
-        q: str = Query(min_length=1, max_length=500),
+        q: str = Query(default="", max_length=500),
+        query: str = Query(default="", max_length=500),
         scope: str = Query(default="global"),
         limit: int = Query(default=8, ge=1, le=30),
         include_tainted: bool = Query(default=False),
     ) -> dict[str, Any]:
-        hits = _dots().memory.recall(q, scopes=(scope,), limit=limit, include_tainted=include_tainted, reinforce_hits=False)
-        return {"query": q, "hits": [h.to_dict() for h in hits]}
+        effective_q = (q or query).strip()
+        if not effective_q:
+            raise HTTPException(status_code=422, detail="query parameter 'q' or 'query' is required")
+        hits = _dots().memory.recall(effective_q, scopes=(scope,), limit=limit, include_tainted=include_tainted, reinforce_hits=False)
+        return {"query": effective_q, "hits": [h.to_dict() for h in hits]}
 
     @router.post("/memories", status_code=201)
     @_guarded
@@ -715,8 +743,16 @@ def dots_router(state: Any) -> APIRouter:
             }
             for tpl in TASK_PLAN_TEMPLATES.values()
         ]
+        triggers_desc = []
+        for item in dots.triggers.describe_all_triggers(mission_id=mission_id):
+            row = dict(item)
+            if str(row.get("kind") or "") == TriggerKind.WEBHOOK.value:
+                tid = str(row.get("trigger_id") or "")
+                row["webhook_path"] = f"/api/dots/triggers/{tid}/webhook"
+                row["webhook_secret_configured"] = dots.has_webhook_secret(tid)
+            triggers_desc.append(row)
         return {
-            "triggers": dots.triggers.describe_all_triggers(mission_id=mission_id),
+            "triggers": triggers_desc,
             "templates": templates,
             "recent_runs": [r.to_dict() for r in dots.triggers.list_runs(limit=20)],
             "timezone": dots.triggers.timezone_name,
@@ -731,7 +767,8 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/triggers", status_code=201)
     @_guarded
     def create_trigger(body: CreateTriggerRequest) -> dict[str, Any]:
-        described = _dots().create_trigger(
+        dots = _dots()
+        described = dots.create_trigger(
             mission_id=body.mission_id,
             kind=body.kind,
             schedule_or_pattern=body.schedule_or_pattern,
@@ -749,7 +786,17 @@ def dots_router(state: Any) -> APIRouter:
             notify_mode=body.notify_mode,
             token_budget=body.token_budget,
         )
-        return {"trigger": described, "daemon_running": _dots().triggers.is_running}
+        out: dict[str, Any] = {"trigger": dict(described), "daemon_running": dots.triggers.is_running}
+        if str(described.get("kind") or "") == TriggerKind.WEBHOOK.value:
+            tid = str(described.get("trigger_id") or "")
+            out["trigger"]["webhook_path"] = f"/api/dots/triggers/{tid}/webhook"
+            if body.require_secret and tid:
+                secret = dots.set_webhook_secret(tid)
+                out["trigger"]["webhook_secret_configured"] = True
+                out["webhook_secret"] = secret
+            else:
+                out["trigger"]["webhook_secret_configured"] = dots.has_webhook_secret(tid)
+        return out
 
     @router.post("/triggers/tick")
     def tick_triggers() -> dict[str, Any]:
@@ -765,8 +812,26 @@ def dots_router(state: Any) -> APIRouter:
 
     @router.post("/triggers/{trigger_id}/webhook")
     @_guarded
-    def fire_webhook_trigger(trigger_id: str, body: WebhookFireRequest) -> dict[str, Any]:
-        return {"decision": _dots().triggers.fire_webhook(trigger_id, payload=body.payload, dedup_key=body.dedup_key).to_dict()}
+    async def fire_webhook_trigger(trigger_id: str, request: Request) -> dict[str, Any]:
+        dots = _dots()
+        raw_body = await request.body()
+        secret_hdr = request.headers.get("x-webhook-secret", "")
+        sig_hdr = request.headers.get("x-webhook-signature", "") or request.headers.get("x-hub-signature-256", "")
+        if not dots.verify_webhook_request(
+            trigger_id,
+            raw_body=raw_body,
+            secret_header=secret_hdr,
+            signature_header=sig_hdr,
+        ):
+            raise HTTPException(status_code=401, detail="invalid_webhook_signature")
+        try:
+            raw_data = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=422, detail=f"invalid JSON body: {exc}") from exc
+        if not isinstance(raw_data, dict):
+            raise HTTPException(status_code=422, detail="webhook body must be a JSON object")
+        body = WebhookFireRequest(**raw_data)
+        return {"decision": dots.triggers.fire_webhook(trigger_id, payload=body.payload, dedup_key=body.dedup_key).to_dict()}
 
     @router.get("/kill-switch")
     def get_kill_switch() -> dict[str, Any]:

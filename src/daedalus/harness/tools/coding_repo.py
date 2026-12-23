@@ -51,6 +51,7 @@ class CodingExecutionRequest:
     goal: str
     target_paths: tuple[str, ...]
     target_operations: tuple[tuple[str, str], ...] = ()
+    context_paths: tuple[str, ...] = ()
     test_command: str = ""
     plan_only: bool = False
     max_attempts: int = 2
@@ -157,6 +158,27 @@ def _validate_target_paths(target_paths: tuple[str, ...]) -> tuple[str, ...]:
             cleaned.append(norm)
     if not cleaned:
         raise ValueError("target_paths must include at least one non-empty relative path")
+    return tuple(cleaned)
+
+
+def _validate_context_paths(context_paths: tuple[str, ...]) -> tuple[str, ...]:
+    """Normalize optional read-only context paths and fail closed on absolute or parent-escaping entries."""
+    cleaned: list[str] = []
+    for raw in context_paths:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if text.startswith("/") or text.startswith("\\") or (len(text) >= 2 and text[1] == ":"):
+            raise ValueError(f"context_paths must be repository-relative, got {text!r}")
+        raw_parts = text.replace("\\", "/").split("/")
+        if ".." in raw_parts:
+            raise ValueError(f"context_paths contains unsafe traversal path {text!r}")
+        norm = normalize_path(text)
+        parts = Path(norm).parts
+        if not norm or norm == "." or ".." in parts:
+            raise ValueError(f"context_paths contains unsafe traversal path {text!r}")
+        if norm not in cleaned:
+            cleaned.append(norm)
     return tuple(cleaned)
 
 
@@ -414,6 +436,7 @@ class LocalWorktreeCodingBackend:
         self._assert_repo_allowed(repo)
         safe_targets = _validate_target_paths(request.target_paths)
         safe_ops = _validate_target_operations(request.target_operations)
+        safe_context_paths = _validate_context_paths(request.context_paths)
         allowed_delete_paths = {p for p, op in safe_ops if op in {"delete", "rename_from"}}
         required_op_paths = tuple(p for p, op in safe_ops if op in {"create", "modify", "rename_to"})
         goal_id = new_id("dots_code")
@@ -489,6 +512,8 @@ class LocalWorktreeCodingBackend:
                     base_commit=sandbox.base_commit,
                     attempt=attempt,
                     revision_feedback=revision_feedback,
+                    read_only_paths=safe_context_paths,
+                    test_command=request.test_command,
                 )
                 worker_budget = getattr(worker, "budget", None)
                 scope_cm = worker_budget.step_scope(ctx.step_id, attempt) if isinstance(worker_budget, TokenBudget) else nullcontext()
@@ -496,7 +521,11 @@ class LocalWorktreeCodingBackend:
                     outcome = worker.implement(sandbox, ctx)
                 total_tokens += int(outcome.tokens_used)
                 if not outcome.ok:
-                    err = outcome.error or outcome.execution_log or "worker failed"
+                    detail = (outcome.execution_log or "").strip()
+                    if outcome.error and detail and detail != outcome.error:
+                        err = f"{outcome.error}: {detail[:1200]}"
+                    else:
+                        err = outcome.error or detail or "worker failed"
                     notes.append(f"attempt {attempt}: {err}")
                     revision_feedback = err
                     if outcome.error == "model_budget_exceeded":
@@ -758,6 +787,7 @@ class RemoteDaedalusCodingBackend:
                 "goal": request.goal,
                 "target_paths": list(request.target_paths),
                 "target_operations": [{"path": p, "operation": op} for p, op in request.target_operations],
+                "context_paths": list(request.context_paths),
                 "test_command": request.test_command,
                 "plan_only": request.plan_only,
                 "max_attempts": request.max_attempts,
@@ -839,6 +869,7 @@ def register_coding_repo_tool(
             goal=str(args["goal"]).strip(),
             target_paths=tuple(str(p).strip() for p in args["target_paths"] if str(p).strip()),
             target_operations=parsed_ops,
+            context_paths=tuple(str(p).strip() for p in (args.get("context_paths") or ()) if str(p).strip()),
             test_command=str(args.get("test_command", "")).strip(),
             plan_only=bool(args.get("plan_only", False)),
             max_attempts=int(args.get("max_attempts", 2) or 2),
@@ -868,6 +899,14 @@ def register_coding_repo_tool(
                         "type": "array",
                         "minItems": 1,
                         "items": {"type": "string", "minLength": 1},
+                    },
+                    "context_paths": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "description": (
+                            "Optional read-only repo-relative files (e.g. tests or interfaces) "
+                            "shown to the coding worker without granting write access."
+                        ),
                     },
                     "target_operations": {
                         "type": "array",

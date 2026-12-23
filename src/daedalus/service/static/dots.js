@@ -500,12 +500,20 @@
             (Array.isArray(lastRun.output_paths) && lastRun.output_paths.length
               ? "<span>产物：" + esc(lastRun.output_paths.join("、")) + "</span>"
               : "") + "</div>"; }
+        var webhookHtml = "";
+        var webhookActions = "";
+        if (t.kind === "webhook") {
+          var whPath = t.webhook_path || ("/api/dots/triggers/" + encodeURIComponent(t.trigger_id) + "/webhook");
+          var hasSec = Boolean(t.webhook_secret_configured);
+          webhookHtml = '<div class="dots-kv"><span class="mono">POST ' + esc(whPath) + "</span>" + (hasSec ? '<span class="dots-pill ok">🔐 已启用签名校验</span>' : '<span class="dots-pill warn">无独立签名密钥</span>') + "</div>";
+          webhookActions = '<button type="button" class="wings-btn ghost small" data-webhook-copy="' + esc(whPath) + '">📋 复制地址</button>' + (!hasSec ? '<button type="button" class="wings-btn ghost small" data-webhook-test="' + esc(t.trigger_id) + '">⚡ 测试点火</button>' : "");
+        }
         return ('<article class="dots-card" data-trigger-id="' + esc(t.trigger_id) + '" data-template-id="' + esc(plan.template_id || "custom") + '">' + '<div class="dots-card-head"><strong>' + esc(titleText) +
           '</strong><span class="dots-pill ' + (t.enabled ? "ok" : "neutral") + '">' + (t.enabled ? "运行中" : "已暂停") +
           "</span></div>" + '<div class="dots-kv"><span>' + esc(kindBadge) + "</span><span>时区：" + esc(tzText) +
-          "</span><span>今日已执行 " + esc(t.fires_today || 0) + " / " + esc(t.max_fires_per_day || 24) + " 次</span></div>" + (plan.task_goal || plan.output_path
+          "</span><span>今日已执行 " + esc(t.fires_today || 0) + " / " + esc(t.max_fires_per_day || 24) + " 次</span></div>" + webhookHtml + (plan.task_goal || plan.output_path
             ? '<div class="dots-kv">' + (plan.task_goal ? "<span>目标：" + esc(plan.task_goal) + "</span>" : "") + (plan.output_path ? "<span>输出：" + esc(plan.output_path) + "</span>" : "") + "</div>"
-            : "") + receiptHtml + '<div class="dots-card-actions">' + '<button type="button" class="wings-btn ghost small" data-trigger-toggle="' + esc(t.trigger_id) +
+            : "") + receiptHtml + '<div class="dots-card-actions">' + webhookActions + '<button type="button" class="wings-btn ghost small" data-trigger-toggle="' + esc(t.trigger_id) +
           '" data-next-enabled="' + (t.enabled ? "false" : "true") + '">' + (t.enabled ? "暂停一下" : "重新开启") + "</button></div></article>"); }).join(""); }
   function renderBriefKpis(digest) { if (!digest) return '<div class="dots-empty">暂无简报数据。</div>';
     var bands = digest.memory_bands || {};
@@ -1123,6 +1131,8 @@
     var elPreviewWrap = document.getElementById("wings-file-preview-wrap");
     var elPreviewName = document.getElementById("wings-file-preview-name");
     var elPreview = document.getElementById("wings-file-preview");
+    var elFileHistoryBtn = document.getElementById("wings-file-history-btn");
+    var elFileHistoryBox = document.getElementById("wings-file-history-box");
     var elComposerStatus = document.getElementById("dots-composer-status");
     var elPruneBanner = document.getElementById("dots-mem-prune-banner");
     var elTriggersList = document.getElementById("wings-triggers-list");
@@ -1436,9 +1446,26 @@
       inputBox.style.height = "auto";
       inputBox.style.height = Math.min(140, Math.max(36, inputBox.scrollHeight)) + "px"; }
     if (inputBox) { inputBox.addEventListener("input", autoResizeInput); }
+    function syncTriggerKindFormUI() {
+      var kindEl = document.getElementById("wings-trg-kind");
+      var specEl = document.getElementById("wings-trg-spec");
+      var secRow = document.getElementById("wings-trg-secret-row");
+      if (!kindEl) return;
+      var k = kindEl.value;
+      if (secRow) secRow.hidden = k !== "webhook";
+      if (specEl) {
+        if (k === "webhook") specEl.placeholder = "如 github_ci_failed 或 alert_webhook";
+        else if (k === "interval") specEl.placeholder = "如 30m 或 1h";
+        else if (k === "file_watch") specEl.placeholder = "如 /path/to/dir:*";
+        else specEl.placeholder = "如 0 17 * * 5";
+      }
+    }
+    var trgKindSelect = document.getElementById("wings-trg-kind");
+    if (trgKindSelect) { trgKindSelect.addEventListener("change", syncTriggerKindFormUI); syncTriggerKindFormUI(); }
     document.querySelectorAll("[data-schedule-preset]").forEach(function (btn) { btn.addEventListener("click", function () { var parts = (btn.dataset.schedulePreset || "").split("|");
         if (parts.length === 2) { document.getElementById("wings-trg-kind").value = parts[0];
-          document.getElementById("wings-trg-spec").value = parts[1]; } }); });
+          document.getElementById("wings-trg-spec").value = parts[1];
+          syncTriggerKindFormUI(); } }); });
     function refreshModelStatus() { return api("/api/model").then(function (data) { var dot = document.getElementById("wings-model-dot");
           var lbl = document.getElementById("wings-model-label");
           var activeBox = document.getElementById("wings-model-active-box");
@@ -1928,6 +1955,27 @@
     function refreshWorkspaceFiles(missionId) { if (!missionId) return Promise.resolve();
       return api("/api/dots/missions/" + encodeURIComponent(missionId) + "/files").then(function (data) {
           elFilesList.innerHTML = renderWorkspaceFiles(data.files || [], state.activeFilePath); }).catch(function () { elFilesList.innerHTML = '<div class="dots-empty">无法读取工作区文件列表。</div>'; }); }
+    function refreshFileSnapshots(missionId, relPath) {
+      if (!elFileHistoryBtn || !elFileHistoryBox) return;
+      elFileHistoryBtn.hidden = true;
+      elFileHistoryBox.hidden = true;
+      elFileHistoryBox.innerHTML = "";
+      if (!missionId || !relPath) return;
+      api("/api/dots/missions/" + encodeURIComponent(missionId) + "/snapshots?path=" + encodeURIComponent(relPath) + "&limit=20").then(function (res) {
+        if (state.activeMissionId !== missionId || state.activeFilePath !== relPath) return;
+        var snaps = (res && res.snapshots) || [];
+        if (!snaps.length) return;
+        elFileHistoryBtn.hidden = false;
+        elFileHistoryBtn.textContent = "🕘 历史版本 (" + snaps.length + ")";
+        elFileHistoryBox.innerHTML = snaps.map(function (s) {
+          var ts = String(s.created_at || "").replace("T", " ").replace("Z", "") || "历史快照";
+          var desc = s.existed ? "回退到写入前内容" : "删除此新建文件（写入前不存在）";
+          return ('<div class="dots-card"><div class="dots-card-head"><span class="mono">' + esc(s.snapshot_id) + '</span><span class="wings-sub">' + esc(ts) +
+            '</span></div><div class="dots-card-actions"><span class="wings-sub">' + esc(desc) +
+            '</span><button type="button" class="wings-btn ghost small" data-rollback-snap="' + esc(s.snapshot_id) + '">↩️ 恢复此版本</button></div></div>');
+        }).join("");
+      }).catch(function () {});
+    }
     function openWorkspaceFile(relPath) { if (!state.activeMissionId || !relPath) return;
       state.activeFilePath = relPath;
       api("/api/dots/missions/" + encodeURIComponent(state.activeMissionId) + "/file?path=" + encodeURIComponent(relPath)).then(function (data) { state.activeFileContent = data.content || "";
@@ -1939,8 +1987,11 @@
           if (data.binary) { elPreview.innerHTML = '<div class="dots-empty">二进制文件，暂不支持文本预览。</div>'; } else if (data.is_markdown) { elPreview.innerHTML = renderMd(data.content || ""); } else {
             elPreview.innerHTML = '<pre class="wings-step-pre">' + esc(data.content || "") + "</pre>"; }
           if (elPreviewWrap && typeof elPreviewWrap.scrollIntoView === "function") { elPreviewWrap.scrollIntoView({ block: "nearest" }); }
-          refreshWorkspaceFiles(state.activeMissionId); }).catch(function (err) { elPreviewWrap.hidden = false;
+          refreshWorkspaceFiles(state.activeMissionId);
+          refreshFileSnapshots(state.activeMissionId, data.path || relPath); }).catch(function (err) { elPreviewWrap.hidden = false;
           elPreviewName.textContent = relPath;
+          if (elFileHistoryBtn) elFileHistoryBtn.hidden = true;
+          if (elFileHistoryBox) elFileHistoryBox.hidden = true;
           elPreview.innerHTML = '<div class="dots-empty">读取失败：' + esc(err.message) + "</div>"; }); }
     function syncTriggerMissionSelect() { var sel = document.getElementById("wings-trg-mission");
       if (!sel) return;
@@ -2524,6 +2575,28 @@
     document.getElementById("wings-file-copy").addEventListener("click", function (ev) { copyToClipboard(state.activeFileContent, ev.currentTarget); });
     document.getElementById("wings-file-download").addEventListener("click", function () { var name = state.activeFilePath.split("/").pop() || "artifact.md";
       triggerDownload(name, state.activeFileContent); });
+    if (elFileHistoryBtn && elFileHistoryBox) {
+      elFileHistoryBtn.addEventListener("click", function () { elFileHistoryBox.hidden = !elFileHistoryBox.hidden; });
+      elFileHistoryBox.addEventListener("click", function (ev) {
+        var rbBtn = ev.target.closest("[data-rollback-snap]");
+        if (!rbBtn || !state.activeMissionId) return;
+        var snapId = rbBtn.dataset.rollbackSnap;
+        if (!snapId) return;
+        rbBtn.disabled = true;
+        api("/api/dots/missions/" + encodeURIComponent(state.activeMissionId) + "/snapshots/" + encodeURIComponent(snapId) + "/rollback", {
+          method: "POST",
+          body: JSON.stringify({ actor: "owner" }),
+        }).then(function (res) {
+          elComposerStatus.textContent = "已回滚文件 " + (res.path || state.activeFilePath) + "（已自动保留撤销快照 " + (res.undo_snapshot_id || "") + "）";
+          if (res.existed_before && res.path) { openWorkspaceFile(res.path); } else {
+            elPreviewWrap.hidden = true;
+            refreshWorkspaceFiles(state.activeMissionId);
+          }
+        }).catch(function (err) {
+          elComposerStatus.textContent = "回滚失败：" + err.message;
+        }).finally(function () { rbBtn.disabled = false; });
+      });
+    }
     document.getElementById("dots-refresh-approvals").addEventListener("click", refreshApprovals);
     elApprovals.addEventListener("click", function (ev) { var apprBtn = ev.target.closest("[data-approve-id]");
       if (apprBtn) { var card = apprBtn.closest(".dots-card");
@@ -2595,10 +2668,18 @@
     trgForm.addEventListener("submit", function (ev) { ev.preventDefault();
       var mid = document.getElementById("wings-trg-mission").value;
       if (!mid) return;
-      api("/api/dots/triggers", { method: "POST", body: JSON.stringify({ mission_id: mid, kind: document.getElementById("wings-trg-kind").value,
-          schedule_or_pattern: document.getElementById("wings-trg-spec").value.trim(), max_fires_per_day: Number(document.getElementById("wings-trg-max").value || 12), actor: "owner", }), })
-        .then(function () { trgForm.reset();
+      var kindVal = document.getElementById("wings-trg-kind").value;
+      var reqSecEl = document.getElementById("wings-trg-require-secret");
+      var requireSecret = kindVal === "webhook" && Boolean(reqSecEl && reqSecEl.checked);
+      api("/api/dots/triggers", { method: "POST", body: JSON.stringify({ mission_id: mid, kind: kindVal,
+          schedule_or_pattern: document.getElementById("wings-trg-spec").value.trim(), max_fires_per_day: Number(document.getElementById("wings-trg-max").value || 12), require_secret: requireSecret, actor: "owner", }), })
+        .then(function (res) { trgForm.reset();
+          syncTriggerKindFormUI();
           trgForm.hidden = true;
+          if (res && res.webhook_secret) {
+            elTickBanner.hidden = false;
+            elTickBanner.textContent = "Webhook 已创建！独立密钥仅展示这一次，请立即复制保存：X-Webhook-Secret: " + res.webhook_secret + " · 接口：" + ((res.trigger && res.trigger.webhook_path) || "");
+          }
           refreshTriggers(); }).catch(function (err) { elTickBanner.hidden = false;
           elTickBanner.textContent = "创建失败：" + err.message; }); });
     document.getElementById("wings-trigger-tick-btn").addEventListener("click", function () { api("/api/dots/triggers/tick", { method: "POST" }).then(function (res) { var list = res.decisions || [];
@@ -2606,7 +2687,31 @@
         elTickBanner.hidden = false;
         elTickBanner.textContent = "巡检完成：共评估 " + list.length + " 项计划，唤醒 " + fired + " 项。";
         refreshTriggers(); }); });
-    elTriggersList.addEventListener("click", function (ev) { var btn = ev.target.closest("[data-trigger-toggle]");
+    elTriggersList.addEventListener("click", function (ev) {
+      var copyWh = ev.target.closest("[data-webhook-copy]");
+      if (copyWh) {
+        var fullUrl = (window.location && window.location.origin ? window.location.origin : "") + copyWh.dataset.webhookCopy;
+        copyToClipboard(fullUrl, copyWh);
+        return;
+      }
+      var testWh = ev.target.closest("[data-webhook-test]");
+      if (testWh) {
+        testWh.disabled = true;
+        api("/api/dots/triggers/" + encodeURIComponent(testWh.dataset.webhookTest) + "/webhook", {
+          method: "POST",
+          body: JSON.stringify({ payload: { source: "workbench_test", at: new Date().toISOString() }, dedup_key: "ui_test_" + Date.now() }),
+        }).then(function (res) {
+          elTickBanner.hidden = false;
+          var dec = (res && res.decision) || {};
+          elTickBanner.textContent = dec.fired ? "Webhook 测试点火成功，已唤醒对应任务。" : ("未点火：" + (dec.reason || "已跳过"));
+          refreshTriggers();
+        }).catch(function (err) {
+          elTickBanner.hidden = false;
+          elTickBanner.textContent = "Webhook 测试失败：" + err.message;
+        }).finally(function () { testWh.disabled = false; });
+        return;
+      }
+      var btn = ev.target.closest("[data-trigger-toggle]");
       if (!btn) return;
       api("/api/dots/triggers/" + encodeURIComponent(btn.dataset.triggerToggle) + "/toggle", { method: "POST",
         body: JSON.stringify({ enabled: btn.dataset.nextEnabled === "true" }), }).then(refreshTriggers); });

@@ -43,6 +43,7 @@ from daedalus.harness.handoff import (
     merge_progress_artifact,
 )
 from daedalus.harness.memory import PersonalMemoryStore
+from daedalus.harness.policy import PolicyVerdict
 from daedalus.harness.tools.registry import ToolExecutor
 from daedalus.infrastructure.redact import redact_text
 from daedalus.model.base import Completion, Message, ModelClient, TokenBudget
@@ -78,6 +79,7 @@ class LoopConfig:
     auto_recall_memory: bool = True
     auto_record_episodic: bool = True
     auto_clear_working_memory: bool = True
+    sandbox_summary: str = ""
 
 
 _THINKING_GUIDANCE: dict[str, str] = {
@@ -138,6 +140,7 @@ def build_effort_loop_config(
             auto_recall_memory=src.auto_recall_memory,
             auto_record_episodic=src.auto_record_episodic,
             auto_clear_working_memory=src.auto_clear_working_memory,
+            sandbox_summary=src.sandbox_summary,
         )
     if effort == "high":
         return LoopConfig(
@@ -159,6 +162,7 @@ def build_effort_loop_config(
             auto_recall_memory=src.auto_recall_memory,
             auto_record_episodic=src.auto_record_episodic,
             auto_clear_working_memory=src.auto_clear_working_memory,
+            sandbox_summary=src.sandbox_summary,
         )
     return LoopConfig(
         max_turns=src.max_turns,
@@ -179,6 +183,7 @@ def build_effort_loop_config(
         auto_recall_memory=src.auto_recall_memory,
         auto_record_episodic=src.auto_record_episodic,
         auto_clear_working_memory=src.auto_clear_working_memory,
+        sandbox_summary=src.sandbox_summary,
     )
 
 
@@ -545,7 +550,10 @@ class AgentLoop:
                     reason=redact_text(str(mem_err))[:240],
                 )
 
-        sections.append("=== COLD START HANDOFF ===\n" + bundle.render_system_brief())
+        sections.append(
+            "=== COLD START HANDOFF ===\n"
+            + bundle.render_system_brief(sandbox_summary=self.config.sandbox_summary)
+        )
         if recalled_block:
             sections.append(recalled_block)
 
@@ -1141,6 +1149,54 @@ class AgentLoop:
                         stop_reason = ext_rs_t
                         externally_stopped = True
                         break
+                    if parked_for_approval:
+                        # A prior call in this same turn already parked for human approval.
+                        # Never execute subsequent side-effect or read calls prematurely; only
+                        # park additional independent approval-required calls into the outbox so
+                        # parallel L2/L3 proposals are never silently dropped, and explicitly
+                        # record any other trailing calls as deferred.
+                        reg_entry = self.executor.registry.get(call.tool_name)
+                        sub_needs_approval = False
+                        if reg_entry is not None:
+                            sub_dec = self.executor.policy.evaluate(
+                                reg_entry.spec,
+                                call,
+                                active_constraints,
+                                session_tainted=session_tainted,
+                            )
+                            sub_needs_approval = sub_dec.verdict is PolicyVerdict.REQUIRE_APPROVAL and sub_dec.requires_approval
+                        if not sub_needs_approval:
+                            deferred_obs = {
+                                "call_id": call.call_id,
+                                "tool_name": call.tool_name,
+                                "ok": False,
+                                "output": "",
+                                "error": "deferred_behind_pending_approval",
+                                "tainted": session_tainted,
+                                "blob_sha256": "",
+                                "snapshot_id": "",
+                                "truncated": False,
+                                "deferred": True,
+                            }
+                            turn_obs_logs.append(deferred_obs)
+                            self._emit(
+                                "tool_call_deferred",
+                                mission_id=mission_id,
+                                session_id=session.session_id,
+                                turn=turn,
+                                call_id=call.call_id,
+                                tool_name=call.tool_name,
+                                reason="prior_call_parked_for_approval",
+                            )
+                            current_progress = merge_progress_artifact(
+                                current_progress,
+                                mission_id=mission_id,
+                                session_id=session.session_id,
+                                constraints_digest=active_constraints.digest(),
+                                pending_items=(*current_progress.pending_items, f"deferred_tool:{call.tool_name}"),
+                                open_blockers=current_progress.open_blockers,
+                            )
+                            continue
                     call_path = ""
                     for pk in ("path", "source_path", "file_path"):
                         pval = call.arguments.get(pk)
@@ -1236,7 +1292,7 @@ class AgentLoop:
                             risk_level=str((res.extra.get("policy") or {}).get("risk_level", "")),
                             tainted=session_tainted,
                         )
-                        break
+                        continue
 
                     if res.ok:
                         any_succeeded = True

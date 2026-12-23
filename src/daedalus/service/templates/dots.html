@@ -500,10 +500,12 @@
             <strong id="wings-file-preview-name" class="mono"></strong>
             <div class="dots-toolbar-btns">
               <a id="wings-file-obsidian" class="wings-btn ghost small" href="#" hidden>Obsidian ↗</a>
+              <button type="button" id="wings-file-history-btn" class="wings-btn ghost small" hidden>🕘 历史版本</button>
               <button type="button" id="wings-file-copy" class="wings-btn ghost small">复制</button>
               <button type="button" id="wings-file-download" class="wings-btn primary small">下载</button>
             </div>
           </div>
+          <div id="wings-file-history-box" class="dots-card-stack" hidden></div>
           <div id="wings-file-preview" class="wings-file-preview"></div>
         </div>
       </div>
@@ -639,6 +641,7 @@
                   <button type="button" class="wings-chip-btn" data-schedule-preset="cron|0 9 * * 1-5">☀️ 工作日早 9 点晨报</button>
                   <button type="button" class="wings-chip-btn" data-schedule-preset="cron|0 17 * * 5">📊 每周五 17 点周报</button>
                   <button type="button" class="wings-chip-btn" data-schedule-preset="interval|1h">⏱️ 每小时巡检</button>
+                  <button type="button" class="wings-chip-btn" data-schedule-preset="webhook|external_event">🔔 外部 Webhook</button>
                 </div>
                 <div class="wings-form-grid">
                   <label>
@@ -663,6 +666,10 @@
                     <input id="wings-trg-max" type="number" min="1" max="500" value="12" />
                   </label>
                 </div>
+                <label id="wings-trg-secret-row" class="wings-check-inline" hidden>
+                  <input id="wings-trg-require-secret" type="checkbox" checked />
+                  <span>🔐 启用独立签名密钥（调用需携带 <code>X-Webhook-Secret</code> 或 <code>X-Hub-Signature-256</code>）</span>
+                </label>
                 <div class="dots-form-actions">
                   <button type="submit" class="wings-btn primary small">保存规则</button>
                   <button type="button" id="wings-trigger-cancel" class="wings-btn ghost small">取消</button>

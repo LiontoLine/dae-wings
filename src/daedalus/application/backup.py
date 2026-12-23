@@ -249,6 +249,9 @@ def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
     dev_fp = root / ".service" / "mobile_devices.json"
     if dev_fp.is_file():
         extra_parts.append(f".service/mobile_devices.json:{_sha256_file(dev_fp)[:16]}")
+    wh_fp = root / ".service" / "webhook_secrets.json"
+    if wh_fp.is_file():
+        extra_parts.append(f".service/webhook_secrets.json:{_sha256_file(wh_fp)[:16]}")
     blobs_dir = root / "blobs"
     if blobs_dir.is_dir():
         blob_hasher = hashlib.sha256()
@@ -258,15 +261,16 @@ def _source_state(workspace: WorkspaceSettings) -> tuple[int, str, int, str]:
                 blob_count += 1
                 blob_hasher.update(f"{p.relative_to(blobs_dir).as_posix()}:{p.stat().st_size}\n".encode())
         extra_parts.append(f"blobs:{blob_count}:{blob_hasher.hexdigest()[:16]}")
-    pending_dir = root / ".dots_pending"
-    if pending_dir.is_dir():
-        pend_hasher = hashlib.sha256()
-        pend_count = 0
-        for p in sorted(pending_dir.iterdir()):
-            if p.is_file() and not p.is_symlink():
-                pend_count += 1
-                pend_hasher.update(f"{p.name}:{_sha256_file(p)}\n".encode())
-        extra_parts.append(f"pending:{pend_count}:{pend_hasher.hexdigest()[:16]}")
+    for label, dirname in (("pending", ".dots_pending"), ("snapshots", ".dots_snapshots")):
+        sub_dir = root / dirname
+        if sub_dir.is_dir():
+            sub_hasher = hashlib.sha256()
+            sub_count = 0
+            for p in sorted(sub_dir.iterdir()):
+                if p.is_file() and not p.is_symlink():
+                    sub_count += 1
+                    sub_hasher.update(f"{p.name}:{_sha256_file(p)}\n".encode())
+            extra_parts.append(f"{label}:{sub_count}:{sub_hasher.hexdigest()[:16]}")
     fingerprint = "|".join(extra_parts)
     return events, last_id, version, fingerprint
 
@@ -335,7 +339,20 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
         shutil.copy2(dev_file, dst)
         _chmod_private(dst, 0o600)
         recorded["mobile_devices"] = {"rel": ".service/mobile_devices.json", "bytes": dst.stat().st_size, "sha256": _sha256_file(dst)}
-    for key, rel in (("blobs", "blobs"), ("dots_pending", ".dots_pending")):
+    wh_file = root / ".service" / "webhook_secrets.json"
+    if wh_file.is_file():
+        try:
+            parsed_wh = json.loads(wh_file.read_text(encoding="utf-8") or "{}")
+            if not isinstance(parsed_wh, dict):
+                raise ValueError("webhook_secrets.json must be a JSON object")
+        except (OSError, ValueError) as err:
+            raise BackupError(f"webhook_secrets.json is corrupted and cannot be backed up: {err}", path=str(wh_file)) from err
+        dst_wh = comp_root / ".service" / "webhook_secrets.json"
+        dst_wh.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(wh_file, dst_wh)
+        _chmod_private(dst_wh, 0o600)
+        recorded["webhook_secrets"] = {"rel": ".service/webhook_secrets.json", "bytes": dst_wh.stat().st_size, "sha256": _sha256_file(dst_wh)}
+    for key, rel in (("blobs", "blobs"), ("dots_pending", ".dots_pending"), ("dots_snapshots", ".dots_snapshots")):
         dir_src = root / rel
         if dir_src.is_dir():
             dir_dst = comp_root / rel
@@ -365,7 +382,7 @@ def _verify_companions(snapshot_dir: Path) -> None:
         if not rel:
             continue
         expected = comp_root / rel
-        if key in {"blobs", "dots_pending"}:
+        if key in {"blobs", "dots_pending", "dots_snapshots"}:
             if not expected.is_dir():
                 raise BackupError(f"backup companion {key!r} declared in manifest is missing", path=str(expected))
             actual_checksums = _tree_checksums(expected)
@@ -409,6 +426,13 @@ def _verify_companions(snapshot_dir: Path) -> None:
                         raise ValueError("mobile_devices.json must be a JSON list")
                 except (OSError, ValueError) as err:
                     raise BackupError(f"backup companion 'mobile_devices' is corrupted JSON: {err}", path=str(expected)) from err
+            elif key == "webhook_secrets":
+                try:
+                    parsed_wh = json.loads(expected.read_text(encoding="utf-8") or "{}")
+                    if not isinstance(parsed_wh, dict):
+                        raise ValueError("webhook_secrets.json must be a JSON object")
+                except (OSError, ValueError) as err:
+                    raise BackupError(f"backup companion 'webhook_secrets' is corrupted JSON: {err}", path=str(expected)) from err
 
     if not comp_root.is_dir():
         return
@@ -558,7 +582,13 @@ def _stage_restore_bundle(
                 ]
             dev_dst.write_text(json.dumps(loaded_devs, ensure_ascii=False, indent=2), encoding="utf-8")
             _chmod_private(dev_dst, 0o600)
-        for rel in ("blobs", ".dots_pending"):
+        wh_src = comp_root / ".service" / "webhook_secrets.json"
+        if wh_src.is_file():
+            wh_dst = staging_root / ".service" / "webhook_secrets.json"
+            wh_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(wh_src, wh_dst)
+            _chmod_private(wh_dst, 0o600)
+        for rel in ("blobs", ".dots_pending", ".dots_snapshots"):
             dir_src = comp_root / rel
             if dir_src.is_dir():
                 shutil.copytree(dir_src, staging_root / rel, dirs_exist_ok=True, symlinks=False)
@@ -746,7 +776,16 @@ def _swap_staged_into_workspace(
                 dev_staged if dev_staged.is_file() else None,
             )
         )
-        for rel in ("blobs", ".dots_pending"):
+        wh_live = root / ".service" / "webhook_secrets.json"
+        wh_staged = staging_root / ".service" / "webhook_secrets.json"
+        plan.append(
+            (
+                wh_live,
+                wh_live.with_name(f"{wh_live.name}.replaced-{stamp}"),
+                wh_staged if wh_staged.is_file() else None,
+            )
+        )
+        for rel in ("blobs", ".dots_pending", ".dots_snapshots"):
             dir_live = root / rel
             dir_staged = staging_root / rel
             plan.append(

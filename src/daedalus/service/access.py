@@ -583,18 +583,22 @@ def install_access(app, settings):
             "/auth/setup",
         } or request.url.path.startswith("/static/")
         principal = guard.resolve_principal(request)
-        if not settings.service.auth_required and principal is None:
-            auth_hdr = (request.headers.get("authorization") or "").strip()
-            if not (auth_hdr.lower().startswith("bearer ") and auth_hdr[7:].strip().startswith("dwdev_")):
-                principal = AuthPrincipal(kind="operator", subject_id="local_operator")
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        has_device_bearer = auth_hdr.lower().startswith("bearer ") and auth_hdr[7:].strip().lower().startswith("dwdev_")
+        if not settings.service.auth_required and principal is None and not has_device_bearer:
+            principal = AuthPrincipal(kind="operator", subject_id="local_operator")
         request.state.principal = principal
         if settings.service.auth_required:
             if not request.client or not _allowed_peer(request.client.host):
                 return JSONResponse({"detail": "当前仅允许本机和私有局域网访问"}, status_code=403)
             if not public and principal is None:
+                if has_device_bearer:
+                    return JSONResponse({"detail": "invalid_or_revoked_device_token"}, status_code=401)
                 if request.method == "GET" and "text/html" in request.headers.get("accept", ""):
                     return RedirectResponse("/auth/login", status_code=303)
                 return JSONResponse({"detail": "authentication_required"}, status_code=401)
+        elif has_device_bearer and principal is None and not public:
+            return JSONResponse({"detail": "invalid_or_revoked_device_token"}, status_code=401)
         if principal is not None and principal.kind == "device" and request.url.path != "/healthz" and not request.url.path.startswith("/static/"):
             allowed_ep, req_cap = _device_endpoint_capability(request.method, request.url.path)
             if not allowed_ep:

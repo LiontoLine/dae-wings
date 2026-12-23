@@ -438,6 +438,114 @@ def _parse_agent_jsonl_summary(path: Path, *, now_ts: float) -> dict[str, Any] |
     }
 
 
+def _parse_generic_agent_file_summary(path: Path, *, now_ts: float) -> dict[str, Any] | None:
+    """Bounded read of generic `.json` or `.md` local agent session logs into a task summary."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    if stat.st_size < 12 or stat.st_size > 2_000_000:
+        return None
+    try:
+        raw = path.read_bytes()[:65_536]
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+
+    dt_local = datetime.fromtimestamp(stat.st_mtime).astimezone()
+    day_iso = dt_local.date().isoformat()
+    observed_at = dt_local.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    age_sec = max(0.0, now_ts - stat.st_mtime)
+
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        raw_title = str(obj.get("title") or obj.get("task") or obj.get("objective") or obj.get("prompt") or "").strip()
+        raw_summary = str(obj.get("summary") or obj.get("outcome") or obj.get("result") or obj.get("answer") or "").strip()
+        status_hint = str(obj.get("status") or obj.get("state") or "").strip().lower()
+        deliverables: list[str] = []
+        raw_delivs = obj.get("deliverables") or obj.get("files") or obj.get("artifacts") or ()
+        if isinstance(raw_delivs, list):
+            for d in raw_delivs[:8]:
+                s = str(d).strip()
+                if s:
+                    deliverables.append(Path(s).name or s)
+        if not raw_title and isinstance(obj.get("messages"), list):
+            for msg in obj["messages"]:
+                if isinstance(msg, dict) and str(msg.get("role") or "").lower() in {"user", "human"}:
+                    frags = _extract_text_fragments(msg)
+                    raw_title = _strip_prompt_noise(" ".join(frags))
+                    if raw_title:
+                        break
+        if not raw_summary and isinstance(obj.get("messages"), list):
+            for msg in reversed(obj["messages"]):
+                if isinstance(msg, dict) and str(msg.get("role") or "").lower() in {"assistant", "model"}:
+                    frags = _extract_text_fragments(msg)
+                    raw_summary = _strip_prompt_noise(" ".join(frags))
+                    if raw_summary:
+                        break
+        if not raw_title and not raw_summary and not deliverables:
+            return None
+        is_running = age_sec <= 240.0 and status_hint in {"running", "in_progress", "pending"}
+        title = _clean_snippet(raw_title or path.stem, 78)
+        summary = _clean_snippet(raw_summary or raw_title, 180)
+        outcome = (
+            f"进行中 · {summary[:80]}"
+            if is_running
+            else (
+                f"已完成 · 产出 {len(deliverables)} 项（{'、'.join(deliverables[:3])}）"
+                if deliverables
+                else (_clean_snippet(raw_summary, 90) or "已记录会话")
+            )
+        )
+        return {
+            "title": title,
+            "summary": summary,
+            "outcome": outcome,
+            "status": "running" if is_running else ("failed" if status_hint in {"failed", "error"} else "completed"),
+            "deliverables": deliverables,
+            "day_iso": day_iso,
+            "observed_at": observed_at,
+            "rel_hint": path.stem,
+        }
+
+    if suffix in {".md", ".markdown"}:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return None
+        heading = ""
+        body_lines: list[str] = []
+        for ln in lines:
+            if not heading and ln.startswith("#"):
+                heading = ln.lstrip("#").strip()
+            else:
+                body_lines.append(ln)
+            if len(body_lines) >= 4:
+                break
+        title = _clean_snippet(heading or path.stem, 78)
+        summary = _clean_snippet(" ".join(body_lines) or title, 180)
+        return {
+            "title": title,
+            "summary": summary,
+            "outcome": _clean_snippet(summary, 90) or "本地 Agent 笔记记录",
+            "status": "completed",
+            "deliverables": [path.name],
+            "day_iso": day_iso,
+            "observed_at": observed_at,
+            "rel_hint": path.stem,
+        }
+    return None
+
+
 class ActivityRadar:
     """Task- & deliverable-oriented capture store for Git & Local Agent sessions."""
 
@@ -1337,6 +1445,7 @@ class ActivityRadar:
                         continue
 
         candidates.sort(key=lambda pair: pair[0], reverse=True)
+        captured = 0
         for _mtime, jsonl_path in candidates[:40]:
             parsed = _parse_agent_jsonl_summary(jsonl_path, now_ts=now_ts)
             if parsed is None:
@@ -1359,5 +1468,59 @@ class ActivityRadar:
                 workspace_path=str(root),
                 day_iso=parsed["day_iso"],
                 observed_at=parsed["observed_at"],
+            )
+            captured += 1
+
+        if captured == 0 and agent_type in {"auto", "generic", "custom"}:
+            generic_candidates: list[tuple[float, Path]] = []
+            for dirpath, dirnames, filenames in os.walk(root):
+                rel_depth = len(Path(dirpath).relative_to(root).parts)
+                if rel_depth > 3:
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [
+                    d for d in dirnames if not d.startswith(".") and d not in {"node_modules", "__pycache__", ".git", ".venv"}
+                ]
+                for fname in filenames:
+                    low = fname.lower()
+                    if not (low.endswith(".json") or low.endswith(".md") or low.endswith(".markdown")):
+                        continue
+                    fpath = Path(dirpath) / fname
+                    try:
+                        st = fpath.stat()
+                        if st.st_mtime >= cutoff_ts and 12 <= st.st_size <= 2_000_000:
+                            generic_candidates.append((st.st_mtime, fpath))
+                    except OSError:
+                        continue
+            generic_candidates.sort(key=lambda pair: pair[0], reverse=True)
+            for _mtime, gpath in generic_candidates[:30]:
+                parsed = _parse_generic_agent_file_summary(gpath, now_ts=now_ts)
+                if parsed is None:
+                    continue
+                try:
+                    rel_id = gpath.relative_to(root).as_posix()
+                except ValueError:
+                    rel_id = gpath.name
+                self._upsert_item(
+                    item_id=f"agent:{src['source_id']}:{_short_hash(rel_id)}",
+                    source_id=src["source_id"],
+                    source_kind="local_agent",
+                    source_label=src["label"],
+                    status=parsed["status"],
+                    title=parsed["title"],
+                    summary=parsed["summary"],
+                    outcome=parsed["outcome"],
+                    deliverables=parsed["deliverables"],
+                    ref_id=parsed["rel_hint"],
+                    workspace_path=str(root),
+                    day_iso=parsed["day_iso"],
+                    observed_at=parsed["observed_at"],
+                )
+                captured += 1
+
+        if captured == 0:
+            return (
+                f"近 {max(1, lookback_days)} 天未发现可识别的 Agent 会话日志"
+                "（支持 Antigravity/Claude/Codex .jsonl 或通用 .json/.md 会话记录）"
             )
         return ""

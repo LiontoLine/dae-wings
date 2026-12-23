@@ -9,11 +9,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from daedalus.application.worker import WorkerContext, WorkerResult
-from daedalus.domain.pathglob import normalize_path
+from daedalus.domain.pathglob import matches_any, normalize_path
 from daedalus.errors import BoundaryViolation, ModelBudgetExceeded, ModelError, ModelTimeout, ModelUnavailable
 from daedalus.infrastructure.git_sandbox import GitSandbox
 from daedalus.model.base import Message, TokenBudget, budgeted_completion
-from daedalus.security.boundary import BoundaryGuard
+from daedalus.security.boundary import ALWAYS_DENIED_PATHS, BoundaryGuard
 from daedalus.security.outbound import assert_outbound_clean
 
 
@@ -38,7 +38,16 @@ class FileOp:
         if not path:
             raise ValueError("file op requires a path")
         if op == "replace":
-            old, new = raw.get("old_text"), raw.get("new_text")
+            old = raw.get("old_text")
+            if old is None:
+                old = raw.get("old")
+            if old is None:
+                old = raw.get("target")
+            new = raw.get("new_text")
+            if new is None:
+                new = raw.get("new")
+            if new is None:
+                new = raw.get("replacement")
             if not isinstance(old, str) or not old or not isinstance(new, str):
                 raise ValueError("replace requires nonempty old_text and string new_text")
             return FileOp(op=op, path=path, old_text=old, new_text=new)
@@ -194,8 +203,13 @@ class ScriptedWorker:
 
 
 _CODER_SYSTEM = (
-    "You are a bounded coding worker. Return a single JSON object with keys "
-    "'summary' (string) and 'ops' (list of {op: write|replace|delete, path, ...})."
+    "You are a bounded coding worker. Return ONLY a single valid JSON object (no markdown fences) "
+    "with keys 'summary' (string) and 'ops' (non-empty list of file operations). "
+    "Each item in 'ops' MUST use one of these exact schemas:\n"
+    '1. {"op": "replace", "path": "rel/file.py", "old_text": "exact unique text to match", "new_text": "replacement text"}\n'
+    '2. {"op": "write", "path": "rel/file.py", "content": "full UTF-8 file content"}\n'
+    '3. {"op": "delete", "path": "rel/file.py"}\n'
+    "Only modify files permitted by 'writable_paths'. Any 'read_only_files' are strictly for context and MUST NOT be edited."
 )
 
 
@@ -239,12 +253,36 @@ class ModelWorker:
             except BoundaryViolation:
                 continue
 
+        read_only_files: list[str] = []
+        seen_writable = {normalize_path(p) for p in existing_files}
+        for rel in context.read_only_paths[:8]:
+            if any(ch in rel for ch in "*?[]"):
+                continue
+            norm_ro = normalize_path(rel)
+            if not norm_ro or norm_ro in seen_writable or matches_any(ALWAYS_DENIED_PATHS, norm_ro):
+                continue
+            try:
+                p = _regular_edit_path(sandbox, rel)
+                if p.is_file():
+                    read_only_files.append(norm_ro)
+                    seen_writable.add(norm_ro)
+            except BoundaryViolation:
+                continue
+
         snapshots: dict[str, str] = {}
-        if existing_files and total_snapshot_chars > 0:
-            per_file_cap = min(12_000, total_snapshot_chars // len(existing_files))
+        read_only_snapshots: dict[str, str] = {}
+        writable_budget = int(total_snapshot_chars * 0.65) if (existing_files and read_only_files) else total_snapshot_chars
+        ro_budget = max(0, total_snapshot_chars - writable_budget) if read_only_files else 0
+        if existing_files and writable_budget > 0:
+            per_file_cap = min(12_000, writable_budget // len(existing_files))
             if per_file_cap >= 64:
                 for rel in existing_files:
                     snapshots[rel] = sandbox.read_file(rel)[:per_file_cap]
+        if read_only_files and ro_budget > 0:
+            per_ro_cap = min(8_000, ro_budget // len(read_only_files))
+            if per_ro_cap >= 64:
+                for rel in read_only_files:
+                    read_only_snapshots[rel] = sandbox.read_file(rel)[:per_ro_cap]
 
         payload_in: dict[str, Any] = {
             "objective": context.node.objective,
@@ -252,6 +290,10 @@ class ModelWorker:
             "writable_paths": list(context.writable_paths),
             "current_files": snapshots,
         }
+        if read_only_snapshots:
+            payload_in["read_only_files"] = read_only_snapshots
+        if context.test_command:
+            payload_in["test_command"] = context.test_command
         if feedback_text:
             payload_in["previous_failure"] = feedback_text
         prompt = json.dumps(payload_in, ensure_ascii=False)
@@ -276,6 +318,7 @@ class ModelWorker:
                 budget=self.budget,
                 estimated=estimated_prompt_tokens + max_out_tokens,
                 max_tokens=max_out_tokens,
+                response_format_json=True,
             )
         except (ModelError, ModelBudgetExceeded, ModelTimeout, ModelUnavailable) as error:
             budget_delta = max(0, int(self.budget.run_used) - used_before)

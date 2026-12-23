@@ -8,9 +8,12 @@ memory operations, and async channel notifications inside `src/daedalus/harness/
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -30,7 +33,7 @@ from daedalus.application.identity import (
 from daedalus.application.worker import CodingWorker
 from daedalus.domain.fsm import RUN_TERMINAL, RunState
 from daedalus.domain.ids import new_id, utc_now
-from daedalus.domain.spec import BoundarySpec, NetworkPolicy, RiskLevel
+from daedalus.domain.spec import BoundarySpec, MetaSpec, NetworkPolicy, RiskLevel
 from daedalus.errors import DaedalusError, ModelResponseIncomplete
 from daedalus.harness import share_service as _share_service
 from daedalus.harness import workspace_io as _ws_io
@@ -122,6 +125,7 @@ from daedalus.infrastructure import vector_index as _vector_index_mod
 from daedalus.infrastructure.blob_store import BlobRef, ContentAddressedBlobStore
 from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.infrastructure.redact import redact, redact_text
+from daedalus.infrastructure.sandbox.probe import DriverRegistry
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.infrastructure.vector_index import FastEmbedEncoder, SQLiteVectorIndex
 from daedalus.model.base import ModelClient
@@ -526,6 +530,9 @@ class DotsRuntime:
             self.allow_loopback_egress = bool(allow_loopback_egress)
         self._dns_resolver = dns_resolver
         self._pending_calls_dir = self.workspace_root / ".dots_pending"
+        self._snapshots_dir = self.workspace_root / ".dots_snapshots"
+        self._webhook_secrets_path = self.workspace_root / ".service" / "webhook_secrets.json"
+        self._archived_source_versions: set[tuple[str, str, str]] = set()
         self._missions_ws_root = self.workspace_root / "dots_missions"
         self._tool_plugins: list[ToolPluginRegistrar] = []
         self._linked_runs: dict[str, list[str]] = {}
@@ -828,6 +835,11 @@ class DotsRuntime:
             refs.update(ledger.all_blob_digests())
         if self._pending_calls_dir.is_dir():
             for p in self._pending_calls_dir.glob("*.json"):
+                with suppress(OSError):
+                    for match in _SHA256_HEX_RE.findall(p.read_text(encoding="utf-8", errors="ignore").lower()):
+                        refs.add(match)
+        if self._snapshots_dir.is_dir():
+            for p in self._snapshots_dir.glob("*.json"):
                 with suppress(OSError):
                     for match in _SHA256_HEX_RE.findall(p.read_text(encoding="utf-8", errors="ignore").lower()):
                         refs.add(match)
@@ -1173,6 +1185,84 @@ class DotsRuntime:
         safe_id = "".join(ch for ch in outbox_id if ch.isalnum() or ch in "_-")
         return self._pending_calls_dir / f"{safe_id}.json"
 
+    def _mission_snapshots_path(self, mission_id: str) -> Path:
+        safe_id = "".join(ch for ch in mission_id if ch.isalnum() or ch in "_-")
+        return self._snapshots_dir / f"{safe_id}.json"
+
+    def _sandbox_summary_for_mission(self, mission: MissionRecord, shell_boundary: BoundarySpec) -> str:
+        allowed = set(mission.constraints.allowed_tools)
+        if not ({"safe_shell", "coding_repo"} & allowed):
+            return ""
+        try:
+            choice = DriverRegistry.default().select(shell_boundary, requested=shell_boundary.isolation)
+            driver_name = choice.report.driver
+            if driver_name == "container":
+                image = getattr(choice.driver, "image", "") or os.environ.get("DAEDALUS_SANDBOX_IMAGE", "python:3.12-slim")
+                return (
+                    f"driver=container image={image} "
+                    "(isolated Linux container; host .venv unavailable; prefer stdlib unittest unless image provides pytest)"
+                )
+            return f"driver={driver_name}"
+        except Exception:  # noqa: BLE001
+            return ""
+
+    # ----------------------------------------------------- webhook secret store (operator-local, 0o600)
+    def _load_webhook_secrets(self) -> dict[str, str]:
+        path = self._webhook_secrets_path
+        if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8") or "{}")
+            return {str(k): str(v) for k, v in raw.items() if str(k).strip() and str(v).strip()} if isinstance(raw, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_webhook_secrets(self, mapping: dict[str, str]) -> None:
+        path = self._webhook_secrets_path
+        if path.parent.is_symlink() or path.is_symlink():
+            raise DotsRuntimeError("webhook secrets path cannot be a symlink")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_json(path, mapping)
+        if os.name == "posix":
+            with suppress(OSError):
+                os.chmod(path, 0o600)
+
+    def set_webhook_secret(self, trigger_id: str, secret: str = "") -> str:
+        self._ensure_workspace_writer_ownership()
+        tok = secret.strip() or f"whsec_{secrets.token_urlsafe(24)}"
+        with self._lock:
+            mapping = self._load_webhook_secrets()
+            mapping[str(trigger_id)] = tok
+            self._save_webhook_secrets(mapping)
+        return tok
+
+    def has_webhook_secret(self, trigger_id: str) -> bool:
+        with self._lock:
+            return str(trigger_id) in self._load_webhook_secrets()
+
+    def verify_webhook_request(
+        self,
+        trigger_id: str,
+        *,
+        raw_body: bytes,
+        secret_header: str = "",
+        signature_header: str = "",
+    ) -> bool:
+        with self._lock:
+            expected = self._load_webhook_secrets().get(str(trigger_id), "")
+        if not expected:
+            return True
+        if secret_header and hmac.compare_digest(secret_header.strip(), expected):
+            return True
+        sig_clean = signature_header.strip()
+        if sig_clean:
+            if sig_clean.lower().startswith("sha256="):
+                sig_clean = sig_clean[7:].strip()
+            expected_sig = hmac.new(expected.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+            if hmac.compare_digest(sig_clean.lower(), expected_sig.lower()):
+                return True
+        return False
+
     def _save_pending_call(
         self,
         outbox_id: str,
@@ -1477,12 +1567,22 @@ class DotsRuntime:
         )
 
         registry = ToolRegistry()
-        ledger = register_filesystem_tools(registry, workspace)
+        snap_ledger = SnapshotLedger(persist_path=self._mission_snapshots_path(mission.mission_id))
+
+        def _on_source_read(rel_path: str, text: str) -> None:
+            _ws_io.archive_workspace_source(self, mission.mission_id, rel_path, text)
+
+        ledger = register_filesystem_tools(
+            registry,
+            workspace,
+            snapshots=snap_ledger,
+            on_source_read=_on_source_read,
+        )
         with self._lock:
             self._snapshot_ledgers.append(ledger)
             if len(self._snapshot_ledgers) > 64:
                 del self._snapshot_ledgers[:-64]
-        register_source_tools(registry, workspace)
+        register_source_tools(registry, workspace, on_source_read=_on_source_read)
         shell_boundary = BoundarySpec(
             boundary_id="dots-shell-boundary",
             goal_id="dots-shell",
@@ -1603,12 +1703,17 @@ class DotsRuntime:
                     self._record_coding_run(mission.mission_id, rid)
             self.events.publish(mission.mission_id, etype, cleaned)
 
+        effective_config = config or LoopConfig()
+        sandbox_summary = effective_config.sandbox_summary or self._sandbox_summary_for_mission(mission, shell_boundary)
+        if sandbox_summary and sandbox_summary != effective_config.sandbox_summary:
+            effective_config = replace(effective_config, sandbox_summary=sandbox_summary)
+
         loop = AgentLoop(
             model=self._model_factory(),
             executor=executor,
             missions=self.missions,
             memory=self.memory,
-            config=config or LoopConfig(),
+            config=effective_config,
             on_event=_on_loop_event,
         )
         register_memory_tools(
@@ -2839,9 +2944,78 @@ class DotsRuntime:
 
     def list_sources(self, mission_id: str, *, max_files: int = 120) -> dict[str, Any]:
         root = _ws_io.mission_workspace_dir(self, mission_id)
+        idx = _ws_io.index_workspace_sources(root, include_drafts=False, max_files=max_files)
+        for item in idx.get("sources") or ():
+            rel = str(item.get("path") or "")
+            if not rel or item.get("role") == "draft":
+                continue
+            try:
+                p = (root / rel).resolve()
+                if p.is_relative_to(root) and p.is_file() and not p.is_symlink() and p.stat().st_size <= _ws_io.MAX_SOURCE_UPLOAD_BYTES:
+                    raw = p.read_bytes()
+                    if b"\x00" not in raw:
+                        _ws_io.archive_workspace_source(self, mission_id, rel, raw.decode("utf-8", errors="replace"))
+            except OSError:
+                continue
         return {
             "mission_id": mission_id,
-            **_ws_io.index_workspace_sources(root, include_drafts=False, max_files=max_files),
+            **idx,
+        }
+
+    def list_mission_snapshots(self, mission_id: str, *, rel_path: str = "", limit: int = 50) -> dict[str, Any]:
+        if self.missions.get_mission(mission_id) is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+        ledger = SnapshotLedger(persist_path=self._mission_snapshots_path(mission_id))
+        records = ledger.list_records(rel_path=rel_path, limit=limit)
+        return {
+            "mission_id": mission_id,
+            "path": rel_path,
+            "snapshots": [rec.to_dict() for rec in records],
+        }
+
+    def rollback_mission_snapshot(self, mission_id: str, snapshot_id: str, *, actor: str = "owner") -> dict[str, Any]:
+        self._ensure_workspace_writer_ownership()
+        mission = self.missions.get_mission(mission_id)
+        if mission is None:
+            raise DotsMissionNotFound(f"unknown mission {mission_id!r}")
+        ledger = SnapshotLedger(persist_path=self._mission_snapshots_path(mission_id))
+        snap = ledger.get(snapshot_id)
+        if snap is None:
+            raise DotsFileNotFound(f"unknown snapshot_id {snapshot_id!r} for mission {mission_id!r}")
+        meta = MetaSpec.default()
+        if meta.is_protected(snap.relative_path) or not meta.is_agent_writable(snap.relative_path):
+            raise DotsRuntimeError(f"snapshot path is protected and cannot be rolled back: {snap.relative_path!r}")
+        root = _ws_io.mission_workspace_dir(self, mission_id)
+        writable_globs = tuple(mission.constraints.writable_paths) if mission.constraints.writable_paths else ("**",)
+        ws = LocalDirWorkspace(root, blob_store=self.blob_store, writable_globs=writable_globs)
+        # Save a pre-rollback snapshot so the rollback itself remains reversible.
+        cur_path = ws.resolve_path(snap.relative_path, for_write=True)
+        pre_rollback_snap = ws._capture_snapshot(cur_path, snap.relative_path)
+        ws.rollback_snapshot(snap)
+        ledger.record(pre_rollback_snap)
+        self.events.publish(
+            mission_id,
+            "file_rolled_back",
+            {
+                "actor": actor,
+                "snapshot_id": snap.snapshot_id,
+                "path": snap.relative_path,
+                "existed_before": snap.existed,
+                "undo_snapshot_id": pre_rollback_snap.snapshot_id,
+            },
+            actor=actor,
+        )
+        file_view: dict[str, Any] | None = None
+        if snap.existed:
+            with suppress(DotsFileNotFound):
+                file_view = self.read_workspace_file(mission_id, snap.relative_path)
+        return {
+            "mission_id": mission_id,
+            "rolled_back": snap.snapshot_id,
+            "path": snap.relative_path,
+            "existed_before": snap.existed,
+            "undo_snapshot_id": pre_rollback_snap.snapshot_id,
+            "file": file_view,
         }
 
     def mount_shared_sources_to_mission(self, target_mission_id: str, share_ids: Sequence[str], *, actor: str = "owner") -> list[dict[str, Any]]:

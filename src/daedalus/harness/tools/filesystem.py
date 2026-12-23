@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from daedalus.domain.pathglob import matches_any, normalize_path
@@ -11,6 +15,7 @@ from daedalus.errors import BoundaryViolation
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.harness.workspace import ExecutionWorkspace, SnapshotRecord
+from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS
 
 
@@ -25,25 +30,84 @@ def _is_sensitive_path(relative_path: str, *, is_dir: bool = False) -> bool:
 
 
 class SnapshotLedger:
-    """In-memory index of pre-edit workspace snapshots for safe one-call rollback."""
+    """Durable (or in-memory) index of pre-edit workspace snapshots for safe cross-turn rollback."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, persist_path: Path | None = None, max_records: int = 200) -> None:
+        self._lock = threading.RLock()
+        self._persist_path = Path(persist_path).resolve() if persist_path is not None else None
+        self._max_records = max(16, int(max_records))
         self._records: dict[str, SnapshotRecord] = {}
+        self._load_from_disk()
+
+    def _load_from_disk(self) -> None:
+        if self._persist_path is None or not self._persist_path.is_file():
+            return
+        try:
+            raw = json.loads(self._persist_path.read_text(encoding="utf-8") or "[]")
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, list):
+            return
+        loaded: dict[str, SnapshotRecord] = {}
+        for item in raw[-self._max_records :]:
+            if not isinstance(item, dict):
+                continue
+            rec = SnapshotRecord.from_dict(item)
+            if rec.snapshot_id and rec.relative_path:
+                loaded[rec.snapshot_id] = rec
+        self._records = loaded
+
+    def _save_to_disk_locked(self) -> None:
+        if self._persist_path is None:
+            return
+        rows = [rec.to_dict() for rec in list(self._records.values())[-self._max_records :]]
+        self._persist_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(self._persist_path, rows)
 
     def record(self, snapshot: SnapshotRecord) -> None:
-        self._records[snapshot.snapshot_id] = snapshot
+        with self._lock:
+            self._load_from_disk()
+            self._records[snapshot.snapshot_id] = snapshot
+            if len(self._records) > self._max_records:
+                excess = len(self._records) - self._max_records
+                for old_key in list(self._records.keys())[:excess]:
+                    self._records.pop(old_key, None)
+            self._save_to_disk_locked()
 
     def get(self, snapshot_id: str) -> SnapshotRecord | None:
-        return self._records.get(snapshot_id)
+        with self._lock:
+            rec = self._records.get(snapshot_id)
+            if rec is None and self._persist_path is not None:
+                self._load_from_disk()
+                rec = self._records.get(snapshot_id)
+            return rec
 
     def list_ids(self) -> list[str]:
-        return list(self._records)
+        with self._lock:
+            if self._persist_path is not None:
+                self._load_from_disk()
+            return list(self._records)
+
+    def list_records(self, *, rel_path: str = "", limit: int = 50) -> list[SnapshotRecord]:
+        """Return newest-first undo snapshots, optionally filtered to one workspace-relative path."""
+        norm_filter = normalize_path(rel_path) if rel_path.strip() else ""
+        with self._lock:
+            if self._persist_path is not None:
+                self._load_from_disk()
+            items = list(reversed(self._records.values()))
+        if norm_filter:
+            items = [rec for rec in items if normalize_path(rec.relative_path) == norm_filter]
+        return items[: max(1, min(int(limit), 200))]
 
     def all_blob_digests(self) -> set[str]:
         """Return all SHA-256 blob digests currently pinned by live undo snapshots."""
+        with self._lock:
+            if self._persist_path is not None:
+                self._load_from_disk()
+            records = list(self._records.values())
         return {
             rec.previous_blob_sha256.strip().lower()
-            for rec in self._records.values()
+            for rec in records
             if rec.previous_blob_sha256 and len(rec.previous_blob_sha256.strip()) == 64
         }
 
@@ -54,6 +118,7 @@ def register_filesystem_tools(
     *,
     meta: MetaSpec | None = None,
     snapshots: SnapshotLedger | None = None,
+    on_source_read: Callable[[str, str], None] | None = None,
 ) -> SnapshotLedger:
     """Register `fs_read`, `fs_list`, `fs_write`, `fs_delete`, and `fs_rollback`."""
     ledger = snapshots if snapshots is not None else SnapshotLedger()
@@ -70,6 +135,15 @@ def register_filesystem_tools(
         path = str(args["path"])
         max_bytes = int(args.get("max_bytes", 128_000))
         content = workspace.read_text(path, max_bytes=max_bytes)
+        if on_source_read is not None and content:
+            norm = normalize_path(path)
+            if norm and not (norm.startswith("drafts/") or norm.startswith("reports/")):
+                with suppress(Exception):
+                    full_path = workspace.resolve_path(path, for_write=False)
+                    if full_path.is_file() and full_path.stat().st_size <= 512_000:
+                        raw = full_path.read_bytes()
+                        if b"\x00" not in raw:
+                            on_source_read(norm, raw.decode("utf-8", errors="replace"))
         return ToolResult(call_id="", tool_name="fs_read", ok=True, output=content)
 
     def _handle_list(args: dict[str, Any]) -> ToolResult:

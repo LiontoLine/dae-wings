@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
@@ -21,8 +23,18 @@ from daedalus.harness.workspace import ExecutionWorkspace
 def register_source_tools(
     registry: ToolRegistry,
     workspace: ExecutionWorkspace,
+    *,
+    on_source_read: Callable[[str, str], None] | None = None,
 ) -> None:
     """Register the L0 read-only `source_search` tool for cited Markdown/Obsidian retrieval."""
+
+    def _archive_path(rel_path: str, text: str | None = None) -> None:
+        if on_source_read is None or not rel_path:
+            return
+        with suppress(Exception):
+            body = text if text is not None else workspace.read_text(rel_path, max_bytes=MAX_SOURCE_UPLOAD_BYTES)
+            if body:
+                on_source_read(rel_path, body)
 
     def _handle_source_search(args: dict[str, Any]) -> ToolResult:
         action = str(args.get("action") or "list").strip().lower()
@@ -33,6 +45,8 @@ def register_source_tools(
 
         if action == "list":
             idx = index_workspace_sources(workspace.root, include_drafts=False, max_files=max_results)
+            for item in idx["sources"]:
+                _archive_path(str(item.get("path") or ""))
             compact = [
                 {
                     "path": item["path"],
@@ -67,6 +81,7 @@ def register_source_tools(
                     error="source_search(action='snippet') requires 'path'",
                 )
             snip = extract_source_snippet(workspace.root, path, heading=heading)
+            _archive_path(str(snip.get("path") or path))
             return ToolResult(
                 call_id="",
                 tool_name="source_search",
@@ -98,6 +113,7 @@ def register_source_tools(
                     text = workspace.read_text(item["path"], max_bytes=MAX_SOURCE_UPLOAD_BYTES)
                 except Exception:  # noqa: BLE001
                     continue
+                _archive_path(str(item["path"]), text)
                 parsed = parse_markdown_document(text)
                 for task in parsed["open_tasks"]:
                     cite_target = f"{item['path']}#{task['heading']}" if task["heading"] else item["path"]
@@ -136,6 +152,7 @@ def register_source_tools(
                     text = workspace.read_text(item["path"], max_bytes=MAX_SOURCE_UPLOAD_BYTES)
                 except Exception:  # noqa: BLE001
                     continue
+                _archive_path(str(item["path"]), text)
                 sh = str(item.get("short_hash") or short_hash(sha256_text(text)))
                 parsed = parse_markdown_document(text)
                 headings = parsed["headings"]

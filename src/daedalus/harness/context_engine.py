@@ -20,6 +20,7 @@ Solves five core long-horizon agent reliability problems deterministically:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -253,11 +254,21 @@ class EvidenceLedger:
             self.register_blob(blob_sha, tainted=tainted)
 
         if not ok:
-            target = str(args.get("path") or args.get("url") or args.get("query") or "")
-            label = f"{tool_name}({target})" if target else tool_name
+            target = str(
+                args.get("path")
+                or args.get("url")
+                or args.get("query")
+                or args.get("command")
+                or args.get("repo_path")
+                or ""
+            ).strip()
+            target_key = target[:40]
+            if len(target) > 40:
+                target_key = f"{target[:31]}:{hashlib.sha256(target.encode('utf-8')).hexdigest()[:8]}"
+            label = f"{tool_name}({target[:64]})" if target else tool_name
             self.add_entry(
                 EvidenceEntry(
-                    entry_id=f"err:{tool_name}:{target[:40]}",
+                    entry_id=f"err:{tool_name}:{target_key}",
                     kind="error",
                     label=label,
                     summary=_compact_one_line(raw_err or "execution failed", 180),
