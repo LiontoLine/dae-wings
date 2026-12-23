@@ -98,11 +98,14 @@ _PROCEDURAL_CUES = re.compile(
     re.IGNORECASE,
 )
 
+_FIRST_PERSON_RE = re.compile(r"(?:^|[，,；;：:\s])(?:我(?:们)?|本人|i\b|my\b|we\b)", re.IGNORECASE)
+
 _SEMANTIC_PROFILE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "profile.org",
         re.compile(
-            r"(?:我(?:现在|目前|已经|刚)?(?:在|属于|换到了?|转到了?|调到了?|加入了?)|刚转到)\s*[\u4e00-\u9fffA-Za-z0-9_\-]{2,24}(?:组|部门|团队|中心|事业部|BU|工作室)"
+            r"(?:我(?:现在|目前|已经|刚)?(?:在|属于|换到了?|转到了?|调到了?|加入了?)|刚转到)"
+            r"\s*[\u4e00-\u9fffA-Za-z0-9_\- ]{2,28}(?:组|部门|团队|中心|事业部|BU|工作室)"
         ),
     ),
     (
@@ -129,6 +132,21 @@ _SEMANTIC_PROFILE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "profile.project",
         re.compile(
             r"(?:我的主项目是|当前负责的项目是|我做的项目叫|正在推进的项目叫|my main project is)\s*[\u4e00-\u9fffA-Za-z0-9_\- ]{2,40}",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_OMITTED_SUBJECT_PROFILE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "profile.role",
+        re.compile(r"^(?:现在|目前|已经|刚)?(?:主要)?(?:负责|做)\s*[\u4e00-\u9fffA-Za-z0-9_\-、 ]{2,45}"),
+    ),
+    (
+        "profile.tools",
+        re.compile(
+            r"^(?:平时用|主要用|常用)\s*[^，,。！？\n]{0,20}"
+            r"(?:Obsidian|飞书|钉钉|企微|企业微信|Notion|Git|Word|Excel|Markdown|Cursor|VSCode)",
             re.IGNORECASE,
         ),
     ),
@@ -224,7 +242,8 @@ def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandida
 
         proc_parts: list[str] = []
         in_proc_span = False
-        for sub_raw in raw_subclauses:
+        has_first_person = bool(_FIRST_PERSON_RE.search(raw_clause))
+        for sub_idx, sub_raw in enumerate(raw_subclauses):
             if _is_question_clause(sub_raw):
                 in_proc_span = False
                 continue
@@ -243,6 +262,7 @@ def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandida
             # Durable personal/work background -> semantic (auto-saved & auto-evolved)
             if len(sub) < 4 or len(sub) > 160:
                 continue
+            matched_profile = False
             for profile_key, pattern in _SEMANTIC_PROFILE_PATTERNS:
                 if pattern.search(sub):
                     sig = (MemoryLayer.SEMANTIC.value, profile_key)
@@ -256,7 +276,23 @@ def classify_and_extract_candidates(user_message: str) -> list[AutoMemoryCandida
                                 reason=f"detected_{profile_key}",
                             )
                         )
+                    matched_profile = True
                     break
+            if not matched_profile and has_first_person and sub_idx > 0:
+                for profile_key, pattern in _OMITTED_SUBJECT_PROFILE_PATTERNS:
+                    if pattern.search(sub):
+                        sig = (MemoryLayer.SEMANTIC.value, profile_key)
+                        if sig not in seen_keys:
+                            seen_keys.add(sig)
+                            candidates.append(
+                                AutoMemoryCandidate(
+                                    layer=MemoryLayer.SEMANTIC,
+                                    memory_key=profile_key,
+                                    content=sub,
+                                    reason=f"detected_{profile_key}",
+                                )
+                            )
+                        break
 
         if proc_parts:
             proc_text = "，".join(proc_parts).strip()

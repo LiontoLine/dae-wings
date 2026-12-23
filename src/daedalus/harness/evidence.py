@@ -42,6 +42,17 @@ _DISALLOWED_SOURCE_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".jks",
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _TAG_RE = re.compile(r"(?:^|[\s,(（])#([A-Za-z0-9_\-\u4e00-\u9fff/]{1,40})")
 _TASK_RE = re.compile(r"^\s*[-*+]\s+\[([ xX])\]\s+(.+?)\s*$")
+_UNRESOLVED_MARKER_RE = re.compile(r"(?:未明确|待确认|待定|待明确|待补充|待拍板|\bTBD\b|\bTODO\b|\?\?\?)", re.IGNORECASE)
+_HAS_OWNER_RE = re.compile(
+    r"(?:负责人|责任人|跟进人|Owner)\s*[:：]\s*(?!未明确|待确认|待定|待明确|TBD|无\b|未知)[^\s，,）)》】;；]+",
+    re.IGNORECASE,
+)
+_HAS_DUE_RE = re.compile(
+    r"(?:(?:截止|日期|时间|Due|Deadline|DDL)\s*[:：]?\s*(?!未明确|待确认|待定|TBD)"
+    r"(?:(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}[日号]?|(?:本|下)?周[一二三四五六日天]|明天|后天|Q[1-4])"
+    r"|\b20\d{2}-\d{2}-\d{2}\b)",
+    re.IGNORECASE,
+)
 _BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?(.+?)\s*$")
 _CITE_RE = re.compile(r"\[(?:来源|Source)\s*[:：]\s*([^\]\n]{1,180})\]")
 _FACT_HEADING_HINTS = (
@@ -667,8 +678,13 @@ def audit_draft_evidence(
             conflicts.append({"line": line_no, "heading": current_heading, "text": stripped[:220]})
 
         task_match = _TASK_RE.match(line)
-        if (task_match and task_match.group(1) == " ") or "未明确" in stripped:
+        has_unresolved_marker = bool(_UNRESOLVED_MARKER_RE.search(stripped))
+        if has_unresolved_marker:
             unresolved_items.append({"line": line_no, "heading": current_heading, "text": stripped[:220]})
+        elif task_match and task_match.group(1) == " ":
+            has_complete_owner_due = bool(_HAS_OWNER_RE.search(stripped) and _HAS_DUE_RE.search(stripped))
+            if not has_complete_owner_due:
+                unresolved_items.append({"line": line_no, "heading": current_heading, "text": stripped[:220]})
 
         is_fact_section = any(hint in h_title.lower() for _lvl, h_title in heading_stack for hint in _FACT_HEADING_HINTS)
 

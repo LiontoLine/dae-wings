@@ -20,6 +20,31 @@ _NEGATION_OR_DONE_RE = re.compile(
     r"不用提醒|别提醒|如果|假如|假设)"
 )
 
+_AI_REQUEST_OR_PREF_RE = re.compile(
+    r"(?:请?帮我(?:把|整理|总结|列出|生成|写|起草|改写|更新|分析|对比|汇总|查|搜|抓取|翻译|解释|规划|看下|看看)|"
+    r"请(?:你)?(?:把|按|帮|根据|基于|用|帮我)|"
+    r"以后(?:我|所有|每次|默认|都)|"
+    r"默认(?:用|按|以)|"
+    r"不要超过)"
+)
+
+_USER_COMMITMENT_OVERRIDE_RE = re.compile(
+    r"(?:提醒我|别忘了|记得|务必|截止|前要|前交|前提交|前发|报销|开会|汇报|面试|预约|办理|携带|带上|要带|需要带|材料清单|准备材料|材料包括|材料有)"
+)
+
+_TODAY_ACTION_CUE_RE = re.compile(
+    r"(?:提醒我|别忘了|记得|务必|前|之前|截止|提交|交齐|交材料|交报告|报销|开会|汇报|面试|预约|办理|参加|发送|核对|要交|要发|要办|要开)"
+)
+
+_EXPLICIT_CHECKLIST_CUE_RE = re.compile(
+    r"(?:清单|材料包括|材料有|所需材料|必备材料|准备材料|携带|带上|要带|需要带|需准备|需要准备|需提供|需要提供)"
+)
+_BAD_CHECKLIST_TOKEN_RE = re.compile(
+    r"(?:/|\.md\b|\.txt\b|\.py\b|\.json\b|\.csv\b|"
+    r"^(?:把|将|让|请|但|如果|希望|然后|标注|落盘|更新|整理|总结|确认|讨论|查看|排查|处理|分析|修改|核对|评估|了解|研究|完成|继续|注意|考虑|去|先|再))",
+    re.IGNORECASE,
+)
+
 _CN_DIGIT = {
     "零": 0,
     "一": 1,
@@ -53,7 +78,11 @@ _TIME_EXPR = (
 _DEADLINE_WEEKDAY_RE = re.compile(rf"(?P<prefix>本|这|下)?周(?P<wd>[一二三四五六日天])\s*{_TIME_EXPR}\s*(?:前|之前|截止)?")
 _DEADLINE_REL_DAY_RE = re.compile(rf"(?P<day>今天|今日|明日|明天|后天)\s*{_TIME_EXPR}\s*(?:前|之前|截止)?")
 _DEADLINE_MONTH_DAY_RE = re.compile(rf"(?:(?P<year>\d{{4}})年)?(?P<month>\d{{1,2}})月(?P<day>\d{{1,2}})[日号]\s*{_TIME_EXPR}\s*(?:前|之前|截止)?")
-_CHECKLIST_CLAUSE_RE = re.compile(r"(?:需要|需准备|需提供|请准备|准备|携带|带上|附上|材料包括|材料有|清单|要带|需要带|要)[:：]?\s*([^\n。！？；]+)")
+_CHECKLIST_CLAUSE_RE = re.compile(
+    r"(?:(?<![不主纪概重必摘提])(?:需准备|需要准备|需提供|需要提供|请准备|准备材料|材料包括|材料有|所需材料|必备材料|携带|带上|附上|要带|需要带|清单(?:如下|包括|有|为)?)|"
+    r"(?<![不无])(?:准备|需要)(?=[：:]|\s*[\u4e00-\u9fffA-Za-z0-9]{1,12}[、,，和与及]))[:：]?\s*([^\n。！？；]+)"
+)
+_DEADLINE_NEED_ITEM_RE = re.compile(r"(?<![不无])(?:需要|准备)[:：]?\s*([^\n，,。！？；]{2,20})")
 _ACTION_TITLE_RE = re.compile(
     r"(?:请|记得|务必|要|需)?(?P<act>提交|交齐|交|完成|填报|办理|预约|参加|发送|核对|确认|报销|整理|开)"
     r"(?P<obj>[^\n，,。！？；:：]{1,28})"
@@ -193,16 +222,22 @@ def _extract_matches_in_clause(
     return deduped
 
 
-def extract_checklist(text: str) -> list[str]:
+def extract_checklist(text: str, *, allow_single_need: bool = False) -> list[str]:
     items: list[str] = []
-    for m in _CHECKLIST_CLAUSE_RE.finditer(text or ""):
-        chunk = m.group(1).strip()
-        chunk = re.sub(r"(?:即可|别忘了|请知悉|谢谢|等)$", "", chunk).strip()
-        for raw_part in re.split(r"[、,，+＋]|(?:\s+|[与及和])", chunk):
-            part = re.sub(r"^(?:准备|携带|带上|提供|一份|一张|两张)", "", raw_part).strip()
-            part = re.sub(r"(?:即可|等)$", "", part).strip()
-            if 2 <= len(part) <= 40 and part not in items:
-                items.append(part)
+    patterns = (_CHECKLIST_CLAUSE_RE, _DEADLINE_NEED_ITEM_RE) if allow_single_need else (_CHECKLIST_CLAUSE_RE,)
+    for pat in patterns:
+        for m in pat.finditer(text or ""):
+            chunk = m.group(1).strip()
+            chunk = re.sub(r"(?:即可|别忘了|请知悉|谢谢|等)$", "", chunk).strip()
+            for raw_part in re.split(r"[、,，+＋]|(?:\s+|[与及和])", chunk):
+                part = re.sub(r"^(?:准备|携带|带上|提供|一份|一张|两张)", "", raw_part).strip()
+                part = re.sub(r"(?:即可|等)$", "", part).strip()
+                if not (2 <= len(part) <= 24):
+                    continue
+                if _BAD_CHECKLIST_TOKEN_RE.search(part):
+                    continue
+                if part not in items:
+                    items.append(part)
     return items[:8]
 
 
@@ -251,6 +286,8 @@ def extract_commitment_candidates(
     for sent in sentences:
         if _NEGATION_OR_DONE_RE.search(sent):
             continue
+        if _AI_REQUEST_OR_PREF_RE.search(sent) and not _USER_COMMITMENT_OVERRIDE_RE.search(sent):
+            continue
         if PURE_QA_RE.search(sent) and not _ACTION_TITLE_RE.search(sent):
             matches = _extract_matches_in_clause(sent, now_dt=ref_now, tz=tz)
             if not matches:
@@ -258,11 +295,21 @@ def extract_commitment_candidates(
         else:
             matches = _extract_matches_in_clause(sent, now_dt=ref_now, tz=tz)
 
-        checklist = extract_checklist(sent)
+        # Drop casual "今天/今日..." mentions with no explicit clock time and no user-commitment verb.
+        filtered_matches: list[tuple[int, int, datetime, bool]] = []
+        for item in matches:
+            s_pos, e_pos, dt_utc, ambig = item
+            matched_txt = sent[s_pos:e_pos]
+            if ambig and matched_txt.startswith(("今天", "今日")) and not _TODAY_ACTION_CUE_RE.search(sent):
+                continue
+            filtered_matches.append(item)
+        matches = filtered_matches
+
         future_matches = [m for m in matches if m[2] > ref_now]
         if matches and not future_matches:
             # Explicit time(s) mentioned were strictly in the past (e.g. "本周一交过...") -> skip!
             continue
+        checklist = extract_checklist(sent, allow_single_need=bool(future_matches))
 
         if len(future_matches) > 1:
             # Multi-event sentence: preserve per-clause actions when distinct, or share tail context ("明天和周五各有一次会议").
@@ -311,7 +358,7 @@ def extract_commitment_candidates(
 
         due_dt = future_matches[0][2] if future_matches else None
         ambig = future_matches[0][3] if future_matches else False
-        if due_dt is None and not checklist:
+        if due_dt is None and (not checklist or (len(checklist) < 2 and not _EXPLICIT_CHECKLIST_CUE_RE.search(sent))):
             continue
         if PURE_QA_RE.search(sent) and due_dt is None:
             continue

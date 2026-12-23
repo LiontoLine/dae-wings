@@ -931,6 +931,12 @@ class ProactiveActionEngine:
             for prop in proposals[:1]:
                 key_pref = f"confirm_preference:{prop.memory_id}"
                 if not self.is_in_cooldown(key_pref, now_dt=eff_now):
+                    raw_key = str(prop.memory_key or "").strip()
+                    if not raw_key or raw_key.startswith("pref.auto."):
+                        snippet = " ".join(str(prop.content or "").split())
+                        card_title = f"记住偏好：{snippet[:20]}{'…' if len(snippet) > 20 else ''}" if snippet else "新发现的协作偏好"
+                    else:
+                        card_title = raw_key
                     suggestions.append(
                         (
                             70,
@@ -938,7 +944,7 @@ class ProactiveActionEngine:
                                 "action_key": key_pref,
                                 "action_type": "confirm_preference",
                                 "label": "确认记住这条偏好",
-                                "title": prop.memory_key or "个人偏好",
+                                "title": card_title,
                                 "summary": prop.content[:120],
                                 "payload": {
                                     "memory_id": prop.memory_id,

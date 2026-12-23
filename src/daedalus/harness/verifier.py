@@ -607,6 +607,8 @@ class PeriodicVerifier:
         claimed_paths: list[str] = list(expected_files)
         if artifact is not None:
             for match in extract_claimed_file_paths((*artifact.completed_items, *artifact.verified_facts)):
+                if match.startswith("sources/"):
+                    continue
                 if match not in claimed_paths:
                     claimed_paths.append(match)
 
@@ -675,7 +677,7 @@ class PeriodicVerifier:
                             drift_reasons.append(f"false completion claim: {detail}")
                             continue
                         verified_file_paths.append(rel)
-                        if audit is not None:
+                        if audit is not None and not rel.startswith("sources/"):
                             total_valid_cites += int(audit.get("cited_claims") or 0)
                             broken_n = len(audit.get("broken_citations") or ())
                             stale_n = len(audit.get("stale_citations") or ())

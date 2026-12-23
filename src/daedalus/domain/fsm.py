@@ -256,6 +256,7 @@ RUN_TRANSITIONS: dict[tuple[RunState, str], RunState] = {
     # explicit pause and event-wait states for long-running personal agent missions
     (RunState.PENDING, "RunPaused"): RunState.PAUSED,
     (RunState.RUNNING, "RunPaused"): RunState.PAUSED,
+    (RunState.AWAITING_APPROVAL, "RunPaused"): RunState.PAUSED,
     (RunState.WAITING_EVENT, "RunPaused"): RunState.PAUSED,
     (RunState.PAUSED, "RunResumed"): RunState.RUNNING,
     (RunState.PAUSED, "RunCancelled"): RunState.CANCELLED,

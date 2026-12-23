@@ -547,8 +547,12 @@ class ColdStartBundle:
             ),
             f"ALLOWED_TOOLS: {', '.join(c.allowed_tools) or '(any registered)'}",
         ]
+        if c.writable_paths:
+            lines.append(f"WRITABLE_PATHS: {', '.join(c.writable_paths)} (sources/ is always read-only)")
         if c.allowed_egress_domains:
             lines.append(f"ALLOWED_EGRESS: domains={', '.join(c.allowed_egress_domains)} methods={', '.join(c.allowed_egress_methods)}")
+        elif "web_fetch" in c.allowed_tools or "browser_browse" in c.allowed_tools:
+            lines.append("ALLOWED_EGRESS: (none configured — external web requests will be denied until operator adds allowed_egress_domains)")
         if self.remaining_daily_tokens is not None:
             lines.append(f"REMAINING_DAILY_TOKENS: {self.remaining_daily_tokens}")
         if self.inherited_taint:
@@ -1980,6 +1984,102 @@ class MissionManager:
                     "reason": reason[:240],
                 },
             )
+            return MissionRecord.from_row(
+                conn.execute(
+                    "SELECT * FROM missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+            )
+
+    def resolve_rejected_approval_blocker(
+        self,
+        mission_id: str,
+        *,
+        outbox_id: str,
+        actor: str = "owner",
+        reason: str = "approval_rejected",
+        transition_to_paused: bool = False,
+    ) -> MissionRecord | None:
+        """Clear a rejected outbox blocker from progress and optionally unstick AWAITING_APPROVAL -> PAUSED."""
+        now = utc_now()
+        clean_actor = str(actor or "owner").strip() or "owner"
+        prefix = f"awaiting_approval:{outbox_id}"
+        with self.store.transaction() as conn:
+            m_row = conn.execute(
+                "SELECT * FROM missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            if m_row is None:
+                return None
+            mission = MissionRecord.from_row(m_row)
+
+            # 1. Strip the rejected approval blocker from the latest session's persisted ProgressArtifact.
+            s_row = None
+            if mission.active_session_id:
+                s_row = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?",
+                    (mission.active_session_id,),
+                ).fetchone()
+            if s_row is None:
+                s_row = conn.execute(
+                    "SELECT * FROM sessions WHERE mission_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (mission_id,),
+                ).fetchone()
+            if s_row is not None:
+                sess = SessionRecord.from_row(s_row)
+                prog = self._load_last_valid_progress(conn, sess, expected_mission_id=mission_id)
+                if prog is not None and any(b == prefix or b.startswith(f"{prefix}:") for b in prog.open_blockers):
+                    new_blockers = tuple(b for b in prog.open_blockers if b != prefix and not b.startswith(f"{prefix}:"))
+                    updated_prog = ProgressArtifact(
+                        mission_id=prog.mission_id,
+                        session_id=sess.session_id,
+                        completed_items=prog.completed_items,
+                        pending_items=prog.pending_items,
+                        verified_facts=prog.verified_facts,
+                        open_blockers=new_blockers,
+                        constraints_digest=mission.constraints.digest(),
+                    )
+                    ref = self.blob_store.put_json(updated_prog.to_dict())
+                    self._record_blob_row(conn, ref, now)
+                    conn.execute(
+                        "UPDATE sessions SET progress_blob_sha256 = ?, updated_at = ? WHERE session_id = ?",
+                        (ref.sha256, now, sess.session_id),
+                    )
+                    self._append_session_event(
+                        session_id=sess.session_id,
+                        mission_id=mission_id,
+                        event_type="SessionHandoffRecorded",
+                        actor=clean_actor,
+                        payload={
+                            "progress_blob_sha256": ref.sha256,
+                            "cleared_blocker": prefix,
+                            "reason": reason[:240],
+                        },
+                    )
+
+            # 2. If no other approvals remain pending, transition AWAITING_APPROVAL -[RunPaused]-> PAUSED via FSM.
+            if transition_to_paused and mission.status is RunState.AWAITING_APPROVAL:
+                next_state = resolve_run_transition(mission.status, "RunPaused")
+                conn.execute(
+                    "UPDATE missions SET status = ?, updated_at = ? WHERE mission_id = ?",
+                    (next_state.value, now, mission_id),
+                )
+                if s_row is not None and str(s_row["status"]) == RunState.AWAITING_APPROVAL.value:
+                    conn.execute(
+                        "UPDATE sessions SET status = ?, finished_at = COALESCE(NULLIF(finished_at, ''), ?), updated_at = ? WHERE session_id = ?",
+                        (next_state.value, now, now, str(s_row["session_id"])),
+                    )
+                self._append_mission_event(
+                    mission_id=mission_id,
+                    execution_id=mission.active_session_id or mission_id,
+                    event_type="MissionPaused",
+                    actor=clean_actor,
+                    payload={
+                        "reason": reason[:240],
+                        "from_status": RunState.AWAITING_APPROVAL.value,
+                        "rejected_outbox_id": outbox_id,
+                    },
+                )
             return MissionRecord.from_row(
                 conn.execute(
                     "SELECT * FROM missions WHERE mission_id = ?",

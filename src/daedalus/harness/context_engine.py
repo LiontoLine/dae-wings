@@ -33,6 +33,9 @@ from daedalus.model.base import Message
 
 _CITE_TAG_RE = re.compile(r"\[来源:\s*[^\]]+\]")
 _SHA256_RE = re.compile(r"\b[0-9a-f]{64}\b")
+_LEDGER_TAG_PREFIX_RE = re.compile(
+    r"^(?:\[(?:已写入|证据|失败教训|已读文件|工具结果|长输出索引|记录|TAINTED)\]\s*)+"
+)
 _JSON_STRUCT_CHARS = frozenset('{}[]":,')
 
 
@@ -206,19 +209,25 @@ class EvidenceLedger:
             clean = _compact_one_line(fact, 240)
             if not clean or clean.startswith("archive_blob:"):
                 continue
+            entry_tainted = bool(tainted or "[TAINTED]" in clean[:48])
             kind = "citation" if "[来源:" in clean or clean.startswith("[证据]") else "tool_fact"
             if clean.startswith("[已写入]"):
                 kind = "artifact"
             elif clean.startswith("[失败教训]"):
                 kind = "error"
+            elif clean.startswith("[已读文件]"):
+                kind = "file_read"
+            elif clean.startswith("[长输出索引]"):
+                kind = "blob"
+            body = _LEDGER_TAG_PREFIX_RE.sub("", clean).strip() or clean
             priority = 92 if kind == "citation" else (96 if kind == "artifact" else 76)
             self.add_entry(
                 EvidenceEntry(
-                    entry_id=f"handoff:{idx}:{clean[:48]}",
+                    entry_id=f"handoff:{idx}:{body[:48]}",
                     kind=kind,
                     label="",
-                    summary=clean,
-                    tainted=tainted,
+                    summary=body,
+                    tainted=entry_tainted,
                     priority=priority,
                     turn=0,
                 )

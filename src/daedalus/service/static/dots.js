@@ -15,8 +15,40 @@
     if (s === "RUNNING") return "accent";
     return "neutral"; }
   function statusLabel(status) { var s = String(status || "").toUpperCase();
-    var map = { CREATED: "就绪", RUNNING: "推进中", AWAITING_APPROVAL: "待签批", PAUSED: "已暂停", WAITING_EVENT: "等待事件", COMPLETED: "已完成", FAILED: "已中止", CANCELLED: "已取消", VERIFIED: "核验通过", DRIFT_DETECTED: "发现漂移", };
+    var map = { PENDING: "待开始", CREATED: "就绪", RUNNING: "推进中", AWAITING_APPROVAL: "待签批", PAUSED: "已暂停", WAITING_EVENT: "等待事件", COMPLETED: "已完成", FAILED: "已中止", CANCELLED: "已取消", VERIFIED: "核验通过", DRIFT_DETECTED: "发现漂移", INCONCLUSIVE: "待人工复核", };
     return map[s] || s || "未知"; }
+  function extractPreferenceSummary(rawText) { var raw = String(rawText || "").replace(/\s+/g, " ").trim();
+    if (!raw) return "";
+    var parts = raw.split(/[。！？；;\n]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+    var fileCmdRe = /(?:drafts\/|sources\/|\.[a-z0-9]{1,6}\b|更新为|落盘到|改成新文件|重新生成一份|请按这个风格把|请帮我把)/i;
+    var prefCueRe = /(?:以后|每次|默认|都希望|习惯|风格|格式|开头|不要|务必|统一|优先|尽量|简洁|结论先行|表格)/;
+    var kept = [];
+    parts.forEach(function (sent) { var clauses = sent.split(/[，,]+/).map(function (c) { return c.trim(); }).filter(Boolean);
+      var cleanClauses = clauses.filter(function (c) { return !fileCmdRe.test(c) && !/^(?:这份|这篇|上面|当前).{0,8}(?:很好|不错|可以|行)$/.test(c); });
+      var joined = cleanClauses.join("，").trim();
+      if (joined && (prefCueRe.test(joined) || parts.length === 1)) { kept.push(joined); } });
+    var result = (kept.length ? kept.join("；") : raw.replace(fileCmdRe, "").trim()).trim();
+    return (result || raw).slice(0, 240); }
+  function renderCommitmentsPanel(commitments) { var list = Array.isArray(commitments) ? commitments : [];
+    var active = list.filter(function (c) { return c && c.status !== "dismissed"; });
+    if (!active.length) { return '<div class="dots-empty">暂无已保存的待办或提醒；在对话里提到截止时间并接受微卡片后会集中显示在这里。</div>'; }
+    return active.slice(0, 30).map(function (c) { var isPending = c.status === "pending";
+      var tone = isPending ? (c.reminder_status === "scheduled" ? "accent" : "warn") : "ok";
+      var badge = isPending ? (c.reminder_status === "scheduled" ? "提醒已排程" : "待办中") : "已完成";
+      var dueText = c.due_at ? String(c.due_at).replace("T", " ").replace("Z", " UTC") : "";
+      var cl = Array.isArray(c.checklist) && c.checklist.length
+        ? '<div class="dots-kv">清单：' + esc(c.checklist.join(" · ")) + "</div>"
+        : "";
+      var icsUrl = "/api/dots/commitments/" + encodeURIComponent(c.commitment_id) + "/ics";
+      var actions = isPending
+        ? '<div class="dots-card-actions">' +
+            (c.due_at ? '<a class="wings-btn ghost small" href="' + esc(icsUrl) + '" download>导出日历 .ics</a>' : "") +
+            '<button type="button" class="wings-btn primary small" data-commitment-status="completed" data-commitment-id="' + esc(c.commitment_id) + '">✓ 标记完成</button>' +
+            '<button type="button" class="wings-btn ghost small" data-commitment-status="dismissed" data-commitment-id="' + esc(c.commitment_id) + '">↩ 取消</button></div>'
+        : "";
+      return ('<article class="dots-card" data-commitment-card="' + esc(c.commitment_id) + '"><div class="dots-card-head"><strong>' +
+        esc(c.title || "待办事项") + '</strong><span class="dots-pill ' + tone + '">' + esc(badge) + "</span></div>" +
+        (dueText ? '<div class="dots-kv"><span>截止：' + esc(dueText) + "</span></div>" : "") + cl + actions + "</article>"); }).join(""); }
   function effortLabel(effort) { var e = String(effort || "medium").toLowerCase();
     if (e === "low") return "⚡ 快速";
     if (e === "high") return "🧠 深度";
@@ -611,7 +643,8 @@
           errorDetail = String(p.stop_reason || "执行失败");
           headline = writtenFiles.length
             ? "未完成 · 已保留草稿 " + shortFileBase(writtenFiles[writtenFiles.length - 1])
-            : "未完成 · " + errorDetail; } else if (finStatus === "PAUSED") { phase = "paused";
+            : "未完成 · " + errorDetail; } else if (finStatus === "AWAITING_APPROVAL") { phase = "awaiting_approval";
+          headline = awaitingTool ? "等你确认 · 查看动作（" + awaitingTool + "）" : "等你确认 · 查看动作"; } else if (finStatus === "PAUSED") { phase = "paused";
           headline = "已暂停 · " + String(p.stop_reason || "可继续推进"); } else { phase = "completed";
           if (writtenFiles.length) { headline = "草稿已保存 · " + shortFileBase(writtenFiles[writtenFiles.length - 1]); } else if (readFiles.length === 1) { headline = "已完成 · 已读取 " + shortFileBase(readFiles[0]);
           } else if (readFiles.length > 1) { headline = "已完成 · 已读取 " + readFiles.length + " 份资料"; } else { headline = "已完成处理"; } } } else if (type === "session_failed") { phase = "failed";
@@ -814,10 +847,14 @@
     var lg = Number(s.local_git_count || 0);
     var rg = Number(s.remote_git_count || 0);
     var la = Number(s.local_agent_count || 0);
-    var dw = Number(s.dots_mission_count || 0) + Number(bs.recent_drafts_count || 0);
+    var draftsForDay = typeof s.day_drafts_count === "number" ? Number(s.day_drafts_count) : Number(bs.recent_drafts_count || 0);
+    var dw = Number(s.dots_mission_count || 0) + draftsForDay;
     var total = lg + rg + la + dw;
-    var openCount = Number(s.open_followups_count || bs.pending_decisions_count || 0);
-    var closedRatio = total > 0 ? Math.max(0, Math.min(1, (total - Math.min(total, openCount)) / total)) : 1;
+    var dayOpenCount = typeof s.day_open_followups_count === "number"
+      ? Number(s.day_open_followups_count)
+      : Number(s.open_followups_count || bs.pending_decisions_count || 0);
+    var globalOpenCount = Number(s.open_followups_count || bs.pending_decisions_count || 0);
+    var closedRatio = total > 0 ? Math.max(0, Math.min(1, (total - Math.min(total, dayOpenCount)) / total)) : 1;
     var pct = total > 0 ? Math.round(closedRatio * 100) : 100;
     var circ = 238.76;
     var dashOffset = (circ * (1 - closedRatio)).toFixed(2);
@@ -830,11 +867,11 @@
     var headTitle = report && report.is_yesterday
         ? "昨日共推进 " + total + " 项成果"
         : dayTxt + " 共推进 " + total + " 项成果";
-    var subText = openCount > 0
-        ? "还有 " + openCount + " 项待你跟进或拍板"
+    var subText = dayOpenCount > 0
+        ? "当日还有 " + dayOpenCount + " 项待你跟进或拍板"
         : total > 0
-          ? "已整理清晰，当前无阻塞事项"
-          : "这一天暂时清净；开启泡泡监听即可自动汇总本机成果";
+          ? (globalOpenCount > 0 ? "当日已整理清晰（另有 " + globalOpenCount + " 项跨日在途事项）" : "已整理清晰，当前无阻塞事项")
+          : (globalOpenCount > 0 ? "这一天无新增记录（当前共有 " + globalOpenCount + " 项在途待拍板）" : "这一天暂时清净；开启泡泡监听即可自动汇总本机成果");
     return ('<div class="wings-hero-ring-wrap" aria-hidden="true">' + '<svg class="wings-hero-ring" viewBox="0 0 96 96">' + '<circle class="wings-hero-ring-track" cx="48" cy="48" r="38" />' +
       '<circle class="wings-hero-ring-seg" cx="48" cy="48" r="38" stroke="#4c66ff" ' + 'stroke-dasharray="' + circ +
       '" stroke-dashoffset="' + dashOffset + '" />' + "</svg>" + '<div class="wings-hero-ring-center"><strong>' + esc(pct) +
@@ -1026,7 +1063,7 @@
         var dIdx = Math.floor(Math.max(0, Math.min(0.999999, randFn())) * chosenBucket.length);
         dialogue = chosenBucket[dIdx] || candidatePool[0]; } }
     return { action: action, dialogue: dialogue, nextState: { lastActionId: action.id, lastDialogueId: dialogue.id, lastCategory: dialogue.category || "task", }, }; }
-  var exportsObj = { esc: esc, renderMd: renderMd, statusTone: statusTone, statusLabel: statusLabel, effortLabel: effortLabel, capabilityLabel: capabilityLabel, formatModelTestResult: formatModelTestResult,
+  var exportsObj = { esc: esc, renderMd: renderMd, statusTone: statusTone, statusLabel: statusLabel, extractPreferenceSummary: extractPreferenceSummary, renderCommitmentsPanel: renderCommitmentsPanel, effortLabel: effortLabel, capabilityLabel: capabilityLabel, formatModelTestResult: formatModelTestResult,
     formatModelDiscoverResult: formatModelDiscoverResult, inferProviderFromInput: inferProviderFromInput, formatEgressBadge: formatEgressBadge, riskBadge: riskBadge, temperatureMeta: temperatureMeta,
     renderMissionList: renderMissionList, groupProactiveOpportunities: groupProactiveOpportunities, resolveProactiveGroupState: resolveProactiveGroupState, renderTimelineEvent: renderTimelineEvent,
     renderApprovalCards: renderApprovalCards, renderMemorySuggestions: renderMemorySuggestions, renderMemoryCards: renderMemoryCards, renderProgressCard: renderProgressCard, renderChannels: renderChannels,
@@ -1068,7 +1105,7 @@
       approvals: [], triggers: [], commitments: [], allCommitments: [], actionFeedbackByKey: {}, enabledChannels: [],
       radarItems: [], radarSummary: null, autoFollow: true, unreadBelowCount: 0, scrollRafId: 0, liveTaskEvents: [],
       liveTaskHeadline: "", isSubmitting: false, justSentAt: 0, savedChatScrollTop: null, savedChatAutoFollow: true,
-      citeRequestSeq: 0, lastCiteTrigger: null, drawerOpenedByCite: false, radarSnapshot: null, radarFilter: "", radarPanelOpen: false, briefDayMode: "yesterday", briefCustomDay: "", lastDailyReport: null, };
+      citeRequestSeq: 0, lastCiteTrigger: null, drawerOpenedByCite: false, radarSnapshot: null, radarFilter: "", radarPanelOpen: false, briefDayMode: "yesterday", briefCustomDay: "", briefUserSelectedDay: false, lastDailyReport: null, };
     var elMissions = document.getElementById("dots-missions");
     var elStream = document.getElementById("dots-stream");
     var elJumpBottom = document.getElementById("wings-scroll-bottom-btn");
@@ -1090,6 +1127,9 @@
     var elPruneBanner = document.getElementById("dots-mem-prune-banner");
     var elTriggersList = document.getElementById("wings-triggers-list");
     var elTriggersSummary = document.getElementById("wings-triggers-summary");
+    var elCommitmentsList = document.getElementById("wings-commitments-list");
+    var elCommitmentsSummary = document.getElementById("wings-commitments-summary");
+    var elWebDomainsHint = document.getElementById("wings-web-domains-hint");
     var elTickBanner = document.getElementById("wings-tick-banner");
     var elVerifyResult = document.getElementById("wings-verify-result");
     var elBriefKpis = document.getElementById("wings-brief-kpis");
@@ -1189,7 +1229,8 @@
           state.autoFollow = targetFollow;
           if (elJumpBottom) { elJumpBottom.hidden = targetFollow || state.unreadBelowCount === 0; } }); }
       if (viewName === "brief") refreshBrief(false);
-      if (viewName === "followups") refreshTriggers();
+      if (viewName === "followups") { refreshTriggers();
+        refreshCommitments(); }
       if (viewName === "about") { refreshMemories();
         refreshConnectors();
         refreshChannels(); } }
@@ -1231,13 +1272,22 @@
         if (moreBtn) moreBtn.classList.remove("has-custom"); } else { moreBadge.textContent = tags.length <= 2 ? tags.join("·") : tags.length + "项";
         moreBadge.hidden = false;
         if (moreBtn) moreBtn.classList.add("has-custom"); } }
+    function syncWebDomainsHint() { if (!elWebDomainsHint) return;
+      var domEl = document.getElementById("wings-quick-domains");
+      var domVal = domEl ? domEl.value.trim() : "";
+      if (state.capabilities.web && !domVal) { elWebDomainsHint.hidden = false;
+        elWebDomainsHint.textContent = "⚠️ 已开启联网：请填写至少 1 个允许访问的域名（如 docs.python.org），否则网页抓取会被安全策略拦截。"; } else { elWebDomainsHint.hidden = true;
+        elWebDomainsHint.textContent = ""; } }
     function syncCapabilityButtons() { document.querySelectorAll(".wings-cap-btn").forEach(function (btn) { var on = Boolean(state.capabilities[btn.dataset.cap]);
         btn.classList.toggle("active", on);
         btn.setAttribute("aria-pressed", on ? "true" : "false"); });
+      syncWebDomainsHint();
       syncAdvancedBadge(); }
     document.querySelectorAll(".wings-cap-btn").forEach(function (btn) { btn.addEventListener("click", function () { var key = btn.dataset.cap;
         state.capabilities[key] = !state.capabilities[key];
-        syncCapabilityButtons(); }); });
+        syncCapabilityButtons();
+        if (key === "web" && state.capabilities.web) { var domEl = document.getElementById("wings-quick-domains");
+          if (domEl && !domEl.value.trim()) { domEl.focus(); } } }); });
     function enabledCapabilitiesList() { return Object.keys(state.capabilities).filter(function (k) { return Boolean(state.capabilities[k]); }); }
     function selectRole(role) { state.activeRole = role || "general";
       document.querySelectorAll(".wings-role-pill").forEach(function (p) { p.classList.toggle("active", p.dataset.role === state.activeRole); });
@@ -1379,7 +1429,9 @@
     document.getElementById("wings-adv-done").addEventListener("click", closeAdvancedDialog);
     if (advDialog) { advDialog.addEventListener("click", function (ev) { if (ev.target === advDialog) closeAdvancedDialog(); }); }
     ["wings-quick-workspace", "wings-quick-writable", "wings-quick-domains", "wings-steer-check", "wings-save-pref-check",].forEach(function (id) { var el = document.getElementById(id);
-      if (el) el.addEventListener("change", syncAdvancedBadge); });
+      if (el) { el.addEventListener("change", function () { syncWebDomainsHint();
+          syncAdvancedBadge(); });
+        if (id === "wings-quick-domains") el.addEventListener("input", syncWebDomainsHint); } });
     function autoResizeInput() { if (!inputBox) return;
       inputBox.style.height = "auto";
       inputBox.style.height = Math.min(140, Math.max(36, inputBox.scrollHeight)) + "px"; }
@@ -1619,12 +1671,17 @@
         return; }
       appendStandaloneEventNode(evt);
       maybeFollowStream("progress"); }
-    function connectStream(missionId) { if (state.source) { state.source.close();
-        state.source = null; }
+    function isTerminalMissionStatus(status) { var s = String(status || "").toUpperCase();
+      return s === "COMPLETED" || s === "FAILED" || s === "PARTIAL_FAILURE" || s === "CANCELLED"; }
+    function closeStream() { if (state.source) { state.source.close();
+        state.source = null; } }
+    function connectStream(missionId) { closeStream();
       if (!missionId || typeof EventSource === "undefined") return;
       var url = "/api/dots/missions/" + encodeURIComponent(missionId) + "/stream?after_seq=" + state.lastSeq;
       var es = new EventSource(url);
       state.source = es;
+      es.addEventListener("stream_end", function () { es.close();
+        if (state.source === es) state.source = null; });
       ["mission_created", "mission_reopened", "sources_ingested", "preference_saved", "preference_save_skipped",
         "memory_write_skipped", "memory_recall_skipped", "memory_maintenance_skipped", "user_message", "session_started",
         "turn_started", "context_compacted", "output_budget_expanded", "tool_called", "tool_result", "steering_applied",
@@ -1639,13 +1696,17 @@
               evName === "session_finished" || evName === "session_failed" || evName === "approval_parked") { shell.dataset.busy = "false";
               if (evName === "session_finished") { var finStatus = String(data.status || "COMPLETED");
                 if (finStatus === "FAILED" || finStatus === "PARTIAL_FAILURE") { elComposerStatus.textContent = "本轮执行失败（" + (data.stop_reason || "请查看原因") + "），可直接发送指令重试";
-                  if (elRevisionBar) elRevisionBar.hidden = true; } else if (finStatus === "PAUSED") { elComposerStatus.textContent = "本轮已暂停（" + (data.stop_reason || "可继续推进") + "）"; } else {
+                  if (elRevisionBar) elRevisionBar.hidden = true; } else if (finStatus === "AWAITING_APPROVAL") { elComposerStatus.textContent = "等你确认 · 查看右侧抽屉动作"; } else if (finStatus === "PAUSED") { elComposerStatus.textContent = "本轮已暂停（" + (data.stop_reason || "可继续推进") + "）"; } else {
                   elComposerStatus.textContent = "已完成回复（可直接追问或要求修订）";
-                  if (elRevisionBar) elRevisionBar.hidden = false; } } else if (evName === "session_failed") { elComposerStatus.textContent = "本轮执行出错，请查看上方原因后重试"; } else if (evName === "approval_parked") {
+                  if (elRevisionBar) elRevisionBar.hidden = false; }
+                if (isTerminalMissionStatus(finStatus)) { es.close();
+                  if (state.source === es) state.source = null; } } else if (evName === "session_failed") { elComposerStatus.textContent = "本轮执行出错，请查看上方原因后重试";
+                es.close();
+                if (state.source === es) state.source = null; } else if (evName === "approval_parked") {
                 elComposerStatus.textContent = "等你确认 · 查看右侧抽屉动作"; } } else if (evName === "preference_save_skipped") { if (elComposerStatus) { elComposerStatus.textContent = "⚠️ 长期偏好未能保存（记忆空间已满或异常，对话不受影响）"; } }
             applyStreamEvent({ seq: seq, type: evName, payload: data });
             if (evName === "approval_parked") { setDrawerOpen(true, "approvals"); }
-            if (evName === "approval_parked" || evName === "session_finished" || evName === "session_failed" || evName === "approval_approved" || evName === "memory_auto_updated") { refreshMissions();
+            if (evName === "approval_parked" || evName === "session_finished" || evName === "session_failed" || evName === "approval_approved" || evName === "approval_rejected" || evName === "memory_auto_updated") { refreshMissions();
               refreshApprovals();
               refreshMemories();
               refreshCommitments();
@@ -1850,11 +1911,11 @@
                   return renderTaskCard(item.summary, { live: isTailLive }); }
                 return renderTimelineEvent(item.event, getProactiveStateSnapshot()); }).join("");
             maybeFollowStream("initial"); } else { elStream.innerHTML = '<div class="dots-empty">会话已就绪，输入下一条指令即可开始推进。</div>'; }
-          connectStream(missionId); } else { evs.forEach(function (evt) { var seq = Number(evt.seq || 0);
+          if (detail.running_in_background || !isTerminalMissionStatus(m.status)) { connectStream(missionId); } else { closeStream(); } } else { evs.forEach(function (evt) { var seq = Number(evt.seq || 0);
             if (seq <= state.lastSeq) return;
             state.lastSeq = seq;
             applyStreamEvent(evt); });
-          if (!state.source || state.source.readyState === 2) { connectStream(missionId); } }
+          if (detail.running_in_background || !isTerminalMissionStatus(m.status)) { if (!state.source || state.source.readyState === 2) { connectStream(missionId); } } else { closeStream(); } }
         if (!detail.running_in_background && (elComposerStatus.textContent.indexOf("思考中") !== -1 || elComposerStatus.textContent.indexOf("处理中") !== -1)) { elComposerStatus.textContent = m.status === "COMPLETED"
               ? "已完成回复（可直接追问）"
               : m.status === "FAILED"
@@ -1925,8 +1986,21 @@
           ((data && data.action_feedback) || []).forEach(function (fb) { if (fb && fb.action_key) fbMap[fb.action_key] = fb; });
           state.actionFeedbackByKey = fbMap;
           state.enabledChannels = (data && data.enabled_channels) || [];
+          if (elCommitmentsSummary) { elCommitmentsSummary.textContent = state.commitments.length + " 项待办"; }
+          if (elCommitmentsList) { elCommitmentsList.innerHTML = renderCommitmentsPanel(allCmts); }
           hydrateProactiveCards();
           refreshMascotHintNotice(); }).catch(function () { /* ignore offline */ }); }
+    if (elCommitmentsList) { elCommitmentsList.addEventListener("click", function (ev) { var cmtBtn = ev.target.closest("[data-commitment-status]");
+        if (!cmtBtn) return;
+        var cid = cmtBtn.dataset.commitmentId || "";
+        var nextSt = cmtBtn.dataset.commitmentStatus || "completed";
+        if (!cid) return;
+        cmtBtn.disabled = true;
+        api("/api/dots/commitments/" + encodeURIComponent(cid), { method: "PATCH", body: JSON.stringify({ status: nextSt }), })
+          .then(function () { refreshCommitments(); })
+          .catch(function (err) { cmtBtn.disabled = false;
+            if (elTickBanner) { elTickBanner.hidden = false;
+              elTickBanner.textContent = "更新待办状态失败：" + err.message; } }); }); }
     function renderFilteredMemories() { var q = state.memQuery.trim().toLowerCase();
       var band = state.memBand;
       var filtered = state.allMemories.filter(function (m) { if (band && temperatureMeta(m.temperature).band !== band) return false;
@@ -2037,6 +2111,12 @@
       if (push) q += "&push=true";
       if (scanNow) q += "&scan=true&fetch_remote=true";
       return api("/api/dots/radar/daily-report" + q).then(function (res) { var report = res && res.report;
+        var repSummary = (report && report.summary) || {};
+        if (!state.briefUserSelectedDay && state.briefDayMode === "yesterday" && report && report.is_yesterday && Number(repSummary.total_activities || 0) === 0 && Number(repSummary.day_drafts_count || 0) === 0 && repSummary.has_today_activities) {
+          state.briefDayMode = "today";
+          syncBriefDayButtons();
+          return refreshBrief(push, scanNow);
+        }
         var brief = report && report.work_brief;
         var diag = (brief && brief.diagnostics) || null;
         state.lastDailyReport = report || null;
@@ -2258,7 +2338,8 @@
           elComposerStatus.textContent = "小鸮竖起耳朵在听，随时输入就好～"; }
         return; }
       var quick = ev.target.closest("[data-quick-prompt]");
-      if (quick) { selectRole(quick.dataset.quickRole || "general");
+      if (quick) { if (!ensureModelReadyForChat()) return;
+        selectRole(quick.dataset.quickRole || "general");
         if (quick.dataset.quickEffort) setThinkingEffort(quick.dataset.quickEffort);
         if (quick.dataset.quickCaps) { var setCaps = quick.dataset.quickCaps.split(",");
           Object.keys(state.capabilities).forEach(function (k) { state.capabilities[k] = setCaps.indexOf(k) !== -1; });
@@ -2307,16 +2388,35 @@
       if (btn) { setMobileSidebarOpen(false);
         loadMissionDetail(btn.dataset.missionId, false); } });
     function cpLen(s) { return Array.from(String(s || "")).length; }
+    function isModelReady() { var picked = state.activeModelConfig;
+      return Boolean(picked && picked.model && (picked.key_set || picked.loopback)); }
+    function ensureModelReadyForChat() { if (state.activeModelConfig !== null && !isModelReady()) {
+        elComposerStatus.textContent = "⚠️ 尚未配置可用模型连接，请先填写 API 密钥或连接本地模型后再发送";
+        openModelDialog();
+        return false; }
+      return true; }
+    function formatUserFacingError(rawMsg) { var msg = String(rawMsg || "操作失败");
+      if (/no credential available for role/i.test(msg)) {
+        return "尚未配置模型 API 密钥：请点右上角「配置模型」填写 API Key 或切换本地模型后重试。"; }
+      return msg; }
     function submitComposer() { if (state.isSubmitting) return;
       var baseText = inputBox.value.trim();
       var baseCpLen = cpLen(baseText);
       var pendingAttachments = state.attachments.slice();
       if (!baseText && !pendingAttachments.length) return;
+      if (!ensureModelReadyForChat()) return;
       var oversized = pendingAttachments.find(function (a) { return a.size > 512000; });
       if (oversized) { elComposerStatus.textContent = oversized.name + " 超过 512KB 上限，请移除或精简后再发送。";
         return; }
       var steerEl = document.getElementById("wings-steer-check");
       var isSteer = Boolean(steerEl && steerEl.checked && state.activeMissionId);
+      if (!state.activeMissionId && !isSteer && state.capabilities.web) { var domElCheck = document.getElementById("wings-quick-domains");
+        var domCheckVal = domElCheck ? domElCheck.value.trim() : "";
+        if (!domCheckVal) { elComposerStatus.textContent = "⚠️ 已开启联网但未填写允许访问的域名，请先填写白名单域名（或关闭联网）";
+          openAdvancedDialog("chat");
+          syncWebDomainsHint();
+          if (domElCheck) domElCheck.focus();
+          return; } }
       if (isSteer && baseCpLen > 1000) { elComposerStatus.textContent = "方向调整指令上限为 1,000 字，当前 " + baseCpLen + " 字，请精简后再发送。";
         return; }
       if (!isSteer && baseCpLen > 8000) { elComposerStatus.textContent = "当前指令共 " + baseCpLen + " 字，超出单条消息上限（8,000 字）；建议存成 .md 文件通过「📎 添素材」挂载到只读区。";
@@ -2342,7 +2442,7 @@
           var body = isSteer
             ? { actor: "owner", instruction: bodyText + refBlock }
             : { actor: "user", message: bodyText, user_text: baseText, attached_sources: sourceRefLines, wait: false, thinking_effort: state.thinkingEffort,
-                role_preset: state.activeRole, enabled_capabilities: enabledCapabilitiesList(), save_preference: savePref, preference_rule: savePref ? baseText.slice(0, 600) : "", };
+                role_preset: state.activeRole, enabled_capabilities: enabledCapabilitiesList(), save_preference: savePref, preference_rule: savePref ? extractPreferenceSummary(baseText) : "", };
           elComposerStatus.textContent = isSteer ? "正在调整方向..." : "发送中...";
           return api(path, { method: "POST", body: JSON.stringify(body) }).then(function () { state.justSentAt = Date.now();
             triggerSendWingSpread();
@@ -2375,9 +2475,9 @@
         api("/api/dots/missions", { method: "POST", body: JSON.stringify(createPayload) }).then(function (res) {
             return refreshMissions().then(function () { return loadMissionDetail(res.mission.mission_id, false); })
               .then(function () { return uploadAndDispatch(res.mission.mission_id); }); }).catch(function (err) {
-            elComposerStatus.textContent = "发送失败（已保留原输入与素材）：" + err.message; }).finally(function () { setSubmitting(false); });
+            elComposerStatus.textContent = "发送失败（已保留原输入与素材）：" + formatUserFacingError(err.message); }).finally(function () { setSubmitting(false); });
         return; }
-      uploadAndDispatch(state.activeMissionId).catch(function (err) { elComposerStatus.textContent = "发送失败（已保留原输入与素材）：" + err.message; }).finally(function () { setSubmitting(false); }); }
+      uploadAndDispatch(state.activeMissionId).catch(function (err) { elComposerStatus.textContent = "发送失败（已保留原输入与素材）：" + formatUserFacingError(err.message); }).finally(function () { setSubmitting(false); }); }
     document.getElementById("dots-composer").addEventListener("submit", function (ev) { ev.preventDefault();
       submitComposer(); });
     inputBox.addEventListener("keydown", function (ev) { if (ev.isComposing || ev.keyCode === 229) return;
@@ -2435,14 +2535,20 @@
       var rejBtn = ev.target.closest("[data-reject-id]");
       if (rejBtn) { api("/api/dots/approvals/" + encodeURIComponent(rejBtn.dataset.rejectId) + "/reject", { method: "POST",
           body: JSON.stringify({ rejected_by: "owner", reason: "rejected_in_workbench" }), }).then(function () { refreshApprovals();
-          refreshMissions(); }); } });
-    if (btnBriefYesterday) { btnBriefYesterday.addEventListener("click", function () { state.briefDayMode = "yesterday";
+          refreshMissions();
+          if (state.activeMissionId) loadMissionDetail(state.activeMissionId, true);
+          elComposerStatus.textContent = "已拒绝该动作，可直接发送新指令继续推进"; }).catch(function (err) {
+          elComposerStatus.textContent = "拒绝失败：" + err.message; }); } });
+    if (btnBriefYesterday) { btnBriefYesterday.addEventListener("click", function () { state.briefUserSelectedDay = true;
+        state.briefDayMode = "yesterday";
         syncBriefDayButtons();
         refreshBrief(false); }); }
-    if (btnBriefToday) { btnBriefToday.addEventListener("click", function () { state.briefDayMode = "today";
+    if (btnBriefToday) { btnBriefToday.addEventListener("click", function () { state.briefUserSelectedDay = true;
+        state.briefDayMode = "today";
         syncBriefDayButtons();
         refreshBrief(false); }); }
     if (elBriefDayInput) { elBriefDayInput.addEventListener("change", function () { if (!elBriefDayInput.value) return;
+        state.briefUserSelectedDay = true;
         state.briefDayMode = "custom";
         state.briefCustomDay = elBriefDayInput.value;
         syncBriefDayButtons();

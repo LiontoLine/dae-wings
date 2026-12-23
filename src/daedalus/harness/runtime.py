@@ -157,6 +157,31 @@ _CAPABILITY_TOOL_MAP: dict[str, tuple[str, ...]] = {
 }
 
 
+_PREF_FILE_CMD_RE = re.compile(
+    r"(?:drafts/|sources/|\.[a-z0-9]{1,6}\b|更新为|落盘到|改成新文件|重新生成一份|请按这个风格把|请帮我把)",
+    re.IGNORECASE,
+)
+_PREF_PRAISE_RE = re.compile(r"^(?:这份|这篇|上面|当前).{0,8}(?:很好|不错|可以|行)$")
+_PREF_CUE_RE = re.compile(r"(?:以后|每次|默认|都希望|习惯|风格|格式|开头|不要|务必|统一|优先|尽量|简洁|结论先行|表格)")
+
+
+def _sanitize_preference_rule(raw_text: str) -> str:
+    """Strip one-off file-edit commands from a chat prompt before storing as a standing preference."""
+    raw = " ".join(str(raw_text or "").split()).strip()
+    if not raw:
+        return ""
+    sentences = [s.strip() for s in re.split(r"[。！？；;\n]+", raw) if s.strip()]
+    kept: list[str] = []
+    for sent in sentences:
+        clauses = [c.strip() for c in re.split(r"[，,]+", sent) if c.strip()]
+        clean_clauses = [c for c in clauses if not _PREF_FILE_CMD_RE.search(c) and not _PREF_PRAISE_RE.match(c)]
+        joined = "，".join(clean_clauses).strip()
+        if joined and (_PREF_CUE_RE.search(joined) or len(sentences) == 1):
+            kept.append(joined)
+    result = "；".join(kept).strip() if kept else _PREF_FILE_CMD_RE.sub("", raw).strip()
+    return (result or raw)[:240]
+
+
 def _session_error_hint(error: Exception) -> str:
     """Turn a runtime or model exception into an actionable, user-facing hint."""
     from daedalus.model.tls import connection_hint
@@ -1807,7 +1832,7 @@ class DotsRuntime:
 
             saved_preference: dict[str, Any] | None = None
             if save_preference:
-                rule_text = (preference_rule.strip() or memory_input_text.strip())[:600]
+                rule_text = _sanitize_preference_rule(preference_rule.strip() or memory_input_text.strip())
                 if rule_text:
                     try:
                         outcome = self.memory.remember(
@@ -1815,7 +1840,7 @@ class DotsRuntime:
                             scope="global",
                             memory_key=f"pref.rule.{sha256_text(rule_text)[:10]}",
                             content=rule_text,
-                            importance=0.8,
+                            importance=0.55,
                             pinned=False,
                             confirmed_by=actor,
                             tainted=False,
@@ -2625,7 +2650,23 @@ class DotsRuntime:
                     self.shares.mark_status(waiting_ids, "needs_review")
                     for sid in waiting_ids:
                         self.radar.update_item_status_by_ref(sid, status="attention", outcome="关联动作审批已拒绝，请人工核对")
+        updated_mission = None
         if rejected.mission_id:
+            remaining = self.list_approvals(
+                mission_id=rejected.mission_id,
+                status=OutboxStatus.AWAITING_APPROVAL.value,
+                limit=1,
+            )
+            prev_mission = self.missions.get_mission(rejected.mission_id)
+            was_awaiting = prev_mission is not None and prev_mission.status is RunState.AWAITING_APPROVAL
+            updated_mission = self.missions.resolve_rejected_approval_blocker(
+                rejected.mission_id,
+                outbox_id=outbox_id,
+                actor=rejected_by.strip() or "owner",
+                reason=f"approval_rejected:{redact_text(reason)[:160]}",
+                transition_to_paused=(len(remaining) == 0),
+            )
+            mission_status = updated_mission.status.value if updated_mission is not None else ""
             self.events.publish(
                 rejected.mission_id,
                 "approval_rejected",
@@ -2634,9 +2675,24 @@ class DotsRuntime:
                     "tool_name": rejected.tool_name,
                     "rejected_by": rejected_by,
                     "reason": redact_text(reason)[:240],
+                    "mission_status": mission_status,
                 },
             )
-        return {"approval": self._describe_outbox_record(rejected)}
+            if was_awaiting and updated_mission is not None and updated_mission.status is RunState.PAUSED:
+                self.events.publish(
+                    rejected.mission_id,
+                    "mission_paused",
+                    {
+                        "actor": rejected_by.strip() or "owner",
+                        "reason": f"approval_rejected:{redact_text(reason)[:160]}",
+                        "from_status": RunState.AWAITING_APPROVAL.value,
+                        "status": RunState.PAUSED.value,
+                    },
+                )
+        payload_out: dict[str, Any] = {"approval": self._describe_outbox_record(rejected)}
+        if updated_mission is not None:
+            payload_out["mission_status"] = updated_mission.status.value
+        return payload_out
 
     # ------------------------------------------------------------ thermodynamic memory API
     def memory_snapshot(

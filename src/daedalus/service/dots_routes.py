@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any, Literal
 from urllib.parse import quote
@@ -553,6 +554,8 @@ def dots_router(state: Any) -> APIRouter:
                     for evt in dots.events.events_after(mission_id, cursor):
                         cursor = evt.seq
                         yield evt.to_sse()
+                    end_payload = json.dumps({"mission_id": mission_id, "status": current.status.value}, ensure_ascii=False)
+                    yield f"event: stream_end\ndata: {end_payload}\n\n"
                     return
                 batch = await asyncio.to_thread(dots.events.wait_for_events, mission_id, after_seq=cursor, timeout_sec=heartbeat_sec)
                 if batch:

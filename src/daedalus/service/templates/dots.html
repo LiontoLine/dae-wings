@@ -403,6 +403,15 @@
             <div class="dots-empty">还没有开启定时跟进，上方点一张卡片即可快速启用。</div>
           </div>
         </div>
+        <div id="wings-commitments-panel" class="wings-card-panel">
+          <div class="wings-panel-head">
+            <strong>✅ 我的待办与提醒</strong>
+            <span id="wings-commitments-summary" class="wings-sub">0 项待办</span>
+          </div>
+          <div id="wings-commitments-list" class="dots-card-stack">
+            <div class="dots-empty">暂无已保存的待办或提醒；在对话里提到截止时间并接受微卡片后会集中显示在这里。</div>
+          </div>
+        </div>
       </section>
       <!-- VIEW 4: 🪪 关于你 (Visual Portrait + Nebula Entry + Clean Preference Cards) -->
       <section class="wings-view" data-view-panel="about" aria-label="关于你与偏好记忆">
@@ -563,6 +572,7 @@
                 <label class="wings-span-2">
                   <span>允许访问的网站（开启联网时生效）</span>
                   <input id="wings-quick-domains" type="text" placeholder="如：api.notion.com, docs.python.org" />
+                  <div id="wings-web-domains-hint" class="wings-sub" hidden></div>
                 </label>
               </div>
               <div id="wings-scope-lock-note" class="wings-sub" hidden></div>

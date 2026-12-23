@@ -156,6 +156,7 @@ def build_work_brief(runtime: Any, *, day_iso: str = "") -> dict[str, Any]:
                     "path": item["path"],
                     "name": item["name"],
                     "modified_at": item["modified_at"],
+                    "changed_today": str(item["modified_at"]).startswith(target_day),
                     "short_hash": item["short_hash"],
                     "obsidian_uri": item["obsidian_uri"],
                     "citations_count": audit["citations_count"],
@@ -276,11 +277,13 @@ def build_work_brief(runtime: Any, *, day_iso: str = "") -> dict[str, Any]:
             for s in changed_sources[:12]
         )
 
+    day_drafts_count = sum(1 for d in recent_drafts if d.get("changed_today"))
     return {
         "day": target_day,
         "summary": {
             "changed_sources_count": len(changed_sources),
             "recent_drafts_count": len(recent_drafts),
+            "day_drafts_count": day_drafts_count,
             "pending_decisions_count": len(pending_decisions),
             "evidence_gaps_count": len(evidence_gaps),
         },
@@ -532,6 +535,8 @@ def build_daily_report(
             {
                 "kind": pd.get("kind", "decision"),
                 "mission_id": pd.get("mission_id", ""),
+                "draft_path": pd.get("draft_path", ""),
+                "created_at": pd.get("created_at", ""),
                 "title": pd.get("title", ""),
                 "detail": pd.get("detail", ""),
             }
@@ -542,6 +547,25 @@ def build_daily_report(
         for it in [*local_git, *remote_git, *local_agents, *mission_items][:8]
     ]
     title_prefix = "昨日全域工作复盘" if is_yesterday else "全域工作复盘"
+    day_drafts_count = int(work_brief["summary"].get("day_drafts_count", work_brief["summary"]["recent_drafts_count"]))
+    day_item_ids = {it["item_id"] for it in [*day_items, *mission_items]}
+    day_draft_paths = {d["path"] for d in work_brief.get("recent_drafts") or [] if d.get("changed_today")}
+    day_open_followups_count = sum(
+        1
+        for f in open_followups
+        if (f.get("kind") == "radar_item" and f.get("item_id") in day_item_ids)
+        or (f.get("kind") == "conflict" and f.get("draft_path", "") in day_draft_paths)
+        or (f.get("kind") == "approval" and str(f.get("created_at") or "").startswith(target_day))
+    )
+    total_activities = len(local_git) + len(remote_git) + len(local_agents) + len(mission_items)
+    has_today_activities = False
+    if is_yesterday and total_activities == 0 and day_drafts_count == 0:
+        today_iso = local_day_iso(0)
+        has_today_activities = bool(
+            any(str(d.get("modified_at") or "").startswith(today_iso) for d in (work_brief.get("recent_drafts") or []))
+            or runtime._live_mission_radar_items(day_iso=today_iso)
+            or runtime.radar.list_items(day_iso=today_iso, include_dismissed=False, limit=1)
+        )
     summary = {
         "day": target_day,
         "is_yesterday": is_yesterday,
@@ -550,8 +574,11 @@ def build_daily_report(
         "local_agent_count": len(local_agents),
         "dots_mission_count": len(mission_items),
         "recent_drafts_count": work_brief["summary"]["recent_drafts_count"],
+        "day_drafts_count": day_drafts_count,
         "open_followups_count": len(open_followups),
-        "total_activities": len(local_git) + len(remote_git) + len(local_agents) + len(mission_items),
+        "day_open_followups_count": day_open_followups_count,
+        "total_activities": total_activities,
+        "has_today_activities": has_today_activities,
     }
 
     md_lines = [
