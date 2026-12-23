@@ -537,6 +537,27 @@ class AssembledContext:
     evidence_count: int
     slot_tokens: dict[str, int]
     budget_exceeded: bool = False
+    static_prefix_sha256: str = ""
+
+
+STATIC_PREFIX_SEPARATOR = "\n\n=== COLD START HANDOFF ==="
+
+
+def extract_static_system_prefix(system_prompt: str) -> str:
+    """Return the immutable cache-affinity head of `system_prompt` before dynamic session sections."""
+    for marker in (
+        "\n\n=== COLD START HANDOFF ===",
+        "\n\n=== RELEVANT PERSONAL MEMORIES ===",
+    ):
+        idx = system_prompt.find(marker)
+        if idx != -1:
+            return system_prompt[:idx]
+    return system_prompt
+
+
+def static_prefix_digest(system_prompt: str) -> str:
+    """Compute SHA-256 over the immutable static system prefix for prompt cache affinity verification."""
+    return hashlib.sha256(extract_static_system_prefix(system_prompt).encode("utf-8")).hexdigest()
 
 
 def _trim_relevant_memories_section(system_prompt: str) -> str:
@@ -959,4 +980,5 @@ class ContextAssembler:
             evidence_count=len(ledger.entries),
             slot_tokens=slots,
             budget_exceeded=final_est > effective_input_budget,
+            static_prefix_sha256=static_prefix_digest(sys_text),
         )

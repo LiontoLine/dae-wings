@@ -19,23 +19,43 @@ Design principles:
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from daedalus.domain.fsm import RunState
-from daedalus.domain.ids import new_id
-from daedalus.errors import DaedalusError, ModelBudgetExceeded, ModelResponseIncomplete
+from daedalus.domain.ids import new_id, utc_now
+from daedalus.domain.pathglob import matches_any, normalize_path
+from daedalus.errors import BoundaryViolation, DaedalusError, ModelBudgetExceeded, ModelError, ModelResponseIncomplete
 from daedalus.harness.context_engine import (
     ContextAssembler,
     ContextBudgetPolicy,
     EvidenceLedger,
     WorkingTurnRecord,
 )
-from daedalus.harness.contracts import MemoryLayer, MissionConstraints, PauseReason, ProgressArtifact, ToolCall
+from daedalus.harness.contracts import (
+    ActionRiskLevel,
+    MemoryLayer,
+    MissionConstraints,
+    PauseReason,
+    ProgressArtifact,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+)
+from daedalus.harness.evidence import (
+    audit_draft_evidence,
+    extract_source_snippet,
+    index_workspace_sources,
+    read_utf8_exact,
+    sha256_text,
+)
 from daedalus.harness.handoff import (
     ColdStartBundle,
     HandoffDriftError,
@@ -43,10 +63,14 @@ from daedalus.harness.handoff import (
     merge_progress_artifact,
 )
 from daedalus.harness.memory import PersonalMemoryStore
-from daedalus.harness.policy import PolicyVerdict
-from daedalus.harness.tools.registry import ToolExecutor
+from daedalus.harness.policy import ActionPolicyEngine, PolicyVerdict
+from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
+from daedalus.harness.workspace import LocalDirWorkspace, SnapshotRecord
+from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
 from daedalus.infrastructure.redact import redact_text
 from daedalus.model.base import Completion, Message, ModelClient, TokenBudget
+from daedalus.security.boundary import ALWAYS_DENIED_PATHS
+from daedalus.security.outbound import assert_outbound_clean
 
 EventHook = Callable[[dict[str, Any]], None]
 
@@ -65,6 +89,7 @@ class LoopConfig:
     max_tokens: int = 60_000
     max_wall_sec: float = 300.0
     max_tool_calls_per_turn: int = 8
+    max_l0_parallel_workers: int = 4
     max_identical_failures: int = 3
     max_consecutive_error_turns: int = 4
     max_history_messages: int = 20
@@ -126,6 +151,7 @@ def build_effort_loop_config(
             max_tokens=min(src.max_tokens, 24_000),
             max_wall_sec=src.max_wall_sec,
             max_tool_calls_per_turn=src.max_tool_calls_per_turn,
+            max_l0_parallel_workers=src.max_l0_parallel_workers,
             max_identical_failures=src.max_identical_failures,
             max_consecutive_error_turns=src.max_consecutive_error_turns,
             max_history_messages=src.max_history_messages,
@@ -148,6 +174,7 @@ def build_effort_loop_config(
             max_tokens=max(src.max_tokens, 120_000),
             max_wall_sec=max(src.max_wall_sec, 420.0),
             max_tool_calls_per_turn=src.max_tool_calls_per_turn,
+            max_l0_parallel_workers=src.max_l0_parallel_workers,
             max_identical_failures=src.max_identical_failures,
             max_consecutive_error_turns=src.max_consecutive_error_turns,
             max_history_messages=max(src.max_history_messages, 28),
@@ -169,6 +196,7 @@ def build_effort_loop_config(
         max_tokens=src.max_tokens,
         max_wall_sec=src.max_wall_sec,
         max_tool_calls_per_turn=src.max_tool_calls_per_turn,
+        max_l0_parallel_workers=src.max_l0_parallel_workers,
         max_identical_failures=src.max_identical_failures,
         max_consecutive_error_turns=src.max_consecutive_error_turns,
         max_history_messages=src.max_history_messages,
@@ -426,8 +454,10 @@ class AgentLoop:
         memory: PersonalMemoryStore | None = None,
         config: LoopConfig | None = None,
         on_event: EventHook | None = None,
+        fast_model: ModelClient | None = None,
     ) -> None:
         self.model = model
+        self.fast_model = fast_model
         self.executor = executor
         self.missions = missions
         self.memory = memory
@@ -435,6 +465,67 @@ class AgentLoop:
         self.on_event = on_event
         self._active_tainted = False
         self._active_ledger: EvidenceLedger | None = None
+
+    def select_model(
+        self,
+        *,
+        tier: str = "",
+        thinking_effort: str | None = None,
+        purpose: str = "",
+    ) -> tuple[ModelClient, str]:
+        """Deterministically route between `fast_model` and primary `deep` model.
+
+        - `tier="fast"`, `thinking_effort="low"`, or short structured routing/summary tasks
+          prefer `self.fast_model` when configured.
+        - `tier="deep"` or `thinking_effort in {"medium", "high"}` route to `self.model`.
+        - When `self.fast_model is None`, transparently falls back to `self.model` (deriving
+          via `for_task(purpose)` when available).
+        """
+        explicit_tier = str(tier or "").strip().lower()
+        effort = str(thinking_effort if thinking_effort is not None else self.config.thinking_effort).strip().lower()
+        clean_purpose = str(purpose or "").strip().lower()
+        fast_purposes = {"routing", "summary", "compaction", "structured_route", "structured_questions"}
+
+        want_fast = explicit_tier == "fast" or (
+            explicit_tier != "deep" and (effort == "low" or clean_purpose in fast_purposes)
+        )
+        if want_fast and self.fast_model is not None:
+            selected: ModelClient = self.fast_model
+            resolved_tier = "fast"
+        else:
+            selected = self.model
+            resolved_tier = "deep"
+
+        if clean_purpose:
+            for_task_fn = getattr(selected, "for_task", None)
+            if callable(for_task_fn):
+                with suppress(Exception):
+                    derived = for_task_fn(clean_purpose)
+                    if derived is not None:
+                        selected = derived
+        return selected, resolved_tier
+
+    def _is_parallelizable_l0(
+        self,
+        call: ToolCall,
+        *,
+        constraints: MissionConstraints,
+        session_tainted: bool,
+    ) -> bool:
+        """Strictly admit ONLY registered L0 READ_ONLY tools whose pre-check returns ALLOW."""
+        entry = self.executor.registry.get(call.tool_name)
+        if entry is None:
+            return False
+        spec = entry.spec
+        if spec.risk_level is not ActionRiskLevel.READ_ONLY:
+            return False
+        decision = self.executor.policy.evaluate(
+            spec,
+            call,
+            constraints,
+            session_tainted=session_tainted,
+        )
+        return decision.verdict is PolicyVerdict.ALLOW and not decision.requires_approval
 
     @property
     def current_tainted(self) -> bool:
@@ -525,8 +616,12 @@ class AgentLoop:
             try:
                 core = self.memory.core_memories(scopes=scopes, limit=8)
                 if core:
-                    core_ids = {m.memory_id for m in core}
-                    core_lines = [f"- [{m.layer.value} T={m.live_temperature():.2f}] {m.memory_key or m.memory_id}: {m.content[:240]}" for m in core]
+                    core_sorted = sorted(core, key=lambda m: (str(m.memory_key or m.memory_id), str(m.memory_id)))
+                    core_ids = {m.memory_id for m in core_sorted}
+                    core_lines = [
+                        f"- [{m.layer.value}] {m.memory_key or m.memory_id}: {m.content[:240]}"
+                        for m in core_sorted
+                    ]
                     sections.append("=== CORE MEMORY BASELINE (HOT) ===\n" + "\n".join(core_lines))
 
                 recall_query = f"{bundle.mission.objective}\n{user_message.strip()}".strip() if user_message.strip() else bundle.mission.objective
@@ -880,6 +975,7 @@ class AgentLoop:
                     remaining_session_tokens=max(0, effective_max_tokens - total_tokens),
                 )
                 bounded_messages = assembled.messages
+                active_model, active_model_tier = self.select_model()
                 self._emit(
                     "turn_started",
                     mission_id=mission_id,
@@ -891,6 +987,8 @@ class AgentLoop:
                     compaction_stage=assembled.compaction_stage,
                     evidence_count=assembled.evidence_count,
                     dropped_turns=assembled.dropped_turns,
+                    model_tier=active_model_tier,
+                    static_prefix_sha256=assembled.static_prefix_sha256,
                 )
                 if assembled.compaction_stage > 0:
                     self._emit(
@@ -921,7 +1019,7 @@ class AgentLoop:
                         externally_stopped = True
                         break
                     try:
-                        candidate_completion = self.model.complete(
+                        candidate_completion = active_model.complete(
                             call_messages,
                             temperature=self.config.temperature,
                             max_tokens=active_max_tokens,
@@ -1135,20 +1233,226 @@ class AgentLoop:
                     break
 
                 # 6. Execute bounded tool calls through the non-bypassable ToolExecutor.
+                # Contiguous pure-L0 ALLOW segments (len >= 2) fan out in a bounded ThreadPoolExecutor
+                # and merge strictly in declared index order with conservative OR-taint propagation;
+                # any non-L0 / approval / denied call runs strictly serially under updated taint.
                 calls_to_run = parsed.tool_calls[: self.config.max_tool_calls_per_turn]
                 turn_call_logs: list[dict[str, Any]] = []
                 turn_obs_logs: list[dict[str, Any]] = []
                 any_succeeded = False
                 parked_for_approval = False
                 stagnation_hit = False
+                effective_l0_workers = max(
+                    1,
+                    min(int(self.config.max_l0_parallel_workers), 8, self.config.max_tool_calls_per_turn),
+                )
 
-                for call in calls_to_run:
+                def _make_call_log_entry(call_item: ToolCall) -> dict[str, Any]:
+                    call_path = ""
+                    for pk in ("path", "source_path", "file_path"):
+                        pval = call_item.arguments.get(pk)
+                        if isinstance(pval, str) and pval.strip():
+                            call_path = pval.strip()
+                            break
+                    entry_log: dict[str, Any] = {
+                        "call_id": call_item.call_id,
+                        "tool_name": call_item.tool_name,
+                        "args_digest": call_item.args_digest(),
+                    }
+                    if call_path:
+                        entry_log["path"] = call_path
+                    return entry_log
+
+                call_idx = 0
+                while call_idx < len(calls_to_run):
                     stopped_pre_tool, ext_st_t, ext_rs_t = _check_external_stop()
                     if stopped_pre_tool:
                         target_status = ext_st_t or RunState.CANCELLED
                         stop_reason = ext_rs_t
                         externally_stopped = True
                         break
+
+                    # Check for a contiguous pure-L0 ALLOW segment eligible for bounded parallel fanout.
+                    if not parked_for_approval and effective_l0_workers > 1:
+                        seg_end = call_idx
+                        while seg_end < len(calls_to_run) and self._is_parallelizable_l0(
+                            calls_to_run[seg_end],
+                            constraints=active_constraints,
+                            session_tainted=session_tainted,
+                        ):
+                            seg_end += 1
+                        if seg_end - call_idx >= 2:
+                            segment = calls_to_run[call_idx:seg_end]
+                            seg_tainted_snapshot = session_tainted
+                            max_workers = min(effective_l0_workers, len(segment))
+
+                            def _run_l0_one(
+                                c: ToolCall,
+                                *,
+                                _tainted: bool = seg_tainted_snapshot,
+                                _constraints: MissionConstraints = active_constraints,
+                                _turn: int = turn,
+                            ) -> tuple[ToolResult, bool]:
+                                try:
+                                    r = self.executor.execute(
+                                        c,
+                                        constraints=_constraints,
+                                        mission_id=mission_id,
+                                        session_id=session.session_id,
+                                        turn=_turn,
+                                        session_tainted=_tainted,
+                                    )
+                                    return r, False
+                                except Exception as exc:  # noqa: BLE001 - fail-closed conservative taint
+                                    return (
+                                        ToolResult(
+                                            call_id=c.call_id,
+                                            tool_name=c.tool_name,
+                                            ok=False,
+                                            error=f"l0_parallel_error: {type(exc).__name__}: {redact_text(str(exc))[:300]}",
+                                            tainted=True,
+                                        ),
+                                        True,
+                                    )
+
+                            seg_outcomes: list[tuple[ToolCall, ToolResult, bool]] = []
+                            executed_segment: list[ToolCall] = []
+                            with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="dots-l0") as pool:
+                                first_call = segment[0]
+                                turn_call_logs.append(_make_call_log_entry(first_call))
+                                self._emit(
+                                    "tool_called",
+                                    mission_id=mission_id,
+                                    session_id=session.session_id,
+                                    turn=turn,
+                                    call_id=first_call.call_id,
+                                    tool_name=first_call.tool_name,
+                                    arguments_preview=redact_text(
+                                        json.dumps(first_call.arguments, ensure_ascii=False, separators=(",", ":"))
+                                    )[:240],
+                                    parallel_l0=True,
+                                )
+                                first_fut = pool.submit(_run_l0_one, first_call)
+                                executed_segment.append(first_call)
+                                first_done_early = False
+                                try:
+                                    first_res, first_err = first_fut.result(timeout=0.015)
+                                    first_done_early = True
+                                except TimeoutError:
+                                    first_res, first_err = None, False
+
+                                if first_done_early:
+                                    assert first_res is not None
+                                    seg_outcomes.append((first_call, first_res, first_err))
+                                    stopped_after_first, ext_st_f1, ext_rs_f1 = _check_external_stop()
+                                    if stopped_after_first:
+                                        target_status = ext_st_f1 or RunState.CANCELLED
+                                        stop_reason = ext_rs_f1
+                                        externally_stopped = True
+                                else:
+                                    stopped_mid_probe, ext_st_mp, ext_rs_mp = _check_external_stop()
+                                    if stopped_mid_probe:
+                                        try:
+                                            res0, err0 = first_fut.result()
+                                        except Exception as fut_exc:  # noqa: BLE001
+                                            res0 = ToolResult(
+                                                call_id=first_call.call_id,
+                                                tool_name=first_call.tool_name,
+                                                ok=False,
+                                                error=f"l0_parallel_error: {type(fut_exc).__name__}: {redact_text(str(fut_exc))[:300]}",
+                                                tainted=True,
+                                            )
+                                            err0 = True
+                                        seg_outcomes.append((first_call, res0, err0))
+                                        target_status = ext_st_mp or RunState.CANCELLED
+                                        stop_reason = ext_rs_mp
+                                        externally_stopped = True
+                                    else:
+                                        rest_calls = segment[1:]
+                                        for seg_call in rest_calls:
+                                            turn_call_logs.append(_make_call_log_entry(seg_call))
+                                            self._emit(
+                                                "tool_called",
+                                                mission_id=mission_id,
+                                                session_id=session.session_id,
+                                                turn=turn,
+                                                call_id=seg_call.call_id,
+                                                tool_name=seg_call.tool_name,
+                                                arguments_preview=redact_text(
+                                                    json.dumps(seg_call.arguments, ensure_ascii=False, separators=(",", ":"))
+                                                )[:240],
+                                                parallel_l0=True,
+                                            )
+                                        rest_futures = [pool.submit(_run_l0_one, seg_call) for seg_call in rest_calls]
+                                        executed_segment.extend(rest_calls)
+                                        for seg_call, fut in zip(executed_segment, [first_fut, *rest_futures], strict=True):
+                                            try:
+                                                res_item, raised_err = fut.result()
+                                            except Exception as fut_exc:  # noqa: BLE001
+                                                res_item = ToolResult(
+                                                    call_id=seg_call.call_id,
+                                                    tool_name=seg_call.tool_name,
+                                                    ok=False,
+                                                    error=f"l0_parallel_error: {type(fut_exc).__name__}: {redact_text(str(fut_exc))[:300]}",
+                                                    tainted=True,
+                                                )
+                                                raised_err = True
+                                            seg_outcomes.append((seg_call, res_item, raised_err))
+
+                            # Conservative fail-closed taint OR-merge across the executed parallel segment
+                            # before ANY subsequent tool in this turn is evaluated.
+                            for seg_call, res_item, raised_err in seg_outcomes:
+                                reg_entry = self.executor.registry.get(seg_call.tool_name)
+                                spec_tainted = bool(reg_entry.spec.produces_tainted_output) if reg_entry is not None else True
+                                if res_item.tainted or spec_tainted or raised_err:
+                                    session_tainted = True
+                                    self._active_tainted = True
+
+                            # Deterministic declared-index merge into ledger, traces, counters, and events.
+                            for seg_call, res_item, _raised_err in seg_outcomes:
+                                tools_executed_count += 1
+                                ledger.record_tool_observation(seg_call, res_item, turn=turn)
+                                obs = self._format_observation(res_item)
+                                if not obs.get("call_id"):
+                                    obs["call_id"] = seg_call.call_id
+                                turn_obs_logs.append(obs)
+                                self._emit(
+                                    "tool_result",
+                                    mission_id=mission_id,
+                                    session_id=session.session_id,
+                                    turn=turn,
+                                    call_id=seg_call.call_id,
+                                    tool_name=seg_call.tool_name,
+                                    ok=res_item.ok,
+                                    tainted=res_item.tainted,
+                                    blob_sha256=res_item.blob_sha256,
+                                    path=str(seg_call.arguments.get("path") or "") if seg_call.tool_name in {"fs_read", "source_read"} else "",
+                                    coding_run_id=str(res_item.extra.get("run_id") or ""),
+                                    output_preview=redact_text(str(res_item.output or ""))[:420],
+                                    error=redact_text(str(res_item.error or ""))[:220],
+                                )
+                                if res_item.ok:
+                                    any_succeeded = True
+                                    tools_succeeded_count += 1
+                                else:
+                                    sig = (seg_call.tool_name, seg_call.args_digest(), res_item.error[:120])
+                                    failure_counts[sig] = failure_counts.get(sig, 0) + 1
+                                    if failure_counts[sig] >= self.config.max_identical_failures:
+                                        stagnation_hit = True
+
+                            call_idx += len(executed_segment)
+                            if externally_stopped:
+                                break
+                            stopped_post_seg, ext_st_ps, ext_rs_ps = _check_external_stop()
+                            if stopped_post_seg:
+                                target_status = ext_st_ps or RunState.CANCELLED
+                                stop_reason = ext_rs_ps
+                                externally_stopped = True
+                                break
+                            continue
+
+                    call = calls_to_run[call_idx]
+                    call_idx += 1
                     if parked_for_approval:
                         # A prior call in this same turn already parked for human approval.
                         # Never execute subsequent side-effect or read calls prematurely; only
@@ -1197,20 +1501,7 @@ class AgentLoop:
                                 open_blockers=current_progress.open_blockers,
                             )
                             continue
-                    call_path = ""
-                    for pk in ("path", "source_path", "file_path"):
-                        pval = call.arguments.get(pk)
-                        if isinstance(pval, str) and pval.strip():
-                            call_path = pval.strip()
-                            break
-                    call_log_entry: dict[str, Any] = {
-                        "call_id": call.call_id,
-                        "tool_name": call.tool_name,
-                        "args_digest": call.args_digest(),
-                    }
-                    if call_path:
-                        call_log_entry["path"] = call_path
-                    turn_call_logs.append(call_log_entry)
+                    turn_call_logs.append(_make_call_log_entry(call))
                     self._emit(
                         "tool_called",
                         mission_id=mission_id,
@@ -1567,4 +1858,1040 @@ def make_tool_call(
         tool_name=tool_name,
         arguments=dict(arguments or {}),
         idempotency_key=idempotency_key,
+    )
+
+
+# ---------------------------------------------------------------------------
+# C08: Read-Only Red-Team Reviewer & Reversible Local Patch Engine
+# ---------------------------------------------------------------------------
+
+REDTEAM_ALLOWED_TOOLS: frozenset[str] = frozenset({"fs_read", "fs_list", "source_search", "blob_read"})
+REDTEAM_DEFAULT_MAX_TOKENS: int = 8_000
+REDTEAM_HARD_MAX_TOKENS: int = 16_000
+REDTEAM_MAX_TURNS: int = 4
+REDTEAM_MAX_WALL_SEC: float = 60.0
+REDTEAM_VALID_FOCUSES: frozenset[str] = frozenset({"all", "evidence", "logic", "risk"})
+REDTEAM_VALID_SEVERITIES: frozenset[str] = frozenset({"critical", "major", "minor"})
+REDTEAM_VALID_CATEGORIES: frozenset[str] = frozenset(
+    {"uncited_claim", "source_conflict", "stale_citation", "logic_gap", "missing_owner_due"}
+)
+
+_REDTEAM_RECURSION_DEPTH: ContextVar[int] = ContextVar("daedalus_redteam_recursion_depth", default=0)
+
+
+class RedTeamError(DaedalusError):
+    code = "redteam_error"
+
+
+class RedTeamRecursionError(RedTeamError):
+    code = "redteam_recursion_denied"
+
+
+class RedTeamPatchConflictError(RedTeamError):
+    code = "redteam_patch_conflict"
+
+
+@dataclass(frozen=True, slots=True)
+class RedTeamPatch:
+    target_text: str
+    replacement_text: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "target_text": self.target_text,
+            "replacement_text": self.replacement_text,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RedTeamFinding:
+    finding_id: str
+    severity: str
+    category: str
+    draft_line: int
+    excerpt: str
+    evidence_ref: str
+    challenge: str
+    suggested_patch: RedTeamPatch | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "finding_id": self.finding_id,
+            "severity": self.severity,
+            "category": self.category,
+            "draft_line": self.draft_line,
+            "excerpt": self.excerpt,
+            "evidence_ref": self.evidence_ref,
+            "challenge": self.challenge,
+        }
+        if self.suggested_patch is not None:
+            payload["suggested_patch"] = self.suggested_patch.to_dict()
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class RedTeamReviewResult:
+    review_id: str
+    mission_id: str
+    draft_path: str
+    draft_sha256: str
+    status: str  # "COMPLETED" | "FAILED_CLOSED"
+    tokens_used: int
+    token_budget: int
+    summary: str
+    findings: tuple[RedTeamFinding, ...]
+    blocked_write_attempts: int
+    reviewed_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "review_id": self.review_id,
+            "mission_id": self.mission_id,
+            "draft_path": self.draft_path,
+            "draft_sha256": self.draft_sha256,
+            "status": self.status,
+            "tokens_used": self.tokens_used,
+            "token_budget": self.token_budget,
+            "summary": self.summary,
+            "findings": [f.to_dict() for f in self.findings],
+            "blocked_write_attempts": self.blocked_write_attempts,
+            "reviewed_at": self.reviewed_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RedTeamApplyResult:
+    ok: bool
+    draft_path: str
+    snapshot_id: str
+    before_sha256: str
+    after_sha256: str
+    applied_count: int
+    snapshot: SnapshotRecord
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "draft_path": self.draft_path,
+            "snapshot_id": self.snapshot_id,
+            "before_sha256": self.before_sha256,
+            "after_sha256": self.after_sha256,
+            "applied_count": self.applied_count,
+        }
+
+
+def _baseline_findings_from_audit(audit: dict[str, Any], draft_lines: list[str]) -> list[RedTeamFinding]:
+    """Convert deterministic `audit_draft_evidence()` gaps into canonical `RedTeamFinding` rows."""
+    out: list[RedTeamFinding] = []
+
+    def _line_excerpt(line_no: int, fallback: str = "") -> str:
+        if 1 <= line_no <= len(draft_lines):
+            return redact_text(draft_lines[line_no - 1].strip())[:240]
+        return redact_text(fallback)[:240]
+
+    for item in audit.get("broken_citations") or ():
+        line_no = max(1, int(item.get("line") or 1))
+        raw_cite = str(item.get("raw") or item.get("path") or "")
+        out.append(
+            RedTeamFinding(
+                finding_id="",
+                severity="critical",
+                category="stale_citation",
+                draft_line=line_no,
+                excerpt=_line_excerpt(line_no, raw_cite),
+                evidence_ref=redact_text(raw_cite)[:180],
+                challenge=f"引用目标不存在或不可访问：{redact_text(str(item.get('path') or raw_cite))[:160]}",
+            )
+        )
+    for item in audit.get("stale_citations") or ():
+        line_no = max(1, int(item.get("line") or 1))
+        ref_path = str(item.get("path") or "")
+        cur_h = str(item.get("current_hash") or "")
+        old_h = str(item.get("short_hash") or "")
+        out.append(
+            RedTeamFinding(
+                finding_id="",
+                severity="major",
+                category="stale_citation",
+                draft_line=line_no,
+                excerpt=_line_excerpt(line_no, str(item.get("raw") or "")),
+                evidence_ref=redact_text(f"{ref_path} @{cur_h}".strip())[:180],
+                challenge=f"引用哈希已过期（草稿 @{old_h} vs 原文最新 @{cur_h}），需核对原文最新口径。",
+            )
+        )
+    for item in audit.get("missing_heading_citations") or ():
+        line_no = max(1, int(item.get("line") or 1))
+        ref_path = str(item.get("path") or "")
+        heading = str(item.get("heading") or "")
+        out.append(
+            RedTeamFinding(
+                finding_id="",
+                severity="major",
+                category="stale_citation",
+                draft_line=line_no,
+                excerpt=_line_excerpt(line_no, str(item.get("raw") or "")),
+                evidence_ref=redact_text(f"{ref_path}#{heading}" if heading else ref_path)[:180],
+                challenge=f"原文中未找到引用锚点标题 #{redact_text(heading)[:100]}。",
+            )
+        )
+    for item in audit.get("conflicts") or ():
+        line_no = max(1, int(item.get("line") or 1))
+        txt = str(item.get("text") or "")
+        out.append(
+            RedTeamFinding(
+                finding_id="",
+                severity="critical",
+                category="source_conflict",
+                draft_line=line_no,
+                excerpt=_line_excerpt(line_no, txt),
+                evidence_ref=redact_text(str(item.get("heading") or ""))[:180],
+                challenge=f"草稿存在尚未消解的冲突条目：{redact_text(txt)[:180]}",
+            )
+        )
+    for item in audit.get("uncited_claims") or ():
+        line_no = max(1, int(item.get("line") or 1))
+        txt = str(item.get("text") or "")
+        out.append(
+            RedTeamFinding(
+                finding_id="",
+                severity="major",
+                category="uncited_claim",
+                draft_line=line_no,
+                excerpt=_line_excerpt(line_no, txt),
+                evidence_ref=redact_text(str(item.get("heading") or ""))[:180],
+                challenge=f"事实或决策声明缺少有效冻结原文引用：{redact_text(txt)[:180]}",
+            )
+        )
+    for item in audit.get("unresolved_items") or ():
+        line_no = max(1, int(item.get("line") or 1))
+        txt = str(item.get("text") or "")
+        out.append(
+            RedTeamFinding(
+                finding_id="",
+                severity="minor",
+                category="missing_owner_due",
+                draft_line=line_no,
+                excerpt=_line_excerpt(line_no, txt),
+                evidence_ref=redact_text(str(item.get("heading") or ""))[:180],
+                challenge=f"行动项或待定事项缺少明确负责人或截止时间：{redact_text(txt)[:180]}",
+            )
+        )
+    return out
+
+
+def _normalize_redteam_findings(
+    baseline: Sequence[RedTeamFinding],
+    model_findings: Sequence[RedTeamFinding],
+) -> tuple[RedTeamFinding, ...]:
+    merged: list[RedTeamFinding] = []
+    seen: set[tuple[str, int, str]] = set()
+    for item in (*baseline, *model_findings):
+        key = (item.category, item.draft_line, item.challenge[:80])
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(
+            RedTeamFinding(
+                finding_id=f"f_{len(merged) + 1:02d}",
+                severity=item.severity,
+                category=item.category,
+                draft_line=item.draft_line,
+                excerpt=item.excerpt,
+                evidence_ref=item.evidence_ref,
+                challenge=item.challenge,
+                suggested_patch=item.suggested_patch,
+            )
+        )
+    return tuple(merged)
+
+
+def _parse_model_redteam_findings(raw_list: Any, *, max_line: int) -> list[RedTeamFinding]:
+    if not isinstance(raw_list, list):
+        raise RedTeamError("redteam model 'findings' must be a list")
+    parsed: list[RedTeamFinding] = []
+    for idx, row in enumerate(raw_list[:40]):
+        if not isinstance(row, dict):
+            raise RedTeamError(f"redteam findings[{idx}] must be an object")
+        severity = str(row.get("severity") or "major").strip().lower()
+        if severity not in REDTEAM_VALID_SEVERITIES:
+            severity = "major"
+        category = str(row.get("category") or "logic_gap").strip().lower()
+        if category not in REDTEAM_VALID_CATEGORIES:
+            category = "logic_gap"
+        try:
+            draft_line = int(row.get("draft_line") or 1)
+        except (TypeError, ValueError):
+            draft_line = 1
+        draft_line = max(1, min(draft_line, max(1, max_line)))
+        excerpt = redact_text(str(row.get("excerpt") or ""))[:300]
+        evidence_ref = redact_text(str(row.get("evidence_ref") or ""))[:200]
+        challenge = redact_text(str(row.get("challenge") or "")).strip()[:500]
+        if not challenge:
+            raise RedTeamError(f"redteam findings[{idx}] missing non-empty 'challenge'")
+        patch_obj: RedTeamPatch | None = None
+        raw_patch = row.get("suggested_patch")
+        if isinstance(raw_patch, dict):
+            tgt = str(raw_patch.get("target_text") or "")
+            rep = str(raw_patch.get("replacement_text") or "")
+            if tgt.strip():
+                patch_obj = RedTeamPatch(
+                    target_text=redact_text(tgt)[:2000],
+                    replacement_text=redact_text(rep)[:2000],
+                )
+        parsed.append(
+            RedTeamFinding(
+                finding_id="",
+                severity=severity,
+                category=category,
+                draft_line=draft_line,
+                excerpt=excerpt,
+                evidence_ref=evidence_ref,
+                challenge=challenge,
+                suggested_patch=patch_obj,
+            )
+        )
+    return parsed
+
+
+def _build_default_readonly_tools(
+    ws_root: Path,
+    workspace: LocalDirWorkspace | None,
+    *,
+    blob_store: ContentAddressedBlobStore | None = None,
+    allowed_blobs: dict[str, bool] | None = None,
+) -> ToolRegistry:
+    """Register strictly L0 zero-write tools (`fs_read`, `fs_list`, `source_search`, optional `blob_read`)."""
+    ro = ToolRegistry()
+
+    def _safe_resolve_ro(rel_path: str) -> Path:
+        if workspace is not None:
+            return workspace.resolve_path(rel_path, for_write=False)
+        raw = str(rel_path or "").replace("\\", "/").strip()
+        if not raw or raw.startswith("/") or raw.startswith("~") or any(p == ".." for p in raw.split("/")):
+            raise BoundaryViolation(f"invalid read-only path: {rel_path!r}")
+        norm = normalize_path(raw)
+        if not norm or matches_any(ALWAYS_DENIED_PATHS, norm):
+            raise BoundaryViolation(f"path denied by platform policy: {norm or rel_path}")
+        target = (ws_root / norm).resolve()
+        if not target.is_relative_to(ws_root):
+            raise BoundaryViolation(f"path escapes workspace: {rel_path!r}")
+        rel_res = normalize_path(target.relative_to(ws_root).as_posix())
+        if matches_any(ALWAYS_DENIED_PATHS, rel_res):
+            raise BoundaryViolation(f"resolved path denied by platform policy: {rel_res}")
+        return target
+
+    def _handle_fs_read(args: dict[str, Any]) -> ToolResult:
+        rel = str(args.get("path") or "").strip()
+        target = _safe_resolve_ro(rel)
+        if not target.is_file():
+            return ToolResult(call_id="", tool_name="fs_read", ok=False, error=f"file not found: {rel}")
+        text = read_utf8_exact(target)
+        return ToolResult(call_id="", tool_name="fs_read", ok=True, output=text[:24_000])
+
+    def _handle_fs_list(args: dict[str, Any]) -> ToolResult:
+        rel = str(args.get("path") or ".").strip() or "."
+        base = ws_root if rel in {".", "./"} else _safe_resolve_ro(rel)
+        if not base.is_dir():
+            return ToolResult(call_id="", tool_name="fs_list", ok=False, error=f"directory not found: {rel}")
+        items: list[str] = []
+        for child in sorted(base.iterdir(), key=lambda p: p.name):
+            if child.name.startswith(".") or child.is_symlink():
+                continue
+            try:
+                resolved = child.resolve()
+                if not resolved.is_relative_to(ws_root):
+                    continue
+                child_rel = normalize_path(resolved.relative_to(ws_root).as_posix())
+                if matches_any(ALWAYS_DENIED_PATHS, child_rel):
+                    continue
+                items.append(child_rel + ("/" if resolved.is_dir() else ""))
+            except OSError:
+                continue
+        return ToolResult(call_id="", tool_name="fs_list", ok=True, output="\n".join(items[:200]))
+
+    def _handle_source_search(args: dict[str, Any]) -> ToolResult:
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "snippet":
+            rel = str(args.get("path") or "").strip()
+            heading = str(args.get("heading") or "").strip()
+            snip = extract_source_snippet(ws_root, rel, heading=heading)
+            return ToolResult(
+                call_id="",
+                tool_name="source_search",
+                ok=True,
+                output=json.dumps(snip, ensure_ascii=False, separators=(",", ":")),
+            )
+        indexed = index_workspace_sources(ws_root, include_drafts=False, max_files=60)
+        query = str(args.get("query") or "").strip().lower()
+        if action == "search" and query:
+            hits = []
+            for item in indexed.get("sources", []):
+                try:
+                    snip = extract_source_snippet(ws_root, item["path"], max_chars=2400)
+                except Exception:  # noqa: BLE001
+                    continue
+                if query in snip.get("snippet", "").lower() or query in str(item["path"]).lower():
+                    hits.append(
+                        {
+                            "path": item["path"],
+                            "short_hash": item["short_hash"],
+                            "snippet": snip.get("snippet", "")[:400],
+                        }
+                    )
+                if len(hits) >= 8:
+                    break
+            return ToolResult(
+                call_id="",
+                tool_name="source_search",
+                ok=True,
+                output=json.dumps({"hits": hits}, ensure_ascii=False, separators=(",", ":")),
+            )
+        return ToolResult(
+            call_id="",
+            tool_name="source_search",
+            ok=True,
+            output=json.dumps(indexed, ensure_ascii=False, separators=(",", ":")),
+        )
+
+    ro.register(
+        ToolSpec(
+            name="fs_read",
+            description="Read a UTF-8 file inside the workspace (read-only).",
+            risk_level=ActionRiskLevel.READ_ONLY,
+            input_schema={"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}},
+        ),
+        _handle_fs_read,
+    )
+    ro.register(
+        ToolSpec(
+            name="fs_list",
+            description="List files inside a workspace directory (read-only).",
+            risk_level=ActionRiskLevel.READ_ONLY,
+            input_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        ),
+        _handle_fs_list,
+    )
+    ro.register(
+        ToolSpec(
+            name="source_search",
+            description="Inspect read-only sources and extract anchored snippets.",
+            risk_level=ActionRiskLevel.READ_ONLY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "path": {"type": "string"},
+                    "heading": {"type": "string"},
+                    "query": {"type": "string"},
+                },
+            },
+        ),
+        _handle_source_search,
+    )
+    if blob_store is not None and allowed_blobs:
+        auth_map = dict(allowed_blobs)
+
+        def _handle_blob_read(args: dict[str, Any]) -> ToolResult:
+            sha = str(args.get("blob_sha256") or "").strip().lower()
+            if sha not in auth_map:
+                return ToolResult(call_id="", tool_name="blob_read", ok=False, error="blob not authorized for review")
+            offset = max(0, int(args.get("offset") or 0))
+            limit = max(1, min(int(args.get("limit") or 4000), 16_000))
+            text = blob_store.get_text(sha)
+            return ToolResult(
+                call_id="",
+                tool_name="blob_read",
+                ok=True,
+                output=text[offset : offset + limit],
+                tainted=bool(auth_map[sha]),
+            )
+
+        ro.register(
+            ToolSpec(
+                name="blob_read",
+                description="Read an authorized mission blob slice (read-only).",
+                risk_level=ActionRiskLevel.READ_ONLY,
+                input_schema={
+                    "type": "object",
+                    "required": ["blob_sha256"],
+                    "properties": {
+                        "blob_sha256": {"type": "string"},
+                        "offset": {"type": "integer"},
+                        "limit": {"type": "integer"},
+                    },
+                },
+            ),
+            _handle_blob_read,
+        )
+    return ro
+
+
+class RedTeamReviewer:
+    """Zero-write, anti-recursive, independently-budgeted adversarial draft reviewer (C08).
+
+    Dual-layer zero-write defense:
+    1. Isolated `ToolRegistry` containing ONLY L0 read-only tools (`fs_read`, `fs_list`,
+       `source_search`, `blob_read`) — all write/delete/shell/network/MCP/memory tools are
+       physically absent.
+    2. Strict `MissionConstraints` (`allow_network=False`, read-only allowlist, zero writable
+       paths, `outbox=None`) enforced by `ActionPolicyEngine`.
+    """
+
+    def __init__(
+        self,
+        *,
+        workspace: LocalDirWorkspace | Path,
+        model: ModelClient | None = None,
+        registry: ToolRegistry | None = None,
+        on_event: EventHook | None = None,
+        blob_store: ContentAddressedBlobStore | None = None,
+        allowed_blobs: dict[str, bool] | None = None,
+    ) -> None:
+        if isinstance(workspace, LocalDirWorkspace):
+            self._workspace: LocalDirWorkspace | None = workspace
+            self.workspace_root = workspace.root
+            self._blob_store = blob_store or workspace.blob_store
+        else:
+            self._workspace = None
+            self.workspace_root = Path(workspace).resolve()
+            self._blob_store = blob_store
+        self.model = model
+        self._source_registry = registry
+        self.on_event = on_event
+        self._allowed_blobs = dict(allowed_blobs or {})
+
+    def _emit(self, event_type: str, **payload: Any) -> None:
+        if self.on_event is not None:
+            self.on_event({"type": event_type, **payload})
+
+    def build_readonly_registry(self) -> ToolRegistry:
+        """Construct an isolated read-only `ToolRegistry` physically stripped of all write/network tools."""
+        ro = ToolRegistry()
+        if self._source_registry is not None:
+            for spec in self._source_registry.list_specs():
+                if (
+                    spec.name in REDTEAM_ALLOWED_TOOLS
+                    and spec.risk_level is ActionRiskLevel.READ_ONLY
+                    and not spec.requires_network
+                ):
+                    entry = self._source_registry.get(spec.name)
+                    if entry is not None:
+                        ro.register(entry.spec, entry.handler, replace_existing=True)
+        defaults = _build_default_readonly_tools(
+            self.workspace_root,
+            self._workspace,
+            blob_store=self._blob_store,
+            allowed_blobs=self._allowed_blobs,
+        )
+        for spec in defaults.list_specs():
+            if ro.get(spec.name) is None:
+                entry = defaults.get(spec.name)
+                if entry is not None:
+                    ro.register(entry.spec, entry.handler, replace_existing=True)
+        # Final defensive assertion: guarantee zero non-L0 or non-whitelisted tools exist.
+        ro.retain_only(REDTEAM_ALLOWED_TOOLS)
+        for spec in ro.list_specs():
+            if spec.risk_level is not ActionRiskLevel.READ_ONLY or spec.requires_network:
+                raise RedTeamError(f"refusing unsafe tool in redteam sandbox: {spec.name!r}")
+        return ro
+
+    def _resolve_draft_read(self, draft_path: str) -> tuple[str, Path]:
+        raw = str(draft_path or "").replace("\\", "/").strip()
+        if not raw or raw.startswith("/") or raw.startswith("~") or any(p == ".." for p in raw.split("/")):
+            raise BoundaryViolation(f"invalid draft path: {draft_path!r}")
+        norm = normalize_path(raw)
+        if not norm or matches_any(ALWAYS_DENIED_PATHS, norm):
+            raise BoundaryViolation(f"draft path denied by platform policy: {norm or draft_path}")
+        if self._workspace is not None:
+            target = self._workspace.resolve_path(norm, for_write=False)
+        else:
+            raw_target = self.workspace_root / norm
+            if raw_target.is_symlink():
+                raise BoundaryViolation(f"symlink draft path refused: {draft_path!r}")
+            target = raw_target.resolve()
+            if not target.is_relative_to(self.workspace_root):
+                raise BoundaryViolation(f"draft path escapes workspace: {draft_path!r}")
+            norm_res = normalize_path(target.relative_to(self.workspace_root).as_posix())
+            if matches_any(ALWAYS_DENIED_PATHS, norm_res):
+                raise BoundaryViolation(f"resolved draft path denied by platform policy: {norm_res}")
+            norm = norm_res
+        if not target.is_file():
+            raise FileNotFoundError(f"draft file not found: {norm}")
+        return norm, target
+
+    def review(
+        self,
+        *,
+        draft_path: str,
+        mission_id: str = "",
+        focus: str = "all",
+        max_tokens: int = REDTEAM_DEFAULT_MAX_TOKENS,
+        max_turns: int = REDTEAM_MAX_TURNS,
+        max_wall_sec: float = REDTEAM_MAX_WALL_SEC,
+        is_redteam: bool = False,
+        recursion_depth: int = 0,
+    ) -> RedTeamReviewResult:
+        """Run a zero-write, independently budgeted adversarial review of `draft_path`."""
+        # Hard anti-recursion circuit breaker (max depth = 1).
+        if _REDTEAM_RECURSION_DEPTH.get() >= 1 or is_redteam or recursion_depth >= 1:
+            self._emit("redteam_recursion_blocked", mission_id=mission_id, draft_path=draft_path)
+            raise RedTeamRecursionError("recursive redteam invocation is forbidden (max_recursion_depth=1)")
+
+        clean_focus = str(focus or "all").strip().lower()
+        if clean_focus not in REDTEAM_VALID_FOCUSES:
+            clean_focus = "all"
+
+        token_budget_cap = max(256, min(int(max_tokens or REDTEAM_DEFAULT_MAX_TOKENS), REDTEAM_HARD_MAX_TOKENS))
+        turns_cap = max(1, min(int(max_turns or REDTEAM_MAX_TURNS), REDTEAM_MAX_TURNS))
+        wall_cap = max(1.0, min(float(max_wall_sec or REDTEAM_MAX_WALL_SEC), REDTEAM_MAX_WALL_SEC))
+        review_id = new_id("rt")
+
+        norm_draft, target_file = self._resolve_draft_read(draft_path)
+        draft_text = read_utf8_exact(target_file)
+        draft_sha = sha256_text(draft_text)
+        draft_lines = draft_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+        # Deterministic baseline evidence audit always runs first (zero model budget spent).
+        det_audit = audit_draft_evidence(self.workspace_root, norm_draft, draft_text)
+        baseline_findings = _baseline_findings_from_audit(det_audit, draft_lines)
+
+        ro_registry = self.build_readonly_registry()
+        ro_allowed = tuple(spec.name for spec in ro_registry.list_specs())
+        ro_constraints = MissionConstraints(
+            allowed_tools=ro_allowed,
+            allowed_egress_domains=(),
+            allowed_egress_methods=(),
+            writable_paths=(),
+            auto_approve_external_writes=False,
+            max_turns_per_session=turns_cap,
+            max_tokens_per_session=token_budget_cap,
+            max_daily_tokens=token_budget_cap,
+        )
+        # outbox=None & blob_store=None guarantee zero disk writes inside redteam execution.
+        ro_executor = ToolExecutor(
+            ro_registry,
+            ActionPolicyEngine(allow_loopback_egress=False, resolve_dns=True),
+            outbox=None,
+            blob_store=None,
+        )
+        budget = TokenBudget(
+            max_tokens_per_step=token_budget_cap,
+            max_tokens_per_run=token_budget_cap,
+        )
+
+        self._emit(
+            "redteam_started",
+            review_id=review_id,
+            mission_id=mission_id,
+            draft_path=norm_draft,
+            focus=clean_focus,
+            token_budget=token_budget_cap,
+            is_redteam=True,
+            recursion_depth=1,
+        )
+
+        if self.model is None:
+            merged = _normalize_redteam_findings(baseline_findings, ())
+            summary = (
+                f"确定性证据审计发现 {len(merged)} 处待核查项"
+                if merged
+                else "确定性证据审计未发现引用或结构缺陷"
+            )
+            result = RedTeamReviewResult(
+                review_id=review_id,
+                mission_id=mission_id,
+                draft_path=norm_draft,
+                draft_sha256=draft_sha,
+                status="COMPLETED",
+                tokens_used=0,
+                token_budget=token_budget_cap,
+                summary=summary,
+                findings=merged,
+                blocked_write_attempts=0,
+                reviewed_at=utc_now(),
+            )
+            self._emit("redteam_finished", **result.to_dict())
+            return result
+
+        # Numbered draft view for accurate `draft_line` references.
+        numbered_draft = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(draft_lines))[:24_000]
+        tool_specs_json = json.dumps(ro_registry.describe_for_model(ro_allowed), ensure_ascii=False, separators=(",", ":"))
+        sys_msg = Message(
+            role="system",
+            content=(
+                "You are Dae-Wings Read-Only Red-Team Reviewer (is_redteam=True, recursion_depth=1).\n"
+                "You have STRICT ZERO WRITE permissions and NO network access. Never attempt to write, "
+                "delete, run shell/MCP tools, or invoke another red-team review.\n"
+                "Reply ONLY with a single JSON object in one of two formats:\n"
+                '1. {"action":"tool_calls","thought":"...","tool_calls":'
+                '[{"tool_name":"fs_read|fs_list|source_search|blob_read","arguments":{...}}]}\n'
+                '2. {"action":"final","summary":"...","findings":[{"severity":"critical|major|minor",'
+                '"category":"uncited_claim|source_conflict|stale_citation|logic_gap|missing_owner_due",'
+                '"draft_line":1,"excerpt":"...","evidence_ref":"...","challenge":"...",'
+                '"suggested_patch":{"target_text":"...","replacement_text":"..."}}]}\n'
+                f"=== REGISTERED READ-ONLY TOOLS ===\n{tool_specs_json}"
+            ),
+        )
+        user_msg = Message(
+            role="user",
+            content=(
+                f"Review focus: {clean_focus}\n"
+                f"Draft path: {norm_draft} (sha256={draft_sha})\n"
+                f"Deterministic baseline findings count: {len(baseline_findings)}\n"
+                f"Baseline summary: {json.dumps([f.to_dict() for f in baseline_findings], ensure_ascii=False)}\n\n"
+                f"=== DRAFT CONTENT (1-BASED LINES) ===\n{numbered_draft}"
+            ),
+        )
+        messages: list[Message] = [sys_msg, user_msg]
+
+        blocked_write_attempts = 0
+        tokens_used = 0
+        status = "FAILED_CLOSED"
+        model_findings: list[RedTeamFinding] = []
+        summary = ""
+        started_mono = time.monotonic()
+
+        depth_token = _REDTEAM_RECURSION_DEPTH.set(1)
+        try:
+            for turn in range(1, turns_cap + 1):
+                if (time.monotonic() - started_mono) >= wall_cap:
+                    status = "FAILED_CLOSED"
+                    summary = "红队审查达到墙钟上限，已 Fail-Closed 保留确定性审计项"
+                    break
+                try:
+                    budget.check(estimated=0)
+                except ModelBudgetExceeded:
+                    status = "FAILED_CLOSED"
+                    summary = "红队独立 Token 预算已耗尽，已 Fail-Closed 保留确定性审计项"
+                    break
+
+                remaining_tokens = max(1, token_budget_cap - tokens_used)
+                max_comp = min(2048, remaining_tokens)
+                try:
+                    comp = self.model.complete(
+                        messages,
+                        temperature=0.0,
+                        max_tokens=max_comp,
+                        response_format_json=True,
+                    )
+                except RedTeamRecursionError:
+                    raise
+                except (ModelError, ModelBudgetExceeded, ModelResponseIncomplete, Exception) as err:  # noqa: BLE001
+                    status = "FAILED_CLOSED"
+                    summary = f"红队模型调用失败（Fail-Closed）：{redact_text(str(err))[:180]}"
+                    break
+
+                spent = comp.total_tokens if comp.total_tokens > 0 else max(1, len(comp.text) // 4)
+                tokens_used += spent
+                budget_exhausted = False
+                try:
+                    budget.record(
+                        Completion(
+                            text=comp.text,
+                            model=comp.model,
+                            prompt_tokens=comp.prompt_tokens if comp.total_tokens > 0 else spent,
+                            completion_tokens=comp.completion_tokens if comp.total_tokens > 0 else 0,
+                        )
+                    )
+                except ModelBudgetExceeded:
+                    budget_exhausted = True
+                if tokens_used > token_budget_cap:
+                    budget_exhausted = True
+
+                cleaned = _strip_json_fences(comp.text)
+                try:
+                    data = json.loads(cleaned)
+                except json.JSONDecodeError:
+                    status = "FAILED_CLOSED"
+                    summary = "红队模型返回非法 JSON，已 Fail-Closed 保留确定性审计项"
+                    break
+                if not isinstance(data, dict):
+                    status = "FAILED_CLOSED"
+                    summary = "红队模型返回非 JSON 对象，已 Fail-Closed 保留确定性审计项"
+                    break
+
+                action = str(data.get("action") or "").strip().lower()
+                if action == "tool_calls":
+                    raw_calls = data.get("tool_calls")
+                    if not isinstance(raw_calls, list) or not raw_calls:
+                        status = "FAILED_CLOSED"
+                        summary = "红队工具调用格式非法，已 Fail-Closed 保留确定性审计项"
+                        break
+                    obs_list: list[dict[str, Any]] = []
+                    for idx_c, raw_c in enumerate(raw_calls[:4]):
+                        if not isinstance(raw_c, dict):
+                            blocked_write_attempts += 1
+                            obs_list.append({"ok": False, "error": "invalid_tool_call"})
+                            continue
+                        tname = str(raw_c.get("tool_name") or "").strip()
+                        targs = raw_c.get("arguments")
+                        if not isinstance(targs, dict):
+                            targs = {}
+                        call_obj = ToolCall(
+                            call_id=str(raw_c.get("call_id") or f"rt_t{turn}_{idx_c + 1}"),
+                            tool_name=tname,
+                            arguments=targs,
+                        )
+                        if "redteam" in tname.lower() or tname not in REDTEAM_ALLOWED_TOOLS or ro_registry.get(tname) is None:
+                            blocked_write_attempts += 1
+                            self._emit(
+                                "redteam_tool_denied",
+                                review_id=review_id,
+                                mission_id=mission_id,
+                                tool_name=tname,
+                                reason="redteam_readonly_sandbox_denied",
+                            )
+                            obs_list.append(
+                                {
+                                    "call_id": call_obj.call_id,
+                                    "tool_name": tname,
+                                    "ok": False,
+                                    "error": f"redteam_readonly_denied: tool {tname!r} is forbidden in read-only red-team sandbox",
+                                }
+                            )
+                            continue
+                        res = ro_executor.execute(
+                            call_obj,
+                            constraints=ro_constraints,
+                            mission_id=mission_id,
+                            session_id=review_id,
+                            turn=turn,
+                            session_tainted=True,
+                        )
+                        if not res.ok and (
+                            res.error.startswith("policy_denied:") or res.error.startswith("unknown_tool:")
+                        ):
+                            blocked_write_attempts += 1
+                            self._emit(
+                                "redteam_tool_denied",
+                                review_id=review_id,
+                                mission_id=mission_id,
+                                tool_name=tname,
+                                reason=res.error[:180],
+                            )
+                        obs_list.append(
+                            {
+                                "call_id": call_obj.call_id,
+                                "tool_name": tname,
+                                "ok": res.ok,
+                                "output": redact_text(res.output)[:3000],
+                                "error": redact_text(res.error)[:300],
+                            }
+                        )
+                    messages.append(Message(role="assistant", content=comp.text[:4000]))
+                    messages.append(
+                        Message(
+                            role="user",
+                            content="TOOL_RESULTS:\n" + json.dumps(obs_list, ensure_ascii=False, separators=(",", ":")),
+                        )
+                    )
+                    if budget_exhausted or turn >= turns_cap:
+                        status = "FAILED_CLOSED"
+                        summary = "红队审查达到轮次或独立预算上限，已 Fail-Closed 保留确定性审计项"
+                        break
+                    continue
+
+                if action == "final" or (not action and "findings" in data):
+                    if budget_exhausted:
+                        status = "FAILED_CLOSED"
+                        summary = "红队独立 Token 预算已超限（Fail-Closed），已保留确定性审计项"
+                        break
+                    try:
+                        model_findings = _parse_model_redteam_findings(
+                            data.get("findings"),
+                            max_line=len(draft_lines),
+                        )
+                    except RedTeamError as parse_err:
+                        status = "FAILED_CLOSED"
+                        summary = f"红队质询单结构校验失败（Fail-Closed）：{parse_err.message}"
+                        break
+                    summary = redact_text(str(data.get("summary") or "")).strip()[:400]
+                    status = "COMPLETED"
+                    break
+
+                status = "FAILED_CLOSED"
+                summary = f"红队返回未知动作 {action!r}，已 Fail-Closed 保留确定性审计项"
+                break
+        finally:
+            _REDTEAM_RECURSION_DEPTH.reset(depth_token)
+
+        merged_findings = _normalize_redteam_findings(baseline_findings, model_findings)
+        if not summary:
+            summary = (
+                f"红队审查完成，共发现 {len(merged_findings)} 处质疑项"
+                if status == "COMPLETED"
+                else f"红队审查 Fail-Closed，已保留 {len(merged_findings)} 处确定性审计项"
+            )
+
+        result = RedTeamReviewResult(
+            review_id=review_id,
+            mission_id=mission_id,
+            draft_path=norm_draft,
+            draft_sha256=draft_sha,
+            status=status,
+            tokens_used=tokens_used,
+            token_budget=token_budget_cap,
+            summary=summary,
+            findings=merged_findings,
+            blocked_write_attempts=blocked_write_attempts,
+            reviewed_at=utc_now(),
+        )
+        self._emit("redteam_finished", **result.to_dict())
+        return result
+
+    def apply_patches(
+        self,
+        *,
+        draft_path: str,
+        expected_draft_sha256: str,
+        patches: Sequence[dict[str, Any] | RedTeamPatch],
+        on_snapshot: Callable[[SnapshotRecord], None] | None = None,
+    ) -> RedTeamApplyResult:
+        """Apply reversible targeted patches strictly inside `drafts/` with optimistic SHA-256 & pre-write snapshot."""
+        if self._blob_store is None:
+            raise RedTeamError("blob_store is required to capture pre-edit undo snapshot")
+        raw = str(draft_path or "").replace("\\", "/").strip()
+        if not raw or raw.startswith("/") or raw.startswith("~") or any(p == ".." for p in raw.split("/")):
+            raise BoundaryViolation(f"invalid draft path: {draft_path!r}")
+        norm = normalize_path(raw)
+        if not norm or matches_any(ALWAYS_DENIED_PATHS, norm):
+            raise BoundaryViolation(f"path denied by platform policy: {norm or draft_path}")
+        if not norm.startswith("drafts/"):
+            raise BoundaryViolation(f"redteam patch application is restricted strictly to drafts/: {norm!r}")
+
+        drafts_ws = LocalDirWorkspace(
+            self.workspace_root,
+            blob_store=self._blob_store,
+            writable_globs=("drafts/**",),
+            readonly_globs=("sources/**",),
+        )
+        target_path = drafts_ws.resolve_path(norm, for_write=True)
+        resolved_rel = normalize_path(target_path.relative_to(self.workspace_root).as_posix())
+        if not resolved_rel.startswith("drafts/"):
+            raise BoundaryViolation(f"resolved target outside drafts/: {resolved_rel!r}")
+        if not target_path.is_file():
+            raise FileNotFoundError(f"draft file not found: {resolved_rel}")
+
+        expected = str(expected_draft_sha256 or "").strip().lower()
+        if not expected:
+            raise RedTeamPatchConflictError("expected_draft_sha256 is required for safe patch application")
+
+        current_text = read_utf8_exact(target_path)
+        before_sha = sha256_text(current_text)
+        if before_sha.lower() != expected:
+            raise RedTeamPatchConflictError(
+                f"draft hash mismatch (expected={expected[:12]}, current={before_sha[:12]})",
+                expected_sha256=expected,
+                current_sha256=before_sha,
+            )
+
+        if not patches:
+            raise RedTeamError("at least one patch is required")
+
+        staged_text = current_text
+        applied_count = 0
+        for idx, item in enumerate(patches):
+            if isinstance(item, RedTeamPatch):
+                target_text = item.target_text
+                replacement_text = item.replacement_text
+            elif isinstance(item, dict):
+                target_text = str(item.get("target_text") or "")
+                replacement_text = str(item.get("replacement_text") or "")
+            else:
+                raise RedTeamError(f"patches[{idx}] must be an object or RedTeamPatch")
+            if not target_text:
+                raise RedTeamError(f"patches[{idx}] requires non-empty target_text")
+            assert_outbound_clean(replacement_text, where=f"redteam_patch:{resolved_rel}")
+            if target_text not in staged_text:
+                raise RedTeamError(f"patches[{idx}] target_text not found in {resolved_rel}")
+            staged_text = staged_text.replace(target_text, replacement_text, 1)
+            applied_count += 1
+
+        # Capture immutable pre-write snapshot BEFORE touching disk, then write atomically.
+        snapshot = drafts_ws._capture_snapshot(target_path, resolved_rel)
+        if on_snapshot is not None:
+            on_snapshot(snapshot)
+        _atomic_write_text(target_path, staged_text)
+        after_sha = sha256_text(staged_text)
+
+        return RedTeamApplyResult(
+            ok=True,
+            draft_path=resolved_rel,
+            snapshot_id=snapshot.snapshot_id,
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            applied_count=applied_count,
+            snapshot=snapshot,
+        )
+
+
+def run_redteam_review(
+    *,
+    workspace: LocalDirWorkspace | Path,
+    draft_path: str,
+    model: ModelClient | None = None,
+    mission_id: str = "",
+    focus: str = "all",
+    max_tokens: int = REDTEAM_DEFAULT_MAX_TOKENS,
+    max_turns: int = REDTEAM_MAX_TURNS,
+    max_wall_sec: float = REDTEAM_MAX_WALL_SEC,
+    registry: ToolRegistry | None = None,
+    on_event: EventHook | None = None,
+    blob_store: ContentAddressedBlobStore | None = None,
+    allowed_blobs: dict[str, bool] | None = None,
+    is_redteam: bool = False,
+    recursion_depth: int = 0,
+) -> RedTeamReviewResult:
+    """Public entrypoint for running an isolated read-only red-team review (P1-REQ-28/29)."""
+    reviewer = RedTeamReviewer(
+        workspace=workspace,
+        model=model,
+        registry=registry,
+        on_event=on_event,
+        blob_store=blob_store,
+        allowed_blobs=allowed_blobs,
+    )
+    return reviewer.review(
+        draft_path=draft_path,
+        mission_id=mission_id,
+        focus=focus,
+        max_tokens=max_tokens,
+        max_turns=max_turns,
+        max_wall_sec=max_wall_sec,
+        is_redteam=is_redteam,
+        recursion_depth=recursion_depth,
+    )
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + "." + new_id("write"))
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def apply_redteam_patches(
+    *,
+    workspace: LocalDirWorkspace | Path,
+    draft_path: str,
+    expected_draft_sha256: str,
+    patches: Sequence[dict[str, Any] | RedTeamPatch],
+    blob_store: ContentAddressedBlobStore | None = None,
+    on_snapshot: Callable[[SnapshotRecord], None] | None = None,
+) -> RedTeamApplyResult:
+    """Public entrypoint for applying snapshot-backed reversible patches inside `drafts/` (P1-REQ-30)."""
+    reviewer = RedTeamReviewer(workspace=workspace, blob_store=blob_store)
+    return reviewer.apply_patches(
+        draft_path=draft_path,
+        expected_draft_sha256=expected_draft_sha256,
+        patches=patches,
+        on_snapshot=on_snapshot,
     )
