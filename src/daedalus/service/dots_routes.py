@@ -16,9 +16,20 @@ from pydantic import BaseModel, Field
 from daedalus.application.identity import IdentityRequired
 from daedalus.domain.fsm import RUN_TERMINAL
 from daedalus.domain.identity import IdentityError
+from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import BoundaryViolation, DaedalusError, IllegalTransition
 from daedalus.harness.contracts import MemoryLayer, MissionConstraints, TriggerKind, WorkspaceKind
-from daedalus.harness.evidence import SourceEvidenceError
+from daedalus.harness.evidence import (
+    _RICH_SOURCE_SUFFIXES,
+    MAX_SOURCE_UPLOAD_BYTES,
+    SourceEvidenceError,
+    SourceIndex,
+    audit_draft_evidence,
+    export_draft_deliverable,
+    extract_source_snippet,
+    read_utf8_exact,
+    sha256_text,
+)
 from daedalus.harness.handoff import DailyBudgetExhausted, HandoffDriftError, HandoffError
 from daedalus.harness.mcp_hub import McpHubError
 from daedalus.harness.memory import MemoryError as HarnessMemoryError
@@ -90,11 +101,68 @@ class ChatRequest(BaseModel):
 class SourceFileUpload(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     content: str = Field(default="")
+    content_base64: str = Field(default="")
 
 
 class IngestSourcesRequest(BaseModel):
     files: list[SourceFileUpload] = list_field(min_items=1, max_items=20)
     actor: str = Field(default="user", min_length=1, max_length=80)
+
+
+class SandboxArenaRunRequest(BaseModel):
+    scenario_ids: list[str] = list_field(default_factory=list, max_items=10)
+
+
+class SandboxResetRequest(BaseModel):
+    actor: str = Field(default="owner", min_length=1, max_length=80)
+
+
+class PersonaUpsertRequest(BaseModel):
+    persona_id: str = Field(min_length=1, max_length=48)
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=400)
+    system_guidance: str = Field(default="", max_length=2000)
+    default_effort: Literal["low", "medium", "high"] = "medium"
+    icon: str = Field(default="spark", max_length=48)
+
+
+class CaptureClipRequest(BaseModel):
+    url: str = Field(default="", max_length=1000)
+    title: str = Field(default="", max_length=200)
+    content: str = Field(default="", max_length=500_000)
+    mission_id: str = Field(default="", max_length=120)
+    tags: list[str] = list_field(default_factory=list, max_items=12)
+    actor: str = Field(default="bookmarklet", min_length=1, max_length=80)
+
+
+class InboxScanRequest(BaseModel):
+    mission_id: str = Field(default="", max_length=120)
+    actor: str = Field(default="inbox_scanner", min_length=1, max_length=80)
+
+
+class ExportDeliverableRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=512)
+    format: Literal["html", "md", "docx", "xlsx", "ics", "zip"]
+    strip_citations: bool = False
+
+
+class RedTeamReviewRequest(BaseModel):
+    draft_path: str = Field(min_length=1, max_length=512)
+    focus: Literal["all", "evidence", "logic", "risk"] = "all"
+    max_tokens: int = Field(default=8000, ge=256, le=16_000)
+
+
+class RedTeamPatchItem(BaseModel):
+    finding_id: str = Field(default="", max_length=64)
+    target_text: str = Field(min_length=1, max_length=20_000)
+    replacement_text: str = Field(default="", max_length=20_000)
+
+
+class RedTeamApplyRequest(BaseModel):
+    draft_path: str = Field(min_length=1, max_length=512)
+    expected_draft_sha256: str = Field(min_length=6, max_length=64)
+    patches: list[RedTeamPatchItem] = list_field(min_items=1, max_items=50)
+    actor: str = Field(default="owner", min_length=1, max_length=80)
 
 
 class SteerRequest(BaseModel):
@@ -555,11 +623,36 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/missions/{mission_id}/sources", status_code=201)
     @_guarded
     def ingest_mission_sources(mission_id: str, body: IngestSourcesRequest) -> dict[str, Any]:
-        return _dots().ingest_sources(
+        from pathlib import Path
+
+        from daedalus.harness.share_service import ingest_source_files_extended
+
+        dots = _dots()
+        needs_extended = any(
+            bool(f.content_base64.strip())
+            or Path(f.name).suffix.lower() in _RICH_SOURCE_SUFFIXES
+            or len(f.content.encode("utf-8")) > MAX_SOURCE_UPLOAD_BYTES
+            for f in body.files
+        )
+        if needs_extended:
+            return ingest_source_files_extended(
+                dots,
+                mission_id,
+                [
+                    {"name": f.name, "content": f.content, "content_base64": f.content_base64}
+                    for f in body.files
+                ],
+                actor=body.actor,
+            )
+        result = dots.ingest_sources(
             mission_id,
             [{"name": f.name, "content": f.content} for f in body.files],
             actor=body.actor,
         )
+        ws_root = dots._mission_workspace_dir(mission_id)
+        with SourceIndex(ws_root, blob_store=dots.blob_store) as sidx:
+            sidx.sync(include_drafts=False)
+        return result
 
     @router.get("/missions/{mission_id}/source-snippet")
     @_guarded
@@ -569,7 +662,19 @@ def dots_router(state: Any) -> APIRouter:
         heading: str = Query(default="", max_length=200),
         expected_hash: str = Query(default="", max_length=64),
     ) -> dict[str, Any]:
-        return _dots().get_source_snippet(mission_id, path, heading=heading, expected_hash=expected_hash)
+        dots = _dots()
+        try:
+            return dots.get_source_snippet(mission_id, path, heading=heading, expected_hash=expected_hash)
+        except SourceEvidenceError:
+            ws_root = dots._mission_workspace_dir(mission_id)
+            snip = extract_source_snippet(
+                ws_root,
+                path,
+                heading=heading,
+                expected_hash=expected_hash,
+                blob_store=dots.blob_store,
+            )
+            return {"mission_id": mission_id, **snip}
 
     @router.post("/missions/{mission_id}/citations/sync")
     @_guarded
@@ -951,13 +1056,431 @@ def dots_router(state: Any) -> APIRouter:
 
     @router.post("/missions/{mission_id}/verify")
     def verify_mission(mission_id: str, body: VerifyMissionRequest) -> dict[str, Any]:
-        r = _dots().verifier.verify_mission(
+        dots = _dots()
+        r = dots.verifier.verify_mission(
             mission_id,
             expected_files=tuple(body.expected_files),
             auto_pause_on_drift=body.auto_pause_on_drift,
             actor=body.actor,
         )
-        return {"verification": r.to_dict()}
+        ws_root = dots._mission_workspace_dir(mission_id) if dots.missions.get_mission(mission_id) is not None else None
+        seal = dots.verifier.compute_truth_seal(
+            mission_id,
+            expected_files=tuple(body.expected_files),
+            workspace_root=ws_root,
+        )
+        return {"verification": r.to_dict(), "truth_seal": seal}
+
+    @router.get("/missions/{mission_id}/truth-seal")
+    @_guarded
+    def get_mission_truth_seal(
+        mission_id: str,
+        draft_path: str = Query(default="", max_length=512),
+    ) -> dict[str, Any]:
+        dots = _dots()
+        ws_root = dots._mission_workspace_dir(mission_id)
+        seal = dots.verifier.compute_truth_seal(
+            mission_id,
+            draft_path=draft_path,
+            workspace_root=ws_root,
+        )
+        return {**seal, "truth_seal": seal}
+
+    @router.post("/missions/{mission_id}/export")
+    @_guarded
+    def export_mission_deliverable(mission_id: str, body: ExportDeliverableRequest) -> Response:
+        dots = _dots()
+        ws_root = dots._mission_workspace_dir(mission_id)
+        seal = dots.verifier.compute_truth_seal(
+            mission_id,
+            draft_path=body.path,
+            workspace_root=ws_root,
+        )
+        commitments = [c.to_dict() for c in dots.proactive.list_commitments(mission_id=mission_id, limit=50)]
+        try:
+            payload, media_type, filename = export_draft_deliverable(
+                ws_root,
+                body.path,
+                body.format,
+                strip_citations=body.strip_citations,
+                truth_seal=seal,
+                commitments=commitments,
+            )
+        except FileNotFoundError as err:
+            raise DotsFileNotFound(str(err)) from err
+        ascii_fallback = "".join(ch if (32 <= ord(ch) < 127 and ch not in '"\\;/') else "_" for ch in filename) or f"export.{body.format}"
+        disposition = f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(filename, safe="")}'
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": disposition,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @router.post("/missions/{mission_id}/redteam")
+    @_guarded
+    def run_mission_redteam(mission_id: str, body: RedTeamReviewRequest) -> dict[str, Any]:
+        import daedalus.harness.loop as _loop_mod
+        from daedalus.harness.workspace import LocalDirWorkspace
+
+        dots = _dots()
+        ws_root = dots._mission_workspace_dir(mission_id)
+        ws = LocalDirWorkspace(ws_root, blob_store=dots.blob_store)
+        resolved = ws.resolve_path(body.draft_path, for_write=False)
+        if not resolved.is_file():
+            raise DotsFileNotFound(f"draft file not found: {body.draft_path!r}")
+        norm_draft = resolved.relative_to(ws_root).as_posix()
+        draft_text = read_utf8_exact(resolved)
+        draft_sha = sha256_text(draft_text)
+        baseline_audit = audit_draft_evidence(ws_root, norm_draft, draft_text)
+
+        # Build deterministic baseline findings so redteam NEVER hides objective evidence issues.
+        baseline_findings: list[dict[str, Any]] = []
+        f_seq = 0
+        for item in baseline_audit.get("broken_citations") or ():
+            f_seq += 1
+            baseline_findings.append(
+                {
+                    "finding_id": f"f_{f_seq:02d}",
+                    "severity": "critical",
+                    "category": "source_conflict",
+                    "draft_line": int(item.get("line") or 1),
+                    "excerpt": str(item.get("raw") or "")[:240],
+                    "evidence_ref": str(item.get("path") or ""),
+                    "challenge": f"引用的源文件不存在或无法解析：{item.get('path', '')}",
+                    "suggested_patch": {
+                        "target_text": str(item.get("raw") or ""),
+                        "replacement_text": "[待补充有效来源]",
+                    },
+                }
+            )
+        for item in baseline_audit.get("stale_citations") or ():
+            f_seq += 1
+            raw_c = str(item.get("raw") or "")
+            old_h = str(item.get("short_hash") or "")
+            new_h = str(item.get("current_hash") or "")
+            baseline_findings.append(
+                {
+                    "finding_id": f"f_{f_seq:02d}",
+                    "severity": "major",
+                    "category": "stale_citation",
+                    "draft_line": int(item.get("line") or 1),
+                    "excerpt": raw_c[:240],
+                    "evidence_ref": f"{item.get('path', '')} @{new_h}".strip(),
+                    "challenge": f"源文件已更新（引用 @{old_h} → 当前 @{new_h}），需重新核对原句口径。",
+                    "suggested_patch": {
+                        "target_text": raw_c,
+                        "replacement_text": raw_c.replace(f"@{old_h}", f"@{new_h}") if (old_h and new_h) else raw_c,
+                    },
+                }
+            )
+        for item in baseline_audit.get("uncited_claims") or ():
+            f_seq += 1
+            txt = str(item.get("text") or "")
+            baseline_findings.append(
+                {
+                    "finding_id": f"f_{f_seq:02d}",
+                    "severity": "major",
+                    "category": "uncited_claim",
+                    "draft_line": int(item.get("line") or 1),
+                    "excerpt": txt[:240],
+                    "evidence_ref": "",
+                    "challenge": "事实性结论缺少有效的 [来源: path#heading @short_hash] 出处标注。",
+                    "suggested_patch": {
+                        "target_text": txt,
+                        "replacement_text": f"{txt} [待补充来源]",
+                    },
+                }
+            )
+        for item in baseline_audit.get("conflicts") or ():
+            f_seq += 1
+            txt = str(item.get("text") or "")
+            baseline_findings.append(
+                {
+                    "finding_id": f"f_{f_seq:02d}",
+                    "severity": "major",
+                    "category": "source_conflict",
+                    "draft_line": int(item.get("line") or 1),
+                    "excerpt": txt[:240],
+                    "evidence_ref": "",
+                    "challenge": "草稿中存在未解决的口径冲突标记，建议明确裁决依据。",
+                    "suggested_patch": {
+                        "target_text": txt,
+                        "replacement_text": txt,
+                    },
+                }
+            )
+        for item in baseline_audit.get("unresolved_items") or ():
+            f_seq += 1
+            txt = str(item.get("text") or "")
+            baseline_findings.append(
+                {
+                    "finding_id": f"f_{f_seq:02d}",
+                    "severity": "minor",
+                    "category": "missing_owner_due",
+                    "draft_line": int(item.get("line") or 1),
+                    "excerpt": txt[:240],
+                    "evidence_ref": "",
+                    "challenge": "待办或待确认事项缺少明确的负责人或截止日期。",
+                    "suggested_patch": {
+                        "target_text": txt,
+                        "replacement_text": f"{txt}（负责人：未明确；截止：未明确）",
+                    },
+                }
+            )
+
+        # Bridge to Track B (03C) read-only RedTeam engine when available & model is configured.
+        redteam_fn = getattr(_loop_mod, "run_redteam_review", None)
+        if callable(redteam_fn):
+            try:
+                model_client = dots._model_factory()
+                rt_result = redteam_fn(
+                    model=model_client,
+                    workspace=ws,
+                    draft_path=norm_draft,
+                    focus=body.focus,
+                    max_tokens=body.max_tokens,
+                    mission_id=mission_id,
+                    baseline_audit=baseline_audit,
+                )
+                if isinstance(rt_result, dict):
+                    res_dict = dict(rt_result)
+                elif hasattr(rt_result, "to_dict"):
+                    res_dict = dict(rt_result.to_dict())
+                else:
+                    res_dict = {}
+                merged_findings = list(res_dict.get("findings") or [])
+                if not merged_findings and baseline_findings:
+                    merged_findings = baseline_findings
+                return {
+                    "review_id": str(res_dict.get("review_id") or new_id("rt")),
+                    "mission_id": mission_id,
+                    "draft_path": norm_draft,
+                    "draft_sha256": str(res_dict.get("draft_sha256") or draft_sha),
+                    "status": str(res_dict.get("status") or "COMPLETED"),
+                    "tokens_used": int(res_dict.get("tokens_used") or 0),
+                    "token_budget": int(res_dict.get("token_budget") or body.max_tokens),
+                    "summary": str(res_dict.get("summary") or f"发现 {len(merged_findings)} 项待修订质询"),
+                    "findings": merged_findings,
+                    "blocked_write_attempts": int(res_dict.get("blocked_write_attempts") or 0),
+                    "reviewed_at": str(res_dict.get("reviewed_at") or utc_now()),
+                }
+            except Exception:  # noqa: BLE001
+                return {
+                    "review_id": new_id("rt"),
+                    "mission_id": mission_id,
+                    "draft_path": norm_draft,
+                    "draft_sha256": draft_sha,
+                    "status": "FAILED_CLOSED",
+                    "tokens_used": 0,
+                    "token_budget": int(body.max_tokens),
+                    "summary": f"红队模型审校未完成，已 Fail-Closed 保留 {len(baseline_findings)} 项确定性证据审计发现",
+                    "findings": baseline_findings,
+                    "blocked_write_attempts": 0,
+                    "reviewed_at": utc_now(),
+                }
+
+        return {
+            "review_id": new_id("rt"),
+            "mission_id": mission_id,
+            "draft_path": norm_draft,
+            "draft_sha256": draft_sha,
+            "status": "COMPLETED",
+            "tokens_used": 0,
+            "token_budget": int(body.max_tokens),
+            "summary": (
+                f"确定性红队审计发现 {len(baseline_findings)} 项证据/口径问题"
+                if baseline_findings
+                else "确定性红队审计未发现断链、过期或无据断言"
+            ),
+            "findings": baseline_findings,
+            "blocked_write_attempts": 0,
+            "reviewed_at": utc_now(),
+        }
+
+    @router.post("/missions/{mission_id}/redteam/apply")
+    @_guarded
+    def apply_mission_redteam_patches(mission_id: str, body: RedTeamApplyRequest) -> dict[str, Any]:
+        import os
+
+        from daedalus.harness.tools.filesystem import SnapshotLedger
+        from daedalus.harness.workspace import LocalDirWorkspace
+        from daedalus.security.outbound import assert_outbound_clean
+
+        dots = _dots()
+        ws_root = dots._mission_workspace_dir(mission_id)
+        ws = LocalDirWorkspace(ws_root, blob_store=dots.blob_store)
+        resolved = ws.resolve_path(body.draft_path, for_write=True)
+        norm_rel = resolved.relative_to(ws_root).as_posix()
+        if not norm_rel.startswith("drafts/"):
+            raise BoundaryViolation(f"局部修订仅允许修改 drafts/ 目录内草稿，拒绝写入：{norm_rel!r}")
+        if not resolved.is_file():
+            raise DotsFileNotFound(f"draft file not found: {norm_rel!r}")
+
+        current_text = read_utf8_exact(resolved)
+        before_sha = sha256_text(current_text)
+        expected = body.expected_draft_sha256.strip().lower()
+        if not before_sha.lower().startswith(expected) or (len(expected) == 64 and before_sha.lower() != expected):
+            raise HTTPException(
+                status_code=409,
+                detail=f"draft_sha256_mismatch: expected {expected}, actual {before_sha}",
+            )
+
+        updated_text = current_text
+        applied_count = 0
+        for patch in body.patches:
+            assert_outbound_clean(patch.replacement_text, where="redteam_apply_patch")
+            if patch.target_text not in updated_text:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"patch target_text not found in {norm_rel} (finding_id={patch.finding_id or '?'})",
+                )
+            updated_text = updated_text.replace(patch.target_text, patch.replacement_text, 1)
+            applied_count += 1
+
+        assert_outbound_clean(updated_text, where="redteam_apply_result")
+
+        # Mandatory pre-write snapshot persisted into mission SnapshotLedger for 100% rollback.
+        snapshot = ws._capture_snapshot(resolved, norm_rel)
+        ledger = SnapshotLedger(persist_path=dots._mission_snapshots_path(mission_id))
+        ledger.record(snapshot)
+
+        # Atomic replace write.
+        tmp_path = resolved.with_name(f".{resolved.name}.{new_id('rtapply')}")
+        try:
+            tmp_path.write_text(updated_text, encoding="utf-8")
+            os.replace(tmp_path, resolved)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        after_sha = sha256_text(updated_text)
+        dots.events.publish(
+            mission_id,
+            "redteam_patches_applied",
+            {
+                "actor": body.actor,
+                "draft_path": norm_rel,
+                "snapshot_id": snapshot.snapshot_id,
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+                "applied_count": applied_count,
+            },
+            actor=body.actor,
+        )
+        return {
+            "ok": True,
+            "draft_path": norm_rel,
+            "snapshot_id": snapshot.snapshot_id,
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+            "applied_count": applied_count,
+        }
+
+    # ------------------------------------------------------------------ C02 Sandbox & Arena routes
+    @router.get("/sandbox/status")
+    @_guarded
+    def get_sandbox_status() -> dict[str, Any]:
+        from daedalus.harness.share_service import sandbox_status
+
+        return sandbox_status(_dots())
+
+    @router.post("/sandbox/acts/{act_id}/run")
+    @_guarded
+    def post_run_sandbox_act(act_id: str) -> dict[str, Any]:
+        from daedalus.harness.share_service import run_sandbox_act
+
+        return run_sandbox_act(_dots(), act_id)
+
+    @router.post("/sandbox/arena/run")
+    @_guarded
+    def post_run_sandbox_arena(body: SandboxArenaRunRequest | None = None) -> dict[str, Any]:
+        from daedalus.harness.share_service import run_sandbox_arena
+
+        ids = body.scenario_ids if body is not None else []
+        return run_sandbox_arena(_dots(), scenario_ids=ids)
+
+    @router.delete("/sandbox")
+    @_guarded
+    def delete_sandbox_state(actor: str = Query(default="owner")) -> dict[str, Any]:
+        from daedalus.harness.share_service import reset_sandbox
+
+        return reset_sandbox(_dots(), actor=actor)
+
+    @router.post("/sandbox/reset")
+    @_guarded
+    def post_reset_sandbox_state(body: SandboxResetRequest | None = None) -> dict[str, Any]:
+        from daedalus.harness.share_service import reset_sandbox
+
+        actor = body.actor if body is not None else "owner"
+        return reset_sandbox(_dots(), actor=actor)
+
+    # ------------------------------------------------------------------ C04 Custom Personas routes
+    @router.get("/personas")
+    @_guarded
+    def get_personas() -> dict[str, Any]:
+        from daedalus.harness.share_service import list_personas
+
+        return {"personas": list_personas(_dots().workspace_root)}
+
+    @router.post("/personas", status_code=201)
+    @_guarded
+    def post_upsert_persona(body: PersonaUpsertRequest) -> dict[str, Any]:
+        from daedalus.harness.share_service import upsert_persona
+
+        rec = upsert_persona(
+            _dots().workspace_root,
+            {
+                "persona_id": body.persona_id,
+                "name": body.name,
+                "description": body.description,
+                "system_guidance": body.system_guidance,
+                "default_effort": body.default_effort,
+                "icon": body.icon,
+            },
+        )
+        return {"persona": rec}
+
+    @router.delete("/personas/{persona_id}")
+    @_guarded
+    def delete_custom_persona(persona_id: str) -> dict[str, Any]:
+        from daedalus.harness.share_service import delete_persona
+
+        if not delete_persona(_dots().workspace_root, persona_id):
+            raise HTTPException(status_code=404, detail=f"unknown persona {persona_id!r}")
+        return {"deleted": True, "persona_id": persona_id}
+
+    # ------------------------------------------------------------------ C06 Fast Capture & Inbox routes
+    @router.post("/capture/clip", status_code=201)
+    @_guarded
+    def post_capture_clip(body: CaptureClipRequest) -> dict[str, Any]:
+        from daedalus.harness.share_service import handle_capture_clip
+
+        return handle_capture_clip(
+            _dots(),
+            url=body.url,
+            title=body.title,
+            content=body.content,
+            mission_id=body.mission_id,
+            tags=body.tags,
+            actor=body.actor,
+        )
+
+    @router.get("/capture/bookmarklet")
+    def get_capture_bookmarklet(request: Request) -> dict[str, Any]:
+        from daedalus.harness.share_service import build_bookmarklet_metadata
+
+        return build_bookmarklet_metadata(str(request.base_url).rstrip("/"))
+
+    @router.post("/capture/inbox/scan")
+    @_guarded
+    def post_scan_inbox(body: InboxScanRequest | None = None) -> dict[str, Any]:
+        from daedalus.harness.share_service import scan_inbox_directory
+
+        mid = body.mission_id if body is not None else ""
+        actor = body.actor if body is not None else "inbox_scanner"
+        return scan_inbox_directory(_dots(), mission_id=mid, actor=actor)
 
     @router.get("/digest")
     def daily_digest(day: str = Query(default=""), push: bool = Query(default=False)) -> dict[str, Any]:
