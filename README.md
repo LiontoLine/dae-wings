@@ -10,10 +10,10 @@
 [![CI](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml/badge.svg)](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-4C66FF?logo=python&logoColor=white)
 ![Local-First](https://img.shields.io/badge/local--first-zero--CDN-17B897)
-![Version v0.7.0](https://img.shields.io/badge/version-v0.7.0-5364FF)
+![Version v0.7.1](https://img.shields.io/badge/version-v0.7.1-5364FF)
 [![License: MIT](https://img.shields.io/badge/license-MIT-E69B38)](LICENSE)
 
-[🚀 最新更新亮点](#-最新更新亮点v070) · [📦 全平台独立安装包](#-安装与下载v070-全平台独立同构版) · [📸 动态演示与截图](#-动态演示与实机截图) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
+[🚀 最新更新亮点](#-最新更新亮点v071) · [📦 全平台独立安装包](#-安装与下载v071-全平台独立同构版) · [📸 动态演示与截图](#-动态演示与实机截图) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
 
 </div>
 
@@ -24,9 +24,26 @@
 
 ---
 
-## 🚀 最新更新亮点（v0.7.0）
+## 🚀 最新更新亮点（v0.7.1）
 
-> 🎉 **v0.7.0 大版本正式发布**：在完整保留 Dae-Wings 全套个人助手、记忆、主动服务与四端独立同构能力的前提下，完成底层控制面可靠性全面收口、架构瘦身收敛与主动服务闭环。
+> 🎉 **v0.7.1 补丁版正式发布（2026-12-23）**：在 `v0.7.0` 可靠性封板基础上，全面落地 P0+P1 安全纵深加固（`IMP-01~IMP-10`）、统一 **Schema v9** 迁移收编、热力学记忆/星云性能与全引用 `BlobStore` GC、离线混合语义检索，以及 Android 凭据防备份与全量阻断级 CI 门禁。
+
+### 🛡️ v0.7.1 核心升级（安全加固 · Schema v9 · 性能与 GC）
+
+- **P0+P1 安全边界纵深加固**：
+  - `web_fetch` 重定向逐跳 SSRF 校验与 DNS fail-closed，阻断私网 / CGNAT（`100.64.0.0/10`）绕过；安全重定向结果强制保留污点标记。
+  - `dwdev_` 移动伴侣设备令牌强化能力隔离、有效期/轮转、恢复防复活（独立撤销墓碑损坏 fail-closed），敏感无障碍动作强制要求所有者签名审批。
+  - 修复 `ConnectorVault` macOS Keychain `.get()` 读取路径并支持回退；`fs_list` 过滤并拒绝遍历 `ALWAYS_DENIED_PATHS` 敏感路径；`SecretBroker` 增强 PEM / `dwdev_` 精准脱敏（无前缀误伤）、一次性授权过期清理与动态脱敏联动。
+  - **Android 凭据存储与防备份加固**：完善 `PrefsStore` 加密存储及配对协议校验，新增 `backup_rules.xml` 与 `data_extraction_rules.xml`（排除 `sharedpref` 云备份与设备迁移）并挂载至 `AndroidManifest.xml`。
+- **统一 Schema v9 与架构分层纯度**：
+  - 将原运行时按需建表的 8 张 Harness 业务表（`harness_meta`、`mission_archive_index`、`trigger_plans`、`trigger_runs`、`commitments`、`action_feedback`、`action_executions`、`share_items`）全部收编至 [schema.py](src/daedalus/infrastructure/store/schema.py) 统一版本迁移管线，移除各模块重复 DDL，补齐空库与 v4–v8 幂等迁移、高频复合索引及全受管表备份指纹。
+  - `startup_manifest.py` 扩展核心模块防篡改摘要覆盖，`companion_db` 启用 `busy_timeout` 与 POSIX 严格权限；强化单向分层约束检查（零跨层非法导入）。
+- **记忆性能、离线向量召回与安全 GC**：
+  - 热力学记忆引入增量温度写回与周期节流、星云构建缓存与 `build_work_brief` 单遍素材索引，降低长周期读写放大。
+  - `SQLiteVectorIndex` 默认按需懒加载（`download=False`），在无可选 `retrieval` 依赖或离线环境下平滑退化为词法检索。
+  - `ContentAddressedBlobStore` GC 覆盖全部 6 类引用保护，仅回收孤立对象并在活跃任务/恢复窗口自动延期。
+- **CI 阻断门禁与文档对齐**：
+  - `ci.yml` 将 `ruff check .` 升级为全量阻断检查，新增 pytest 覆盖率输出与 `android-tests` JVM 单测作业；同步修复无 Docker runner 容器探测桩与 DNS 解析测试确定性，全面校齐 `docs/` 架构、路线图与设计文档。
 
 ### 🌟 v0.7.0 核心升级（可靠性封板 · 主动服务闭环 · 架构瘦身）
 
@@ -63,14 +80,14 @@
     4. **审批制跨 App 无障碍操作**：所有点击/输入需经明确审批后执行，自动跳过密码框。
 - **本地/线上 Git 与本机 Agent 成果雷达 + 透明贴边泡泡 🫧 + C 端可视化重构**：精简「今日简报 / 自动跟进 / 关于你」为直观图文卡片，开发者向控制收拢至「⚙️ 高级配置中心」。
 
-## 📦 安装与下载（v0.7.0 全平台独立同构版）
+## 📦 安装与下载（v0.7.1 全平台独立同构版）
 
-前往 [GitHub Releases v0.7.0](https://github.com/LiontoLine/dae-wings/releases/tag/v0.7.0) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
+前往 [GitHub Releases v0.7.1](https://github.com/LiontoLine/dae-wings/releases/tag/v0.7.1) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
 
-- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.7.0-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
-- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.7.0-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
-- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.7.0-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
-- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.7.0-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
+- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.7.1-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
+- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.7.1-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
+- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.7.1-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
+- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.7.1-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
 
 ### 📱 （可选）跨设备与电脑联动配对
 
@@ -179,7 +196,7 @@ flowchart LR
 ## ⚡ 30 秒本地上手
 
 ### 环境要求
-- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.7.0](https://github.com/LiontoLine/dae-wings/releases/tag/v0.7.0) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
+- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.7.1](https://github.com/LiontoLine/dae-wings/releases/tag/v0.7.1) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
 
 ### 1. 克隆并安装
 
@@ -240,6 +257,9 @@ daedalus serve --config daedalus.toml --host 127.0.0.1 --port 13475
   - 结构化 `target_operations` 与提交树 SHA-256 / Git 文件模式强校验、统一 `SessionExecutionProfile` 契约与 8,000 字长指令跨会话 Blob 首尾保真、Web/Android Unicode 码点对齐
   - 可靠主动任务（IANA 时区 + `proactive_sources` 五态数据源 + 六级交付分级）、主动服务微卡片（`Memory / Commitment / Mission` 分离 + 独立多事项卡片 + 全链路提醒与 `VALARM`）与 `ShareInbox` 不可变版本回捞
   - 架构瘦身（净减超 7 万行旧工程代码）并通过 24 项确定性等价基准与全平台独立打包流水线验证
+- [x] **v0.7.1（P0+P1 安全纵深加固 · Schema v9 统一收编 · 性能与 GC）**：
+  - `IMP-01~IMP-10`：`web_fetch` 逐跳 SSRF 与 DNS fail-closed、`dwdev_` 令牌隔离与撤销墓碑 fail-closed、`ConnectorVault` Keychain 修复、`fs_list` 敏感目录过滤、`SecretBroker` 动态脱敏与一次性授权、Android 凭据防备份规则
+  - 统一 Schema v9 收编全部 8 张 Harness 业务表并清除重复 DDL；热力学记忆增量写回/星云缓存/单遍素材索引、离线混合向量召回平滑退化、6 类引用保护 `BlobStore` GC、全量阻断级 Ruff/覆盖率/Android 单测 CI 门禁
 - [ ] **Phase 5.5**：单点外部交付闭环（飞书优先：绑定正文版本哈希的最小授权审批、远端 `message_id` 回执对账与长连接回调；验证后再按需扩展 Office / Notion / 企微 / 钉钉）
 
 ---

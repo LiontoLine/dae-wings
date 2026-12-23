@@ -605,7 +605,7 @@ def test_double_submit_slot_failed_reopen_brief_push_model_roles_and_manifest(
         assert len(mem_ch.messages) == 1
         assert "工作简报" in mem_ch.messages[0].title
         pyproject_ver = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
-        assert pyproject_ver == daedalus.__version__ == "0.7.0"
+        assert pyproject_ver == daedalus.__version__ == "0.7.1"
         for expected_file in (
             "harness/context_engine.py",
             "harness/evidence.py",

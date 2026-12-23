@@ -1,5 +1,36 @@
 # 更新记录
 
+## v0.7.1 · 安全加固、Schema v9 统一收编与架构治理 (2026-12-23)
+
+> 汇总 `v0.7.0` 之后在 `main` 落地的 P0+P1 改进（`IMP-01~IMP-10`）、验收修复（`AC-03.2/03.4`、`AC-07.4`、`AC-08.2`、`AC-09.1`、`AC-10.1`）与 CI 门禁增强；Android `versionCode` 同步递增为 `701`。
+
+### 安全边界与凭据加固
+- **出站 SSRF 与 DNS fail-closed（IMP-01）**：`web_fetch` 重定向逐跳校验目标地址并阻断 CGNAT（`100.64.0.0/10`）与解析失败绕过；安全重定向响应保持污点标记。
+- **移动伴侣双轨令牌与签名审批（IMP-02）**：强化 `dwdev_` 令牌能力隔离、绑定校验、过期轮转与防复活（撤销墓碑损坏时 fail-closed），高敏动作强制要求所有者签名审批且不可撤销绕过。
+- **Android 凭据存储与防备份（IMP-03 / AC-03.2 / AC-03.4）**：收紧 `PrefsStore` 与配对协议校验；在 `AndroidManifest.xml` 挂载 `backup_rules.xml` 与 `data_extraction_rules.xml`，禁用 `sharedpref` 云备份与设备迁移导出。
+- **连接器钥匙串与敏感目录过滤（IMP-04 / IMP-05）**：修复 `ConnectorVault` macOS Keychain `.get()` 读取与回退路径；`fs_list` 过滤并拒绝直接遍历 `ALWAYS_DENIED_PATHS`。
+- **动态脱敏与一次性授权（IMP-06）**：补强 PEM 与 `dwdev_` 精确脱敏（避免前缀误伤），`SecretBroker` 支持一次性授权过期清理与动态值脱敏联动。
+
+### Schema v9 统一收编、分层纯度与备份硬化
+- **统一 Schema v9 迁移管线（IMP-10 / AC-10.1）**：将原分散在各 Harness 模块中的 8 张业务表（`harness_meta`、`mission_archive_index`、`trigger_plans`、`trigger_runs`、`commitments`、`action_feedback`、`action_executions`、`share_items`）全部收编至 `src/daedalus/infrastructure/store/schema.py`，移除重复 DDL；覆盖空库与 v4–v8 幂等迁移、高频复合索引与全受管表备份指纹。
+- **伴随库与清单硬化（IMP-07 / IMP-10）**：补充单向跨层零违规校验；`startup_manifest.py` 扩展核心模块摘要覆盖并严格 fail-closed；伴随 SQLite 启用 `busy_timeout` 与 POSIX 权限收紧；完善容器隔离探测与无 Docker runner 测试桩。
+
+### 记忆性能、离线混合检索与 Blob GC
+- **热力学记忆与简报性能优化（IMP-08 / AC-08.2）**：实现增量温度写回与索引、星云构建缓存、写锁协同与 `build_work_brief` 单遍素材索引。
+- **离线向量检索与全引用 GC（IMP-09 / AC-09.1）**：`SQLiteVectorIndex` 默认懒加载（无可选 `retrieval` 依赖时平滑退化）；`ContentAddressedBlobStore` GC 保护全部 6 类引用来源并仅回收孤立对象。
+
+### CI 与文档对齐
+- `.github/workflows/ci.yml` 将 `ruff check .` 升级为阻断级门禁，新增 pytest 覆盖率输出与 `android-tests`（Gradle JVM 单测）任务；`.github/workflows/release.yml` 标题动态引用 `${{ github.ref_name }}` 并更新示例标签至 `v0.7.1`。
+- 同步修复无外网确定性 DNS 解析测试桩与无 Docker 容器驱动测试桩，校齐 `README.md`、`docs/` 活跃文档链接与版本描述。
+
+## v0.7.0 · 可靠性封板、主动服务闭环与架构瘦身 (2026-12-19)
+
+> 在全平台独立同构运行基础上完成底层控制面可靠性收口、主动服务闭环与架构瘦身；完整说明见 [GitHub Releases v0.7.0](https://github.com/LiontoLine/dae-wings/releases/tag/v0.7.0)（`v0.5.5`–`v0.6.2` 历次发行记录亦保留于 GitHub Releases）。
+
+- **任务级互斥与崩溃可恢复备份**：统一 SQLite `BEGIN IMMEDIATE` 派发与取消互斥，引入 `.restore-journal.json` 自动回滚、伴随库 SHA-256 校验与历史外部动作二次确认 `confirm_restored=true`。
+- **结构化文件操作与长指令保真**：`coding_repo` 改用结构化 `target_operations` 与提交树 SHA-256 / Git 文件模式强校验；统一 `SessionExecutionProfile` 契约、超 4,000 字长指令 Blob 首尾保真及 Web/Android Unicode 码点对齐。
+- **主动服务微卡片与分享收件箱**：分离 `Memory / Commitment / Mission`，支持多事项独立卡片、提醒状态追踪与 `.ics` `VALARM` 导出，新增 `share_items` 持久化队列与按 `blob_sha256` 原文核验回捞。
+
 ## v0.4.0 · Dae-Wings (2026-12-03)
 
 > 在 `v0.2.0` 确定性控制平面基座上完成 **Dae-Wings（Personal Agent / Harness）** 全四阶段改造与混沌安全演练，完整保留原有 Daedalus 代码交付引擎，正式以 `dae-wings` 独立开源发布。
