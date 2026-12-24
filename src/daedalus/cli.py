@@ -5,13 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from daedalus import __version__
+from daedalus.application.backup import open_workspace_store
 from daedalus.config import ConfigError, Settings, load_settings
 from daedalus.domain.spec import MetaSpec
 from daedalus.errors import DaedalusError
-from daedalus.infrastructure.store import EventStore
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -152,17 +153,6 @@ def _resolve_settings(args: argparse.Namespace) -> Settings:
     )
 
 
-def _resolve_workspace(args: argparse.Namespace) -> str:
-    settings = _resolve_settings(args)
-    return getattr(args, "workspace", "") or str(settings.workspace.root_path)
-
-
-def _open_store(workspace: str) -> EventStore:
-    root = Path(workspace).expanduser()
-    root.mkdir(parents=True, exist_ok=True)
-    return EventStore(root / "daedalus.db")
-
-
 def cmd_init(args: argparse.Namespace) -> int:
     from daedalus.config import write_example_config
 
@@ -187,9 +177,8 @@ def cmd_owners(args: argparse.Namespace) -> int:
     from daedalus.application.identity import OwnerRegistry
     from daedalus.domain.identity import Role
 
-    workspace = _resolve_workspace(args)
     settings = _resolve_settings(args)
-    with _open_store(workspace) as store:
+    with open_workspace_store(settings.workspace) as (store, _):
         registry = OwnerRegistry(store=store, required=settings.identity.required)
         if args.action == "add":
             owner = registry.enroll(
@@ -236,7 +225,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     from daedalus.application.preflight import run_preflight
 
     settings = _resolve_settings(args)
-    with _open_store(str(settings.workspace.root_path)) as store:
+    with open_workspace_store(settings.workspace) as (store, _):
         report = run_preflight(settings, requested=args.isolation, store=store)
     print(json.dumps(report.describe(), indent=2, ensure_ascii=False))
     selected = next((d for d in report.drivers if d.driver == report.selected), None)
@@ -288,18 +277,15 @@ def cmd_meta(_args: argparse.Namespace) -> int:
     return 0
 
 
+@contextmanager
 def _open_cli_runtime(settings: Settings):
-    """Open an offline-safe DotsRuntime for CLI commands (remember to close in finally)."""
+    """Keep exclusive ownership until all runtime workers and SQLite handles close."""
     import os
 
     from daedalus.application.identity import OwnerRegistry
     from daedalus.harness.runtime import DotsRuntime
     from daedalus.model.multi_provider import build_client
     from daedalus.model.openai_compatible import OpenAICompatibleClient
-
-    settings.ensure_directories()
-    store = EventStore(settings.workspace.database_path)
-    identity = OwnerRegistry(store=store, required=settings.identity.required)
 
     def _model_factory():
         if settings.providers:
@@ -315,14 +301,20 @@ def _open_cli_runtime(settings: Settings):
             timeout_sec=5,
         )
 
-    runtime = DotsRuntime(
-        store=store,
-        workspace_root=settings.workspace.root_path,
-        identity=identity,
-        model_factory=_model_factory,
-        enable_vector_memory=False,
-    )
-    return store, runtime
+    with open_workspace_store(settings.workspace) as (store, writer):
+        settings.ensure_directories()
+        runtime = DotsRuntime(
+            store=store,
+            workspace_root=settings.workspace.root_path,
+            identity=OwnerRegistry(store=store, required=settings.identity.required),
+            model_factory=_model_factory,
+            enable_vector_memory=False,
+            writer_lock=writer,
+        )
+        try:
+            yield runtime
+        finally:
+            runtime.close()
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -336,9 +328,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from daedalus.service.startup_manifest import collect_startup_source_sha256
 
     settings = _resolve_settings(args)
-    settings.ensure_directories()
-
-    with _open_store(str(settings.workspace.root_path)) as store:
+    with open_workspace_store(settings.workspace) as (store, _):
+        settings.ensure_directories()
         preflight_report = run_preflight(settings, store=store).describe()
 
     manifest_ok = True
@@ -430,12 +421,8 @@ def cmd_brief(args: argparse.Namespace) -> int:
     from daedalus.harness.share_service import build_work_brief
 
     settings = _resolve_settings(args)
-    store, runtime = _open_cli_runtime(settings)
-    try:
+    with _open_cli_runtime(settings) as runtime:
         brief = build_work_brief(runtime, day_iso=args.day)
-    finally:
-        runtime.close()
-        store.close()
     if getattr(args, "as_json", False):
         print(json.dumps(brief, indent=2, ensure_ascii=False))
     else:
@@ -554,12 +541,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         return 1
 
     settings = _resolve_settings(args)
-    store, runtime = _open_cli_runtime(settings)
-    try:
+    with _open_cli_runtime(settings) as runtime:
         res = ingest_source_files_extended(runtime, args.mission, uploads, actor="cli_ingest")
-    finally:
-        runtime.close()
-        store.close()
 
     out = {"ok": True, **res}
     if getattr(args, "as_json", False):
@@ -571,8 +554,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
 def cmd_recipe(args: argparse.Namespace) -> int:
     settings = _resolve_settings(args)
-    store, runtime = _open_cli_runtime(settings)
-    try:
+    with _open_cli_runtime(settings) as runtime:
         if args.action == "list":
             recipes = runtime.recipes.list_recipes()
             payload = {"ok": True, "recipes": recipes, "count": len(recipes)}
@@ -604,16 +586,12 @@ def cmd_recipe(args: argparse.Namespace) -> int:
             else:
                 print(f"triggered recipe {args.recipe_id} on mission {res.get('mission_id')}")
             return 0
-    finally:
-        runtime.close()
-        store.close()
     return 1
 
 
 def cmd_approvals(args: argparse.Namespace) -> int:
     settings = _resolve_settings(args)
-    store, runtime = _open_cli_runtime(settings)
-    try:
+    with _open_cli_runtime(settings) as runtime:
         if args.action == "list":
             items = runtime.list_approvals(mission_id=args.mission, status=args.status, limit=100)
             payload = {
@@ -656,9 +634,6 @@ def cmd_approvals(args: argparse.Namespace) -> int:
             else:
                 print(f"rejected {args.outbox_id} by {args.actor}")
             return 0
-    finally:
-        runtime.close()
-        store.close()
     return 1
 
 

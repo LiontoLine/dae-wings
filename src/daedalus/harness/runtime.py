@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from daedalus.application.backup import RESTORE_JOURNAL_NAME
 from daedalus.application.identity import (
     ApprovalOutcome,
     OwnerNotRegistered,
@@ -484,11 +485,24 @@ class DotsRuntime:
         enable_vector_memory: bool | None = None,
         vector_index: SQLiteVectorIndex | None = None,
         memory_encoder: Any = None,
+        writer_lock: _WorkspaceWriterLock | None = None,
     ) -> None:
         self.store = store
         self.workspace_root = Path(workspace_root).resolve()
         self.identity = identity
-        self.instance_id = new_id("rt")
+        self.instance_id = writer_lock.instance_id if writer_lock is not None else new_id("rt")
+        lock_path = self.workspace_root / ".runtime_writer.lock"
+        if writer_lock is not None and (writer_lock.lock_path != lock_path or not writer_lock.owns_lock()):
+            raise DotsRuntimeError("invalid workspace writer lock")
+        self._borrowed_writer = writer_lock is not None
+        self._writer_lock = writer_lock or _WorkspaceWriterLock(lock_path, instance_id=self.instance_id)
+        self.has_workspace_writer_lock = self._writer_lock.try_acquire()
+        # A caller-supplied store is already open. Swapping underneath it is unsafe.
+        if (self.workspace_root / RESTORE_JOURNAL_NAME).exists():
+            if not self._borrowed_writer:
+                self._writer_lock.release()
+            raise DotsRuntimeError("interrupted restore: recover the workspace before opening EventStore")
+        self._standby_db = None if self.has_workspace_writer_lock else store.path.stat()
         self._model_factory = model_factory
         self._coding_worker_factory = coding_worker_factory
         self.blob_store = ContentAddressedBlobStore(
@@ -496,19 +510,6 @@ class DotsRuntime:
             on_put=self._register_blob_ref,
         )
         self.outbox = ToolOutbox(store, self.blob_store)
-        self._writer_lock = _WorkspaceWriterLock(
-            self.workspace_root / ".runtime_writer.lock",
-            instance_id=self.instance_id,
-        )
-        self.has_workspace_writer_lock = self._writer_lock.try_acquire()
-        if self.has_workspace_writer_lock:
-            from daedalus.application.backup import reconcile_interrupted_restore
-
-            try:
-                reconcile_interrupted_restore(self.workspace_root)
-            except Exception:
-                self._writer_lock.release()
-                raise
         self._reconciled_on_ownership = False
         self.missions = MissionManager(store, self.blob_store, outbox=self.outbox)
         if vector_index is not None or memory_encoder is not None:
@@ -682,31 +683,40 @@ class DotsRuntime:
             "processing_shares_recovered": share_rec,
         }
 
-    def _ensure_workspace_writer_ownership(self) -> None:
-        """Acquire exclusive workspace writer lock (reconciling crash leftovers on takeover) or raise."""
+    def _claim_workspace_writer(self, *, start_triggers: bool) -> bool:
         with self._lock:
-            already_owned = self.has_workspace_writer_lock
-        if not already_owned:
-            acquired = self._writer_lock.try_acquire()
-            if not acquired:
-                raise DotsRuntimeError("workspace is owned by another active Dae-Wings instance; refusing concurrent write")
-            with self._lock:
+            if self._closed:
+                return False
+            if self.has_workspace_writer_lock:
+                return self._writer_lock.owns_lock()
+            if not self._writer_lock.try_acquire():
+                return False
+            try:
+                if self._standby_db is None or (self.workspace_root / RESTORE_JOURNAL_NAME).exists():
+                    return False
+                try:
+                    if not os.path.samestat(self._standby_db, self.store.path.stat()):
+                        return False
+                except OSError:
+                    return False
                 self.has_workspace_writer_lock = True
-            self._reconcile_workspace_on_ownership(start_triggers=True)
+                try:
+                    self._reconcile_workspace_on_ownership(start_triggers=start_triggers)
+                except Exception:
+                    self.has_workspace_writer_lock = False
+                    self._standby_db = None
+                    raise
+                return True
+            finally:
+                if not self.has_workspace_writer_lock:
+                    self._writer_lock.release()
+
+    def _ensure_workspace_writer_ownership(self) -> None:
+        if not self._claim_workspace_writer(start_triggers=True):
+            raise DotsRuntimeError("workspace is owned by another active Dae-Wings instance or the writer is stale; refusing concurrent write")
 
     def _can_dispatch_triggers(self) -> bool:
-        """Allow trigger dispatch ONLY when this instance owns the exclusive workspace writer lock."""
-        with self._lock:
-            already_owned = self.has_workspace_writer_lock
-        if already_owned:
-            return True
-        acquired = self._writer_lock.try_acquire()
-        if not acquired:
-            return False
-        with self._lock:
-            self.has_workspace_writer_lock = True
-        self._reconcile_workspace_on_ownership(start_triggers=False)
-        return True
+        return self._claim_workspace_writer(start_triggers=False)
 
     def _tick_due_commitments(self, now_dt: datetime) -> list[FireDecision]:
         """Dispatch due commitment reminders and settle real channel delivery receipts."""
@@ -1223,7 +1233,9 @@ class DotsRuntime:
         self.mcp_hub.close()
         self.radar.close()
         self.mobile.close()
-        self._writer_lock.release()
+        self.has_workspace_writer_lock = False
+        if not self._borrowed_writer:
+            self._writer_lock.release()
 
     # ----------------------------------------------------- pending approval call persistence
     def _pending_call_path(self, outbox_id: str) -> Path:

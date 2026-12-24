@@ -827,6 +827,7 @@ def handle_mobile_share(
     actor: str = "mobile",
     client_share_id: str = "",
 ) -> dict[str, Any]:
+    runtime._ensure_workspace_writer_ownership()
     decoded_body = ""
     if content_base64.strip():
         try:
@@ -1230,6 +1231,7 @@ def ingest_source_files_extended(
     )
     from daedalus.harness.workspace import SourceBatch
 
+    runtime._ensure_workspace_writer_ownership()
     if not files:
         raise SourceEvidenceError("请至少提供一个素材文件")
     if len(files) > MAX_SOURCES_PER_BATCH:
@@ -1391,6 +1393,7 @@ def handle_capture_clip(
     from daedalus.harness.evidence import short_hash
     from daedalus.security.outbound import assert_outbound_clean
 
+    runtime._ensure_workspace_writer_ownership()
     clean_url = str(url or "").strip()[:1000]
     clean_title = str(title or "").strip()[:200]
     clean_content = str(content or "").strip()
@@ -1537,6 +1540,7 @@ def scan_inbox_directory(
     from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
     from daedalus.security.outbound import SecretInPayload
 
+    runtime._ensure_workspace_writer_ownership()
     max_batch_bytes = 32 * 1024 * 1024
     inbox_raw = Path(inbox_dir) if inbox_dir is not None else (Path(runtime.workspace_root).resolve() / "inbox")
     validate_storage_path(inbox_raw, directory=True)

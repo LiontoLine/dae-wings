@@ -25,18 +25,22 @@ import re
 import shutil
 import sqlite3
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 from daedalus.application.observability import get_logger
 from daedalus.config import WorkspaceSettings
+from daedalus.domain.ids import new_id
 from daedalus.errors import BoundaryViolation, DaedalusError
 from daedalus.infrastructure.fs_atomic import (
     TombstoneError,
     WorkspaceWriterLock,
+    atomic_json,
     load_revoked_device_tombstones,
 )
+from daedalus.infrastructure.store import EventStore
 from daedalus.infrastructure.store.schema import SCHEMA_VERSION
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any
 
@@ -1055,44 +1059,109 @@ def _stage_restore_bundle(
 RESTORE_JOURNAL_NAME = ".restore-journal.json"
 
 
-def _write_restore_journal(journal_path: Path, payload: dict[str, object]) -> None:
-    tmp = journal_path.with_name(journal_path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(journal_path)
+@contextlib.contextmanager
+def open_workspace_store(workspace: WorkspaceSettings) -> Iterator[tuple[EventStore, WorkspaceWriterLock]]:
+    """Pin one generation across recovery, SQLite initialization and the last WAL close."""
+    root = workspace.root_path.resolve()
+    writer = WorkspaceWriterLock(root / ".runtime_writer.lock", instance_id=new_id("rt"))
+    if not writer.try_acquire():
+        raise BackupError("workspace is owned by another active Dae-Wings instance; refusing concurrent write", path=str(root))
+    try:
+        reconcile_interrupted_restore(root)
+        with EventStore(workspace.database_path) as store:
+            yield store, writer
+    finally:
+        writer.release()
 
 
-def _rollback_restore_plan(
-    *,
-    installed_paths: list[Path],
-    moved_pairs: list[tuple[Path, Path]],
-) -> list[str]:
-    """Deterministically undo a partial restore swap and report EVERY rollback error (never silently swallow)."""
-    errors: list[str] = []
-    for inst in reversed(installed_paths):
-        try:
-            if inst.is_dir() and not inst.is_symlink():
-                shutil.rmtree(inst)
-            elif inst.exists() or inst.is_symlink():
-                inst.unlink()
-            # Opening an installed SQLite DB during verification may recreate `-wal`/`-shm` sidecars;
-            # remove them before restoring the original aside sidecars.
-            if inst.suffix == ".db":
-                for suffix in ("-wal", "-shm"):
-                    sidecar = inst.with_name(inst.name + suffix)
-                    if sidecar.exists() or sidecar.is_symlink():
-                        sidecar.unlink()
-        except OSError as exc:
-            errors.append(f"remove installed {inst}: {exc}")
-    for orig_live, aside_path in reversed(moved_pairs):
-        try:
-            if aside_path.exists() and not orig_live.exists():
-                orig_live.parent.mkdir(parents=True, exist_ok=True)
-                aside_path.rename(orig_live)
-            elif aside_path.exists() and orig_live.exists():
-                errors.append(f"cannot restore {orig_live}: destination still exists alongside {aside_path}")
-        except OSError as exc:
-            errors.append(f"restore aside {aside_path} -> {orig_live}: {exc}")
-    return errors
+_SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+
+
+def _rollback_restore_plan(journal: Path, data: dict[str, object]) -> tuple[int, int]:
+    """Validate the whole plan before deleting anything. Never guess which DB owns a WAL."""
+    entries = data.get("entries")
+    owner = data.get("sidecar_owner")
+    if not isinstance(entries, list) or not entries or owner not in (None, "original", "replacement"):
+        raise BackupError("invalid restore journal entries or sidecar ownership", path=str(journal))
+    root = journal.parent.resolve()
+    allowed = {root / "daedalus.db", *(root / rel for rel, _ in _ALLOWED_COMPANION_SPECS.values())}
+    # Older bundles also included the rebuildable workspace index.
+    allowed.add(root / _SOURCE_INDEX_REL)
+    databases = {path for path in allowed if path.suffix == ".db"}
+    sidecars = {Path(str(db) + suffix): db for db in databases for suffix in _SQLITE_SIDECARS}
+    originals: dict[Path, bool] = {}
+    moved: dict[Path, Path] = {}
+    installed: list[Path] = []
+    for item in entries:
+        if not isinstance(item, dict) or not isinstance(item.get("had_live"), bool):
+            raise BackupError("invalid restore journal entry", path=str(journal))
+        live = Path(str(item.get("live") or ""))
+        aside = Path(str(item.get("aside") or ""))
+        if live.is_symlink() or aside.is_symlink():
+            raise BackupError("linked restore journal entry", path=str(live))
+        live, aside = live.resolve(), aside.resolve()
+        db = sidecars.get(live, live)
+        suffix = live.name[len(db.name):]
+        if (
+            live in originals
+            or db not in allowed
+            or aside.parent != live.parent
+            or not aside.name.startswith(db.name + ".replaced-")
+            or not aside.name.endswith(suffix)
+            or (live in sidecars and item.get("staged"))
+        ):
+            raise BackupError("unsafe restore journal entry", path=str(live))
+        had_live = item["had_live"]
+        originals[live] = had_live
+        if aside.exists():
+            if not had_live:
+                raise BackupError("unexpected restore aside", path=str(aside))
+            moved[live] = aside
+        elif had_live and (not live.exists() or owner == "replacement"):
+            raise BackupError("missing original restore entry", path=str(live))
+        if live in sidecars or not live.exists() or (had_live and live not in moved):
+            continue
+        if owner == "original" or not item.get("staged") or Path(item["staged"]).exists():
+            raise BackupError("ambiguous installed restore entry", path=str(live))
+        installed.append(live)
+
+    if root / "daedalus.db" not in originals:
+        raise BackupError("restore journal lacks primary database", path=str(journal))
+    for path, db in sidecars.items():
+        if db not in originals:
+            continue
+        if owner is not None and path not in originals:
+            raise BackupError("incomplete SQLite restore group", path=str(db))
+        if not path.exists() or owner == "original":
+            continue
+        if owner is None:
+            # Legacy interleaved swaps could leave an original WAL beside the
+            # replacement DB. Without an aside or an explicit absence, preserve it.
+            if db not in installed:
+                continue
+            if path not in moved and originals.get(path, True):
+                if path.name.endswith("-shm") or not path.stat().st_size:
+                    continue  # no committed data; leave unclaimed files untouched
+                raise BackupError("ambiguous SQLite sidecar ownership; manual recovery required", path=str(path))
+        if db not in installed:
+            raise BackupError("unexpected SQLite sidecar without installed database", path=str(path))
+        installed.append(path)
+
+    # Remove all replacement files before returning ANY originals. The persisted
+    # barrier makes a second crash during rollback safe, even after WAL rename.
+    for path in reversed(installed):
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    if owner == "replacement":
+        data["sidecar_owner"] = "original"
+        atomic_json(journal, data)
+    for live, aside in reversed(moved.items()):
+        if live.exists():
+            raise BackupError("cannot overwrite live file during restore rollback", path=str(live))
+        aside.rename(live)
+    return len(moved), len(installed)
 
 
 def reconcile_interrupted_restore(workspace_root: Path) -> dict[str, object]:
@@ -1106,6 +1175,8 @@ def reconcile_interrupted_restore(workspace_root: Path) -> dict[str, object]:
     """
     root = Path(workspace_root).resolve()
     journal_path = root / RESTORE_JOURNAL_NAME
+    if journal_path.is_symlink():
+        raise BackupError("refusing symlinked restore journal", path=str(journal_path))
     if not journal_path.exists():
         return {"recovered": False, "status": "clean"}
     try:
@@ -1131,37 +1202,16 @@ def reconcile_interrupted_restore(workspace_root: Path) -> dict[str, object]:
             path=str(journal_path),
         )
 
-    entries = raw.get("entries")
-    if not isinstance(entries, list):
-        raise BackupError(f"invalid restore journal entries at {journal_path}", path=str(journal_path))
-
-    # Any entry whose live path exists AND whose aside path exists (or whose staged path is already gone)
-    # was moved/installed before the crash and must be rolled back to the pre-restore state.
-    installed_paths: list[Path] = []
-    moved_pairs: list[tuple[Path, Path]] = []
-    for item in entries:
-        if not isinstance(item, dict):
-            continue
-        live = Path(str(item.get("live") or ""))
-        aside = Path(str(item.get("aside") or ""))
-        staged = str(item.get("staged") or "")
-        had_live = bool(item.get("had_live", False))
-        if aside.exists():
-            moved_pairs.append((live, aside))
-            if live.exists():
-                installed_paths.append(live)
-        elif not had_live and staged and live.exists() and not Path(staged).exists():
-            installed_paths.append(live)
-
-    rollback_errors = _rollback_restore_plan(installed_paths=installed_paths, moved_pairs=moved_pairs)
-    if rollback_errors:
+    try:
+        restored_count, removed_count = _rollback_restore_plan(journal_path, raw)
+    except (OSError, BackupError) as exc:
         raw["phase"] = "rollback_incomplete"
-        raw["rollback_errors"] = rollback_errors
-        _write_restore_journal(journal_path, raw)
+        raw["rollback_errors"] = [str(exc)]
+        atomic_json(journal_path, raw)
         raise BackupError(
-            f"interrupted restore recovery failed ({'; '.join(rollback_errors)}); journal preserved at {journal_path}",
+            f"interrupted restore recovery failed ({exc}); journal preserved at {journal_path}",
             path=str(journal_path),
-        )
+        ) from exc
 
     # Historical journals can reinstall an old cache during rollback and contain
     # no entries for mission-local indexes. Never expose them to the next reader.
@@ -1175,8 +1225,8 @@ def reconcile_interrupted_restore(workspace_root: Path) -> dict[str, object]:
     return {
         "recovered": True,
         "status": "rolled_back_interrupted_restore",
-        "restored_count": len(moved_pairs),
-        "removed_installed_count": len(installed_paths),
+        "restored_count": restored_count,
+        "removed_installed_count": removed_count,
     }
 
 
@@ -1187,10 +1237,12 @@ def _swap_staged_into_workspace(
     staged_db: Path,
     has_companions: bool,
     stamp: str,
-) -> tuple[str, list[Path], list[tuple[Path, Path]], Path]:
-    """Swap staged files into the live workspace with a crash-safe persistent journal and truthful rollback (`P0.2`)."""
-    root = workspace.root_path
-    target = workspace.database_path
+) -> tuple[str, Path]:
+    """Evacuate the entire old generation before installing any replacement."""
+    root = workspace.root_path.resolve()
+    target = root / "daedalus.db"
+    staging_root = staging_root.resolve()
+    staged_db = staged_db.resolve()
     aside_db = target.with_name(f"daedalus.db.replaced-{stamp}")
     journal_path = root / RESTORE_JOURNAL_NAME
 
@@ -1198,7 +1250,7 @@ def _swap_staged_into_workspace(
     plan: list[tuple[Path, Path, Path | None]] = [
         (target, aside_db, staged_db),
     ]
-    for suffix in ("-wal", "-shm"):
+    for suffix in _SQLITE_SIDECARS:
         plan.append((target.with_name(target.name + suffix), aside_db.with_name(aside_db.name + suffix), None))
     if has_companions:
         for _, rel in COMPANION_SQLITE_DATABASES:
@@ -1206,7 +1258,7 @@ def _swap_staged_into_workspace(
             aside_c = live_db.with_name(f"{live_db.name}.replaced-{stamp}")
             staged_c = staging_root / rel
             plan.append((live_db, aside_c, staged_c if staged_c.is_file() else None))
-            for suffix in ("-wal", "-shm"):
+            for suffix in _SQLITE_SIDECARS:
                 plan.append((live_db.with_name(live_db.name + suffix), aside_c.with_name(aside_c.name + suffix), None))
         dev_live = root / ".service" / "mobile_devices.json"
         dev_staged = staging_root / ".service" / "mobile_devices.json"
@@ -1238,8 +1290,12 @@ def _swap_staged_into_workspace(
                 )
             )
 
+    for live, aside, _ in plan:
+        if live.is_symlink() or live.resolve() != live or aside.exists() or aside.is_symlink():
+            raise BackupError("unsafe restore destination or existing aside", path=str(live))
     journal_data: dict[str, object] = {
         "stamp": stamp,
+        "sidecar_owner": "original",
         "phase": "swapping",
         "staging_root": str(staging_root),
         "created_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
@@ -1253,41 +1309,31 @@ def _swap_staged_into_workspace(
             for live, aside, staged in plan
         ],
     }
-    _write_restore_journal(journal_path, journal_data)
-
-    moved_pairs: list[tuple[Path, Path]] = []
-    installed_paths: list[Path] = []
+    atomic_json(journal_path, journal_data)
     moved = ""
-
     try:
-        for live, aside, staged in plan:
+        for live, aside, _ in plan:
             if live.exists():
                 live.rename(aside)
-                moved_pairs.append((live, aside))
                 if live == target:
                     moved = str(aside)
-            if staged is not None and staged.exists():
+        journal_data["sidecar_owner"] = "replacement"
+        atomic_json(journal_path, journal_data)
+        for live, _, staged in plan:
+            if staged is not None:
                 live.parent.mkdir(parents=True, exist_ok=True)
                 staged.rename(live)
-                installed_paths.append(live)
                 if live.suffix == ".db" or (live.parent.name == ".service" and live.suffix == ".json"):
                     _chmod_private(live, 0o600)
         journal_data["phase"] = "verifying"
-        _write_restore_journal(journal_path, journal_data)
+        atomic_json(journal_path, journal_data)
     except Exception as swap_err:
-        rollback_errors = _rollback_restore_plan(installed_paths=installed_paths, moved_pairs=moved_pairs)
-        if rollback_errors:
-            journal_data["phase"] = "rollback_incomplete"
-            journal_data["rollback_errors"] = rollback_errors
-            _write_restore_journal(journal_path, journal_data)
-            raise BackupError(
-                f"restore swap failed ({swap_err}) AND rollback was incomplete ({'; '.join(rollback_errors)}); "
-                f"manual recovery required (journal preserved at {journal_path})",
-                path=str(target),
-            ) from swap_err
-        journal_path.unlink(missing_ok=True)
+        try:
+            reconcile_interrupted_restore(root)
+        except BackupError as rollback_err:
+            raise BackupError(f"restore swap failed ({swap_err}) AND rollback was incomplete: {rollback_err}", path=str(target)) from swap_err
         raise BackupError(f"restore swap failed and was rolled back cleanly: {swap_err}", path=str(target)) from swap_err
-    return moved, installed_paths, moved_pairs, journal_path
+    return moved, journal_path
 
 
 def _prune_old_backups(root: Path, *, max_keep: int) -> int:
@@ -1493,7 +1539,7 @@ def restore_backup(
                 verified_companions=verified_companions,
             )
             _invalidate_source_indexes(workspace.root_path, staged_db=staged_db)
-            moved, installed_paths, moved_pairs, journal_path = _swap_staged_into_workspace(
+            moved, journal_path = _swap_staged_into_workspace(
                 workspace,
                 staging_root=staging_root,
                 staged_db=staged_db,
@@ -1502,22 +1548,7 @@ def restore_backup(
             )
             restored = _verify(target)
             if not restored.verified:
-                rollback_errors = _rollback_restore_plan(installed_paths=installed_paths, moved_pairs=moved_pairs)
-                if rollback_errors:
-                    keep_staging = True
-                    try:
-                        jdata = json.loads(journal_path.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        jdata = {"stamp": stamp}
-                    jdata["phase"] = "rollback_incomplete"
-                    jdata["rollback_errors"] = rollback_errors
-                    _write_restore_journal(journal_path, jdata)
-                    raise BackupError(
-                        f"the restored database failed verification AND rollback was incomplete ({'; '.join(rollback_errors)}); "
-                        f"journal preserved at {journal_path}",
-                        path=str(target),
-                    )
-                journal_path.unlink(missing_ok=True)
+                reconcile_interrupted_restore(workspace.root_path)
                 raise BackupError(
                     "the restored database failed post-swap verification and was rolled back cleanly",
                     path=str(target),

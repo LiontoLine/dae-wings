@@ -249,6 +249,7 @@ def ingest_sources(
     taint_origin: str = "",
 ) -> dict[str, Any]:
     """Safely upload user files into the agent-immutable `sources/` folder (all-or-nothing batch)."""
+    runtime._ensure_workspace_writer_ownership()
     if not files:
         raise SourceEvidenceError("请至少提供一个素材文件")
     if len(files) > MAX_SOURCES_PER_BATCH:
@@ -355,6 +356,7 @@ def mount_shared_sources_to_mission(
     actor: str = "owner",
 ) -> list[dict[str, Any]]:
     """Safely mount authorized ShareItems read-only into `target_mission_id/sources/`."""
+    runtime._ensure_workspace_writer_ownership()
     clean_target = str(target_mission_id or "").strip()
     if not clean_target:
         raise ProactiveActionError("target mission_id must be non-empty")
@@ -455,6 +457,7 @@ def archive_workspace_source(runtime: Any, mission_id: str, rel_path: str, text:
     Deduplicated in-memory and against the mission event log so repeated reads of unchanged notes
     emit zero redundant events while enabling historical diff when the note changes externally.
     """
+    runtime._ensure_workspace_writer_ownership()
     norm_rel = normalize_path(str(rel_path or "").strip().replace("\\", "/").lstrip("/"))
     if (
         not norm_rel

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,7 @@ from daedalus.application.backup import (
     BackupError,
     create_backup,
     list_backups,
-    reconcile_interrupted_restore,
+    open_workspace_store,
 )
 from daedalus.application.coding_worker import build_model_worker
 from daedalus.application.identity import OwnerRegistry
@@ -34,7 +34,7 @@ from daedalus.domain.ids import new_id
 from daedalus.domain.spec import MetaSpec
 from daedalus.errors import DaedalusError
 from daedalus.harness.runtime import DotsRuntime
-from daedalus.infrastructure.store.event_store import EventStore
+from daedalus.infrastructure.fs_atomic import WorkspaceWriterLock
 from daedalus.model.base import TokenBudget
 from daedalus.model.multi_provider import build_client
 from daedalus.model.observed import ObservedClient
@@ -101,9 +101,13 @@ class ServiceState:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        settings.ensure_directories()
-        reconcile_interrupted_restore(settings.workspace.root_path)
-        self.store = EventStore(settings.workspace.database_path)
+        with ExitStack() as resources:
+            self.store, writer = resources.enter_context(open_workspace_store(settings.workspace))
+            settings.ensure_directories()
+            self._initialize(settings, writer)
+            self._resources = resources.pop_all()
+
+    def _initialize(self, settings: Settings, writer: WorkspaceWriterLock) -> None:
         self.identity = OwnerRegistry(store=self.store, required=settings.identity.required)
         self.secret_broker = SecretBroker()
         self.dispatcher = _ServiceDispatcher()
@@ -118,6 +122,7 @@ class ServiceState:
         self.lifecycle = ServiceLifecycle(self.store, settings.workspace.root_path)
         self.dots = DotsRuntime(
             store=self.store,
+            writer_lock=writer,
             workspace_root=settings.workspace.root_path,
             identity=self.identity,
             model_factory=lambda: self.build_model_client(self.settings.default_role),
@@ -141,9 +146,11 @@ class ServiceState:
         self.lifecycle.stopping(pending_note(self.settings) or "服务退出，保留断点；下次启动等待人工审查")
         self.dispatcher.shutdown(wait=drain)
         self.dots.close()
-        if drain:
-            self.lifecycle.stopped()
-            self.store.close()
+        try:
+            if drain:
+                self.lifecycle.stopped()
+        finally:
+            self._resources.close()
             self._closed = True
 
     def build_task_client(self, role: str, purpose: str):

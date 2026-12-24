@@ -122,10 +122,21 @@ class WorkspaceWriterLock:
         self.instance_id = instance_id
         self._fp: Any | None = None
         self.acquired = False
+        self._pid = 0
+
+    def owns_lock(self) -> bool:
+        """A forked descriptor or a replaced lock file does not confer ownership."""
+        fp = self._fp
+        if not self.acquired or self._pid != os.getpid() or fp is None:
+            return False
+        try:
+            return os.path.samestat(os.fstat(fp.fileno()), self.lock_path.lstat())
+        except (OSError, ValueError):
+            return False
 
     def try_acquire(self) -> bool:
         if self.acquired:
-            return True
+            return self.owns_lock()
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         fp = self.lock_path.open("a+", encoding="utf-8")
         try:
@@ -142,6 +153,7 @@ class WorkspaceWriterLock:
             fp.close()
             return False
         self._fp = fp
+        self._pid = os.getpid()
         self.acquired = True
         with suppress(OSError):
             fp.seek(0)
@@ -167,7 +179,7 @@ class WorkspaceWriterLock:
         if fp is None:
             return
         try:
-            if was_acquired:
+            if was_acquired and self._pid == os.getpid():
                 with suppress(OSError):
                     if sys.platform == "win32":
                         import msvcrt
