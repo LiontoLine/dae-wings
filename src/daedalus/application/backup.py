@@ -489,10 +489,9 @@ def _sha256_file(path: Path) -> str:
 
 def _assert_no_symlink_components(base: Path, rel_posix: str, *, expect_dir: bool = False) -> Path:
     """Verify every path component beneath `base` exists without symlinks and has the expected file type."""
-    clean = str(rel_posix or "").strip()
-    if not clean or "\x00" in clean or clean.startswith("/") or "\\" in clean:
+    if not rel_posix or "\x00" in rel_posix or rel_posix.startswith("/") or "\\" in rel_posix:
         raise BackupError(f"companion snapshot path is invalid: {rel_posix!r}", path=str(base))
-    parts = clean.split("/")
+    parts = rel_posix.split("/")
     if any(p in {"", ".", ".."} for p in parts):
         raise BackupError(f"companion snapshot path contains traversal: {rel_posix!r}", path=str(base))
     cur = base
@@ -510,24 +509,34 @@ def _assert_no_symlink_components(base: Path, rel_posix: str, *, expect_dir: boo
         if not is_last or expect_dir:
             if not stat.S_ISDIR(st.st_mode):
                 raise BackupError(f"companion snapshot expected directory at {cur}", path=str(cur))
-        elif not stat.S_ISREG(st.st_mode):
-            raise BackupError(f"companion snapshot contains non-regular file: {cur}", path=str(cur))
+        elif not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise BackupError(f"companion snapshot contains linked or non-regular file: {cur}", path=str(cur))
     return cur
 
 
-def _tree_checksums(root_dir: Path) -> dict[str, str]:
-    """Compute SHA-256 digests for a regular-file tree, failing closed on any symlink or special file."""
+def _raise_companion_walk_error(error: OSError) -> None:
+    raise BackupError(f"cannot enumerate companion snapshot: {error}", path=str(error.filename)) from error
+
+
+def _tree_checksums(root_dir: Path, *, copy_to: Path | None = None) -> dict[str, str]:
+    """Hash exactly the regular files in the manifest, optionally snapshotting them first."""
     try:
         root_st = os.lstat(root_dir)
     except OSError as err:
         raise BackupError(f"companion snapshot directory is unreadable: {root_dir}", path=str(root_dir)) from err
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         raise BackupError(f"companion snapshot directory must be a non-symlink directory: {root_dir}", path=str(root_dir))
+    if copy_to is not None:
+        copy_to.mkdir(parents=True, exist_ok=True)
     checksums: dict[str, str] = {}
-    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root_dir, onerror=_raise_companion_walk_error, followlinks=False):
         dirnames.sort()
         filenames.sort()
         cur = Path(dirpath)
+        rel_dir = cur.relative_to(root_dir)
+        # Only the root and ancestors of declared files belong in a snapshot.
+        if copy_to is not None and filenames and cur != root_dir:
+            (copy_to / rel_dir).mkdir(parents=True, exist_ok=True)
         for dname in dirnames:
             dp = cur / dname
             st = os.lstat(dp)
@@ -540,42 +549,16 @@ def _tree_checksums(root_dir: Path) -> dict[str, str]:
             st = os.lstat(fp)
             if stat.S_ISLNK(st.st_mode):
                 raise BackupError(f"companion snapshot contains forbidden symlink file: {fp}", path=str(fp))
-            if not stat.S_ISREG(st.st_mode):
-                raise BackupError(f"companion snapshot contains non-regular file: {fp}", path=str(fp))
-            checksums[fp.relative_to(root_dir).as_posix()] = _sha256_file(fp)
-    return checksums
-
-
-def _copy_verified_regular_tree(src_dir: Path, dst_dir: Path) -> dict[str, str]:
-    """Copy a directory tree strictly without following symlinks and return verified SHA-256 digests."""
-    try:
-        root_st = os.lstat(src_dir)
-    except OSError as err:
-        raise BackupError(f"source directory is unreadable: {src_dir}", path=str(src_dir)) from err
-    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
-        raise BackupError(f"refusing symlinked companion source directory: {src_dir}", path=str(src_dir))
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    checksums: dict[str, str] = {}
-    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
-        dirnames.sort()
-        filenames.sort()
-        cur = Path(dirpath)
-        rel_dir = cur.relative_to(src_dir)
-        out_dir = dst_dir / rel_dir
-        out_dir.mkdir(parents=True, exist_ok=True)
-        for dname in dirnames:
-            dp = cur / dname
-            st = os.lstat(dp)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                raise BackupError(f"refusing symlink or invalid subdirectory during backup: {dp}", path=str(dp))
-        for fname in filenames:
-            fp = cur / fname
-            st = os.lstat(fp)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                raise BackupError(f"refusing symlink or non-regular file during backup: {fp}", path=str(fp))
-            out_file = out_dir / fname
-            shutil.copy2(fp, out_file)
-            checksums[(rel_dir / fname).as_posix()] = _sha256_file(out_file)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise BackupError(f"companion snapshot contains linked or non-regular file: {fp}", path=str(fp))
+            rel = (rel_dir / fname).as_posix()
+            if "\\" in rel:
+                raise BackupError(f"invalid companion path: {rel}", path=str(fp))
+            if copy_to is not None:
+                dst = copy_to / rel
+                shutil.copy2(fp, dst)
+                fp = dst
+            checksums[rel] = _sha256_file(fp)
     return checksums
 
 
@@ -655,13 +638,13 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
         dir_src = root / rel
         if dir_src.exists() or dir_src.is_symlink():
             dir_dst = comp_root / rel
-            checksums = _copy_verified_regular_tree(dir_src, dir_dst)
+            checksums = _tree_checksums(dir_src, copy_to=dir_dst)
             recorded[key] = {"rel": rel, "files": len(checksums), "checksums": checksums}
     return recorded
 
 
-def _verify_companions(snapshot_dir: Path) -> dict[str, dict[str, object]]:
-    """Strictly verify the manifest-declared companion set AND reject any extra, misplaced, symlinked, or undigested items."""
+def _verify_companions(snapshot_dir: Path) -> dict[str, dict[str, object]] | None:
+    """Return the verified install plan. Only legacy DB-only backups return None."""
     if snapshot_dir.is_symlink():
         raise BackupError(f"backup snapshot directory must not be a symlink: {snapshot_dir}", path=str(snapshot_dir))
     comp_root = snapshot_dir / "companions"
@@ -671,30 +654,29 @@ def _verify_companions(snapshot_dir: Path) -> dict[str, dict[str, object]]:
     if comp_root.is_symlink():
         raise BackupError(f"companion snapshot directory must not be a symlink: {comp_root}", path=str(comp_root))
 
-    manifest_data: dict[str, object] | None = None
-    declared: dict[str, object] = {}
+    declared: dict[str, object] | None = None
     if manifest_file.exists():
+        _assert_no_symlink_components(snapshot_dir, "manifest.json")
         try:
-            parsed_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-            if not isinstance(parsed_manifest, dict):
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
                 raise ValueError("manifest root must be a JSON object")
-            manifest_data = parsed_manifest
-            raw_comp = manifest_data.get("companions")
-            if raw_comp is not None:
-                if not isinstance(raw_comp, dict):
+            if "companions" in manifest:
+                if not isinstance(manifest["companions"], dict):
                     raise ValueError("manifest 'companions' must be a JSON object")
-                declared = dict(raw_comp)
+                declared = manifest["companions"]
         except (OSError, ValueError) as err:
             raise BackupError(f"backup manifest is unreadable: {err}", path=str(manifest_file)) from err
 
-    if comp_root.exists():
-        if not comp_root.is_dir():
-            raise BackupError(f"companion snapshot path is not a directory: {comp_root}", path=str(comp_root))
-        if manifest_data is None or "companions" not in manifest_data:
+    if comp_root.exists() and not comp_root.is_dir():
+        raise BackupError(f"companion snapshot path is not a directory: {comp_root}", path=str(comp_root))
+    if declared is None:
+        if comp_root.exists():
             raise BackupError(
                 "companion snapshot directory exists without a manifest 'companions' section",
                 path=str(manifest_file),
             )
+        return None
 
     verified_plan: dict[str, dict[str, object]] = {}
     allowed_files_under_comp: set[str] = set()
@@ -717,7 +699,7 @@ def _verify_companions(snapshot_dir: Path) -> dict[str, dict[str, object]]:
                 path=str(manifest_file),
             )
         canonical_rel, kind = _ALLOWED_COMPANION_SPECS[key]
-        rel = str(meta.get("rel") or "").strip()
+        rel = meta.get("rel")
         if rel != canonical_rel:
             raise BackupError(
                 f"companion snapshot manifest entry {key!r} has invalid path {rel!r} (expected {canonical_rel!r})",
@@ -861,7 +843,7 @@ def _verify_companions(snapshot_dir: Path) -> dict[str, dict[str, object]]:
 
     # Strictly reject ANY undeclared file, directory, symlink, or special node anywhere inside `companions/`.
     if comp_root.is_dir():
-        for dirpath, dirnames, filenames in os.walk(comp_root, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(comp_root, onerror=_raise_companion_walk_error, followlinks=False):
             dirnames.sort()
             filenames.sort()
             cur = Path(dirpath)
@@ -960,27 +942,13 @@ def _fence_restored_external_actions(*, primary_db: Path, workspace_root: Path) 
             pconn.close()
 
 
-def _has_companion_manifest(snapshot_dir: Path) -> bool:
-    if (snapshot_dir / "companions").is_dir():
-        return True
-    manifest_file = snapshot_dir / "manifest.json"
-    if manifest_file.is_file():
-        try:
-            manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
-            return isinstance(manifest_data, dict) and "companions" in manifest_data
-        except (OSError, ValueError):
-            return False
-    return False
-
-
 def _stage_restore_bundle(
     workspace: WorkspaceSettings,
     *,
     candidate: Path,
     snapshot_dir: Path,
     staging_root: Path,
-    has_companions: bool,
-    verified_companions: dict[str, dict[str, object]] | None = None,
+    verified_companions: dict[str, dict[str, object]] | None,
 ) -> Path:
     """Build and verify the ENTIRE restored state inside `staging_root` strictly from the verified manifest (`B-06`)."""
     staging_root.mkdir(parents=True, exist_ok=True)
@@ -998,7 +966,7 @@ def _stage_restore_bundle(
     shutil.copy2(candidate, staged_db)
     _chmod_private(staged_db, 0o600)
 
-    if has_companions and verified_companions:
+    if verified_companions:
         comp_root = snapshot_dir / "companions"
         for key, item in verified_companions.items():
             rel = str(item["rel"])
@@ -1259,7 +1227,7 @@ def _swap_staged_into_workspace(
                     svc_staged if svc_staged.is_file() else None,
                 )
             )
-        for rel in ("blobs", ".dots_pending", ".dots_snapshots"):
+        for _, rel in _COMPANION_DIR_SPECS:
             dir_live = root / rel
             dir_staged = staging_root / rel
             plan.append(
@@ -1515,7 +1483,6 @@ def restore_backup(
             )
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
         staging_root = workspace.root_path / f".restore-staging-{stamp}"
-        has_companions = _has_companion_manifest(candidate.parent)
         keep_staging = False
         try:
             staged_db = _stage_restore_bundle(
@@ -1523,7 +1490,6 @@ def restore_backup(
                 candidate=candidate,
                 snapshot_dir=candidate.parent,
                 staging_root=staging_root,
-                has_companions=has_companions,
                 verified_companions=verified_companions,
             )
             _invalidate_source_indexes(workspace.root_path, staged_db=staged_db)
@@ -1531,7 +1497,7 @@ def restore_backup(
                 workspace,
                 staging_root=staging_root,
                 staged_db=staged_db,
-                has_companions=has_companions,
+                has_companions=verified_companions is not None,
                 stamp=stamp,
             )
             restored = _verify(target)
