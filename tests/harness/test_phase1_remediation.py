@@ -841,3 +841,222 @@ setTimeout(() => {{ assert.equal(revoked, true); process.exit(0); }}, 1100);
 """
     proc = subprocess.run(["node", "--input-type=module", "-e", node_code], capture_output=True, text=True)
     assert proc.returncode == 0, f"Node ESM remediation check failed:\n{proc.stderr}\n{proc.stdout}"
+
+
+# ---------------------------------------------------------------------------
+# Round 2 Remediation Tests: P1-REQ-13 (TLS Fail-Closed), P1-REQ-18 (HTTP binary upload),
+# P1-REQ-29 (RedTeam COMPLETED vs FAILED_CLOSED), and 05B sanitizer alignment
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tls_exc",
+    [
+        __import__("ssl").SSLCertVerificationError(1, "certificate verify failed"),
+        urllib.error.URLError(__import__("ssl").SSLCertVerificationError(1, "certificate verify failed")),
+        urllib.error.URLError(__import__("ssl").SSLError("certificate verify failed")),
+        __import__("ssl").SSLError("self-signed certificate"),
+        urllib.error.URLError(__import__("ssl").SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number")),
+        urllib.error.URLError("TLS verification failed"),
+    ],
+)
+def test_round2_p1_req_13_tls_verification_wrappers_fail_closed_without_retry_or_failover(
+    monkeypatch: pytest.MonkeyPatch,
+    tls_exc: Exception,
+) -> None:
+    from daedalus.model.tls import ModelTLSVerificationError
+
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def _fake_open(request, *, timeout):
+        calls.append(request.full_url)
+        if "primary.tls.test" in request.full_url:
+            raise tls_exc
+        raise AssertionError("backup must NEVER be called on TLS verification failure")
+
+    monkeypatch.setattr(MultiProviderClient, "_open", staticmethod(_fake_open))
+    backup = MultiProviderClient(
+        name="backup",
+        model="m-b",
+        base_url="https://backup.tls.test/v1",
+        api_key_resolver=lambda: "k-backup",
+        max_retries=2,
+        sleep_fn=sleeps.append,
+    )
+    primary = MultiProviderClient(
+        name="primary",
+        model="m-p",
+        base_url="https://primary.tls.test/v1",
+        api_key_resolver=lambda: "k-primary",
+        max_retries=3,
+        base_backoff_sec=0.5,
+        sleep_fn=sleeps.append,
+        fallback_clients=(backup,),
+    )
+    with pytest.raises(ModelTLSVerificationError) as caught:
+        primary.complete([Message("user", "ping")])
+    assert len(calls) == 1
+    assert sleeps == []
+    assert caught.value.context.get("tls_verification_failed") is True
+    assert "TLS" in str(caught.value)
+
+
+def test_round2_p1_req_18_http_binary_and_single_file_source_uploads(tmp_path: Path) -> None:
+    import base64
+
+    settings = Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws_r2_upload")))
+    app = create_app(settings)
+
+    docx_bytes = _make_docx_xml_bytes(
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Release Plan</w:t></w:r></w:p>'
+        b"<w:p><w:r><w:t>Binary upload accepted via top-level payload.</w:t></w:r></w:p></w:body></w:document>"
+    )
+    xlsx_buf = io.BytesIO()
+    with zipfile.ZipFile(xlsx_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheets><sheet name="KPI" sheetId="1" r:id="rId1" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Target="./worksheets/sheet1.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Latency</t></is></c>'
+            '<c r="B1"><v>5</v></c></row></sheetData></worksheet>',
+        )
+    xlsx_b64 = base64.b64encode(xlsx_buf.getvalue()).decode("ascii")
+    docx_b64_wrapped = "\n".join(
+        base64.b64encode(docx_bytes).decode("ascii")[i : i + 64]
+        for i in range(0, len(base64.b64encode(docx_bytes)), 64)
+    )
+
+    with TestClient(app) as client:
+        mid = client.post("/api/dots/missions", json={"objective": "r2 binary upload"}).json()["mission_id"]
+
+        # 1. Top-level single binary file with wrapped base64
+        r1 = client.post(
+            f"/api/dots/missions/{mid}/sources",
+            json={"name": "plan.docx", "content_base64": docx_b64_wrapped},
+        )
+        assert r1.status_code == 201
+        assert r1.json()["sources"][0]["format"] == "docx"
+
+        # 2. Multi-file with `filename` alias & explicit `"content": null` + `./worksheets/` rel target
+        r2 = client.post(
+            f"/api/dots/missions/{mid}/sources",
+            json={"files": [{"filename": "kpi.xlsx", "content": None, "content_base64": xlsx_b64}]},
+        )
+        assert r2.status_code == 201
+        assert r2.json()["sources"][0]["metadata"]["sheets"] == ["KPI"]
+
+        # 3. Top-level single UTF-8 file using `filename`
+        r3 = client.post(
+            f"/api/dots/missions/{mid}/sources",
+            json={"filename": "memo.md", "content": "# Memo\nAll green.\n"},
+        )
+        assert r3.status_code == 201
+        assert r3.json()["sources"][0]["path"] == "sources/memo.md"
+
+        # 4. Empty / invalid upload payloads still fail with 422
+        assert client.post(f"/api/dots/missions/{mid}/sources", json={}).status_code == 422
+        assert client.post(f"/api/dots/missions/{mid}/sources", json={"files": []}).status_code == 422
+        assert client.post(f"/api/dots/missions/{mid}/sources", json={"name": "missing.md"}).status_code == 422
+
+
+def test_round2_p1_req_29_redteam_http_completed_and_fail_closed_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daedalus.config import ProviderSettings
+    from tests.fake_gateway import FakeGateway, Reply
+
+    # 1. Unconfigured offline create_app completes deterministic baseline audit cleanly
+    app_off = create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws_rt_off"))))
+    with TestClient(app_off) as client:
+        mid = client.post("/api/dots/missions", json={"objective": "rt offline"}).json()["mission_id"]
+        mws = app_off.state.daedalus.dots._mission_workspace_dir(mid)
+        (mws / "drafts").mkdir(parents=True, exist_ok=True)
+        (mws / "drafts" / "d.md").write_text("# 结论\n- 未引用数据 99%\n", encoding="utf-8")
+        r_off = client.post(f"/api/dots/missions/{mid}/redteam", json={"draft_path": "drafts/d.md"})
+        assert r_off.status_code == 200
+        assert r_off.json()["status"] == "COMPLETED"
+        assert len(r_off.json()["findings"]) >= 1
+
+    # 2. Configured non-'coder' default_role with FakeGateway returns COMPLETED for valid structured outputs
+    #    (including omitted action, empty findings, and JSON-in-answer) and FAILED_CLOSED for malformed JSON
+    monkeypatch.setenv("R2_RT_KEY", "local-test-key-r2")
+    replies = [
+        Reply(
+            content=json.dumps(
+                {
+                    "summary": "发现 1 处风险",
+                    "findings": [
+                        {
+                            "severity": "major",
+                            "category": "uncited_claim",
+                            "draft_line": 2,
+                            "excerpt": "未引用数据 99%",
+                            "evidence_ref": "",
+                            "challenge": "缺少来源佐证",
+                            "suggested_patch": None,
+                        }
+                    ],
+                }
+            )
+        ),
+        Reply(content=json.dumps({"action": "final", "answer": json.dumps({"summary": "全部核验通过", "findings": []})})),
+        Reply(content="NOT VALID JSON {{{{"),
+    ]
+    with FakeGateway(replies=replies) as gw:
+        settings_gw = Settings(
+            workspace=WorkspaceSettings(root=str(tmp_path / "ws_rt_gw")),
+            default_role="default",
+            providers={
+                "default": ProviderSettings(
+                    name="default",
+                    model="fake-gpt",
+                    base_url=gw.base_url,
+                    api_key_env="R2_RT_KEY",
+                )
+            },
+        )
+        app_gw = create_app(settings_gw)
+        with TestClient(app_gw) as client:
+            mid = client.post("/api/dots/missions", json={"objective": "rt gateway"}).json()["mission_id"]
+            mws = app_gw.state.daedalus.dots._mission_workspace_dir(mid)
+            (mws / "drafts").mkdir(parents=True, exist_ok=True)
+            (mws / "drafts" / "d.md").write_text("# 结论\n- 未引用数据 99%\n", encoding="utf-8")
+
+            r_ok1 = client.post(f"/api/dots/missions/{mid}/redteam", json={"draft_path": "drafts/d.md"})
+            assert r_ok1.status_code == 200 and r_ok1.json()["status"] == "COMPLETED"
+            assert r_ok1.json()["tokens_used"] > 0
+
+            r_ok2 = client.post(f"/api/dots/missions/{mid}/redteam", json={"draft_path": "drafts/d.md"})
+            assert r_ok2.status_code == 200 and r_ok2.json()["status"] == "COMPLETED"
+
+            r_bad = client.post(f"/api/dots/missions/{mid}/redteam", json={"draft_path": "drafts/d.md"})
+            assert r_bad.status_code == 200 and r_bad.json()["status"] == "FAILED_CLOSED"
+            assert len(r_bad.json()["findings"]) >= 1
+
+            # Explicit model factory crash MUST still fail closed
+            app_gw.state.daedalus.dots._model_factory = lambda: (_ for _ in ()).throw(RuntimeError("factory broken"))
+            r_err = client.post(f"/api/dots/missions/{mid}/redteam", json={"draft_path": "drafts/d.md"})
+            assert r_err.status_code == 200 and r_err.json()["status"] == "FAILED_CLOSED"
+            assert len(r_err.json()["findings"]) >= 1
+
+
+def test_round2_frontend_compat_sanitizers_align_with_dom_js() -> None:
+    static_dir = Path(__file__).resolve().parents[2] / "src" / "daedalus" / "service" / "static"
+    for name in ("dots.js", "nebula.js"):
+        txt = (static_dir / name).read_text(encoding="utf-8")
+        assert 'tag === "applet" || tag === "link"' in txt
+        assert 'al === "style"' in txt

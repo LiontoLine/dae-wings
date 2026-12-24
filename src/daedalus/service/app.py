@@ -120,7 +120,7 @@ class ServiceState:
             store=self.store,
             workspace_root=settings.workspace.root_path,
             identity=self.identity,
-            model_factory=lambda: self.build_model_client("coder"),
+            model_factory=lambda: self.build_model_client(self.settings.default_role),
             coding_worker_factory=lambda _repo, _goal: build_model_worker(
                 self.build_task_client("coder", "structured_edit"),
                 budget=TokenBudget(max_tokens_per_run=settings.quota.max_tokens_per_run),

@@ -163,16 +163,94 @@ def parse_retry_after_seconds(raw: str | None, *, now_ts: float | None = None) -
     return max(0.0, dt.timestamp() - ref)
 
 
-def _is_tls_verification_error(error: Exception) -> bool:
-    if isinstance(error, (ssl.SSLCertVerificationError, ModelTLSVerificationError, ModelTLSConfigurationError)):
-        return True
-    if isinstance(error, urllib.error.URLError) and isinstance(error.reason, ssl.SSLCertVerificationError):
-        return True
-    ctx = getattr(error, "context", None)
-    if isinstance(ctx, dict) and ctx.get("tls_verification_failed") is True:
-        return True
-    msg = str(error)
-    return "TLS 证书校验失败" in msg or "证书链校验失败" in msg or "CERTIFICATE_VERIFY_FAILED" in msg
+_TRANSIENT_SSL_ERRORS = (ssl.SSLEOFError, ssl.SSLWantReadError, ssl.SSLWantWriteError, ssl.SSLZeroReturnError)
+_TLS_FAIL_CLOSED_TOKENS = (
+    "certificate_verify_failed",
+    "certificate verify failed",
+    "cert verify failed",
+    "self-signed certificate",
+    "self signed certificate",
+    "hostname mismatch",
+    "doesn't match",
+    "unknown ca",
+    "unknown_ca",
+    "bad_certificate",
+    "certificate_expired",
+    "certificate has expired",
+    "certificate_revoked",
+    "unable to verify the first certificate",
+    "unable to get local issuer certificate",
+    "wrong_version_number",
+    "wrong version number",
+    "tlsv1_alert",
+    "tlsv1 alert",
+    "sslv3_alert",
+    "sslv3 alert",
+    "handshake failure",
+    "handshake_failure",
+    "tls verification",
+    "ssl certificate",
+    "tls 证书校验失败",
+    "证书链校验失败",
+)
+
+
+def _is_tls_verification_error(error: BaseException) -> bool:
+    queue: list[object] = [error]
+    seen: set[int] = set()
+    while queue:
+        cur = queue.pop(0)
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, (ssl.SSLCertVerificationError, ModelTLSVerificationError, ModelTLSConfigurationError)):
+            return True
+        ctx = getattr(cur, "context", None)
+        if isinstance(ctx, dict) and ctx.get("tls_verification_failed") is True:
+            return True
+        if getattr(cur, "code", "") in {"model_tls_verification_failed", "model_tls_configuration_error"}:
+            return True
+        if isinstance(cur, ssl.SSLError) and not isinstance(cur, _TRANSIENT_SSL_ERRORS):
+            reason_s = str(getattr(cur, "reason", "") or "").lower()
+            msg_s = str(cur).lower()
+            if (
+                "timed out" not in msg_s
+                and "eof" not in msg_s
+                and any(
+                    tok in reason_s or tok in msg_s
+                    for tok in (
+                        "cert",
+                        "verify",
+                        "ca",
+                        "hostname",
+                        "self-signed",
+                        "self signed",
+                        "untrusted",
+                        "expired",
+                        "revoked",
+                        "mismatch",
+                        "chain",
+                        "alert",
+                        "handshake",
+                        "wrong_version",
+                        "wrong version",
+                        "unknown_protocol",
+                        "unknown protocol",
+                    )
+                )
+            ):
+                return True
+        msg_lower = str(cur).lower()
+        if any(tok in msg_lower for tok in _TLS_FAIL_CLOSED_TOKENS):
+            return True
+        if isinstance(cur, urllib.error.URLError) and getattr(cur, "reason", None) is not None:
+            queue.append(cur.reason)
+        if isinstance(cur, BaseException):
+            if cur.__cause__ is not None:
+                queue.append(cur.__cause__)
+            if cur.__context__ is not None:
+                queue.append(cur.__context__)
+    return False
 
 
 @dataclass
@@ -338,8 +416,7 @@ class MultiProviderClient(OpenAICompatibleClient):
             except (TimeoutError, ModelTimeout):
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
-                    if delay > 0.0:
-                        self.sleep_fn(delay)
+                    self.sleep_fn(delay)
                     continue
                 raise ModelTimeout(f"模型调用超过 {self.timeout_sec} 秒") from None
             except ssl.SSLCertVerificationError:
@@ -353,8 +430,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                     raise err from None
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
-                    if delay > 0.0:
-                        self.sleep_fn(delay)
+                    self.sleep_fn(delay)
                     continue
                 raise ModelUnavailable("模型接口 TLS 连接异常") from None
             except urllib.error.URLError as error:
@@ -364,15 +440,13 @@ class MultiProviderClient(OpenAICompatibleClient):
                     raise err from None
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
-                    if delay > 0.0:
-                        self.sleep_fn(delay)
+                    self.sleep_fn(delay)
                     continue
                 raise ModelUnavailable("模型接口不可达") from None
             except (http.client.HTTPException, ConnectionError):
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
-                    if delay > 0.0:
-                        self.sleep_fn(delay)
+                    self.sleep_fn(delay)
                     continue
                 raise ModelUnavailable("模型接口连接中断") from None
             except (ValueError, UnicodeError):

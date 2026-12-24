@@ -93,13 +93,18 @@ class ChatRequest(BaseModel):
 
 
 class SourceFileUpload(BaseModel):
-    name: str = Field(min_length=1, max_length=160)
-    content: str = Field(default="")
-    content_base64: str = Field(default="")
+    name: str = Field(default="", max_length=160)
+    filename: str = Field(default="", max_length=160)
+    content: str | None = Field(default=None)
+    content_base64: str | None = Field(default=None)
 
 
 class IngestSourcesRequest(BaseModel):
-    files: list[SourceFileUpload] = list_field(min_items=1, max_items=20)
+    files: list[SourceFileUpload] | None = list_field(default=None, max_items=20)
+    name: str = Field(default="", max_length=160)
+    filename: str = Field(default="", max_length=160)
+    content: str | None = Field(default=None)
+    content_base64: str | None = Field(default=None)
     actor: str = Field(default="user", min_length=1, max_length=80)
 
 
@@ -621,13 +626,44 @@ def dots_router(state: Any) -> APIRouter:
     def ingest_mission_sources(mission_id: str, body: IngestSourcesRequest) -> dict[str, Any]:
         from daedalus.harness.share_service import ingest_source_files_extended
 
+        raw_items: list[SourceFileUpload]
+        if body.files is not None:
+            raw_items = list(body.files)
+        elif (body.name or body.filename).strip():
+            raw_items = [
+                SourceFileUpload(
+                    name=body.name,
+                    filename=body.filename,
+                    content=body.content,
+                    content_base64=body.content_base64,
+                )
+            ]
+        else:
+            raise SourceEvidenceError("请至少提供一个素材文件")
+
+        if not raw_items:
+            raise SourceEvidenceError("请至少提供一个素材文件")
+
+        normalized_files: list[dict[str, Any]] = []
+        for f in raw_items:
+            resolved_name = (f.name or f.filename).strip()
+            if not resolved_name:
+                raise SourceEvidenceError("素材文件名不能为空")
+            b64_val = f.content_base64 or ""
+            if f.content is None and not b64_val.strip():
+                raise SourceEvidenceError(f"素材 {resolved_name!r} 必须提供 content 或 content_base64")
+            normalized_files.append(
+                {
+                    "name": resolved_name,
+                    "content": f.content if f.content is not None else "",
+                    "content_base64": b64_val,
+                }
+            )
+
         return ingest_source_files_extended(
             _dots(),
             mission_id,
-            [
-                {"name": f.name, "content": f.content, "content_base64": f.content_base64}
-                for f in body.files
-            ],
+            normalized_files,
             actor=body.actor,
         )
 

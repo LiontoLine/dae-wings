@@ -778,7 +778,7 @@ def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> 
             if _local_tag(rel.tag) != "Relationship":
                 continue
             rid = rel.attrib.get("Id", "")
-            target = rel.attrib.get("Target", "").lstrip("/")
+            target = rel.attrib.get("Target", "").lstrip("/").removeprefix("./")
             if rid and target:
                 if not target.startswith("xl/"):
                     target = f"xl/{target}"

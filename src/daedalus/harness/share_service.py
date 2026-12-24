@@ -1241,8 +1241,8 @@ def ingest_source_files_extended(
     staged_docs: list[tuple[dict[str, Any], str, bytes, dict[str, Any], dict[str, Any] | None]] = []
     try:
         for item in files:
-            safe_name = sanitize_source_filename(str(item.get("name") or ""))
-            content_b64 = str(item.get("content_base64") or "").strip()
+            safe_name = sanitize_source_filename(str(item.get("name") or item.get("filename") or ""))
+            content_b64 = "".join(str(item.get("content_base64") or "").split())
             raw_content = item.get("content")
             if content_b64:
                 try:

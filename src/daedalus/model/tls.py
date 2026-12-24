@@ -60,7 +60,7 @@ def create_tls_context() -> ssl.SSLContext:
 
 def verification_failure() -> ModelTLSVerificationError:
     return ModelTLSVerificationError(
-        "HTTPS 证书链校验失败，当前服务不信任这条证书链。请检查 CA 配置、系统时间及 HTTPS 代理；企业代理根证书可通过 DAEDALUS_CA_BUNDLE 指定"
+        "HTTPS/TLS 证书链校验失败，当前服务不信任这条证书链。请检查 CA 配置、系统时间及 HTTPS 代理；企业代理根证书可通过 DAEDALUS_CA_BUNDLE 指定"
     )
 
 

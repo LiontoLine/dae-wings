@@ -1138,14 +1138,15 @@
     if (srcNode.nodeType === 3) return targetDoc.createTextNode(srcNode.nodeValue || "");
     if (srcNode.nodeType !== 1) return null;
     var tag = String(srcNode.tagName || "").toLowerCase();
-    if (tag === "script" || tag === "iframe" || tag === "object" || tag === "embed" || tag === "base" || tag === "meta") return null;
+    if (tag === "script" || tag === "iframe" || tag === "object" || tag === "embed" || tag === "base" || tag === "meta" || tag === "applet" || tag === "link") return null;
     var clone = targetDoc.createElement(tag);
     var attrs = srcNode.attributes ? Array.prototype.slice.call(srcNode.attributes) : [];
     for (var i = 0; i < attrs.length; i++) {
       var an = attrs[i].name;
       var al = String(an || "").toLowerCase();
       var av = String(attrs[i].value || "");
-      if (al.indexOf("on") === 0 || /^(srcdoc|srcset|imagesrcset|ping)$/.test(al)) continue;
+      if (al.indexOf("on") === 0 || /^(srcdoc|srcset|imagesrcset|ping|innerhtml|outerhtml|dangerouslysetinnerhtml)$/.test(al)) continue;
+      if (al === "style" && /(?:javascript:|vbscript:|expression\s*\(|data\s*:\s*text\/html)/i.test(av)) continue;
       if (/^(href|src|action|formaction|xlink:href|poster)$/.test(al)) {
         av = av.trim();
         if (/[\u0000-\u001f\u007f\\]/.test(av) || !/^(https?:|obsidian:|mailto:|#|\/(?!\/))/i.test(av)) continue;

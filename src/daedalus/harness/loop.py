@@ -19,7 +19,6 @@ Design principles:
 from __future__ import annotations
 
 import json
-import os
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -2064,7 +2063,15 @@ def _parse_model_redteam_findings(raw_list: Any, *, max_line: int) -> list[RedTe
         draft_line = max(1, min(draft_line, max(1, max_line)))
         excerpt = redact_text(str(row.get("excerpt") or ""))[:300]
         evidence_ref = redact_text(str(row.get("evidence_ref") or ""))[:200]
-        challenge = redact_text(str(row.get("challenge") or "")).strip()[:500]
+        raw_challenge = (
+            row.get("challenge")
+            or row.get("reason")
+            or row.get("description")
+            or row.get("message")
+            or row.get("detail")
+            or ""
+        )
+        challenge = redact_text(str(raw_challenge)).strip()[:500]
         if not challenge:
             raise RedTeamError(f"redteam findings[{idx}] missing non-empty 'challenge'")
         patch_obj: RedTeamPatch | None = None
@@ -2429,8 +2436,14 @@ class RedTeamReviewer:
             except RedTeamRecursionError:
                 raise
             except Exception as err:  # noqa: BLE001
-                model_init_error = redact_text(str(err))[:180]
-                active_model = None
+                # An offline workspace with zero configured providers runs deterministic baseline audit cleanly;
+                # actual credential/runtime/factory errors still fail closed.
+                if getattr(err, "code", "") == "config_error" and "no model provider configured" in str(err).lower():
+                    active_model = None
+                    model_init_error = ""
+                else:
+                    model_init_error = redact_text(str(err))[:180]
+                    active_model = None
 
         if active_model is None:
             merged = _normalize_redteam_findings(baseline_findings, ())
@@ -2654,16 +2667,22 @@ class RedTeamReviewer:
                         status = "FAILED_CLOSED"
                         summary = "红队独立 Token 预算已超限（Fail-Closed），已保留确定性审计项"
                         break
+                    final_payload = data
+                    if "findings" not in final_payload and isinstance(final_payload.get("answer"), str):
+                        with suppress(json.JSONDecodeError, TypeError):
+                            nested = json.loads(_strip_json_fences(final_payload["answer"]))
+                            if isinstance(nested, dict) and "findings" in nested:
+                                final_payload = nested
                     try:
                         model_findings = _parse_model_redteam_findings(
-                            data.get("findings"),
+                            final_payload.get("findings"),
                             max_line=len(draft_lines),
                         )
                     except RedTeamError as parse_err:
                         status = "FAILED_CLOSED"
                         summary = f"红队质询单结构校验失败（Fail-Closed）：{parse_err.message}"
                         break
-                    summary = redact_text(str(data.get("summary") or "")).strip()[:400]
+                    summary = redact_text(str(final_payload.get("summary") or data.get("summary") or "")).strip()[:400]
                     status = "COMPLETED"
                     break
 
@@ -2837,21 +2856,6 @@ def run_redteam_review(
         is_redteam=is_redteam,
         recursion_depth=recursion_depth,
     )
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text via temp file + fsync + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + "." + new_id("write"))
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            output.write(content)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def apply_redteam_patches(
