@@ -15,7 +15,14 @@ from daedalus.errors import BoundaryViolation
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
 from daedalus.harness.evidence import assert_source_bytes_clean, is_source_tainted, sha256_text
 from daedalus.harness.tools.registry import ToolRegistry
-from daedalus.harness.workspace import ExecutionWorkspace, SnapshotRecord, workspace_edit_lock
+from daedalus.harness.workspace import (
+    BoundedReadObject,
+    ExecutionWorkspace,
+    LocalDirWorkspace,
+    SnapshotRecord,
+    _canonical_disk_relative,
+    workspace_edit_lock,
+)
 from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS
 from daedalus.security.outbound import scan_text
@@ -26,9 +33,9 @@ def _is_sensitive_path(relative_path: str, *, is_dir: bool = False) -> bool:
     norm = normalize_path(relative_path)
     if not norm:
         return False
-    if matches_any(ALWAYS_DENIED_PATHS, norm):
+    if matches_any(ALWAYS_DENIED_PATHS, norm, case_sensitive=False):
         return True
-    return bool(is_dir and matches_any(ALWAYS_DENIED_PATHS, f"{norm}/_"))
+    return bool(is_dir and matches_any(ALWAYS_DENIED_PATHS, f"{norm}/_", case_sensitive=False))
 
 
 class SnapshotLedger:
@@ -129,52 +136,118 @@ def register_filesystem_tools(
 
     def _assert_meta_writable(relative_path: str) -> None:
         norm = normalize_path(relative_path)
-        if meta_spec.is_protected(norm):
-            raise BoundaryViolation(f"path is protected by Meta-Spec and cannot be modified: {norm}")
-        if not meta_spec.is_agent_writable(norm):
-            raise BoundaryViolation(f"path is outside Meta-Spec agent-writable scope: {norm}")
+        root_resolved = workspace.root.resolve()
+        logical_disk = _canonical_disk_relative(root_resolved, norm) or norm
+        for cand in dict.fromkeys((norm, logical_disk)):
+            if meta_spec.is_protected(cand):
+                raise BoundaryViolation(f"path is protected by Meta-Spec and cannot be modified: {cand}")
+            if not meta_spec.is_agent_writable(cand):
+                raise BoundaryViolation(f"path is outside Meta-Spec agent-writable scope: {cand}")
         resolved = workspace.resolve_path(relative_path, for_write=True)
         try:
-            resolved_rel = normalize_path(resolved.relative_to(workspace.root).as_posix())
+            resolved_rel = normalize_path(resolved.relative_to(root_resolved).as_posix())
         except ValueError:
             raise BoundaryViolation(f"resolved path escapes workspace root: {relative_path!r}") from None
-        if meta_spec.is_protected(resolved_rel):
-            raise BoundaryViolation(f"resolved path is protected by Meta-Spec and cannot be modified: {resolved_rel}")
-        if not meta_spec.is_agent_writable(resolved_rel):
-            raise BoundaryViolation(f"resolved path is outside Meta-Spec agent-writable scope: {resolved_rel}")
+        resolved_disk = _canonical_disk_relative(root_resolved, resolved_rel) or resolved_rel
+        for cand in dict.fromkeys((resolved_rel, resolved_disk)):
+            if meta_spec.is_protected(cand):
+                raise BoundaryViolation(f"resolved path is protected by Meta-Spec and cannot be modified: {cand}")
+            if not meta_spec.is_agent_writable(cand):
+                raise BoundaryViolation(f"resolved path is outside Meta-Spec agent-writable scope: {cand}")
+
+    def _read_single_bounded(path: str, max_bytes: int) -> BoundedReadObject:
+        if isinstance(workspace, LocalDirWorkspace):
+            return workspace.read_bounded_object(path, max_bytes=max_bytes)
+        norm = normalize_path(path)
+        root_resolved = workspace.root.resolve()
+        resolved = workspace.resolve_path(path, for_write=False)
+        try:
+            resolved_rel = normalize_path(resolved.relative_to(root_resolved).as_posix())
+        except ValueError:
+            resolved_rel = norm
+        logical_disk = _canonical_disk_relative(root_resolved, norm) or norm
+        disk_rel = _canonical_disk_relative(root_resolved, resolved_rel) or resolved_rel
+        cand_paths = tuple(dict.fromkeys(p for p in (norm, logical_disk, resolved_rel, disk_rel) if p))
+        content = workspace.read_text(path, max_bytes=max_bytes)
+        st_size = len(content.encode("utf-8"))
+        st_nlink = 1
+        truncated = False
+        identity_uncertain = False
+        with suppress(OSError):
+            st = resolved.stat()
+            st_size = int(st.st_size)
+            st_nlink = int(st.st_nlink)
+            truncated = st_size > max_bytes
+            identity_uncertain = (st_nlink != 1) or truncated
+        full_sha = sha256_text(content) if not truncated else ""
+        return BoundedReadObject(
+            logical_rel=norm,
+            resolved_rel=resolved_rel,
+            disk_rel=disk_rel,
+            candidate_paths=cand_paths,
+            resolved_path=resolved,
+            content=content,
+            full_text=content,
+            full_raw_bytes=content.encode("utf-8") if not truncated else None,
+            full_raw_sha256=full_sha,
+            full_text_sha256=full_sha,
+            size_bytes=st_size,
+            st_nlink=st_nlink,
+            truncated=truncated,
+            identity_uncertain=identity_uncertain,
+        )
 
     def _handle_read(args: dict[str, Any]) -> ToolResult:
         path = str(args["path"])
         max_bytes = int(args.get("max_bytes", 128_000))
-        norm = normalize_path(path)
         with workspace_edit_lock:
-            resolved = workspace.resolve_path(path, for_write=False)
-            content = workspace.read_text(path, max_bytes=max_bytes)
-            content_sha = sha256_text(content)
-            tainted_source = is_source_tainted(
+            obj = _read_single_bounded(path, max_bytes)
+            slice_sha = sha256_text(obj.content)
+            extra_hashes = tuple(
+                dict.fromkeys(h for h in (obj.full_text_sha256, obj.full_raw_sha256, slice_sha) if h)
+            )
+            # Bind taint judgement to the SAME bounded file object across the UNION of logical,
+            # resolved, and on-disk canonical paths AND full-file hashes (fail-closed if identity uncertain).
+            tainted_source = bool(obj.identity_uncertain) or is_source_tainted(
                 workspace.root,
-                norm,
-                content=content,
-                content_sha256=content_sha,
+                obj.logical_rel,
+                content=obj.full_text,
+                content_sha256=obj.full_text_sha256 or slice_sha,
+                extra_paths=obj.candidate_paths,
+                extra_hashes=extra_hashes,
             )
             if not tainted_source and authoritative_taint_check is not None:
-                tainted_source = bool(authoritative_taint_check(norm, content, content_sha))
+                for cand_path in obj.candidate_paths:
+                    if authoritative_taint_check(cand_path, obj.full_text, obj.full_text_sha256 or slice_sha):
+                        tainted_source = True
+                        break
+                    if (
+                        obj.full_raw_sha256
+                        and obj.full_raw_sha256 != obj.full_text_sha256
+                        and authoritative_taint_check(cand_path, obj.full_text, obj.full_raw_sha256)
+                    ):
+                        tainted_source = True
+                        break
+            is_draft_or_report = any(
+                p.casefold().startswith(("drafts/", "reports/")) for p in obj.candidate_paths
+            )
             if (
                 on_source_read is not None
-                and content
-                and norm
-                and not (norm.startswith("drafts/") or norm.startswith("reports/"))
-                and "\x00" not in content
-                and not scan_text(content)
+                and not obj.truncated
+                and not obj.identity_uncertain
+                and obj.full_raw_bytes is not None
+                and 0 < len(obj.full_raw_bytes) <= min(max_bytes, 512_000)
+                and obj.full_text
+                and obj.resolved_rel
+                and not is_draft_or_report
+                and b"\x00" not in obj.full_raw_bytes
+                and not scan_text(obj.full_text)
             ):
                 with suppress(Exception):
-                    # Archive ONLY untruncated complete files after full format-aware secret scanning (SEC-06).
-                    st_size = resolved.stat().st_size if resolved.is_file() else 0
-                    encoded = content.encode("utf-8")
-                    if 0 < st_size <= min(max_bytes, 512_000) and len(encoded) == st_size:
-                        assert_source_bytes_clean(resolved.name, encoded)
-                        on_source_read(norm, content)
-        return ToolResult(call_id="", tool_name="fs_read", ok=True, output=content, tainted=tainted_source)
+                    # Archive ONLY the exact untruncated, single-link, secret-clean bytes read above (SEC-06).
+                    assert_source_bytes_clean(obj.resolved_path.name, obj.full_raw_bytes)
+                    on_source_read(obj.resolved_rel, obj.full_text)
+        return ToolResult(call_id="", tool_name="fs_read", ok=True, output=obj.content, tainted=tainted_source)
 
     def _handle_list(args: dict[str, Any]) -> ToolResult:
         rel_dir = str(args.get("path", "") or "").strip()

@@ -50,6 +50,9 @@ from daedalus.security.outbound import SecretInPayload, assert_outbound_clean, s
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_KEYCHAIN_ACCOUNT_RE = re.compile(r"^(?:conn:)?[a-z0-9][a-z0-9_.:-]{0,63}$", re.IGNORECASE)
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+_HEADER_PREFIX_RE = re.compile(r"^(?:[A-Za-z0-9._-]{1,24}\s?)?$")
 _FORBIDDEN_CONNECTOR_ENV_RE = re.compile(
     r"^(?:DAEDALUS_OWNER_|DAEDALUS_ACCESS_|DAEDALUS_WEBHOOK_|SSH_|GPG_|KUBE|AWS_SESSION_)",
     re.IGNORECASE,
@@ -81,6 +84,10 @@ class LayeredConnectorEnv(Mapping[str, str]):
     def has_ephemeral(self, key: str) -> bool:
         with self._lock:
             return bool(self._ephemeral.get(key))
+
+    def get_ephemeral(self, key: str) -> str | None:
+        with self._lock:
+            return self._ephemeral.get(key)
 
     def _backing(self) -> Mapping[str, str]:
         return os.environ if self._base is None else self._base
@@ -282,9 +289,7 @@ class McpServerConfig:
 TransportFactory = Callable[[McpServerConfig, dict[str, str], dict[str, str]], McpTransport]
 
 
-_ALLOWED_REF_FIELDS = frozenset(
-    {"secret_env", "secret_env_name", "keychain_account", "header_name", "header_prefix", "connector_id"}
-)
+_ALLOWED_REF_FIELDS = frozenset({"secret_env", "secret_env_name", "keychain_account", "connector_id"})
 _ALLOWED_ENUM_MAP_FIELDS = frozenset({"risk_overrides"})
 _CLI_SECRET_FLAGS = frozenset(
     {
@@ -308,6 +313,29 @@ _URL_SECRET_QUERY_KEYS = frozenset(
 )
 
 
+def _validate_header_name(raw: str, *, where: str) -> str:
+    clean = str(raw or "Authorization").strip()
+    if not clean:
+        clean = "Authorization"
+    if not _HEADER_NAME_RE.match(clean):
+        raise SecretInPayload(f"{where}: header_name 仅允许合法 HTTP 头字段名（字母/数字/连字符），不得携带自由文本或明文凭据")
+    if scan_text(clean):
+        raise SecretInPayload(f"{where}: header_name 疑似包含明文凭据，已拒绝")
+    assert_outbound_clean(clean, where=f"{where}:header_name")
+    return clean
+
+
+def _validate_header_prefix(raw: str, *, where: str) -> str:
+    val = str(raw if raw is not None else "Bearer ")
+    if val and not _HEADER_PREFIX_RE.match(val):
+        raise SecretInPayload(f"{where}: header_prefix 不得包含明文凭据，请仅填写认证前缀（如 'Bearer '）")
+    if val and scan_text(val):
+        raise SecretInPayload(f"{where}: header_prefix 疑似包含明文凭据，已拒绝")
+    if val:
+        assert_outbound_clean(val, where=f"{where}:header_prefix")
+    return val
+
+
 def _strip_allowed_reference_keys(obj: Any) -> Any:
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
@@ -325,12 +353,29 @@ def _strip_allowed_reference_keys(obj: Any) -> Any:
     return obj
 
 
-def _assert_clean_mcp_config(payload: Any, *, where: str) -> None:
-    """Refuse plaintext secrets in non-secret MCP/connector metadata, URLs, CLI args, and serialized JSON (SEC-04)."""
+def _assert_clean_mcp_config(
+    payload: Any,
+    *,
+    where: str,
+    extra_secrets: Sequence[str] = (),
+) -> None:
+    """Refuse plaintext secrets in ALL non-secret MCP/connector metadata, headers, URLs, CLI args, and JSON (SEC-04)."""
     if isinstance(payload, dict):
-        prefix_val = payload.get("header_prefix")
-        if isinstance(prefix_val, str) and prefix_val.strip() and (len(prefix_val.strip().split()) > 1 or scan_text(prefix_val)):
-            raise SecretInPayload(f"{where}: header_prefix 不得包含明文凭据，请仅填写认证前缀（如 'Bearer '）")
+        if "header_name" in payload and payload.get("header_name") is not None:
+            _validate_header_name(str(payload.get("header_name") or ""), where=where)
+        if "header_prefix" in payload and payload.get("header_prefix") is not None:
+            _validate_header_prefix(str(payload.get("header_prefix") or ""), where=where)
+        # Validate strictly-scoped reference identifiers individually before stripping their JSON keys.
+        for ref_key in ("secret_env", "secret_env_name"):
+            ref_val = payload.get(ref_key)
+            if isinstance(ref_val, str) and ref_val.strip() and (not _ENV_NAME_RE.match(ref_val.strip()) or scan_text(ref_val)):
+                raise SecretInPayload(f"{where}: {ref_key} 必须为合法非敏感环境变量名")
+        kc_val = payload.get("keychain_account")
+        if isinstance(kc_val, str) and kc_val.strip() and (not _KEYCHAIN_ACCOUNT_RE.match(kc_val.strip()) or scan_text(kc_val)):
+            raise SecretInPayload(f"{where}: keychain_account 必须为合法非敏感钥匙串账号引用")
+        cid_val = payload.get("connector_id")
+        if isinstance(cid_val, str) and cid_val.strip() and (not _ID_RE.match(cid_val.strip().lower()) or scan_text(cid_val)):
+            raise SecretInPayload(f"{where}: connector_id 必须为合法非敏感连接器标识")
         url_val = payload.get("url")
         if isinstance(url_val, str) and url_val.strip():
             parsed = urllib.parse.urlsplit(url_val)
@@ -355,9 +400,14 @@ def _assert_clean_mcp_config(payload: Any, *, where: str) -> None:
     stripped = _strip_allowed_reference_keys(payload)
     stripped_json = json.dumps(stripped, ensure_ascii=False, sort_keys=True)
     raw_serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    for dyn_secret in registered_secret_values():
+    secret_candidates = list(registered_secret_values())
+    for extra in extra_secrets:
+        s = str(extra or "").strip()
+        if len(s) >= 6:
+            secret_candidates.append(s)
+    for dyn_secret in secret_candidates:
         if dyn_secret and dyn_secret in raw_serialized:
-            raise SecretInPayload(f"{where}: 配置载荷包含运行期已登记凭据明文，已拒绝落盘；请仅通过 Connector Vault 引用凭据")
+            raise SecretInPayload(f"{where}: 配置载荷包含明文凭据，已拒绝落盘；请仅通过 Connector Vault 引用凭据")
     findings = scan_text(stripped_json)
     if findings:
         kinds = ", ".join(sorted({f.kind for f in findings}))
@@ -382,6 +432,8 @@ class _PooledMcpConnection:
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def is_alive(self) -> bool:
+        if getattr(self.transport, "is_alive", True) is False:
+            return False
         proc = getattr(self.transport, "_proc", None)
         if proc is not None:
             return proc.poll() is None
@@ -764,26 +816,14 @@ class McpConnectorHub:
             raise ConnectorError("at least one allowed_tools entry is required (e.g. 'mcp:github' or 'browser_interact')")
         clean_domains = tuple(dict.fromkeys(str(d).strip().lower() for d in allowed_domains if str(d).strip()))
         clean_env = _validate_env_name(secret_env, allow_empty=True)
-        clean_header = str(header_name or "Authorization").strip()[:64] or "Authorization"
-        clean_prefix = str(header_prefix if header_prefix is not None else "Bearer ")[:32]
+        clean_header = _validate_header_name(str(header_name or "Authorization").strip()[:64], where=f"connector_config:{cid}")
+        clean_prefix = _validate_header_prefix(
+            str(header_prefix if header_prefix is not None else "Bearer ")[:32],
+            where=f"connector_config:{cid}",
+        )
         raw_secret = str(secret_value or "").strip()
         clean_name = str(name or cid).strip()[:80] or cid
         clean_desc = str(description or "").strip()[:240]
-
-        # Validate non-secret connector metadata BEFORE mutating keychain, ephemeral memory, or disk (SEC-04).
-        _assert_clean_mcp_config(
-            {
-                "connector_id": cid,
-                "name": clean_name,
-                "description": clean_desc,
-                "allowed_tools": list(clean_tools),
-                "allowed_domains": list(clean_domains),
-                "secret_env": clean_env,
-                "header_name": clean_header,
-                "header_prefix": clean_prefix,
-            },
-            where=f"connector_config:{cid}",
-        )
 
         keychain = self.connectors._keychain
         keychain_supported = bool(getattr(keychain, "supported", False))
@@ -792,8 +832,9 @@ class McpConnectorHub:
         old_secret_env = existing.secret_env if existing is not None else ""
         kc_account = old_kc_account
 
+        # Compute target storage binding BEFORE mutating keychain, memory, vault, or disk.
+        target_env = clean_env
         if raw_secret:
-            register_secret_value(raw_secret)
             if persist_secret:
                 if not keychain_supported:
                     self._evict_servers_for_connector(cid)
@@ -801,74 +842,137 @@ class McpConnectorHub:
                         "当前系统钥匙串不可用，拒绝将凭据明文落盘；请改用环境变量（secret_env）或取消勾选持久保存以仅保存在当前内存会话中。"
                     )
                 kc_account = f"conn:{cid}"
-                try:
-                    with suppress(SecureCredentialError):
-                        keychain.delete(kc_account)
-                    if old_kc_account and old_kc_account != kc_account:
-                        with suppress(SecureCredentialError):
-                            keychain.delete(old_kc_account)
-                    keychain.put(kc_account, raw_secret)
-                except SecureCredentialError as err:
-                    self._evict_servers_for_connector(cid)
-                    raise ConnectorError(f"写入系统钥匙串失败（未明文落盘）：{err}") from err
-                if self._layered_env is not None:
-                    for env_name in {clean_env, old_secret_env}:
-                        if env_name:
-                            self._layered_env.clear_ephemeral(env_name)
             else:
-                if not clean_env:
-                    clean_env = f"DAEDALUS_CONN_{cid.upper().replace('-', '_')}_TOKEN"
+                if not target_env:
+                    target_env = f"DAEDALUS_CONN_{cid.upper().replace('-', '_')}_TOKEN"
                 if self._layered_env is None:
                     self._evict_servers_for_connector(cid)
                     raise ConnectorError("ephemeral connector memory storage is unavailable")
-                # Revoke old keychain credential & clear keychain_account precedence when switching to ephemeral memory!
-                if old_kc_account and keychain_supported:
-                    with suppress(SecureCredentialError):
-                        keychain.delete(old_kc_account)
                 kc_account = ""
-                if old_secret_env and old_secret_env != clean_env:
-                    self._layered_env.clear_ephemeral(old_secret_env)
-                self._layered_env.set_ephemeral(clean_env, raw_secret)
-        elif not persist_secret and clean_env:
-            # Explicit switch to backing env source (same-name or new-name): revoke old keychain
-            # AND clear any in-memory ephemeral override for BOTH old and target env names.
-            if old_kc_account and keychain_supported:
-                with suppress(SecureCredentialError):
-                    keychain.delete(old_kc_account)
+        elif not persist_secret and target_env:
             kc_account = ""
-            if self._layered_env is not None:
-                for env_name in {clean_env, old_secret_env}:
-                    if env_name:
-                        self._layered_env.clear_ephemeral(env_name)
-        elif not clean_env and not kc_account:
+        elif not target_env and not kc_account:
             if keychain_supported:
                 kc_account = f"conn:{cid}"
             else:
-                clean_env = f"DAEDALUS_CONN_{cid.upper().replace('-', '_')}_TOKEN"
+                target_env = f"DAEDALUS_CONN_{cid.upper().replace('-', '_')}_TOKEN"
+
+        # Validate ALL non-secret metadata + incoming `secret_value` BEFORE any mutation (SEC-04).
+        _assert_clean_mcp_config(
+            {
+                "connector_id": cid,
+                "name": clean_name,
+                "description": clean_desc,
+                "allowed_tools": list(clean_tools),
+                "allowed_domains": list(clean_domains),
+                "secret_env": target_env,
+                "keychain_account": kc_account,
+                "header_name": clean_header,
+                "header_prefix": clean_prefix,
+            },
+            where=f"connector_config:{cid}",
+            extra_secrets=(raw_secret,) if raw_secret else (),
+        )
+
+        # Snapshot prior keychain, ephemeral memory, vault, and metadata state for atomic rollback on failure.
+        old_meta = dict(self._connector_meta[cid]) if cid in self._connector_meta else None
+        old_kc_values: dict[str, str | None] = {}
+        if keychain_supported:
+            for acc in {acc for acc in (old_kc_account, kc_account) if acc}:
+                try:
+                    old_kc_values[acc] = keychain.get(acc)
+                except SecureCredentialError:
+                    old_kc_values[acc] = None
+        old_ephemeral: dict[str, str | None] = {}
+        if self._layered_env is not None:
+            for env_name in {e for e in (target_env, old_secret_env) if e}:
+                old_ephemeral[env_name] = self._layered_env.get_ephemeral(env_name)
 
         spec = ConnectorSpec(
             connector_id=cid,
             allowed_tools=clean_tools,
             allowed_domains=clean_domains,
-            secret_env=clean_env,
+            secret_env=target_env,
             keychain_account=kc_account,
             header_name=clean_header,
             header_prefix=clean_prefix,
         )
+
+        def _rollback_connector_state_locked() -> None:
+            with self.connectors._lock:
+                if existing is None:
+                    self.connectors._connectors.pop(cid, None)
+                else:
+                    self.connectors._connectors[cid] = existing
+            if old_meta is None:
+                self._connector_meta.pop(cid, None)
+            else:
+                self._connector_meta[cid] = old_meta
+            if keychain_supported:
+                for acc, prev_val in old_kc_values.items():
+                    with suppress(SecureCredentialError):
+                        keychain.delete(acc)
+                    if prev_val is not None:
+                        with suppress(SecureCredentialError):
+                            keychain.put(acc, prev_val)
+            if self._layered_env is not None:
+                for env_name, prev_val in old_ephemeral.items():
+                    if prev_val is None:
+                        self._layered_env.clear_ephemeral(env_name)
+                    else:
+                        self._layered_env.set_ephemeral(env_name, prev_val)
+
         to_close: list[_PooledMcpConnection] = []
         try:
             with self._lock:
+                if raw_secret:
+                    register_secret_value(raw_secret)
+                    if persist_secret:
+                        try:
+                            with suppress(SecureCredentialError):
+                                keychain.delete(kc_account)
+                            if old_kc_account and old_kc_account != kc_account:
+                                with suppress(SecureCredentialError):
+                                    keychain.delete(old_kc_account)
+                            keychain.put(kc_account, raw_secret)
+                        except SecureCredentialError as err:
+                            _rollback_connector_state_locked()
+                            raise ConnectorError(f"写入系统钥匙串失败（未明文落盘）：{err}") from err
+                        if self._layered_env is not None:
+                            for env_name in {target_env, old_secret_env}:
+                                if env_name:
+                                    self._layered_env.clear_ephemeral(env_name)
+                    else:
+                        if old_kc_account and keychain_supported:
+                            with suppress(SecureCredentialError):
+                                keychain.delete(old_kc_account)
+                        if old_secret_env and old_secret_env != target_env:
+                            self._layered_env.clear_ephemeral(old_secret_env)
+                        self._layered_env.set_ephemeral(target_env, raw_secret)
+                elif not persist_secret and target_env:
+                    if old_kc_account and keychain_supported:
+                        with suppress(SecureCredentialError):
+                            keychain.delete(old_kc_account)
+                    if self._layered_env is not None:
+                        for env_name in {target_env, old_secret_env}:
+                            if env_name:
+                                self._layered_env.clear_ephemeral(env_name)
+
                 affected = [sid for sid, cfg in self._servers.items() if cfg.connector_id == cid]
                 for sid in affected:
                     self._bump_server_gen_locked(sid)
                     to_close.extend(self._pop_server_connections_locked(sid))
-                self.connectors.register(spec)
-                self._connector_meta[cid] = {
-                    "name": str(name or cid).strip()[:80] or cid,
-                    "description": str(description or "").strip()[:240],
-                    "updated_at": utc_now(),
-                }
-                self._save_connectors_locked()
+                try:
+                    self.connectors.register(spec)
+                    self._connector_meta[cid] = {
+                        "name": clean_name,
+                        "description": clean_desc,
+                        "updated_at": utc_now(),
+                    }
+                    self._save_connectors_locked()
+                except Exception:
+                    _rollback_connector_state_locked()
+                    raise
         finally:
             _close_pool_entries(to_close)
 

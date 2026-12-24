@@ -1445,20 +1445,25 @@ class DotsRuntime:
             "/var/root",
             "/private/var/root",
         )
+        def _is_same_or_under_ci(target: Path, prefix_path: Path) -> bool:
+            if target == prefix_path or target.is_relative_to(prefix_path):
+                return True
+            t_cf = target.as_posix().rstrip("/").casefold()
+            p_cf = prefix_path.as_posix().rstrip("/").casefold()
+            return t_cf == p_cf or t_cf.startswith(p_cf + "/")
+
         for prefix in system_denied:
             blocked = Path(prefix)
-            if resolved == blocked or resolved.is_relative_to(blocked):
+            if _is_same_or_under_ci(resolved, blocked):
                 raise DotsRuntimeError(f"workspace_root points to protected system directory: {resolved}")
         home = Path.home().resolve()
         for cred_rel in (".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud"):
             blocked = (home / cred_rel).resolve()
-            if resolved == blocked or resolved.is_relative_to(blocked):
+            if _is_same_or_under_ci(resolved, blocked):
                 raise DotsRuntimeError(f"workspace_root points to protected credential directory: {resolved}")
         daedalus_root = self.workspace_root.resolve()
         missions_root = self._missions_ws_root.resolve()
-        if (resolved == daedalus_root or resolved.is_relative_to(daedalus_root)) and not (
-            resolved == missions_root or resolved.is_relative_to(missions_root)
-        ):
+        if _is_same_or_under_ci(resolved, daedalus_root) and not _is_same_or_under_ci(resolved, missions_root):
             raise DotsRuntimeError("workspace_root cannot point inside Daedalus internal state directory")
         return resolved
 
@@ -1642,11 +1647,13 @@ class DotsRuntime:
             if not tainted_paths and not tainted_hashes:
                 return False
 
+            tainted_paths_cf = {tp.casefold() for tp in tainted_paths}
             norm_rel = normalize_path(str(rel_path or "").strip().replace("\\", "/").lstrip("/"))
             if norm_rel:
-                if norm_rel in tainted_paths:
+                norm_cf = norm_rel.casefold()
+                if norm_cf in tainted_paths_cf:
                     return True
-                if "/" not in norm_rel and f"sources/{norm_rel}" in tainted_paths:
+                if "/" not in norm_cf and f"sources/{norm_cf}" in tainted_paths_cf:
                     return True
             clean_sha = str(content_sha256 or "").strip().lower()
             if clean_sha and clean_sha in tainted_hashes:
@@ -1661,8 +1668,8 @@ class DotsRuntime:
                 if not ledger_path.is_file() or ledger_path.is_symlink():
                     return True
                 ledger = _load_source_taint_ledger(ws_root)
-                ledger_paths = ledger.get("paths") or {}
-                if any(tp not in ledger_paths for tp in tainted_paths):
+                ledger_paths_cf = {normalize_path(str(k)).casefold() for k in (ledger.get("paths") or {})}
+                if any(tp not in ledger_paths_cf for tp in tainted_paths_cf):
                     return True
             except Exception:  # noqa: BLE001
                 return True
@@ -3074,11 +3081,13 @@ class DotsRuntime:
 
     def seed_demo_nebula(self, *, reset: bool = False, actor: str = "owner") -> dict[str, Any]:
         self._ensure_workspace_writer_ownership()
-        return seed_demo_nebula(self.memory, reset=reset, actor=actor)
+        with self.sandbox_lock:
+            return seed_demo_nebula(self.memory, reset=reset, actor=actor)
 
     def clear_demo_nebula(self, *, actor: str = "owner") -> dict[str, Any]:
         self._ensure_workspace_writer_ownership()
-        return clear_demo_nebula(self.memory, actor=actor)
+        with self.sandbox_lock:
+            return clear_demo_nebula(self.memory, actor=actor)
 
     # -------------------------------------------------------- delegated workspace / share / radar I/O
     def _mission_workspace_dir(self, mission_id: str) -> Path:
@@ -3094,6 +3103,9 @@ class DotsRuntime:
         return _ws_io.ingest_sources(self, mission_id, files, actor=actor)
 
     def list_sources(self, mission_id: str, *, max_files: int = 120) -> dict[str, Any]:
+        from daedalus.harness.evidence import SourceEvidenceError, extract_source_document, safe_read_bounded_file
+        from daedalus.security.outbound import SecretInPayload, scan_text
+
         root = _ws_io.mission_workspace_dir(self, mission_id)
         idx = _ws_io.index_workspace_sources(root, include_drafts=False, max_files=max_files)
         for item in idx.get("sources") or ():
@@ -3101,12 +3113,17 @@ class DotsRuntime:
             if not rel or item.get("role") == "draft":
                 continue
             try:
-                p = (root / rel).resolve()
-                if p.is_relative_to(root) and p.is_file() and not p.is_symlink() and p.stat().st_size <= _ws_io.MAX_SOURCE_UPLOAD_BYTES:
-                    raw = p.read_bytes()
-                    if b"\x00" not in raw:
-                        _ws_io.archive_workspace_source(self, mission_id, rel, raw.decode("utf-8", errors="replace"))
-            except OSError:
+                raw, _st = safe_read_bounded_file(
+                    root,
+                    rel,
+                    max_bytes=_ws_io.MAX_SOURCE_UPLOAD_BYTES,
+                    check_policy=True,
+                )
+                doc = extract_source_document(raw, filename=Path(rel).name, scan_secrets=True)
+                body = str(doc.get("text") or "")
+                if body and "\x00" not in body and not scan_text(body):
+                    _ws_io.archive_workspace_source(self, mission_id, rel, body)
+            except (OSError, BoundaryViolation, SourceEvidenceError, SecretInPayload):
                 continue
         return {
             "mission_id": mission_id,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
 from contextlib import suppress
 from http.client import IncompleteRead
@@ -58,6 +59,8 @@ def read_json_response(response):
             deadline_fired.set()
             sock = _extract_response_socket(response)
             if sock is not None:
+                with suppress(Exception):
+                    sock.shutdown(socket.SHUT_RDWR)
                 with suppress(Exception):
                     sock.close()
             with suppress(Exception):

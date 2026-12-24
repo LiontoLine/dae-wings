@@ -259,7 +259,7 @@ class ModelWorker:
             if any(ch in rel for ch in "*?[]"):
                 continue
             norm_ro = normalize_path(rel)
-            if not norm_ro or norm_ro in seen_writable or matches_any(ALWAYS_DENIED_PATHS, norm_ro):
+            if not norm_ro or norm_ro in seen_writable or matches_any(ALWAYS_DENIED_PATHS, norm_ro, case_sensitive=False):
                 continue
             try:
                 p = _regular_edit_path(sandbox, rel)

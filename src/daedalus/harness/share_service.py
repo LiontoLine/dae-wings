@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64 as _b64
 import json
+import threading as _threading
+import weakref as _weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1599,7 +1601,7 @@ def scan_inbox_directory(
             continue
 
         norm_name = normalize_path(entry_name)
-        if not norm_name or matches_any(ALWAYS_DENIED_PATHS, norm_name):
+        if not norm_name or matches_any(ALWAYS_DENIED_PATHS, norm_name, case_sensitive=False):
             rejected.append({"name": entry_name, "reason": "denied_by_security_policy"})
             continue
 
@@ -1890,27 +1892,25 @@ def _save_sandbox_state(runtime: Any, state: dict[str, Any]) -> None:
     atomic_json(state_path, state)
 
 
-_FALLBACK_SANDBOX_LOCKS_GUARD = None
-_FALLBACK_SANDBOX_LOCKS: dict[str, Any] = {}
+_FALLBACK_SANDBOX_LOCKS_GUARD = _threading.Lock()
+_FALLBACK_SANDBOX_LOCKS: _weakref.WeakKeyDictionary[Any, _threading.RLock] = _weakref.WeakKeyDictionary()
+_FALLBACK_SHARED_LOCK = _threading.RLock()
 
 
 def _sandbox_lifecycle_lock(runtime: Any) -> Any:
     """Return a re-entrant mutex shared across all sandbox runs, status reads, and resets (A-06)."""
-    import threading
-
-    global _FALLBACK_SANDBOX_LOCKS_GUARD
     existing = getattr(runtime, "sandbox_lock", None)
     if existing is not None:
         return existing
-    if _FALLBACK_SANDBOX_LOCKS_GUARD is None:
-        _FALLBACK_SANDBOX_LOCKS_GUARD = threading.Lock()
-    key = str(Path(runtime.workspace_root).resolve())
     with _FALLBACK_SANDBOX_LOCKS_GUARD:
-        lock = _FALLBACK_SANDBOX_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _FALLBACK_SANDBOX_LOCKS[key] = lock
-        return lock
+        try:
+            lock = _FALLBACK_SANDBOX_LOCKS.get(runtime)
+            if lock is None:
+                lock = _threading.RLock()
+                _FALLBACK_SANDBOX_LOCKS[runtime] = lock
+            return lock
+        except TypeError:
+            return _FALLBACK_SHARED_LOCK
 
 
 def sandbox_status(runtime: Any) -> dict[str, Any]:

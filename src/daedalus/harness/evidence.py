@@ -163,7 +163,7 @@ def _assert_clean_text(text: str) -> None:
 def _check_source_name(name: str) -> None:
     _assert_clean_text(name)
     lowered = name.lower()
-    if lowered.endswith(tuple(_DISALLOWED_SOURCE_SUFFIXES)) or matches_any(ALWAYS_DENIED_PATHS, lowered):
+    if lowered.endswith(tuple(_DISALLOWED_SOURCE_SUFFIXES)) or matches_any(ALWAYS_DENIED_PATHS, lowered, case_sensitive=False):
         raise SourceEvidenceError("拒绝读取凭据或受保护路径")
 
 
@@ -273,14 +273,23 @@ def _content_declares_tainted_frontmatter(content: str) -> bool:
     return False
 
 
+def _check_evidence_deadline(deadline_mono: float | None, label: str = "取证提取") -> None:
+    if deadline_mono is not None and time.monotonic() >= deadline_mono:
+        from daedalus.errors import ModelTimeout
+
+        raise ModelTimeout(f"{label}已达到墙钟期限")
+
+
 def is_source_tainted(
     workspace_root: Path,
     rel_path: str = "",
     *,
     content: str = "",
     content_sha256: str = "",
+    extra_paths: tuple[str, ...] | list[str] = (),
+    extra_hashes: tuple[str, ...] | list[str] = (),
 ) -> bool:
-    """Check whether a source path or content carries persisted external taint (fail-closed on ledger error)."""
+    """Check whether a source path (union of aliases, case-insensitive) or content carries persisted external taint."""
     from daedalus.harness.workspace import workspace_edit_lock
 
     if _content_declares_tainted_frontmatter(content):
@@ -290,25 +299,45 @@ def is_source_tainted(
             ledger = _load_source_taint_ledger(workspace_root)
     except (OSError, ValueError, BoundaryViolation, SourceEvidenceError):
         return True
-    norm_rel = normalize_path(str(rel_path or "").strip().replace("\\", "/").lstrip("/"))
-    if norm_rel:
-        if norm_rel in ledger["paths"]:
-            return True
-        if "/" not in norm_rel and f"sources/{norm_rel}" in ledger["paths"]:
-            return True
+    ledger_paths_cf = {normalize_path(str(k)).casefold() for k in ledger["paths"]}
+    if ledger_paths_cf:
+        cand_paths = [rel_path, *list(extra_paths or ())]
+        for raw_p in cand_paths:
+            norm_rel = normalize_path(str(raw_p or "").strip().replace("\\", "/").lstrip("/"))
+            if not norm_rel:
+                continue
+            cf = norm_rel.casefold()
+            if cf in ledger_paths_cf:
+                return True
+            if "/" not in cf and f"sources/{cf}" in ledger_paths_cf:
+                return True
     hashes = ledger["hashes"]
-    if content_sha256 and content_sha256.strip().lower() in hashes:
-        return True
-    return bool(content and hashes and sha256_text(content) in hashes)
+    if hashes:
+        all_hashes = [content_sha256, *list(extra_hashes or ())]
+        for h in all_hashes:
+            clean_h = str(h or "").strip().lower()
+            if clean_h and clean_h in hashes:
+                return True
+        if content and sha256_text(content) in hashes:
+            return True
+    return False
 
 
-def _scan_eml_message_clean(msg: Message, raw_bytes: bytes) -> None:
+def _scan_eml_message_clean(
+    msg: Message,
+    raw_bytes: bytes,
+    *,
+    deadline_mono: float | None = None,
+) -> None:
     """Inspect EVERY header and EVERY MIME part (including attachments & skipped bodies) for secrets."""
+    _check_evidence_deadline(deadline_mono, "EML 凭据扫描")
     _assert_clean_text(raw_bytes.decode("latin-1"))
     for hdr_name, hdr_val in msg.items():
+        _check_evidence_deadline(deadline_mono, "EML 头扫描")
         _assert_clean_text(f"{hdr_name}: {hdr_val}")
     part_count = 0
     for part in msg.walk():
+        _check_evidence_deadline(deadline_mono, "EML MIME 段扫描")
         part_count += 1
         if part_count > MAX_OOXML_ENTRIES:
             raise SourceEvidenceError("EML MIME 段数量超过安全上限")
@@ -335,7 +364,7 @@ def _scan_eml_message_clean(msg: Message, raw_bytes: bytes) -> None:
                     if ctype == "text/html":
                         _assert_clean_text(_strip_html_for_eml(decoded))
             elif fname and Path(str(fname)).suffix.lower() in _OOXML_SUFFIXES:
-                _safe_read_ooxml_members(payload, filename=str(fname), scan_secrets=True)
+                _safe_read_ooxml_members(payload, filename=str(fname), scan_secrets=True, deadline_mono=deadline_mono)
             elif payload and b"\x00" in payload:
                 raise SourceEvidenceError(f"EML 包含无法完整检查凭据的二进制附件：{fname or ctype!r}")
         else:
@@ -347,12 +376,18 @@ def _scan_eml_message_clean(msg: Message, raw_bytes: bytes) -> None:
                 _assert_clean_text(content)
 
 
-def assert_source_bytes_clean(filename: str, raw_bytes: bytes) -> None:
+def assert_source_bytes_clean(
+    filename: str,
+    raw_bytes: bytes,
+    *,
+    deadline_mono: float | None = None,
+) -> None:
     """Validate format limits and scan ALL raw/decoded content (including hidden parts & attachments) for secrets."""
+    _check_evidence_deadline(deadline_mono, "素材凭据扫描")
     _check_source_name(filename)
     suffix = Path(filename).suffix.lower()
     if suffix in _OOXML_SUFFIXES:
-        _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=True)
+        _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=True, deadline_mono=deadline_mono)
         return
     if suffix == ".eml":
         if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
@@ -361,7 +396,7 @@ def assert_source_bytes_clean(filename: str, raw_bytes: bytes) -> None:
             msg = BytesParser(policy=email.policy.default).parsebytes(raw_bytes)
         except (MessageError, ValueError) as err:
             raise SourceEvidenceError(f"无法安全解析 EML 邮件：{filename!r}") from err
-        _scan_eml_message_clean(msg, raw_bytes)
+        _scan_eml_message_clean(msg, raw_bytes, deadline_mono=deadline_mono)
         return
     if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
         raise SourceEvidenceError(f"素材文件超过大小上限：{filename!r}")
@@ -543,7 +578,12 @@ def _check_ooxml_limits(entry: int, compressed: int, total: int, compressed_tota
 
 
 def _read_ooxml_entry(
-    data: memoryview, info: zipfile.ZipInfo, total: int, compressed_total: int
+    data: memoryview,
+    info: zipfile.ZipInfo,
+    total: int,
+    compressed_total: int,
+    *,
+    deadline_mono: float | None = None,
 ) -> bytes:
     # ZipExtFile truncates to the declared file_size, so it cannot detect a
     # forged short size/CRC. Bound the inflater itself and count consumed input.
@@ -551,6 +591,7 @@ def _read_ooxml_entry(
     out = bytearray()
     pos = 0
     while pos < len(data):
+        _check_evidence_deadline(deadline_mono, "OOXML 解压")
         block = data[pos : pos + 65_536]
         if inflater is None:
             chunk = block
@@ -571,9 +612,14 @@ def _read_ooxml_entry(
 
 
 def _safe_read_ooxml_members(
-    raw_bytes: bytes, *, filename: str = "", scan_secrets: bool = False
+    raw_bytes: bytes,
+    *,
+    filename: str = "",
+    scan_secrets: bool = False,
+    deadline_mono: float | None = None,
 ) -> dict[str, str]:
     """Preflight the entire directory before inflating any member, then enforce actual limits."""
+    _check_evidence_deadline(deadline_mono, "OOXML 校验")
     if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
         raise SourceEvidenceError("OOXML 载荷必须为非空字节序列")
     if len(raw_bytes) > MAX_OOXML_ARCHIVE_BYTES:
@@ -587,6 +633,7 @@ def _safe_read_ooxml_members(
             plan: dict[str, tuple[zipfile.ZipInfo, int]] = {}
             total = packed = 0
             for info in infos:
+                _check_evidence_deadline(deadline_mono, "OOXML 目录预检")
                 name = _validate_zip_member_path(info.orig_filename, filename=filename)
                 if name in plan or info.filename != info.orig_filename:
                     raise SourceEvidenceError("OOXML 包含重复或歧义成员")
@@ -604,13 +651,21 @@ def _safe_read_ooxml_members(
                 plan[name] = (info, offset)
 
             if scan_secrets:
+                _check_evidence_deadline(deadline_mono, "OOXML 原始字节扫描")
                 _assert_clean_text(raw_bytes.decode("latin-1"))
             total = packed = 0
             archive = memoryview(raw_bytes)
             for name, (info, offset) in plan.items():
+                _check_evidence_deadline(deadline_mono, "OOXML 成员解析")
                 if scan_secrets:
                     _check_source_name(name)
-                data = _read_ooxml_entry(archive[offset : offset + info.compress_size], info, total, packed)
+                data = _read_ooxml_entry(
+                    archive[offset : offset + info.compress_size],
+                    info,
+                    total,
+                    packed,
+                    deadline_mono=deadline_mono,
+                )
                 total += len(data)
                 packed += info.compress_size
                 if info.is_dir():
@@ -652,10 +707,15 @@ def _safe_read_ooxml_members(
 class _TextBudget:
     """Charge UTF-8 expansion before materializing sparse rows and repeated strings."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, deadline_mono: float | None = None) -> None:
         self.remaining = MAX_TEXT_EXTRACT_BYTES
+        self._deadline_mono = deadline_mono
+        self._ops = 0
 
     def charge(self, size: int) -> None:
+        self._ops += 1
+        if self._deadline_mono is not None and (self._ops & 63) == 0:
+            _check_evidence_deadline(self._deadline_mono, "格式文本提取")
         self.remaining -= size
         if self.remaining < 0:
             raise SourceEvidenceError("规范化文本超过提取上限")
@@ -670,12 +730,14 @@ def extract_docx_bytes(
     *,
     filename: str = "document.docx",
     scan_secrets: bool = True,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any]:
     """Extract normalized Markdown text and deterministic anchors from a `.docx` archive."""
-    budget = _TextBudget()
+    _check_evidence_deadline(deadline_mono, "DOCX 提取")
+    budget = _TextBudget(deadline_mono=deadline_mono)
     if scan_secrets:
         _check_source_name(filename)
-    members = _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=scan_secrets)
+    members = _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=scan_secrets, deadline_mono=deadline_mono)
     doc_xml = members.get("word/document.xml")
     if doc_xml is None:
         raise SourceEvidenceError(f"缺少 word/document.xml，不是有效的 .docx 文档：{filename!r}")
@@ -804,12 +866,14 @@ def extract_xlsx_bytes(
     *,
     filename: str = "workbook.xlsx",
     scan_secrets: bool = True,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any]:
     """Extract normalized Markdown text and sheet/row anchors from an `.xlsx` archive."""
-    budget = _TextBudget()
+    _check_evidence_deadline(deadline_mono, "XLSX 提取")
+    budget = _TextBudget(deadline_mono=deadline_mono)
     if scan_secrets:
         _check_source_name(filename)
-    members = _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=scan_secrets)
+    members = _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=scan_secrets, deadline_mono=deadline_mono)
     wb_xml = members.get("xl/workbook.xml")
     if wb_xml is None:
         raise SourceEvidenceError(f"缺少 xl/workbook.xml，不是有效的 .xlsx 文档：{filename!r}")
@@ -818,7 +882,7 @@ def extract_xlsx_bytes(
     ss_xml = members.get("xl/sharedStrings.xml")
     if ss_xml is not None:
         ss_root = _safe_parse_xml(ss_xml, member="xl/sharedStrings.xml")
-        ss_budget = _TextBudget()
+        ss_budget = _TextBudget(deadline_mono=deadline_mono)
         for si in ss_root:
             if _local_tag(si.tag) != "si":
                 continue
@@ -954,12 +1018,14 @@ def extract_pptx_bytes(
     *,
     filename: str = "deck.pptx",
     scan_secrets: bool = True,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any]:
     """Extract normalized Markdown text and `#Slide-<n>` anchors from a `.pptx` archive."""
-    budget = _TextBudget()
+    _check_evidence_deadline(deadline_mono, "PPTX 提取")
+    budget = _TextBudget(deadline_mono=deadline_mono)
     if scan_secrets:
         _check_source_name(filename)
-    members = _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=scan_secrets)
+    members = _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=scan_secrets, deadline_mono=deadline_mono)
     slide_entries: list[tuple[int, str]] = []
     for name in members:
         m = _SLIDE_XML_RE.match(name)
@@ -1046,19 +1112,21 @@ def extract_eml_bytes(
     *,
     filename: str = "message.eml",
     scan_secrets: bool = True,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any]:
     """Extract normalized Markdown text (`# Header`, `# Body`, `# Part-n`) from an `.eml` email."""
+    _check_evidence_deadline(deadline_mono, "EML 提取")
     if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
         raise SourceEvidenceError(f"EML 文件超过大小上限：{filename!r}")
     if scan_secrets:
         _check_source_name(filename)
-    budget = _TextBudget()
+    budget = _TextBudget(deadline_mono=deadline_mono)
     try:
         msg = BytesParser(policy=email.policy.default).parsebytes(raw_bytes)
     except (MessageError, ValueError) as err:
         raise SourceEvidenceError(f"EML 解析失败：{filename!r}") from err
     if scan_secrets:
-        _scan_eml_message_clean(msg, raw_bytes)
+        _scan_eml_message_clean(msg, raw_bytes, deadline_mono=deadline_mono)
     subject = str(msg.get("subject") or "").strip()
     sender = str(msg.get("from") or "").strip()
     recipient = str(msg.get("to") or "").strip()
@@ -1146,8 +1214,10 @@ def extract_srt_bytes(
     *,
     filename: str = "subtitles.srt",
     scan_secrets: bool = True,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any]:
     """Extract normalized Markdown text with `#HH:MM:SS` anchors from an `.srt` subtitle file."""
+    _check_evidence_deadline(deadline_mono, "SRT 提取")
     if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
         raise SourceEvidenceError(f"SRT 文件超过大小上限：{filename!r}")
     if b"\x00" in raw_bytes:
@@ -1165,6 +1235,8 @@ def extract_srt_bytes(
     i = 0
     n = len(raw_lines)
     while i < n:
+        if (i & 255) == 0:
+            _check_evidence_deadline(deadline_mono, "SRT 字幕解析")
         ln = raw_lines[i].strip()
         if not ln:
             i += 1
@@ -1228,8 +1300,10 @@ def extract_source_document(
     *,
     filename: str = "",
     scan_secrets: bool = True,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any]:
     """Extract canonical UTF-8 text, format metadata, and hashes for any supported source format."""
+    _check_evidence_deadline(deadline_mono, "素材提取")
     if isinstance(source, Path):
         fname = filename or source.name
         suffix = Path(fname).suffix.lower()
@@ -1248,18 +1322,18 @@ def extract_source_document(
         raw_bytes = bytes(source)
 
     if scan_secrets:
-        assert_source_bytes_clean(fname, raw_bytes)
+        assert_source_bytes_clean(fname, raw_bytes, deadline_mono=deadline_mono)
 
     if suffix == ".docx":
-        extracted = extract_docx_bytes(raw_bytes, filename=fname, scan_secrets=False)
+        extracted = extract_docx_bytes(raw_bytes, filename=fname, scan_secrets=False, deadline_mono=deadline_mono)
     elif suffix == ".xlsx":
-        extracted = extract_xlsx_bytes(raw_bytes, filename=fname, scan_secrets=False)
+        extracted = extract_xlsx_bytes(raw_bytes, filename=fname, scan_secrets=False, deadline_mono=deadline_mono)
     elif suffix == ".pptx":
-        extracted = extract_pptx_bytes(raw_bytes, filename=fname, scan_secrets=False)
+        extracted = extract_pptx_bytes(raw_bytes, filename=fname, scan_secrets=False, deadline_mono=deadline_mono)
     elif suffix == ".eml":
-        extracted = extract_eml_bytes(raw_bytes, filename=fname, scan_secrets=False)
+        extracted = extract_eml_bytes(raw_bytes, filename=fname, scan_secrets=False, deadline_mono=deadline_mono)
     elif suffix == ".srt":
-        extracted = extract_srt_bytes(raw_bytes, filename=fname, scan_secrets=False)
+        extracted = extract_srt_bytes(raw_bytes, filename=fname, scan_secrets=False, deadline_mono=deadline_mono)
     else:
         if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
             raise SourceEvidenceError(f"文本文件超过提取上限（{MAX_TEXT_EXTRACT_BYTES // (1024 * 1024)} MB）：{fname!r}")
@@ -1271,6 +1345,7 @@ def extract_source_document(
             "metadata": {},
         }
 
+    _check_evidence_deadline(deadline_mono, "素材后处理")
     text = str(extracted["text"])
     if scan_secrets:
         findings = scan_text(text)
@@ -1548,8 +1623,10 @@ def index_workspace_sources(
     *,
     include_drafts: bool = False,
     max_files: int = 120,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any]:
     """List and index authorized read-only source documents with hashes, headings & Obsidian info."""
+    _check_evidence_deadline(deadline_mono, "工作区素材索引")
     root = workspace_root.resolve()
     vault_info = find_obsidian_vault(root)
     if not root.is_dir():
@@ -1561,38 +1638,40 @@ def index_workspace_sources(
         }
 
     cap = max(1, min(int(max_files), 400))
-    # Phase 1: Collect lightweight metadata only (enforcing ALWAYS_DENIED_PATHS) before reading content,
-    # so large Obsidian vaults never read/hash thousands of files just to display `cap` items.
+    # Phase 1: Collect lightweight metadata only (enforcing ALWAYS_DENIED_PATHS & single-link checks)
+    # before reading content, so large Obsidian vaults never read/hash thousands of files just to display `cap` items.
     raw_candidates: list[tuple[int, float, str, Path, int, bool, bool, str]] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith("."))
+        _check_evidence_deadline(deadline_mono, "工作区素材扫描")
+        dirnames[:] = sorted(d for d in dirnames if d.casefold() not in _IGNORED_DIRS and not d.startswith("."))
         cur = Path(dirpath)
         for fname in sorted(filenames):
             if fname.startswith("."):
                 continue
             candidate = cur / fname
             try:
-                if candidate.is_symlink():
+                st = os.lstat(candidate)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                     continue
                 resolved = candidate.resolve()
-                if not resolved.is_relative_to(root) or not resolved.is_file():
+                if not resolved.is_relative_to(root):
                     continue
-                rel = normalize_path(resolved.relative_to(root).as_posix())
-                if not rel or matches_any(ALWAYS_DENIED_PATHS, rel):
+                rel = normalize_path(candidate.relative_to(root).as_posix())
+                if not rel or matches_any(ALWAYS_DENIED_PATHS, rel, case_sensitive=False):
                     continue
                 suffix = resolved.suffix.lower()
                 if suffix not in _SOURCE_SUFFIXES:
                     continue
-                is_draft = rel.startswith("drafts/") or rel.startswith("reports/")
+                rel_cf = rel.casefold()
+                is_draft = rel_cf.startswith("drafts/") or rel_cf.startswith("reports/")
                 if is_draft and not include_drafts:
                     continue
-                st = resolved.stat()
                 max_sz = MAX_OOXML_ARCHIVE_BYTES if suffix in _OOXML_SUFFIXES else MAX_TEXT_EXTRACT_BYTES
                 if st.st_size > max_sz:
                     continue
             except OSError:
                 continue
-            in_sources_dir = rel.startswith("sources/")
+            in_sources_dir = rel_cf.startswith("sources/")
             priority = 0 if in_sources_dir else 1
             raw_candidates.append((priority, -st.st_mtime, rel, resolved, int(st.st_size), is_draft, in_sources_dir, fname))
 
@@ -1600,25 +1679,36 @@ def index_workspace_sources(
     truncated = len(raw_candidates) > cap
     entries: list[dict[str, Any]] = []
     for _prio, neg_mtime, rel, resolved, size_bytes, is_draft, in_sources_dir, fname in raw_candidates[:cap]:
+        _check_evidence_deadline(deadline_mono, "工作区素材列表提取")
         try:
             suffix = resolved.suffix.lower()
+            max_sz = MAX_OOXML_ARCHIVE_BYTES if suffix in _OOXML_SUFFIXES else MAX_TEXT_EXTRACT_BYTES
+            # Bind listing to the exact same step-by-step `O_NOFOLLOW` single-link bounded reader (`B-02`).
+            raw, live_st = safe_read_bounded_file(
+                root,
+                rel,
+                max_bytes=max_sz,
+                check_policy=True,
+                deadline_mono=deadline_mono,
+            )
+            size_bytes = int(live_st.st_size)
             if suffix in _RICH_SOURCE_SUFFIXES:
-                doc = extract_source_document(resolved, filename=fname, scan_secrets=True)
+                doc = extract_source_document(raw, filename=fname, scan_secrets=True, deadline_mono=deadline_mono)
                 text = doc["text"]
                 full_sha = doc["sha256"]
                 parsed = doc["parsed"]
                 doc_format = doc["format"]
                 doc_meta = doc["metadata"]
             else:
-                raw = resolved.read_bytes()
                 if b"\x00" in raw:
                     continue
                 text = raw.decode("utf-8", errors="replace")
+                _assert_clean_text(text)
                 full_sha = sha256_text(text)
                 parsed = parse_markdown_document(text)
                 doc_format = suffix.lstrip(".") or "txt"
                 doc_meta = {}
-        except (OSError, SourceEvidenceError, SecretInPayload):
+        except (OSError, BoundaryViolation, SourceEvidenceError, SecretInPayload):
             continue
         entries.append(
             {
@@ -1847,10 +1937,12 @@ def extract_source_snippet(
     max_chars: int = 6000,
     historical_text: str = "",
     blob_store: Any = None,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any]:
     """Resolve a cited source path + optional heading using the exact platform read boundary."""
     from daedalus.security.outbound import assert_outbound_clean
 
+    _check_evidence_deadline(deadline_mono, "素材片段提取")
     root = workspace_root.resolve()
     clean = str(rel_path or "").strip().replace("\\", "/")
     if not clean or "\x00" in clean or clean.startswith("/") or clean.startswith("~"):
@@ -1862,7 +1954,7 @@ def extract_source_snippet(
     if (
         not norm_input
         or any(p.startswith(".") for p in parts)
-        or matches_any(ALWAYS_DENIED_PATHS, norm_input)
+        or matches_any(ALWAYS_DENIED_PATHS, norm_input, case_sensitive=False)
         or Path(norm_input).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES
     ):
         raise BoundaryViolation(f"source path denied by platform policy: {norm_input or clean}")
@@ -1889,7 +1981,13 @@ def extract_source_snippet(
         read_limit = max_preview_bytes
 
     try:
-        raw, file_stat = safe_read_bounded_file(root, norm_rel, max_bytes=read_limit, check_policy=True)
+        raw, file_stat = safe_read_bounded_file(
+            root,
+            norm_rel,
+            max_bytes=read_limit,
+            check_policy=True,
+            deadline_mono=deadline_mono,
+        )
     except FileNotFoundError:
         raise FileNotFoundError(f"source file not found: {clean!r}") from None
     except SourceEvidenceError as err:
@@ -1973,7 +2071,7 @@ def extract_source_snippet(
 
     # Always run full format + secret verification on the single immutable bytes snapshot
     # BEFORE any chunk persistence to BlobStore or snippet return (SEC-06 / P1-REQ-18).
-    doc = extract_source_document(raw, filename=Path(norm_rel).name, scan_secrets=True)
+    doc = extract_source_document(raw, filename=Path(norm_rel).name, scan_secrets=True, deadline_mono=deadline_mono)
     text = doc["text"]
     full_sha = doc["sha256"]
 
@@ -2101,7 +2199,7 @@ def audit_draft_evidence(
 
             raw = _read_evidence_bytes(workspace_root, rel, deadline_mono=deadline_mono)
             _check_deadline()
-            doc = extract_source_document(raw, filename=Path(rel).name, scan_secrets=True)
+            doc = extract_source_document(raw, filename=Path(rel).name, scan_secrets=True, deadline_mono=deadline_mono)
             headings = [str(h["text"]).strip().lower() for h in doc["parsed"]["headings"]]
             file_meta_cache[rel] = (doc["sha256"], headings)
             source_hashes[rel] = hashlib.sha256(raw).hexdigest()
@@ -2817,7 +2915,7 @@ def _authorize_evidence_path(rel: str, writable_paths: tuple[str, ...] = ()) -> 
         or rel.startswith("~")
         or any(not p or p.startswith(".") or p.strip() != p or p.casefold() in _IGNORED_DIRS for p in parts)
         or re.search(r'[:\\\x00-\x1f\x7f]', rel)
-        or matches_any(ALWAYS_DENIED_PATHS, rel.casefold())
+        or matches_any(ALWAYS_DENIED_PATHS, rel, case_sensitive=False)
         or Path(rel).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES
         or (writable_paths and not matches_any(writable_paths, rel))
     ):

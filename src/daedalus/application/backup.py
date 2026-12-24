@@ -62,6 +62,18 @@ _SERVICE_JSON_COMPANIONS: tuple[tuple[str, str, type], ...] = (
     ("recipes", ".service/recipes.json", list),
     ("personas", ".service/personas.json", list),
 )
+_COMPANION_DIR_SPECS: tuple[tuple[str, str], ...] = (
+    ("blobs", "blobs"),
+    ("dots_pending", ".dots_pending"),
+    ("dots_snapshots", ".dots_snapshots"),
+)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_ALLOWED_COMPANION_SPECS: dict[str, tuple[str, str]] = {
+    **{key: (rel, "sqlite") for key, rel in COMPANION_SQLITE_DATABASES},
+    "mobile_devices": (".service/mobile_devices.json", "json_list"),
+    **{key: (rel, "json_dict" if exp_t is dict else "json_list") for key, rel, exp_t in _SERVICE_JSON_COMPANIONS},
+    **{key: (rel, "dir") for key, rel in _COMPANION_DIR_SPECS},
+}
 
 
 class BackupError(DaedalusError):
@@ -123,7 +135,7 @@ def validate_source_index_path(workspace_root: Path, *, db_path: Path | None = N
             relative = db.relative_to(root)
         else:
             relative = db.relative_to(db.anchor)
-        if matches_any(ALWAYS_DENIED_PATHS, relative.as_posix().casefold()):
+        if matches_any(ALWAYS_DENIED_PATHS, relative.as_posix(), case_sensitive=False):
             raise BoundaryViolation("source index path denied by platform policy")
 
     for suffix in _INDEX_SUFFIXES:
@@ -475,11 +487,95 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _assert_no_symlink_components(base: Path, rel_posix: str, *, expect_dir: bool = False) -> Path:
+    """Verify every path component beneath `base` exists without symlinks and has the expected file type."""
+    clean = str(rel_posix or "").strip()
+    if not clean or "\x00" in clean or clean.startswith("/") or "\\" in clean:
+        raise BackupError(f"companion snapshot path is invalid: {rel_posix!r}", path=str(base))
+    parts = clean.split("/")
+    if any(p in {"", ".", ".."} for p in parts):
+        raise BackupError(f"companion snapshot path contains traversal: {rel_posix!r}", path=str(base))
+    cur = base
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError as err:
+            raise FileNotFoundError(str(cur)) from err
+        except OSError as err:
+            raise BackupError(f"companion snapshot path is unreadable: {cur}", path=str(cur)) from err
+        if stat.S_ISLNK(st.st_mode):
+            raise BackupError(f"companion snapshot contains forbidden symlink: {cur}", path=str(cur))
+        is_last = idx == len(parts) - 1
+        if not is_last or expect_dir:
+            if not stat.S_ISDIR(st.st_mode):
+                raise BackupError(f"companion snapshot expected directory at {cur}", path=str(cur))
+        elif not stat.S_ISREG(st.st_mode):
+            raise BackupError(f"companion snapshot contains non-regular file: {cur}", path=str(cur))
+    return cur
+
+
 def _tree_checksums(root_dir: Path) -> dict[str, str]:
+    """Compute SHA-256 digests for a regular-file tree, failing closed on any symlink or special file."""
+    try:
+        root_st = os.lstat(root_dir)
+    except OSError as err:
+        raise BackupError(f"companion snapshot directory is unreadable: {root_dir}", path=str(root_dir)) from err
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise BackupError(f"companion snapshot directory must be a non-symlink directory: {root_dir}", path=str(root_dir))
     checksums: dict[str, str] = {}
-    for p in sorted(root_dir.rglob("*")):
-        if p.is_file() and not p.is_symlink():
-            checksums[p.relative_to(root_dir).as_posix()] = _sha256_file(p)
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        for dname in dirnames:
+            dp = cur / dname
+            st = os.lstat(dp)
+            if stat.S_ISLNK(st.st_mode):
+                raise BackupError(f"companion snapshot contains forbidden symlink directory: {dp}", path=str(dp))
+            if not stat.S_ISDIR(st.st_mode):
+                raise BackupError(f"companion snapshot contains non-directory entry: {dp}", path=str(dp))
+        for fname in filenames:
+            fp = cur / fname
+            st = os.lstat(fp)
+            if stat.S_ISLNK(st.st_mode):
+                raise BackupError(f"companion snapshot contains forbidden symlink file: {fp}", path=str(fp))
+            if not stat.S_ISREG(st.st_mode):
+                raise BackupError(f"companion snapshot contains non-regular file: {fp}", path=str(fp))
+            checksums[fp.relative_to(root_dir).as_posix()] = _sha256_file(fp)
+    return checksums
+
+
+def _copy_verified_regular_tree(src_dir: Path, dst_dir: Path) -> dict[str, str]:
+    """Copy a directory tree strictly without following symlinks and return verified SHA-256 digests."""
+    try:
+        root_st = os.lstat(src_dir)
+    except OSError as err:
+        raise BackupError(f"source directory is unreadable: {src_dir}", path=str(src_dir)) from err
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise BackupError(f"refusing symlinked companion source directory: {src_dir}", path=str(src_dir))
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    checksums: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(src_dir)
+        out_dir = dst_dir / rel_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for dname in dirnames:
+            dp = cur / dname
+            st = os.lstat(dp)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise BackupError(f"refusing symlink or invalid subdirectory during backup: {dp}", path=str(dp))
+        for fname in filenames:
+            fp = cur / fname
+            st = os.lstat(fp)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise BackupError(f"refusing symlink or non-regular file during backup: {fp}", path=str(fp))
+            out_file = out_dir / fname
+            shutil.copy2(fp, out_file)
+            checksums[(rel_dir / fname).as_posix()] = _sha256_file(out_file)
     return checksums
 
 
@@ -492,12 +588,16 @@ def _sqlite_backup_and_check(src_path: Path, dst_path: Path) -> str:
         try:
             dst.execute("PRAGMA busy_timeout = 5000")
             src.backup(dst)
+            # Clear WAL mode on the standalone snapshot copy so read-only verification never creates `-shm`/`-wal` sidecars.
+            dst.execute("PRAGMA journal_mode = DELETE")
         finally:
             dst.close()
     finally:
         src.close()
+    for suffix in ("-wal", "-shm"):
+        dst_path.with_name(dst_path.name + suffix).unlink(missing_ok=True)
     _chmod_private(dst_path, 0o600)
-    check_conn = sqlite3.connect(f"file:{dst_path}?mode=ro", uri=True, timeout=5.0)
+    check_conn = sqlite3.connect(dst_path.resolve().as_uri() + "?immutable=1", uri=True, timeout=5.0)
     try:
         check_conn.execute("PRAGMA busy_timeout = 5000")
         return str(check_conn.execute("PRAGMA integrity_check").fetchone()[0])
@@ -551,55 +651,88 @@ def _snapshot_companions(workspace: WorkspaceSettings, target_dir: Path) -> dict
             shutil.copy2(svc_file, dst_svc)
             _chmod_private(dst_svc, 0o600)
             recorded[key] = {"rel": rel, "bytes": dst_svc.stat().st_size, "sha256": _sha256_file(dst_svc)}
-    for key, rel in (("blobs", "blobs"), ("dots_pending", ".dots_pending"), ("dots_snapshots", ".dots_snapshots")):
+    for key, rel in _COMPANION_DIR_SPECS:
         dir_src = root / rel
-        if dir_src.is_dir():
+        if dir_src.exists() or dir_src.is_symlink():
             dir_dst = comp_root / rel
-            shutil.copytree(dir_src, dir_dst, dirs_exist_ok=True, symlinks=False)
-            checksums = _tree_checksums(dir_dst)
+            checksums = _copy_verified_regular_tree(dir_src, dir_dst)
             recorded[key] = {"rel": rel, "files": len(checksums), "checksums": checksums}
     return recorded
 
 
-def _verify_companions(snapshot_dir: Path) -> None:
-    """Verify every manifest-declared companion exists AND passes content/SHA-256/JSON/SQLite checks BEFORE touching live files (`P1.4`)."""
+def _verify_companions(snapshot_dir: Path) -> dict[str, dict[str, object]]:
+    """Strictly verify the manifest-declared companion set AND reject any extra, misplaced, symlinked, or undigested items."""
+    if snapshot_dir.is_symlink():
+        raise BackupError(f"backup snapshot directory must not be a symlink: {snapshot_dir}", path=str(snapshot_dir))
     comp_root = snapshot_dir / "companions"
     manifest_file = snapshot_dir / "manifest.json"
+    if manifest_file.is_symlink():
+        raise BackupError(f"backup manifest must not be a symlink: {manifest_file}", path=str(manifest_file))
+    if comp_root.is_symlink():
+        raise BackupError(f"companion snapshot directory must not be a symlink: {comp_root}", path=str(comp_root))
+
+    manifest_data: dict[str, object] | None = None
     declared: dict[str, object] = {}
-    if manifest_file.is_file():
+    if manifest_file.exists():
         try:
-            manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
-            if isinstance(manifest_data, dict) and isinstance(manifest_data.get("companions"), dict):
-                declared = dict(manifest_data["companions"])
+            parsed_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if not isinstance(parsed_manifest, dict):
+                raise ValueError("manifest root must be a JSON object")
+            manifest_data = parsed_manifest
+            raw_comp = manifest_data.get("companions")
+            if raw_comp is not None:
+                if not isinstance(raw_comp, dict):
+                    raise ValueError("manifest 'companions' must be a JSON object")
+                declared = dict(raw_comp)
         except (OSError, ValueError) as err:
             raise BackupError(f"backup manifest is unreadable: {err}", path=str(manifest_file)) from err
 
+    if comp_root.exists():
+        if not comp_root.is_dir():
+            raise BackupError(f"companion snapshot path is not a directory: {comp_root}", path=str(comp_root))
+        if manifest_data is None or "companions" not in manifest_data:
+            raise BackupError(
+                "companion snapshot directory exists without a manifest 'companions' section",
+                path=str(manifest_file),
+            )
+
+    verified_plan: dict[str, dict[str, object]] = {}
+    allowed_files_under_comp: set[str] = set()
+    allowed_dirs_under_comp: set[str] = set()
+
+    def _register_parent_dirs(rel_posix: str) -> None:
+        parts = rel_posix.split("/")[:-1]
+        for idx in range(len(parts)):
+            allowed_dirs_under_comp.add("/".join(parts[: idx + 1]))
+
     for key, meta in declared.items():
+        if key not in _ALLOWED_COMPANION_SPECS:
+            raise BackupError(
+                f"companion snapshot manifest declares unsupported companion key {key!r}",
+                path=str(manifest_file),
+            )
         if not isinstance(meta, dict):
-            continue
+            raise BackupError(
+                f"companion snapshot manifest entry {key!r} must be a JSON object",
+                path=str(manifest_file),
+            )
+        canonical_rel, kind = _ALLOWED_COMPANION_SPECS[key]
         rel = str(meta.get("rel") or "").strip()
-        if not rel:
-            continue
-        expected = comp_root / rel
-        if key in {"blobs", "dots_pending", "dots_snapshots"}:
-            if not expected.is_dir():
-                raise BackupError(f"backup companion {key!r} declared in manifest is missing", path=str(expected))
-            actual_checksums = _tree_checksums(expected)
-            expected_files = int(meta.get("files") or 0)
-            if len(actual_checksums) < expected_files:
+        if rel != canonical_rel:
+            raise BackupError(
+                f"companion snapshot manifest entry {key!r} has invalid path {rel!r} (expected {canonical_rel!r})",
+                path=str(manifest_file),
+            )
+
+        if kind == "dir":
+            try:
+                expected = _assert_no_symlink_components(comp_root, rel, expect_dir=True)
+            except FileNotFoundError:
                 raise BackupError(
-                    f"backup companion {key!r} is incomplete ({len(actual_checksums)}/{expected_files} files)",
-                    path=str(expected),
-                )
-            declared_checksums = meta.get("checksums")
-            if isinstance(declared_checksums, dict):
-                for sub_rel, expected_sha in declared_checksums.items():
-                    actual_sha = actual_checksums.get(str(sub_rel))
-                    if actual_sha != str(expected_sha):
-                        raise BackupError(
-                            f"companion snapshot {key!r} file {sub_rel!r} content checksum mismatch",
-                            path=str(expected / str(sub_rel)),
-                        )
+                    f"backup companion {key!r} declared in manifest is missing",
+                    path=str(comp_root / rel),
+                ) from None
+            actual_checksums = _tree_checksums(expected)
             if key == "dots_pending":
                 for sub_rel in actual_checksums:
                     if sub_rel.endswith(".json"):
@@ -612,44 +745,152 @@ def _verify_companions(snapshot_dir: Path) -> None:
                                 f"backup companion 'dots_pending' file {sub_rel!r} is corrupted JSON: {err}",
                                 path=str(expected / sub_rel),
                             ) from err
+            declared_checksums = meta.get("checksums")
+            if not isinstance(declared_checksums, dict):
+                raise BackupError(
+                    f"companion snapshot {key!r} manifest is missing required 'checksums' map",
+                    path=str(manifest_file),
+                )
+            raw_files_count = meta.get("files")
+            if type(raw_files_count) is not int or raw_files_count < 0:
+                raise BackupError(
+                    f"companion snapshot {key!r} manifest has invalid 'files' count",
+                    path=str(manifest_file),
+                )
+            if len(actual_checksums) < raw_files_count:
+                raise BackupError(
+                    f"backup companion {key!r} is incomplete ({len(actual_checksums)}/{raw_files_count} files)",
+                    path=str(expected),
+                )
+            if len(actual_checksums) > raw_files_count or len(declared_checksums) != raw_files_count:
+                raise BackupError(
+                    f"companion snapshot {key!r} file count mismatch ({len(actual_checksums)} on disk vs {raw_files_count} declared)",
+                    path=str(expected),
+                )
+            clean_checksums: dict[str, str] = {}
+            for sub_rel, expected_sha in declared_checksums.items():
+                sub_rel_str = str(sub_rel)
+                if not sub_rel_str or sub_rel_str.startswith("/") or "\\" in sub_rel_str or any(
+                    seg in {"", ".", ".."} for seg in sub_rel_str.split("/")
+                ):
+                    raise BackupError(
+                        f"companion snapshot {key!r} manifest contains invalid sub-path {sub_rel_str!r}",
+                        path=str(manifest_file),
+                    )
+                sha_str = str(expected_sha or "").strip().lower()
+                if not _SHA256_HEX_RE.match(sha_str):
+                    raise BackupError(
+                        f"companion snapshot {key!r} file {sub_rel_str!r} manifest is missing valid sha256 digest",
+                        path=str(manifest_file),
+                    )
+                actual_sha = actual_checksums.get(sub_rel_str)
+                if actual_sha != sha_str:
+                    raise BackupError(
+                        f"companion snapshot {key!r} file {sub_rel_str!r} content checksum mismatch",
+                        path=str(expected / sub_rel_str),
+                    )
+                clean_checksums[sub_rel_str] = sha_str
+            extra_sub = sorted(set(actual_checksums) - set(clean_checksums))
+            if extra_sub:
+                raise BackupError(
+                    f"companion snapshot {key!r} contains undeclared extra files: {extra_sub[:5]}",
+                    path=str(expected),
+                )
+            allowed_dirs_under_comp.add(rel)
+            _register_parent_dirs(rel)
+            for sub_rel_str in clean_checksums:
+                full_sub = f"{rel}/{sub_rel_str}"
+                allowed_files_under_comp.add(full_sub)
+                _register_parent_dirs(full_sub)
+            verified_plan[key] = {
+                "rel": rel,
+                "kind": kind,
+                "checksums": clean_checksums,
+            }
         else:
-            if not expected.is_file():
-                raise BackupError(f"backup companion {key!r} ({rel}) declared in manifest is missing", path=str(expected))
-            expected_sha = str(meta.get("sha256") or "").strip()
-            if expected_sha and _sha256_file(expected) != expected_sha:
-                raise BackupError(f"companion snapshot {key!r} ({rel}) content checksum mismatch", path=str(expected))
-            if key == "mobile_devices":
+            try:
+                expected = _assert_no_symlink_components(comp_root, rel, expect_dir=False)
+            except FileNotFoundError:
+                raise BackupError(
+                    f"backup companion {key!r} ({rel}) declared in manifest is missing",
+                    path=str(comp_root / rel),
+                ) from None
+            expected_sha = str(meta.get("sha256") or "").strip().lower()
+            if not _SHA256_HEX_RE.match(expected_sha):
+                raise BackupError(
+                    f"companion snapshot {key!r} ({rel}) manifest is missing valid sha256 digest",
+                    path=str(manifest_file),
+                )
+            if _sha256_file(expected) != expected_sha:
+                raise BackupError(
+                    f"companion snapshot {key!r} ({rel}) content checksum mismatch",
+                    path=str(expected),
+                )
+            if kind == "json_list":
                 try:
-                    parsed_devs = json.loads(expected.read_text(encoding="utf-8") or "[]")
-                    if not isinstance(parsed_devs, list):
-                        raise ValueError("mobile_devices.json must be a JSON list")
-                except (OSError, ValueError) as err:
-                    raise BackupError(f"backup companion 'mobile_devices' is corrupted JSON: {err}", path=str(expected)) from err
-            elif key in {k for k, _, _ in _SERVICE_JSON_COMPANIONS}:
-                exp_t = next(t for k, _, t in _SERVICE_JSON_COMPANIONS if k == key)
-                try:
-                    parsed_svc = json.loads(expected.read_text(encoding="utf-8") or ("{}" if exp_t is dict else "[]"))
-                    if not isinstance(parsed_svc, exp_t):
-                        raise ValueError(f"{key} must be a JSON {exp_t.__name__}")
+                    parsed_list = json.loads(expected.read_text(encoding="utf-8") or "[]")
+                    if not isinstance(parsed_list, list):
+                        raise ValueError(f"{key} must be a JSON list")
                 except (OSError, ValueError) as err:
                     raise BackupError(f"backup companion {key!r} is corrupted JSON: {err}", path=str(expected)) from err
+            elif kind == "json_dict":
+                try:
+                    parsed_dict = json.loads(expected.read_text(encoding="utf-8") or "{}")
+                    if not isinstance(parsed_dict, dict):
+                        raise ValueError(f"{key} must be a JSON dict")
+                except (OSError, ValueError) as err:
+                    raise BackupError(f"backup companion {key!r} is corrupted JSON: {err}", path=str(expected)) from err
+            elif kind == "sqlite":
+                conn = sqlite3.connect(expected.resolve().as_uri() + "?immutable=1", uri=True, timeout=5.0)
+                try:
+                    conn.execute("PRAGMA busy_timeout = 5000")
+                    integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
+                except sqlite3.DatabaseError as err:
+                    raise BackupError(f"companion snapshot {rel} is unreadable: {err}", path=str(expected)) from err
+                finally:
+                    conn.close()
+                if integrity != "ok":
+                    raise BackupError(f"companion snapshot {rel} failed integrity_check: {integrity}", path=str(expected))
+            allowed_files_under_comp.add(rel)
+            _register_parent_dirs(rel)
+            verified_plan[key] = {
+                "rel": rel,
+                "kind": kind,
+                "sha256": expected_sha,
+            }
 
-    if not comp_root.is_dir():
-        return
-    for _, rel in COMPANION_SQLITE_DATABASES:
-        src = comp_root / rel
-        if not src.is_file():
-            continue
-        conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=5.0)
-        try:
-            conn.execute("PRAGMA busy_timeout = 5000")
-            integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
-        except sqlite3.DatabaseError as err:
-            raise BackupError(f"companion snapshot {rel} is unreadable: {err}", path=str(src)) from err
-        finally:
-            conn.close()
-        if integrity != "ok":
-            raise BackupError(f"companion snapshot {rel} failed integrity_check: {integrity}", path=str(src))
+    # Strictly reject ANY undeclared file, directory, symlink, or special node anywhere inside `companions/`.
+    if comp_root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(comp_root, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            cur = Path(dirpath)
+            for dname in dirnames:
+                dp = cur / dname
+                st = os.lstat(dp)
+                if stat.S_ISLNK(st.st_mode):
+                    raise BackupError(f"companion snapshot contains forbidden symlink directory: {dp}", path=str(dp))
+                rel_d = dp.relative_to(comp_root).as_posix()
+                if rel_d not in allowed_dirs_under_comp:
+                    raise BackupError(
+                        f"companion snapshot contains undeclared directory not listed in manifest: {rel_d!r}",
+                        path=str(dp),
+                    )
+            for fname in filenames:
+                fp = cur / fname
+                st = os.lstat(fp)
+                if stat.S_ISLNK(st.st_mode):
+                    raise BackupError(f"companion snapshot contains forbidden symlink file: {fp}", path=str(fp))
+                if not stat.S_ISREG(st.st_mode):
+                    raise BackupError(f"companion snapshot contains non-regular file: {fp}", path=str(fp))
+                rel_f = fp.relative_to(comp_root).as_posix()
+                if rel_f not in allowed_files_under_comp:
+                    raise BackupError(
+                        f"companion snapshot contains undeclared file not listed in manifest: {rel_f!r}",
+                        path=str(fp),
+                    )
+
+    return verified_plan
 
 
 def _fence_restored_external_actions(*, primary_db: Path, workspace_root: Path) -> None:
@@ -739,8 +980,9 @@ def _stage_restore_bundle(
     snapshot_dir: Path,
     staging_root: Path,
     has_companions: bool,
+    verified_companions: dict[str, dict[str, object]] | None = None,
 ) -> Path:
-    """Build and verify the ENTIRE restored state inside `staging_root` before touching any live file (`P0.2`)."""
+    """Build and verify the ENTIRE restored state inside `staging_root` strictly from the verified manifest (`B-06`)."""
     staging_root.mkdir(parents=True, exist_ok=True)
     # Fail-closed check on live revocation tombstones before staging ANY restore bundle so a
     # corrupted/tampered tombstone file can never be silently ignored on restore.
@@ -756,43 +998,70 @@ def _stage_restore_bundle(
     shutil.copy2(candidate, staged_db)
     _chmod_private(staged_db, 0o600)
 
-    if has_companions:
+    if has_companions and verified_companions:
         comp_root = snapshot_dir / "companions"
-        for _, rel in COMPANION_SQLITE_DATABASES:
-            src = comp_root / rel
-            if src.is_file():
+        for key, item in verified_companions.items():
+            rel = str(item["rel"])
+            kind = str(item["kind"])
+            if kind == "sqlite":
+                src = _assert_no_symlink_components(comp_root, rel, expect_dir=False)
                 dst = staging_root / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
                 _chmod_private(dst, 0o600)
-        dev_src = comp_root / ".service" / "mobile_devices.json"
-        if dev_src.is_file():
-            dev_dst = staging_root / ".service" / "mobile_devices.json"
-            dev_dst.parent.mkdir(parents=True, exist_ok=True)
-            loaded_devs = json.loads(dev_src.read_text(encoding="utf-8") or "[]")
-            if not isinstance(loaded_devs, list):
-                raise BackupError("staged mobile_devices.json is not a JSON list", path=str(dev_src))
-            if rev_ids or rev_shas:
-                loaded_devs = [
-                    row
-                    for row in loaded_devs
-                    if isinstance(row, dict)
-                    and str(row.get("device_id") or "") not in rev_ids
-                    and str(row.get("token_sha256") or "") not in rev_shas
-                ]
-            dev_dst.write_text(json.dumps(loaded_devs, ensure_ascii=False, indent=2), encoding="utf-8")
-            _chmod_private(dev_dst, 0o600)
-        for _, svc_rel, _ in _SERVICE_JSON_COMPANIONS:
-            svc_src = comp_root / svc_rel
-            if svc_src.is_file():
-                svc_dst = staging_root / svc_rel
+                if _sha256_file(dst) != str(item["sha256"]):
+                    raise BackupError(f"staged companion {key!r} ({rel}) checksum mismatch", path=str(dst))
+            elif key == "mobile_devices":
+                dev_src = _assert_no_symlink_components(comp_root, rel, expect_dir=False)
+                raw_bytes = dev_src.read_bytes()
+                if hashlib.sha256(raw_bytes).hexdigest() != str(item["sha256"]):
+                    raise BackupError(f"staged companion {key!r} ({rel}) checksum mismatch", path=str(dev_src))
+                loaded_devs = json.loads(raw_bytes.decode("utf-8") or "[]")
+                if not isinstance(loaded_devs, list):
+                    raise BackupError("staged mobile_devices.json is not a JSON list", path=str(dev_src))
+                if rev_ids or rev_shas:
+                    loaded_devs = [
+                        row
+                        for row in loaded_devs
+                        if isinstance(row, dict)
+                        and str(row.get("device_id") or "") not in rev_ids
+                        and str(row.get("token_sha256") or "") not in rev_shas
+                    ]
+                dev_dst = staging_root / rel
+                dev_dst.parent.mkdir(parents=True, exist_ok=True)
+                dev_dst.write_text(json.dumps(loaded_devs, ensure_ascii=False, indent=2), encoding="utf-8")
+                _chmod_private(dev_dst, 0o600)
+            elif kind in {"json_list", "json_dict"}:
+                svc_src = _assert_no_symlink_components(comp_root, rel, expect_dir=False)
+                svc_dst = staging_root / rel
                 svc_dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(svc_src, svc_dst)
                 _chmod_private(svc_dst, 0o600)
-        for rel in ("blobs", ".dots_pending", ".dots_snapshots"):
-            dir_src = comp_root / rel
-            if dir_src.is_dir():
-                shutil.copytree(dir_src, staging_root / rel, dirs_exist_ok=True, symlinks=False)
+                if _sha256_file(svc_dst) != str(item["sha256"]):
+                    raise BackupError(f"staged companion {key!r} ({rel}) checksum mismatch", path=str(svc_dst))
+            elif kind == "dir":
+                _assert_no_symlink_components(comp_root, rel, expect_dir=True)
+                dir_dst = staging_root / rel
+                dir_dst.mkdir(parents=True, exist_ok=True)
+                checksums_map = item["checksums"]
+                if not isinstance(checksums_map, dict):
+                    raise BackupError(f"staged companion {key!r} missing checksums map", path=str(dir_dst))
+                for sub_rel, expected_sha in checksums_map.items():
+                    src_f = _assert_no_symlink_components(comp_root / rel, str(sub_rel), expect_dir=False)
+                    dst_f = dir_dst / str(sub_rel)
+                    dst_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    if _sha256_file(dst_f) != str(expected_sha):
+                        raise BackupError(
+                            f"staged companion {key!r} file {sub_rel!r} checksum mismatch",
+                            path=str(dst_f),
+                        )
+                staged_tree = _tree_checksums(dir_dst)
+                if staged_tree != checksums_map:
+                    raise BackupError(
+                        f"staged companion {key!r} directory does not match manifest",
+                        path=str(dir_dst),
+                    )
 
     _fence_restored_external_actions(primary_db=staged_db, workspace_root=staging_root)
     staged_check = _verify(staged_db)
@@ -804,7 +1073,7 @@ def _stage_restore_bundle(
     for _, rel in COMPANION_SQLITE_DATABASES:
         staged_comp = staging_root / rel
         if staged_comp.is_file():
-            conn = sqlite3.connect(f"file:{staged_comp}?mode=ro", uri=True, timeout=5.0)
+            conn = sqlite3.connect(staged_comp.resolve().as_uri() + "?immutable=1", uri=True, timeout=5.0)
             try:
                 conn.execute("PRAGMA busy_timeout = 5000")
                 integ = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
@@ -1221,8 +1490,12 @@ def restore_backup(
     try:
         reconcile_interrupted_restore(workspace.root_path)
         candidate = Path(source).expanduser()
+        if candidate.is_symlink():
+            raise BackupError(f"refusing symlinked backup source: {candidate}", path=str(candidate))
         if candidate.is_dir():
             candidate = candidate / "daedalus.db"
+        if candidate.is_symlink():
+            raise BackupError(f"refusing symlinked snapshot database: {candidate}", path=str(candidate))
         if not candidate.is_file():
             raise BackupError(f"no snapshot database at {candidate}", path=str(candidate))
 
@@ -1232,7 +1505,7 @@ def restore_backup(
                 f"refusing to restore a snapshot that does not verify: integrity={verification.integrity} sequence_ok={verification.sequence_ok}",
                 path=str(candidate),
             )
-        _verify_companions(candidate.parent)
+        verified_companions = _verify_companions(candidate.parent)
 
         target = workspace.database_path
         if target.exists() and not force:
@@ -1251,6 +1524,7 @@ def restore_backup(
                 snapshot_dir=candidate.parent,
                 staging_root=staging_root,
                 has_companions=has_companions,
+                verified_companions=verified_companions,
             )
             _invalidate_source_indexes(workspace.root_path, staged_db=staged_db)
             moved, installed_paths, moved_pairs, journal_path = _swap_staged_into_workspace(

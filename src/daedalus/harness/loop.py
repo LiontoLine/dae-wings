@@ -2133,7 +2133,11 @@ def _run_within_deadline(fn: Callable[[], Any], *, deadline_mono: float, timeout
             _REDTEAM_BLOCKING_SLOTS.release()
 
     worker = threading.Thread(target=_worker, name="daedalus-redteam-op", daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        _REDTEAM_BLOCKING_SLOTS.release()
+        raise
     finished = done.wait(timeout=max(0.01, rem))
     if not finished:
         raise ModelTimeout(timeout_msg)
@@ -2164,7 +2168,7 @@ def _build_default_readonly_tools(
         if not raw or raw.startswith("/") or raw.startswith("~") or any(p in {"", ".", ".."} for p in raw.split("/")):
             raise BoundaryViolation(f"invalid read-only path: {rel_path!r}")
         norm = normalize_path(raw)
-        if not norm or matches_any(ALWAYS_DENIED_PATHS, norm) or Path(norm).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES:
+        if not norm or matches_any(ALWAYS_DENIED_PATHS, norm, case_sensitive=False) or Path(norm).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES:
             raise BoundaryViolation(f"path denied by platform policy: {norm or rel_path}")
         if workspace is not None:
             target = workspace.resolve_path(norm, for_write=False)
@@ -2176,7 +2180,7 @@ def _build_default_readonly_tools(
         if not target.is_relative_to(ws_root):
             raise BoundaryViolation(f"path escapes workspace: {rel_path!r}")
         rel_res = normalize_path(target.relative_to(ws_root).as_posix())
-        if matches_any(ALWAYS_DENIED_PATHS, rel_res) or Path(rel_res).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES:
+        if matches_any(ALWAYS_DENIED_PATHS, rel_res, case_sensitive=False) or Path(rel_res).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES:
             raise BoundaryViolation(f"resolved path denied by platform policy: {rel_res}")
         return target
 
@@ -2215,7 +2219,7 @@ def _build_default_readonly_tools(
                 if not resolved.is_relative_to(ws_root):
                     continue
                 child_rel = normalize_path(resolved.relative_to(ws_root).as_posix())
-                if matches_any(ALWAYS_DENIED_PATHS, child_rel):
+                if matches_any(ALWAYS_DENIED_PATHS, child_rel, case_sensitive=False):
                     continue
                 items.append(child_rel + ("/" if resolved.is_dir() else ""))
             except OSError:
@@ -2228,7 +2232,7 @@ def _build_default_readonly_tools(
         if action == "snippet":
             rel = str(args.get("path") or "").strip()
             heading = str(args.get("heading") or "").strip()
-            snip = extract_source_snippet(ws_root, rel, heading=heading)
+            snip = extract_source_snippet(ws_root, rel, heading=heading, deadline_mono=deadline_mono)
             _check_tool_deadline()
             out_json = json.dumps(snip, ensure_ascii=False, separators=(",", ":"))
             if scan_text(out_json):
@@ -2244,7 +2248,7 @@ def _build_default_readonly_tools(
                 ok=True,
                 output=out_json,
             )
-        indexed = index_workspace_sources(ws_root, include_drafts=False, max_files=60)
+        indexed = index_workspace_sources(ws_root, include_drafts=False, max_files=60, deadline_mono=deadline_mono)
         _check_tool_deadline()
         query = str(args.get("query") or "").strip().lower()
         if action == "search" and query:
@@ -2252,7 +2256,14 @@ def _build_default_readonly_tools(
             for item in indexed.get("sources", []):
                 _check_tool_deadline()
                 try:
-                    snip = extract_source_snippet(ws_root, item["path"], max_chars=2400)
+                    snip = extract_source_snippet(
+                        ws_root,
+                        item["path"],
+                        max_chars=2400,
+                        deadline_mono=deadline_mono,
+                    )
+                except ModelTimeout:
+                    raise
                 except Exception:  # noqa: BLE001
                     continue
                 snippet_body = str(snip.get("snippet") or "")
@@ -2444,7 +2455,7 @@ class RedTeamReviewer:
         if (
             not norm
             or not norm.startswith("drafts/")
-            or matches_any(ALWAYS_DENIED_PATHS, norm)
+            or matches_any(ALWAYS_DENIED_PATHS, norm, case_sensitive=False)
             or Path(norm).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES
         ):
             raise BoundaryViolation(f"redteam draft read is restricted strictly to authorized drafts/: {norm or draft_path!r}")
@@ -2458,7 +2469,7 @@ class RedTeamReviewer:
         norm_res = normalize_path(target.relative_to(self.workspace_root).as_posix())
         if (
             not norm_res.startswith("drafts/")
-            or matches_any(ALWAYS_DENIED_PATHS, norm_res)
+            or matches_any(ALWAYS_DENIED_PATHS, norm_res, case_sensitive=False)
             or Path(norm_res).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES
             or (self._writable_globs and not matches_any(self._writable_globs, norm_res))
         ):
@@ -2480,245 +2491,291 @@ class RedTeamReviewer:
         recursion_depth: int = 0,
     ) -> RedTeamReviewResult:
         """Run a zero-write, independently budgeted adversarial review of `draft_path`."""
-        # Hard anti-recursion circuit breaker (max depth = 1).
+        # Hard anti-recursion circuit breaker (max depth = 1), guarding even the blocked-event callback.
         if _REDTEAM_RECURSION_DEPTH.get() >= 1 or is_redteam or recursion_depth >= 1:
-            self._emit("redteam_recursion_blocked", mission_id=mission_id, draft_path=draft_path)
+            blk_token = _REDTEAM_RECURSION_DEPTH.set(max(1, _REDTEAM_RECURSION_DEPTH.get()))
+            try:
+                self._emit("redteam_recursion_blocked", mission_id=mission_id, draft_path=draft_path)
+            finally:
+                _REDTEAM_RECURSION_DEPTH.reset(blk_token)
             raise RedTeamRecursionError("recursive redteam invocation is forbidden (max_recursion_depth=1)")
 
-        clean_focus = str(focus or "all").strip().lower()
-        if clean_focus not in REDTEAM_VALID_FOCUSES:
-            clean_focus = "all"
-
-        token_budget_cap = max(256, min(int(max_tokens or REDTEAM_DEFAULT_MAX_TOKENS), REDTEAM_HARD_MAX_TOKENS))
-        turns_cap = max(1, min(int(max_turns or REDTEAM_MAX_TURNS), REDTEAM_MAX_TURNS))
-        wall_cap = max(1.0, min(float(max_wall_sec or REDTEAM_MAX_WALL_SEC), REDTEAM_MAX_WALL_SEC))
-        started_mono = time.monotonic()
-        deadline_mono = started_mono + wall_cap
-        review_id = new_id("rt")
-
-        norm_draft, _target_file = self._resolve_draft_read(draft_path)
-        try:
-            raw_draft_bytes, _draft_stat = safe_read_bounded_file(
-                self.workspace_root,
-                norm_draft,
-                check_policy=True,
-                deadline_mono=deadline_mono,
-            )
-            draft_text = raw_draft_bytes.decode("utf-8")
-            draft_sha = sha256_text(draft_text)
-            draft_lines = draft_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-
-            # Deterministic baseline evidence audit runs under the SAME entry wall-clock deadline.
-            det_audit = audit_draft_evidence(
-                self.workspace_root,
-                norm_draft,
-                draft_text,
-                deadline_mono=deadline_mono,
-            )
-            baseline_findings = _baseline_findings_from_audit(det_audit, draft_lines)
-        except ModelTimeout:
-            result = RedTeamReviewResult(
-                review_id=review_id,
-                mission_id=mission_id,
-                draft_path=norm_draft,
-                draft_sha256="",
-                status="FAILED_CLOSED",
-                tokens_used=0,
-                token_budget=token_budget_cap,
-                summary="红队审查前置读盘或取证核验达到墙钟上限（Fail-Closed）",
-                findings=(),
-                blocked_write_attempts=0,
-                reviewed_at=utc_now(),
-            )
-            self._emit("redteam_finished", **result.to_dict())
-            return result
-
-        ro_registry = self.build_readonly_registry(deadline_mono=deadline_mono)
-        ro_allowed = tuple(spec.name for spec in ro_registry.list_specs())
-        ro_constraints = MissionConstraints(
-            allowed_tools=ro_allowed or ("__redteam_none__",),
-            allowed_egress_domains=(),
-            allowed_egress_methods=(),
-            writable_paths=(),
-            auto_approve_external_writes=False,
-            max_turns_per_session=turns_cap,
-            max_tokens_per_session=token_budget_cap,
-            max_daily_tokens=token_budget_cap,
-        )
-        # outbox=None & blob_store=None guarantee zero disk writes inside redteam execution.
-        ro_executor = ToolExecutor(
-            ro_registry,
-            ActionPolicyEngine(allow_loopback_egress=False, resolve_dns=True),
-            outbox=None,
-            blob_store=None,
-        )
-        budget = TokenBudget(
-            max_tokens_per_step=token_budget_cap,
-            max_tokens_per_run=token_budget_cap,
-        )
-
-        self._emit(
-            "redteam_started",
-            review_id=review_id,
-            mission_id=mission_id,
-            draft_path=norm_draft,
-            focus=clean_focus,
-            token_budget=token_budget_cap,
-            is_redteam=True,
-            recursion_depth=1,
-        )
-
-        # Outbound secret refusal on the COMPLETE untruncated draft BEFORE any model init/dispatch.
-        try:
-            assert_outbound_clean(norm_draft, where="redteam_draft_path")
-            assert_outbound_clean(draft_text, where=f"redteam_draft:{norm_draft}")
-        except SecretInPayload as sec_err:
-            self._emit(
-                "redteam_outbound_secret_blocked",
-                review_id=review_id,
-                mission_id=mission_id,
-                draft_path=norm_draft,
-                stage="draft_preflight",
-                findings_count=len(sec_err.context.get("findings") or ()),
-            )
-            merged = _normalize_redteam_findings(baseline_findings, ())
-            result = RedTeamReviewResult(
-                review_id=review_id,
-                mission_id=mission_id,
-                draft_path=norm_draft,
-                draft_sha256=draft_sha,
-                status="FAILED_CLOSED",
-                tokens_used=0,
-                token_budget=token_budget_cap,
-                summary="草稿疑似包含明文凭据，已拒绝向模型外发（Fail-Closed），仅保留脱敏确定性审计项",
-                findings=merged,
-                blocked_write_attempts=0,
-                reviewed_at=utc_now(),
-            )
-            self._emit("redteam_finished", **result.to_dict())
-            return result
-
-        if time.monotonic() >= deadline_mono:
-            merged = _normalize_redteam_findings(baseline_findings, ())
-            result = RedTeamReviewResult(
-                review_id=review_id,
-                mission_id=mission_id,
-                draft_path=norm_draft,
-                draft_sha256=draft_sha,
-                status="FAILED_CLOSED",
-                tokens_used=0,
-                token_budget=token_budget_cap,
-                summary="红队审查前置准备阶段达到墙钟上限，已 Fail-Closed 保留确定性审计项",
-                findings=merged,
-                blocked_write_attempts=0,
-                reviewed_at=utc_now(),
-            )
-            self._emit("redteam_finished", **result.to_dict())
-            return result
-
-        active_model = self.model
-        model_init_error = ""
-        if active_model is None and self._model_factory is not None:
-            try:
-                with model_deadline(deadline_mono):
-                    active_model = _run_within_deadline(
-                        self._model_factory,
-                        deadline_mono=deadline_mono,
-                        timeout_msg="红队模型初始化达到墙钟上限",
-                    )
-            except RedTeamRecursionError:
-                raise
-            except Exception as err:  # noqa: BLE001
-                # An offline workspace with zero configured providers runs deterministic baseline audit cleanly;
-                # actual credential/runtime/factory errors still fail closed.
-                if getattr(err, "code", "") == "config_error" and "no model provider configured" in str(err).lower():
-                    active_model = None
-                    model_init_error = ""
-                else:
-                    model_init_error = redact_text(str(err))[:180]
-                    active_model = None
-
-        if active_model is not None and time.monotonic() >= deadline_mono:
-            merged = _normalize_redteam_findings(baseline_findings, ())
-            result = RedTeamReviewResult(
-                review_id=review_id,
-                mission_id=mission_id,
-                draft_path=norm_draft,
-                draft_sha256=draft_sha,
-                status="FAILED_CLOSED",
-                tokens_used=0,
-                token_budget=token_budget_cap,
-                summary="红队模型初始化后达到墙钟上限，已 Fail-Closed 保留确定性审计项",
-                findings=merged,
-                blocked_write_attempts=0,
-                reviewed_at=utc_now(),
-            )
-            self._emit("redteam_finished", **result.to_dict())
-            return result
-
-        if active_model is None:
-            merged = _normalize_redteam_findings(baseline_findings, ())
-            if model_init_error:
-                status_out = "FAILED_CLOSED"
-                summary = f"红队模型初始化失败（Fail-Closed）：{model_init_error}"
-            else:
-                status_out = "COMPLETED"
-                summary = (
-                    f"确定性证据审计发现 {len(merged)} 处待核查项"
-                    if merged
-                    else "确定性证据审计未发现引用或结构缺陷"
-                )
-            result = RedTeamReviewResult(
-                review_id=review_id,
-                mission_id=mission_id,
-                draft_path=norm_draft,
-                draft_sha256=draft_sha,
-                status=status_out,
-                tokens_used=0,
-                token_budget=token_budget_cap,
-                summary=summary,
-                findings=merged,
-                blocked_write_attempts=0,
-                reviewed_at=utc_now(),
-            )
-            self._emit("redteam_finished", **result.to_dict())
-            return result
-
-        # Numbered draft view for accurate `draft_line` references.
-        numbered_draft = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(draft_lines))[:24_000]
-        tool_specs_json = json.dumps(ro_registry.describe_for_model(ro_allowed), ensure_ascii=False, separators=(",", ":"))
-        sys_msg = Message(
-            role="system",
-            content=(
-                "Dae-Wings Read-Only Red-Team Reviewer (is_redteam=True, recursion_depth=1). "
-                "ZERO write/network/shell/MCP/redteam recursion allowed. Reply ONLY one JSON object:\n"
-                '1.{"action":"tool_calls","thought":"...","tool_calls":[{"tool_name":"fs_read|fs_list|source_search|blob_read","arguments":{}}]}\n'
-                '2.{"action":"final","summary":"...","findings":[{"severity":"critical|major|minor",'
-                '"category":"uncited_claim|source_conflict|stale_citation|logic_gap|missing_owner_due",'
-                '"draft_line":1,"excerpt":"...","evidence_ref":"...","challenge":"...",'
-                '"suggested_patch":{"target_text":"...","replacement_text":"..."}}]}\n'
-                f"TOOLS:{tool_specs_json}"
-            ),
-        )
-        baseline_compact = json.dumps([f.to_dict() for f in baseline_findings], ensure_ascii=False, separators=(",", ":"))
-        user_msg = Message(
-            role="user",
-            content=(
-                f"Focus:{clean_focus} Draft:{norm_draft} sha256={draft_sha} "
-                f"Baseline({len(baseline_findings)}):{baseline_compact}\n"
-                f"DRAFT(1-based):\n{numbered_draft}"
-            ),
-        )
-        messages: list[Message] = [sys_msg, user_msg]
-
-        blocked_write_attempts = 0
-        tokens_used = 0
-        status = "FAILED_CLOSED"
-        model_findings: list[RedTeamFinding] = []
-        summary = ""
-
+        # Hold the recursion depth lock across the ENTIRE lifecycle: preflight, model factory,
+        # turn loop, and ALL start/progress/terminal callbacks (SEC-05).
         depth_token = _REDTEAM_RECURSION_DEPTH.set(1)
         try:
+            clean_focus = str(focus or "all").strip().lower()
+            if clean_focus not in REDTEAM_VALID_FOCUSES:
+                clean_focus = "all"
+
+            token_budget_cap = max(256, min(int(max_tokens or REDTEAM_DEFAULT_MAX_TOKENS), REDTEAM_HARD_MAX_TOKENS))
+            turns_cap = max(1, min(int(max_turns or REDTEAM_MAX_TURNS), REDTEAM_MAX_TURNS))
+            wall_cap = max(1.0, min(float(max_wall_sec or REDTEAM_MAX_WALL_SEC), REDTEAM_MAX_WALL_SEC))
+            started_mono = time.monotonic()
+            deadline_mono = started_mono + wall_cap
+            review_id = new_id("rt")
+
+            preflight_state: dict[str, Any] = {
+                "norm_draft": "",
+                "draft_sha": "",
+                "baseline_findings": [],
+            }
+
+            def _preflight_read_and_audit() -> tuple[str, str, str, list[str], list[RedTeamFinding]]:
+                nd, _tf = self._resolve_draft_read(draft_path)
+                preflight_state["norm_draft"] = nd
+                raw_draft_bytes, _draft_stat = safe_read_bounded_file(
+                    self.workspace_root,
+                    nd,
+                    check_policy=True,
+                    deadline_mono=deadline_mono,
+                )
+                dt = raw_draft_bytes.decode("utf-8")
+                dsha = sha256_text(dt)
+                preflight_state["draft_sha"] = dsha
+                dlines = dt.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                det_audit = audit_draft_evidence(
+                    self.workspace_root,
+                    nd,
+                    dt,
+                    deadline_mono=deadline_mono,
+                )
+                bf = _baseline_findings_from_audit(det_audit, dlines)
+                preflight_state["baseline_findings"] = bf
+                return nd, dt, dsha, dlines, bf
+
+            try:
+                norm_draft, draft_text, draft_sha, draft_lines, baseline_findings = _run_within_deadline(
+                    _preflight_read_and_audit,
+                    deadline_mono=deadline_mono,
+                    timeout_msg="红队审查前置读盘或取证核验达到墙钟上限（Fail-Closed）",
+                )
+            except ModelTimeout:
+                merged = _normalize_redteam_findings(preflight_state["baseline_findings"], ())
+                result = RedTeamReviewResult(
+                    review_id=review_id,
+                    mission_id=mission_id,
+                    draft_path=preflight_state["norm_draft"] or normalize_path(str(draft_path or "")),
+                    draft_sha256=preflight_state["draft_sha"],
+                    status="FAILED_CLOSED",
+                    tokens_used=0,
+                    token_budget=token_budget_cap,
+                    summary="红队审查前置读盘或取证核验达到墙钟上限（Fail-Closed）",
+                    findings=merged,
+                    blocked_write_attempts=0,
+                    reviewed_at=utc_now(),
+                )
+                self._emit("redteam_finished", **result.to_dict())
+                return result
+
+            ro_registry = self.build_readonly_registry(deadline_mono=deadline_mono)
+            ro_allowed = tuple(spec.name for spec in ro_registry.list_specs())
+            ro_constraints = MissionConstraints(
+                allowed_tools=ro_allowed or ("__redteam_none__",),
+                allowed_egress_domains=(),
+                allowed_egress_methods=(),
+                writable_paths=(),
+                auto_approve_external_writes=False,
+                max_turns_per_session=turns_cap,
+                max_tokens_per_session=token_budget_cap,
+                max_daily_tokens=token_budget_cap,
+            )
+            # outbox=None & blob_store=None guarantee zero disk writes inside redteam execution.
+            ro_executor = ToolExecutor(
+                ro_registry,
+                ActionPolicyEngine(allow_loopback_egress=False, resolve_dns=True),
+                outbox=None,
+                blob_store=None,
+            )
+            budget = TokenBudget(
+                max_tokens_per_step=token_budget_cap,
+                max_tokens_per_run=token_budget_cap,
+            )
+
+            self._emit(
+                "redteam_started",
+                review_id=review_id,
+                mission_id=mission_id,
+                draft_path=norm_draft,
+                focus=clean_focus,
+                token_budget=token_budget_cap,
+                is_redteam=True,
+                recursion_depth=1,
+            )
+
+            # Outbound secret refusal on the COMPLETE untruncated draft under the SAME hard deadline (SEC-05).
+            def _preflight_secret_scan() -> None:
+                assert_outbound_clean(norm_draft, where="redteam_draft_path")
+                assert_outbound_clean(draft_text, where=f"redteam_draft:{norm_draft}")
+
+            try:
+                _run_within_deadline(
+                    _preflight_secret_scan,
+                    deadline_mono=deadline_mono,
+                    timeout_msg="红队审查前置全文拒密检查达到墙钟上限（Fail-Closed）",
+                )
+            except SecretInPayload as sec_err:
+                self._emit(
+                    "redteam_outbound_secret_blocked",
+                    review_id=review_id,
+                    mission_id=mission_id,
+                    draft_path=norm_draft,
+                    stage="draft_preflight",
+                    findings_count=len(sec_err.context.get("findings") or ()),
+                )
+                merged = _normalize_redteam_findings(baseline_findings, ())
+                result = RedTeamReviewResult(
+                    review_id=review_id,
+                    mission_id=mission_id,
+                    draft_path=norm_draft,
+                    draft_sha256=draft_sha,
+                    status="FAILED_CLOSED",
+                    tokens_used=0,
+                    token_budget=token_budget_cap,
+                    summary="草稿疑似包含明文凭据，已拒绝向模型外发（Fail-Closed），仅保留脱敏确定性审计项",
+                    findings=merged,
+                    blocked_write_attempts=0,
+                    reviewed_at=utc_now(),
+                )
+                self._emit("redteam_finished", **result.to_dict())
+                return result
+            except ModelTimeout:
+                merged = _normalize_redteam_findings(baseline_findings, ())
+                result = RedTeamReviewResult(
+                    review_id=review_id,
+                    mission_id=mission_id,
+                    draft_path=norm_draft,
+                    draft_sha256=draft_sha,
+                    status="FAILED_CLOSED",
+                    tokens_used=0,
+                    token_budget=token_budget_cap,
+                    summary="红队审查前置全文拒密检查达到墙钟上限，已 Fail-Closed 保留确定性审计项",
+                    findings=merged,
+                    blocked_write_attempts=0,
+                    reviewed_at=utc_now(),
+                )
+                self._emit("redteam_finished", **result.to_dict())
+                return result
+
+            if time.monotonic() >= deadline_mono:
+                merged = _normalize_redteam_findings(baseline_findings, ())
+                result = RedTeamReviewResult(
+                    review_id=review_id,
+                    mission_id=mission_id,
+                    draft_path=norm_draft,
+                    draft_sha256=draft_sha,
+                    status="FAILED_CLOSED",
+                    tokens_used=0,
+                    token_budget=token_budget_cap,
+                    summary="红队审查前置准备阶段达到墙钟上限，已 Fail-Closed 保留确定性审计项",
+                    findings=merged,
+                    blocked_write_attempts=0,
+                    reviewed_at=utc_now(),
+                )
+                self._emit("redteam_finished", **result.to_dict())
+                return result
+
+            active_model = self.model
+            model_init_error = ""
+            if active_model is None and self._model_factory is not None:
+                try:
+                    with model_deadline(deadline_mono):
+                        active_model = _run_within_deadline(
+                            self._model_factory,
+                            deadline_mono=deadline_mono,
+                            timeout_msg="红队模型初始化达到墙钟上限",
+                        )
+                except RedTeamRecursionError:
+                    raise
+                except Exception as err:  # noqa: BLE001
+                    # An offline workspace with zero configured providers runs deterministic baseline audit cleanly;
+                    # actual credential/runtime/factory errors still fail closed.
+                    if getattr(err, "code", "") == "config_error" and "no model provider configured" in str(err).lower():
+                        active_model = None
+                        model_init_error = ""
+                    else:
+                        model_init_error = redact_text(str(err))[:180]
+                        active_model = None
+
+            if active_model is not None and time.monotonic() >= deadline_mono:
+                merged = _normalize_redteam_findings(baseline_findings, ())
+                result = RedTeamReviewResult(
+                    review_id=review_id,
+                    mission_id=mission_id,
+                    draft_path=norm_draft,
+                    draft_sha256=draft_sha,
+                    status="FAILED_CLOSED",
+                    tokens_used=0,
+                    token_budget=token_budget_cap,
+                    summary="红队模型初始化后达到墙钟上限，已 Fail-Closed 保留确定性审计项",
+                    findings=merged,
+                    blocked_write_attempts=0,
+                    reviewed_at=utc_now(),
+                )
+                self._emit("redteam_finished", **result.to_dict())
+                return result
+
+            if active_model is None:
+                merged = _normalize_redteam_findings(baseline_findings, ())
+                if model_init_error:
+                    status_out = "FAILED_CLOSED"
+                    summary = f"红队模型初始化失败（Fail-Closed）：{model_init_error}"
+                else:
+                    status_out = "COMPLETED"
+                    summary = (
+                        f"确定性证据审计发现 {len(merged)} 处待核查项"
+                        if merged
+                        else "确定性证据审计未发现引用或结构缺陷"
+                    )
+                result = RedTeamReviewResult(
+                    review_id=review_id,
+                    mission_id=mission_id,
+                    draft_path=norm_draft,
+                    draft_sha256=draft_sha,
+                    status=status_out,
+                    tokens_used=0,
+                    token_budget=token_budget_cap,
+                    summary=summary,
+                    findings=merged,
+                    blocked_write_attempts=0,
+                    reviewed_at=utc_now(),
+                )
+                self._emit("redteam_finished", **result.to_dict())
+                return result
+
+            # Numbered draft view for accurate `draft_line` references.
+            numbered_draft = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(draft_lines))[:24_000]
+            tool_specs_json = json.dumps(ro_registry.describe_for_model(ro_allowed), ensure_ascii=False, separators=(",", ":"))
+            sys_msg = Message(
+                role="system",
+                content=(
+                    "Dae-Wings Read-Only Red-Team Reviewer (is_redteam=True, recursion_depth=1). "
+                    "ZERO write/network/shell/MCP/redteam recursion allowed. Reply ONLY one JSON object:\n"
+                    '1.{"action":"tool_calls","thought":"...","tool_calls":[{"tool_name":"fs_read|fs_list|source_search|blob_read","arguments":{}}]}\n'
+                    '2.{"action":"final","summary":"...","findings":[{"severity":"critical|major|minor",'
+                    '"category":"uncited_claim|source_conflict|stale_citation|logic_gap|missing_owner_due",'
+                    '"draft_line":1,"excerpt":"...","evidence_ref":"...","challenge":"...",'
+                    '"suggested_patch":{"target_text":"...","replacement_text":"..."}}]}\n'
+                    f"TOOLS:{tool_specs_json}"
+                ),
+            )
+            baseline_compact = json.dumps([f.to_dict() for f in baseline_findings], ensure_ascii=False, separators=(",", ":"))
+            user_msg = Message(
+                role="user",
+                content=(
+                    f"Focus:{clean_focus} Draft:{norm_draft} sha256={draft_sha} "
+                    f"Baseline({len(baseline_findings)}):{baseline_compact}\n"
+                    f"DRAFT(1-based):\n{numbered_draft}"
+                ),
+            )
+            messages: list[Message] = [sys_msg, user_msg]
+
+            blocked_write_attempts = 0
+            tokens_used = 0
+            status = "FAILED_CLOSED"
+            model_findings: list[RedTeamFinding] = []
+            summary = ""
+
             for turn in range(1, turns_cap + 1):
                 if time.monotonic() >= deadline_mono:
                     status = "FAILED_CLOSED"
@@ -2958,6 +3015,8 @@ class RedTeamReviewer:
                                 deadline_mono=deadline_mono,
                                 timeout_msg="红队只读工具调用达到墙钟上限",
                             )
+                        except RedTeamRecursionError:
+                            raise
                         except ModelTimeout:
                             status = "FAILED_CLOSED"
                             summary = "红队只读工具调用达到墙钟上限，已 Fail-Closed 保留确定性审计项"
@@ -3028,32 +3087,32 @@ class RedTeamReviewer:
                 status = "FAILED_CLOSED"
                 summary = f"红队返回未知动作 {action!r}，已 Fail-Closed 保留确定性审计项"
                 break
+
+            merged_findings = _normalize_redteam_findings(baseline_findings, model_findings)
+            if not summary:
+                summary = (
+                    f"红队审查完成，共发现 {len(merged_findings)} 处质疑项"
+                    if status == "COMPLETED"
+                    else f"红队审查 Fail-Closed，已保留 {len(merged_findings)} 处确定性审计项"
+                )
+
+            result = RedTeamReviewResult(
+                review_id=review_id,
+                mission_id=mission_id,
+                draft_path=norm_draft,
+                draft_sha256=draft_sha,
+                status=status,
+                tokens_used=tokens_used,
+                token_budget=token_budget_cap,
+                summary=summary,
+                findings=merged_findings,
+                blocked_write_attempts=blocked_write_attempts,
+                reviewed_at=utc_now(),
+            )
+            self._emit("redteam_finished", **result.to_dict())
+            return result
         finally:
             _REDTEAM_RECURSION_DEPTH.reset(depth_token)
-
-        merged_findings = _normalize_redteam_findings(baseline_findings, model_findings)
-        if not summary:
-            summary = (
-                f"红队审查完成，共发现 {len(merged_findings)} 处质疑项"
-                if status == "COMPLETED"
-                else f"红队审查 Fail-Closed，已保留 {len(merged_findings)} 处确定性审计项"
-            )
-
-        result = RedTeamReviewResult(
-            review_id=review_id,
-            mission_id=mission_id,
-            draft_path=norm_draft,
-            draft_sha256=draft_sha,
-            status=status,
-            tokens_used=tokens_used,
-            token_budget=token_budget_cap,
-            summary=summary,
-            findings=merged_findings,
-            blocked_write_attempts=blocked_write_attempts,
-            reviewed_at=utc_now(),
-        )
-        self._emit("redteam_finished", **result.to_dict())
-        return result
 
     def apply_patches(
         self,
@@ -3072,7 +3131,7 @@ class RedTeamReviewer:
         if not raw or raw.startswith("/") or raw.startswith("~") or any(p == ".." for p in raw.split("/")):
             raise BoundaryViolation(f"invalid draft path: {draft_path!r}")
         norm = normalize_path(raw)
-        if not norm or matches_any(ALWAYS_DENIED_PATHS, norm):
+        if not norm or matches_any(ALWAYS_DENIED_PATHS, norm, case_sensitive=False):
             raise BoundaryViolation(f"path denied by platform policy: {norm or draft_path}")
         if not norm.startswith("drafts/"):
             raise BoundaryViolation(f"redteam patch application is restricted strictly to drafts/: {norm!r}")

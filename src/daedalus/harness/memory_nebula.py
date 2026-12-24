@@ -635,11 +635,36 @@ def clear_demo_nebula(memory: PersonalMemoryStore, *, actor: str = "owner") -> d
     return {"cleared": True, "removed_count": len(removed_ids), "removed_ids": removed_ids}
 
 
+def _collect_demo_seeder_memory_ids(memory: PersonalMemoryStore, *, scope: str = "global") -> set[str]:
+    """Query authoritative EventStore (`events_for('memory:<scope>')`, `MemoryRecorded`) for `demo_seeder` provenance."""
+    import sqlite3
+
+    store = getattr(memory, "store", None)
+    if store is None or not hasattr(store, "events_for"):
+        return set()
+    ids: set[str] = set()
+    try:
+        events = store.events_for(f"memory:{scope}", after_sequence=0)
+    except (OSError, sqlite3.Error):
+        return set()
+    for evt in events:
+        if (
+            evt.event_type == "MemoryRecorded"
+            and str(evt.actor or "") == "demo_seeder"
+            and isinstance(evt.payload, dict)
+            and str(evt.payload.get("source_ref") or "").startswith(DEMO_SOURCE_PREFIX)
+        ):
+            mid = str(evt.payload.get("memory_id") or "")
+            if mid:
+                ids.add(mid)
+    return ids
+
+
 def _is_verified_legacy_demo_record(
     rec: MemoryRecord,
-    memory: PersonalMemoryStore,
     *,
     referenced_ids: set[str],
+    demo_seeder_ids: set[str],
 ) -> bool:
     """True ONLY when a pre-v0.7 global row has verifiable demo provenance and no evolution chain."""
     if rec.scope != "global":
@@ -647,23 +672,11 @@ def _is_verified_legacy_demo_record(
     # Never delete or disturb any record participating in a real cognitive evolution chain.
     if rec.superseded_by or rec.memory_id in referenced_ids:
         return False
-    # 1. Exact pre-v0.7 legacy demo migration sentinel (`legacy.demo.*` + `demo_nebula:legacy`).
-    if rec.source_ref == f"{DEMO_SOURCE_PREFIX}legacy" and rec.memory_key.startswith("legacy.demo."):
+    # 1. Authoritative EventStore provenance (`memory:global` / `MemoryRecorded` / `actor == 'demo_seeder'`).
+    if rec.memory_id in demo_seeder_ids:
         return True
-    # 2. Authoritative EventStore provenance proving the record was emitted by `demo_seeder`.
-    store = getattr(memory, "store", None)
-    if store is not None:
-        try:
-            for evt in store.events_after("memory", 0):
-                if (
-                    evt.event_type == "memory_recorded"
-                    and str(evt.payload.get("memory_id") or "") == rec.memory_id
-                    and str(evt.actor or "") == "demo_seeder"
-                ):
-                    return True
-        except Exception:  # noqa: BLE001
-            return False
-    return False
+    # 2. Exact narrow pre-v0.7 compatibility sentinel (`legacy.demo.item` + `demo_nebula:legacy`).
+    return rec.source_ref == f"{DEMO_SOURCE_PREFIX}legacy" and rec.memory_key == "legacy.demo.item"
 
 
 def seed_demo_nebula(
@@ -694,8 +707,15 @@ def seed_demo_nebula(
         limit=500,
     )
     referenced_ids = {r.superseded_by for r in global_rows if r.superseded_by}
+    demo_seeder_ids = _collect_demo_seeder_memory_ids(memory, scope="global")
     verified_legacy = [
-        r for r in global_rows if _is_verified_legacy_demo_record(r, memory, referenced_ids=referenced_ids)
+        r
+        for r in global_rows
+        if _is_verified_legacy_demo_record(
+            r,
+            referenced_ids=referenced_ids,
+            demo_seeder_ids=demo_seeder_ids,
+        )
     ]
     for legacy_rec in verified_legacy:
         memory.forget(legacy_rec.memory_id, actor=actor)

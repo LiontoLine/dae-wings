@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import email.utils
 import http.client
-import inspect
 import json
 import random
 import ssl
@@ -44,7 +43,6 @@ from daedalus.model.tls import (
 )
 
 _ORIG_CREATE_TLS_CONTEXT = create_tls_context
-_ORIG_URLOPEN = urllib.request.urlopen
 
 FORMATS = ("openai_chat", "openai_responses", "anthropic", "gemini")
 OPTION_KEYS = {"send_temperature", "send_json_mode", "token_limit_field", "extra_body", "auth_mode"}
@@ -252,6 +250,7 @@ class MultiProviderClient(OpenAICompatibleClient):
     sleep_fn: Callable[[float], None] = time.sleep
     fallback_clients: tuple[MultiProviderClient, ...] = ()
     jitter_fn: Callable[[], float] | None = None
+    transport_opener: Callable[[urllib.request.Request, float], Any] | None = None
 
     def _compute_backoff_delay(self, attempt: int, retry_after_raw: str | None = None) -> float:
         cap = max(0.0, float(self.max_backoff_sec))
@@ -336,23 +335,6 @@ class MultiProviderClient(OpenAICompatibleClient):
     @staticmethod
     def _open(request, *, timeout):
         ctx_factory = _model_tls.create_tls_context if create_tls_context is _ORIG_CREATE_TLS_CONTEXT else create_tls_context
-        # Honor monkeypatched `urllib.request.urlopen` in black-box tests while preserving verified
-        # TLS context and keeping `_NoRedirect` + `HTTPSHandler` on the real stdlib production path.
-        if urllib.request.urlopen is not _ORIG_URLOPEN:
-            open_kwargs: dict[str, Any] = {}
-            try:
-                sig = inspect.signature(urllib.request.urlopen)
-                params = sig.parameters
-                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-                if has_var_kw or "timeout" in params:
-                    open_kwargs["timeout"] = timeout
-                if request.type == "https" and (has_var_kw or "context" in params):
-                    open_kwargs["context"] = ctx_factory()
-            except (TypeError, ValueError):
-                open_kwargs["timeout"] = timeout
-                if request.type == "https":
-                    open_kwargs["context"] = ctx_factory()
-            return urllib.request.urlopen(request, **open_kwargs)
         handlers: list[urllib.request.BaseHandler] = [_NoRedirect()]
         if request.type == "https":
             handlers.append(urllib.request.HTTPSHandler(context=ctx_factory()))
@@ -428,7 +410,12 @@ class MultiProviderClient(OpenAICompatibleClient):
                 method="POST" if body is not None else "GET",
             )
             try:
-                with self._open(request, timeout=req_timeout) as response:
+                opener_resp = (
+                    self.transport_opener(request, req_timeout)
+                    if self.transport_opener is not None
+                    else self._open(request, timeout=req_timeout)
+                )
+                with opener_resp as response:
                     payload, recovered = read_json_response(response)
                 if recovered and reported_usage(payload, self.api_format) is None:
                     raise ModelError("incomplete HTTP framing without complete provider usage", transport_incomplete=True)

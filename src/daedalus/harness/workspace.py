@@ -9,6 +9,7 @@ reversible without Git.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import tempfile
@@ -70,11 +71,75 @@ def _read_bounded_single_link_bytes(
         return raw, info
 
 
+def _canonical_disk_relative(root: Path, rel_path: str) -> str | None:
+    """Return actual on-disk directory entry casing relative to `root` for existing path segments."""
+    norm = normalize_path(rel_path)
+    if not norm:
+        return None
+    parts = norm.split("/")
+    cur = root
+    actual_parts: list[str] = []
+    for idx, part in enumerate(parts):
+        nxt = cur / part
+        try:
+            os.lstat(nxt)
+        except OSError:
+            actual_parts.extend(parts[idx:])
+            break
+        real_name = part
+        try:
+            part_cf = unicodedata.normalize("NFC", part).casefold()
+            exact_found = False
+            ci_match = ""
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.name == part:
+                        real_name = entry.name
+                        exact_found = True
+                        break
+                    if not ci_match and unicodedata.normalize("NFC", entry.name).casefold() == part_cf:
+                        ci_match = entry.name
+            if not exact_found and ci_match:
+                real_name = ci_match
+        except OSError:
+            pass
+        actual_parts.append(real_name)
+        cur = cur / real_name
+        try:
+            if cur.is_symlink():
+                actual_parts.extend(parts[idx + 1 :])
+                break
+        except OSError:
+            actual_parts.extend(parts[idx + 1 :])
+            break
+    return normalize_path("/".join(actual_parts))
+
+
+@dataclass(frozen=True, slots=True)
+class BoundedReadObject:
+    """Single-fd bounded file read binding path identities, full-file digests, and returned slice."""
+
+    logical_rel: str
+    resolved_rel: str
+    disk_rel: str
+    candidate_paths: tuple[str, ...]
+    resolved_path: Path
+    content: str
+    full_text: str
+    full_raw_bytes: bytes | None
+    full_raw_sha256: str
+    full_text_sha256: str
+    size_bytes: int
+    st_nlink: int
+    truncated: bool
+    identity_uncertain: bool
+
+
 def _assert_archive_bytes_clean(filename: str, raw_bytes: bytes) -> None:
     """Full format-aware secret refusal BEFORE persisting any prior file bytes to BlobStore."""
     low = Path(filename).name.lower()
     suffix = Path(low).suffix.lower()
-    if suffix in _DISALLOWED_ARCHIVE_EXTS or matches_any(ALWAYS_DENIED_PATHS, low):
+    if suffix in _DISALLOWED_ARCHIVE_EXTS or matches_any(ALWAYS_DENIED_PATHS, low, case_sensitive=False):
         raise BoundaryViolation(f"refusing to archive protected credential filename: {filename!r}")
     if suffix in _RICH_EXTS:
         from daedalus.harness.evidence import assert_source_bytes_clean
@@ -123,7 +188,7 @@ class SourceBatch:
         rel = normalize_path(f"sources/{safe_filename}")
         if not rel.startswith("sources/") or "/" in rel[len("sources/") :]:
             raise BoundaryViolation(f"invalid source filename: {safe_filename!r}")
-        if matches_any(ALWAYS_DENIED_PATHS, rel.casefold()):
+        if matches_any(ALWAYS_DENIED_PATHS, rel, case_sensitive=False):
             raise BoundaryViolation(f"source path denied by platform policy: {rel}")
         norm_key = unicodedata.normalize("NFC", rel[len("sources/") :]).casefold()
         if norm_key in self._seen_keys:
@@ -308,6 +373,11 @@ class LocalDirWorkspace:
         "**/.runtime_writer.lock",
     )
 
+    def _is_denied_or_internal(self, rel_path: str) -> bool:
+        return matches_any(ALWAYS_DENIED_PATHS, rel_path, case_sensitive=False) or matches_any(
+            self._INTERNAL_PROTECTED_GLOBS, rel_path, case_sensitive=False
+        )
+
     def _assert_meta_allowed_for_write(self, rel_path: str) -> None:
         norm = normalize_path(rel_path)
         if not norm:
@@ -326,10 +396,16 @@ class LocalDirWorkspace:
         normalized = normalize_path(raw)
         if not normalized:
             raise BoundaryViolation(f"workspace path must not be empty: {relative_path!r}")
-        if matches_any(ALWAYS_DENIED_PATHS, normalized) or matches_any(self._INTERNAL_PROTECTED_GLOBS, normalized):
-            raise BoundaryViolation(f"path denied by platform policy: {normalized}")
-        if for_write:
-            self._assert_meta_allowed_for_write(normalized)
+        logical_disk_rel = _canonical_disk_relative(self.root, normalized) or normalized
+        for logical_cand in dict.fromkeys((normalized, logical_disk_rel)):
+            if self._is_denied_or_internal(logical_cand):
+                raise BoundaryViolation(f"path denied by platform policy: {logical_cand}")
+            if for_write:
+                self._assert_meta_allowed_for_write(logical_cand)
+                if self.readonly_globs and matches_any(self.readonly_globs, logical_cand, case_sensitive=False):
+                    raise BoundaryViolation(f"path is protected read-only source and cannot be modified: {logical_cand}")
+                if self.writable_globs and not matches_any(self.writable_globs, logical_cand):
+                    raise BoundaryViolation(f"path outside workspace writable scope: {logical_cand}")
 
         raw_target = self.root / normalized
         if for_write:
@@ -344,30 +420,32 @@ class LocalDirWorkspace:
                         cur_rel = cur_resolved.relative_to(self.root).as_posix()
                     except ValueError:
                         raise BoundaryViolation(f"refusing to write through escaping symbolic link: {relative_path!r}") from None
-                    if (
-                        matches_any(ALWAYS_DENIED_PATHS, cur_rel)
-                        or matches_any(ALWAYS_DENIED_PATHS, f"{cur_rel}/_")
-                        or matches_any(self._INTERNAL_PROTECTED_GLOBS, cur_rel)
-                        or matches_any(self._INTERNAL_PROTECTED_GLOBS, f"{cur_rel}/_")
-                        or self.meta_spec.is_protected(cur_rel)
-                        or self.meta_spec.is_protected(f"{cur_rel}/_")
-                        or (self.readonly_globs and matches_any(self.readonly_globs, f"{cur_rel}/_"))
-                    ):
-                        raise BoundaryViolation(f"refusing to write through protected symbolic link: {relative_path!r}")
+                    cur_disk = _canonical_disk_relative(self.root, cur_rel) or cur_rel
+                    for check_rel in dict.fromkeys((cur_rel, cur_disk)):
+                        if (
+                            self._is_denied_or_internal(check_rel)
+                            or self._is_denied_or_internal(f"{check_rel}/_")
+                            or self.meta_spec.is_protected(check_rel)
+                            or self.meta_spec.is_protected(f"{check_rel}/_")
+                            or (self.readonly_globs and matches_any(self.readonly_globs, f"{check_rel}/_", case_sensitive=False))
+                        ):
+                            raise BoundaryViolation(f"refusing to write through protected symbolic link: {relative_path!r}")
         candidate = raw_target.resolve()
         try:
             rel_resolved = candidate.relative_to(self.root).as_posix()
         except ValueError:
             raise BoundaryViolation(f"resolved path (including symlinks) escapes workspace root: {relative_path!r}") from None
 
-        if matches_any(ALWAYS_DENIED_PATHS, rel_resolved) or matches_any(self._INTERNAL_PROTECTED_GLOBS, rel_resolved):
-            raise BoundaryViolation(f"resolved path denied by platform policy: {rel_resolved}")
-        if for_write:
-            self._assert_meta_allowed_for_write(rel_resolved)
-        if for_write and self.readonly_globs and matches_any(self.readonly_globs, rel_resolved):
-            raise BoundaryViolation(f"path is protected read-only source and cannot be modified: {rel_resolved}")
-        if for_write and self.writable_globs and not matches_any(self.writable_globs, rel_resolved):
-            raise BoundaryViolation(f"path outside workspace writable scope: {rel_resolved}")
+        disk_rel = _canonical_disk_relative(self.root, rel_resolved) or rel_resolved
+        for res_cand in dict.fromkeys((rel_resolved, disk_rel)):
+            if self._is_denied_or_internal(res_cand):
+                raise BoundaryViolation(f"resolved path denied by platform policy: {res_cand}")
+            if for_write:
+                self._assert_meta_allowed_for_write(res_cand)
+                if self.readonly_globs and matches_any(self.readonly_globs, res_cand, case_sensitive=False):
+                    raise BoundaryViolation(f"path is protected read-only source and cannot be modified: {res_cand}")
+                if self.writable_globs and not matches_any(self.writable_globs, res_cand):
+                    raise BoundaryViolation(f"path outside workspace writable scope: {res_cand}")
         return candidate
 
     def ingest_source(self, safe_filename: str, content: str) -> tuple[str, Path]:
@@ -378,14 +456,76 @@ class LocalDirWorkspace:
             rel = receipt["path"]
             return rel, self.root / rel
 
+    def read_bounded_object(self, relative_path: str, *, max_bytes: int = 256_000) -> BoundedReadObject:
+        """Open one bounded regular file object via `O_NOFOLLOW`, binding full-file identity & slice."""
+        limit = max(1, int(max_bytes))
+        logical_rel = normalize_path(relative_path)
+        resolved = self.resolve_path(relative_path, for_write=False)
+        resolved_rel = normalize_path(resolved.relative_to(self.root).as_posix())
+        logical_disk_rel = _canonical_disk_relative(self.root, logical_rel) or logical_rel
+        disk_rel = _canonical_disk_relative(self.root, resolved_rel) or resolved_rel
+        candidate_paths = tuple(dict.fromkeys(p for p in (logical_rel, logical_disk_rel, resolved_rel, disk_rel) if p))
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(resolved, flags)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"file not found in workspace: {relative_path}") from None
+        except OSError as err:
+            raise BoundaryViolation(f"refusing symlink or unsafe file target: {relative_path!r}") from err
+
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise BoundaryViolation(f"refusing non-regular file target: {relative_path!r}")
+            full_cap = max(limit, _SNAPSHOT_MAX_BYTES)
+            if info.st_size <= full_cap:
+                full_raw = stream.read(info.st_size + 1)
+                size_changed = len(full_raw) != info.st_size
+                full_raw_sha = hashlib.sha256(full_raw).hexdigest()
+                full_text = full_raw.decode("utf-8", errors="replace")
+                full_text_sha = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+                truncated = len(full_raw) > limit
+                slice_bytes = full_raw[:limit] if truncated else full_raw
+                content = slice_bytes.decode("utf-8", errors="replace")
+                identity_uncertain = (info.st_nlink != 1) or size_changed
+                return BoundedReadObject(
+                    logical_rel=logical_rel,
+                    resolved_rel=resolved_rel,
+                    disk_rel=disk_rel,
+                    candidate_paths=candidate_paths,
+                    resolved_path=resolved,
+                    content=content,
+                    full_text=full_text,
+                    full_raw_bytes=full_raw,
+                    full_raw_sha256=full_raw_sha,
+                    full_text_sha256=full_text_sha,
+                    size_bytes=len(full_raw),
+                    st_nlink=int(info.st_nlink),
+                    truncated=truncated,
+                    identity_uncertain=identity_uncertain,
+                )
+            slice_bytes = stream.read(limit)
+            content = slice_bytes.decode("utf-8", errors="replace")
+            return BoundedReadObject(
+                logical_rel=logical_rel,
+                resolved_rel=resolved_rel,
+                disk_rel=disk_rel,
+                candidate_paths=candidate_paths,
+                resolved_path=resolved,
+                content=content,
+                full_text=content,
+                full_raw_bytes=None,
+                full_raw_sha256="",
+                full_text_sha256="",
+                size_bytes=int(info.st_size),
+                st_nlink=int(info.st_nlink),
+                truncated=True,
+                identity_uncertain=True,
+            )
+
     def read_text(self, relative_path: str, *, max_bytes: int = 256_000) -> str:
-        path = self.resolve_path(relative_path, for_write=False)
-        if not path.is_file():
-            raise FileNotFoundError(f"file not found in workspace: {relative_path}")
-        raw = path.read_bytes()
-        if len(raw) > max_bytes:
-            raw = raw[:max_bytes]
-        return raw.decode("utf-8", errors="replace")
+        return self.read_bounded_object(relative_path, max_bytes=max_bytes).content
 
     def _capture_snapshot(
         self,
@@ -451,10 +591,14 @@ class LocalDirWorkspace:
 
     def rollback_snapshot(self, snapshot: SnapshotRecord) -> None:
         with workspace_edit_lock:
-            path = self.resolve_path(snapshot.relative_path, for_write=True)
-            if path != self.root / normalize_path(snapshot.relative_path):
+            snap_norm = normalize_path(snapshot.relative_path)
+            path = self.resolve_path(snap_norm, for_write=True)
+            if path != self.root / snap_norm:
                 raise BoundaryViolation("snapshot path changed through a symbolic link")
             if path.exists() or path.is_symlink():
+                disk_rel = _canonical_disk_relative(self.root, snap_norm)
+                if disk_rel and disk_rel != snap_norm:
+                    raise BoundaryViolation(f"refusing to rollback across differently-cased path on disk: {snap_norm!r}")
                 st_cur = os.lstat(path)
                 if not stat.S_ISREG(st_cur.st_mode) or st_cur.st_nlink != 1:
                     raise BoundaryViolation(f"refusing to rollback over non-regular or hardlinked target: {snapshot.relative_path!r}")

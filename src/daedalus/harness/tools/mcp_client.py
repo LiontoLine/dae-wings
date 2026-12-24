@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -44,6 +45,8 @@ class StdioMcpTransport:
     """Newline-delimited JSON-RPC 2.0 client over a bounded child subprocess (POSIX & Windows pipe safe)."""
 
     _MAX_RESPONSE_BYTES = 1_000_000
+    _MAX_RX_QUEUE_ITEMS = 256
+    _MAX_RX_QUEUE_BYTES = 4 * 1024 * 1024
 
     def __init__(
         self,
@@ -52,12 +55,16 @@ class StdioMcpTransport:
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
         timeout_sec: float = 15.0,
+        max_rx_items: int | None = None,
+        max_rx_bytes: int | None = None,
     ) -> None:
         if not command:
             raise McpError("stdio MCP server requires a non-empty command")
         self.command = list(command)
         self.cwd = cwd
         self.timeout_sec = max(0.5, float(timeout_sec))
+        self._max_rx_items = max(1, min(int(max_rx_items or self._MAX_RX_QUEUE_ITEMS), self._MAX_RX_QUEUE_ITEMS))
+        self._max_rx_bytes = max(1024, min(int(max_rx_bytes or self._MAX_RX_QUEUE_BYTES), self._MAX_RX_QUEUE_BYTES))
         self._next_id = 0
         # Pass only a minimal clean environment unless explicitly supplemented.
         safe_env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "COMSPEC") if k in os.environ}
@@ -66,7 +73,11 @@ class StdioMcpTransport:
         self._io_lock = threading.Lock()
         self._close_lock = threading.Lock()
         self._closed = False
-        self._rx_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._saturated = False
+        self._rx_cond = threading.Condition()
+        self._rx_buf: deque[bytes] = deque()
+        self._rx_bytes = 0
+        self._rx_terminal: tuple[str, Any] | None = None
         self._tx_queue: queue.Queue[tuple[bytes, threading.Event, list[BaseException]] | None] = queue.Queue()
         self._owns_session = os.name == "posix"
         try:
@@ -107,10 +118,56 @@ class StdioMcpTransport:
         self._reader_thread.start()
         self._writer_thread.start()
 
+    @property
+    def is_alive(self) -> bool:
+        return (
+            not self._closed
+            and not self._saturated
+            and self._rx_terminal is None
+            and self._proc.poll() is None
+        )
+
+    def _set_rx_terminal(self, kind: str, payload: Any = None, *, clear_buffer: bool = False) -> None:
+        with self._rx_cond:
+            if clear_buffer:
+                self._rx_buf.clear()
+                self._rx_bytes = 0
+            if self._rx_terminal is None or kind == "closed":
+                self._rx_terminal = (kind, payload)
+            self._rx_cond.notify_all()
+
+    def _enqueue_rx_line(self, line_bytes: bytes) -> bool:
+        with self._rx_cond:
+            if self._closed or self._rx_terminal is not None:
+                return False
+            next_items = len(self._rx_buf) + 1
+            next_bytes = self._rx_bytes + len(line_bytes)
+            if next_items > self._max_rx_items or next_bytes > self._max_rx_bytes:
+                # Fail closed on saturation: drop unread flood immediately to cap host RAM,
+                # mark transport saturated, and let the reader abort the child subprocess.
+                self._saturated = True
+                self._rx_buf.clear()
+                self._rx_bytes = 0
+                self._rx_terminal = ("overflow", "stdio MCP receive buffer limit exceeded")
+                self._rx_cond.notify_all()
+                return False
+            self._rx_buf.append(line_bytes)
+            self._rx_bytes = next_bytes
+            self._rx_cond.notify_all()
+            return True
+
+    def _abort_unhealthy_child(self) -> None:
+        with suppress(Exception):
+            _terminate(self._proc)
+        for pipe in (self._proc.stdout, self._proc.stdin):
+            if pipe is not None:
+                with suppress(OSError, ValueError):
+                    pipe.close()
+
     def _stdout_reader_loop(self) -> None:
         pipe = self._proc.stdout
         if pipe is None:
-            self._rx_queue.put(("eof", None))
+            self._set_rx_terminal("eof")
             return
         buf = bytearray()
         try:
@@ -118,9 +175,16 @@ class StdioMcpTransport:
                 chunk = pipe.read(65536)
                 if not chunk:
                     if buf:
-                        self._rx_queue.put(("line", bytes(buf)))
+                        if len(buf) > self._MAX_RESPONSE_BYTES:
+                            self._set_rx_terminal("oversize", clear_buffer=True)
+                            self._abort_unhealthy_child()
+                            return
+                        if not self._enqueue_rx_line(bytes(buf)):
+                            if self._saturated:
+                                self._abort_unhealthy_child()
+                            return
                         buf.clear()
-                    self._rx_queue.put(("eof", None))
+                    self._set_rx_terminal("eof")
                     return
                 buf.extend(chunk)
                 while True:
@@ -130,17 +194,22 @@ class StdioMcpTransport:
                     line_bytes = bytes(buf[: nl + 1])
                     del buf[: nl + 1]
                     if len(line_bytes) > self._MAX_RESPONSE_BYTES:
-                        self._rx_queue.put(("oversize", None))
+                        self._set_rx_terminal("oversize", clear_buffer=True)
+                        self._abort_unhealthy_child()
                         return
-                    self._rx_queue.put(("line", line_bytes))
+                    if not self._enqueue_rx_line(line_bytes):
+                        if self._saturated:
+                            self._abort_unhealthy_child()
+                        return
                 if len(buf) > self._MAX_RESPONSE_BYTES:
-                    self._rx_queue.put(("oversize", None))
+                    self._set_rx_terminal("oversize", clear_buffer=True)
+                    self._abort_unhealthy_child()
                     return
         except (OSError, ValueError) as err:
             if self._closed:
-                self._rx_queue.put(("closed", None))
-            else:
-                self._rx_queue.put(("error", str(err)))
+                self._set_rx_terminal("closed", clear_buffer=True)
+            elif not self._saturated:
+                self._set_rx_terminal("error", str(err))
 
     def _stdin_writer_loop(self) -> None:
         pipe = self._proc.stdin
@@ -150,7 +219,7 @@ class StdioMcpTransport:
                 return
             wire, done_evt, err_box = item
             try:
-                if self._closed or pipe is None:
+                if self._closed or self._saturated or pipe is None:
                     err_box.append(McpError("stdio MCP transport closed"))
                 else:
                     view = memoryview(wire)
@@ -169,27 +238,33 @@ class StdioMcpTransport:
     def _remaining(self, deadline: float) -> float:
         if self._closed:
             raise McpError("stdio MCP transport closed")
+        if self._saturated:
+            raise McpError("stdio MCP receive buffer limit exceeded")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise McpError(f"stdio MCP request timed out after {self.timeout_sec}s")
         return remaining
 
     def _read_line_with_timeout(self, deadline: float) -> str:
-        while True:
-            remaining = self._remaining(deadline)
-            try:
-                kind, payload = self._rx_queue.get(timeout=min(remaining, 0.25))
-            except queue.Empty:
-                continue
-            if kind == "line":
-                return bytes(payload).decode("utf-8", errors="replace")
-            if kind == "closed":
-                raise McpError("stdio MCP transport closed")
-            if kind == "oversize":
-                raise McpError("stdio MCP response exceeded limit")
-            if kind == "eof":
-                raise McpError("stdio MCP server closed stdout unexpectedly")
-            raise McpError(f"stdio MCP read failed: {payload}")
+        with self._rx_cond:
+            while True:
+                if self._rx_buf:
+                    line_bytes = self._rx_buf.popleft()
+                    self._rx_bytes = max(0, self._rx_bytes - len(line_bytes))
+                    return line_bytes.decode("utf-8", errors="replace")
+                if self._rx_terminal is not None:
+                    kind, payload = self._rx_terminal
+                    if kind == "closed":
+                        raise McpError("stdio MCP transport closed")
+                    if kind == "overflow":
+                        raise McpError(str(payload or "stdio MCP receive buffer limit exceeded"))
+                    if kind == "oversize":
+                        raise McpError("stdio MCP response exceeded limit")
+                    if kind == "eof":
+                        raise McpError("stdio MCP server closed stdout unexpectedly")
+                    raise McpError(f"stdio MCP read failed: {payload}")
+                remaining = self._remaining(deadline)
+                self._rx_cond.wait(timeout=min(remaining, 0.25))
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._io_lock:
@@ -198,6 +273,8 @@ class StdioMcpTransport:
     def _request(self, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
         if self._closed:
             raise McpError("stdio MCP transport closed")
+        if self._saturated:
+            raise McpError("stdio MCP receive buffer limit exceeded")
         if self._proc.poll() is not None:
             raise McpError(f"stdio MCP server already exited with code {self._proc.returncode}")
         self._next_id += 1
@@ -241,7 +318,7 @@ class StdioMcpTransport:
                 return
             self._closed = True
             self._tx_queue.put(None)
-            self._rx_queue.put(("closed", None))
+            self._set_rx_terminal("closed", clear_buffer=True)
             try:
                 _terminate(self._proc)
             finally:
@@ -250,8 +327,8 @@ class StdioMcpTransport:
                         if pipe is not None:
                             with suppress(OSError, ValueError):
                                 pipe.close()
-                self._reader_thread.join(timeout=0.5)
-                self._writer_thread.join(timeout=0.5)
+                self._reader_thread.join(timeout=1.0)
+                self._writer_thread.join(timeout=1.0)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):

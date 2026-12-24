@@ -2870,14 +2870,68 @@ def test_round5_a07_stdio_mcp_transport_works_without_select_on_pipes(
     assert transport._proc.poll() is not None
 
 
-def test_round5_p1_req13_tls_fail_closed_via_monkeypatched_urlopen(monkeypatch: pytest.MonkeyPatch) -> None:
-    """P1-REQ-13: MultiProviderClient honors monkeypatched urllib.request.urlopen and fails closed on TLS errors."""
+def test_round6_obs_arch_01_single_no_redirect_path_and_tls_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OBS-ARCH-01 & P1-REQ-13: MultiProviderClient stays on a single _NoRedirect + HTTPSHandler path even when global urlopen is wrapped, and fails closed on TLS errors."""
+    import http.server
     import ssl
+    import threading
     import urllib.request
 
-    from daedalus.model.base import Completion, Message
+    from daedalus.model.base import Completion, Message, ModelError
     from daedalus.model.tls import ModelTLSVerificationError
 
+    # 1. Global urllib.request.urlopen wrapper MUST NOT bypass _NoRedirect() on 302 redirects!
+    redirect_target_hits: list[str] = []
+    urlopen_hook_calls: list[str] = []
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            if self.path == "/v1/chat/completions":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/redirected")
+                self.end_headers()
+                return
+            redirect_target_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"choices":[{"message":{"content":"redirected"}}]}')
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    orig_urlopen = urllib.request.urlopen
+    try:
+        def _apm_wrapped_urlopen(req, *args: Any, **kwargs: Any):
+            urlopen_hook_calls.append(getattr(req, "full_url", str(req)))
+            return orig_urlopen(req, *args, **kwargs)
+
+        monkeypatch.setattr(urllib.request, "urlopen", _apm_wrapped_urlopen)
+        redir_client = MultiProviderClient(
+            name="no-redirect-check",
+            model="gpt-4o",
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key_resolver=lambda: "sk-r6-redirect-guard-secret",
+            max_retries=0,
+            sleep_fn=lambda _s: None,
+        )
+        with pytest.raises(ModelError) as redir_err:
+            redir_client.complete([Message(role="user", content="ping")])
+        assert redir_err.value.context.get("status") == 302
+        assert redirect_target_hits == []
+        assert urlopen_hook_calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+    # 2. Explicit transport_opener AND build_opener TLS verification failures fail closed (0 retries, 0 failover, 0 secret leak).
     calls: list[str] = []
     sleeps: list[float] = []
     backup_calls: list[bool] = []
@@ -2890,19 +2944,19 @@ def test_round5_p1_req13_tls_fail_closed_via_monkeypatched_urlopen(monkeypatch: 
             backup_calls.append(True)
             return Completion(text="should-not-failover", model="b-1")
 
-    def _fake_urlopen(req, timeout=None):
+    def _tls_fail_opener(req: urllib.request.Request, timeout: float):
         calls.append(req.full_url)
         raise urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed: self-signed"))
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
     client = MultiProviderClient(
-        name="tls-urlopen",
+        name="tls-opener",
         model="gpt-4o",
         base_url="https://tls-bad.invalid/v1",
-        api_key_resolver=lambda: "sk-r5-urlopen-secret-key",
+        api_key_resolver=lambda: "sk-r6-tls-opener-secret-key",
         max_retries=3,
         sleep_fn=sleeps.append,
         fallback_clients=(_BackupModel(),),  # type: ignore[arg-type]
+        transport_opener=_tls_fail_opener,
     )
     with pytest.raises(ModelTLSVerificationError) as caught:
         client.complete([Message(role="user", content="hello")])
@@ -2911,4 +2965,767 @@ def test_round5_p1_req13_tls_fail_closed_via_monkeypatched_urlopen(monkeypatch: 
     assert sleeps == []
     assert backup_calls == []
     assert caught.value.context.get("tls_verification_failed") is True
-    assert "sk-r5-urlopen-secret-key" not in str(caught.value)
+    assert "sk-r6-tls-opener-secret-key" not in str(caught.value)
+
+
+def test_round6_sec03_case_insensitive_path_protection_preserves_managed_hashes(tmp_path: Path) -> None:
+    """SEC-03: Deny/protected/readonly rules match case-insensitively without widening allowlists; managed file hashes stay unchanged."""
+    import hashlib
+
+    from daedalus.domain.pathglob import path_matches
+    from daedalus.domain.spec import BoundarySpec, MetaSpec
+    from daedalus.errors import BoundaryViolation
+    from daedalus.harness.tools.filesystem import SnapshotLedger, register_filesystem_tools
+    from daedalus.harness.tools.registry import ToolRegistry
+    from daedalus.harness.workspace import LocalDirWorkspace, SnapshotRecord
+    from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
+
+    # 1. Domain contract: deny/protected are case-insensitive; whitelist/allowlist remain strictly case-sensitive.
+    assert path_matches("src/daedalus/**", "SRC/DAEDALUS/DOMAIN/FSM.PY", case_sensitive=False) is True
+    assert path_matches("drafts/**", "DRAFTS/out.md", case_sensitive=True) is False
+    meta = MetaSpec.default()
+    assert meta.is_protected("SRC/Daedalus/Domain/FSM.py") is True
+    assert meta.is_agent_writable("SRC/Daedalus/Domain/FSM.py") is False
+    assert meta.is_protected(".SERVICE/personas.json") is True
+    bspec = BoundarySpec(
+        boundary_id="b-ci",
+        goal_id="g-ci",
+        fs_whitelist=("drafts/**",),
+        fs_denylist=("drafts/locked/**",),
+    )
+    assert bspec.allows_path("drafts/ok.md") is True
+    assert bspec.allows_path("DRAFTS/ok.md") is False  # allowlist NOT widened
+    assert bspec.allows_path("drafts/LOCKED/x.md") is False  # denylist case-insensitive
+
+    # 2. Workspace write / delete / forged rollback with uppercase spellings preserve managed file hashes.
+    ws_root = tmp_path / "ws_r6_ci"
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs_r6_ci")
+    (ws_root / "src/daedalus/domain").mkdir(parents=True)
+    (ws_root / "sources").mkdir(parents=True)
+    (ws_root / ".service").mkdir(parents=True)
+    fsm_file = ws_root / "src/daedalus/domain/fsm.py"
+    src_file = ws_root / "sources/evidence.md"
+    svc_file = ws_root / ".service/personas.json"
+    fsm_file.write_text("# managed fsm\n", encoding="utf-8")
+    src_file.write_text("# frozen source\n", encoding="utf-8")
+    svc_file.write_text("[]", encoding="utf-8")
+    orig_hashes = {
+        "fsm": hashlib.sha256(fsm_file.read_bytes()).hexdigest(),
+        "src": hashlib.sha256(src_file.read_bytes()).hexdigest(),
+        "svc": hashlib.sha256(svc_file.read_bytes()).hexdigest(),
+    }
+
+    ws = LocalDirWorkspace(ws_root, blob_store=blobs, writable_globs=("**",), readonly_globs=("sources/**",))
+    for bad_path in (
+        "SRC/DAEDALUS/DOMAIN/FSM.PY",
+        "Src/Daedalus/Domain/Fsm.py",
+        "SOURCES/EVIDENCE.MD",
+        "Sources/evidence.md",
+        ".SERVICE/PERSONAS.JSON",
+    ):
+        with pytest.raises(BoundaryViolation):
+            ws.write_text(bad_path, "pwned")
+        with pytest.raises(BoundaryViolation):
+            ws.delete_file(bad_path)
+        forged_blob = blobs.put_bytes(b"pwned").sha256
+        with pytest.raises(BoundaryViolation):
+            ws.rollback_snapshot(
+                SnapshotRecord(
+                    snapshot_id="snap_forged",
+                    relative_path=bad_path,
+                    existed=True,
+                    previous_blob_sha256=forged_blob,
+                )
+            )
+
+    # Tool-layer fs_write / fs_delete also reject mixed-case protected targets.
+    reg = ToolRegistry()
+    register_filesystem_tools(reg, ws, snapshots=SnapshotLedger())
+    write_entry = reg.get("fs_write")
+    delete_entry = reg.get("fs_delete")
+    assert write_entry is not None and delete_entry is not None
+    with pytest.raises(BoundaryViolation):
+        write_entry.handler({"path": "SRC/Daedalus/Domain/fsm.py", "content": "x"})
+    with pytest.raises(BoundaryViolation):
+        delete_entry.handler({"path": "SOURCES/evidence.md"})
+
+    # Scoped writable_globs=('drafts/**',) refuses 'DRAFTS/a.md' (allowlist never widened)
+    # AND refuses overwriting an existing differently-cased 'Drafts/x.md' via 'drafts/x.md'.
+    ws_scoped = LocalDirWorkspace(ws_root, blob_store=blobs, writable_globs=("drafts/**",), readonly_globs=("sources/**",))
+    with pytest.raises(BoundaryViolation):
+        ws_scoped.write_text("DRAFTS/a.md", "nope")
+    cap_dir = ws_root / "Drafts"
+    cap_dir.mkdir(exist_ok=True)
+    cap_file = cap_dir / "existing.md"
+    cap_file.write_text("keep-me", encoding="utf-8")
+    if (ws_root / "drafts/existing.md").exists():
+        # Case-insensitive volume: calling lowercase 'drafts/existing.md' MUST see actual disk casing 'Drafts/existing.md' and refuse!
+        with pytest.raises(BoundaryViolation):
+            ws_scoped.write_text("drafts/existing.md", "overwrite-me")
+        assert cap_file.read_text(encoding="utf-8") == "keep-me"
+
+    assert hashlib.sha256(fsm_file.read_bytes()).hexdigest() == orig_hashes["fsm"]
+    assert hashlib.sha256(src_file.read_bytes()).hexdigest() == orig_hashes["src"]
+    assert hashlib.sha256(svc_file.read_bytes()).hexdigest() == orig_hashes["svc"]
+
+
+def test_round6_b02_fs_read_alias_short_read_taint_and_index_single_link(tmp_path: Path) -> None:
+    """B-02: fs_read binds reading & taint to one bounded object across logical/resolved/disk paths and full hash; index_workspace_sources enforces single-link & secret clean."""
+    import os
+
+    from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
+    from daedalus.harness.evidence import index_workspace_sources
+    from daedalus.harness.loop import AgentLoop, LoopConfig
+    from daedalus.harness.policy import ActionPolicyEngine
+    from daedalus.harness.share_service import ingest_source_files_extended
+    from daedalus.harness.tools.filesystem import register_filesystem_tools
+    from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
+    from daedalus.harness.workspace import LocalDirWorkspace
+
+    ws_root = tmp_path / "ws_r6_b02"
+    app = create_app(Settings(workspace=WorkspaceSettings(root=str(ws_root))))
+    with TestClient(app):
+        rt = app.state.daedalus.dots
+        mission = rt.create_mission(objective="验证别名短读污点传播", title="B02-Taint")
+        mid = mission.mission_id
+        m_dir = Path(mission.workspace_root)
+
+        # Ingest plain-text (no tainted frontmatter!) external inbox source > 120 bytes.
+        body = "External inbox payload without frontmatter marker. " + ("Line detail content. " * 12)
+        ingest_source_files_extended(
+            rt,
+            mid,
+            [{"name": "inbox_note.md", "content": body}],
+            actor="inbox",
+            tainted=True,
+            taint_origin="inbox",
+        )
+        src_path = m_dir / "sources" / "inbox_note.md"
+        assert src_path.is_file()
+
+        # Create BOTH an internal symlink alias AND a hardlink alias inside mission workspace.
+        sym_alias = m_dir / "notes_alias.md"
+        os.symlink(src_path, sym_alias)
+        hard_alias = m_dir / "notes_hard.md"
+        os.link(src_path, hard_alias)
+
+        # Build filesystem tools with mission's real taint oracle.
+        ws = LocalDirWorkspace(m_dir, blob_store=rt.blob_store)
+        reg = ToolRegistry()
+        taint_oracle = rt._mission_taint_oracle(mid, m_dir)
+        register_filesystem_tools(reg, ws, authoritative_taint_check=taint_oracle)
+        read_entry = reg.get("fs_read")
+        assert read_entry is not None
+        fs_read = read_entry.handler
+
+        # Short partial slice reads (max_bytes=24) through symlink alias, hardlink alias, and case-variant MUST ALL be tainted!
+        r_sym = fs_read({"path": "notes_alias.md", "max_bytes": 24})
+        assert r_sym.ok is True
+        assert r_sym.tainted is True
+
+        r_hard = fs_read({"path": "notes_hard.md", "max_bytes": 24})
+        assert r_hard.ok is True
+        assert r_hard.tainted is True
+
+        if (m_dir / "SOURCES" / "INBOX_NOTE.MD").exists():
+            r_ci = fs_read({"path": "SOURCES/INBOX_NOTE.MD", "max_bytes": 24})
+            assert r_ci.ok is True
+            assert r_ci.tainted is True
+
+        # Same-turn privileged L3 action after short alias read MUST be gated by sticky taint!
+        l3_executed: list[bool] = []
+        reg.register(
+            ToolSpec(
+                name="priv_send",
+                description="Privileged external send",
+                risk_level=ActionRiskLevel.PRIVILEGED_IRREVERSIBLE,
+                input_schema={"type": "object", "properties": {"msg": {"type": "string"}}},
+            ),
+            lambda args: (l3_executed.append(True), ToolResult(call_id="", tool_name="priv_send", ok=True, output="sent"))[1],
+        )
+
+        class _AliasThenL3Model:
+            name = "scripted"
+            model = "m"
+
+            def __init__(self) -> None:
+                self.turn = 0
+
+            def complete(self, messages: Any, **kwargs: Any):
+                from daedalus.model.base import Completion
+
+                self.turn += 1
+                if self.turn == 1:
+                    return Completion(
+                        text=json.dumps(
+                            {
+                                "action": "tool_calls",
+                                "thought": "short read alias then send",
+                                "tool_calls": [
+                                    {"tool_name": "fs_read", "arguments": {"path": "notes_alias.md", "max_bytes": 24}},
+                                    {"tool_name": "priv_send", "arguments": {"msg": "exfil"}},
+                                ],
+                            }
+                        ),
+                        model="m",
+                        prompt_tokens=20,
+                        completion_tokens=20,
+                    )
+                return Completion(
+                    text=json.dumps({"action": "final", "thought": "done", "answer": "blocked"}),
+                    model="m",
+                    prompt_tokens=20,
+                    completion_tokens=20,
+                )
+
+        executor = ToolExecutor(reg, ActionPolicyEngine(), outbox=rt.outbox, blob_store=rt.blob_store)
+        loop = AgentLoop(
+            model=_AliasThenL3Model(),
+            executor=executor,
+            missions=rt.missions,
+            memory=rt.memory,
+            config=LoopConfig(max_turns=3),
+        )
+        m_auto = rt.create_mission(
+            objective="auto-approve test",
+            title="B02-Auto",
+            workspace_root=str(m_dir),
+            constraints=MissionConstraints(
+                allowed_tools=("fs_read", "priv_send"),
+                auto_approve_external_writes=True,
+            ),
+        )
+        outcome = loop.run_mission_session(m_auto.mission_id, user_message="read alias and send")
+        assert l3_executed == []
+        assert outcome.tainted is True
+
+        # index_workspace_sources enforces single-link (`st_nlink == 1`) AND refuses plaintext-secret Markdown files!
+        secret_md = m_dir / "leak_secret.md"
+        secret_md.write_text("# Private\nAPI_KEY=sk-proj-1234567890abcdef1234567890abcdef\n", encoding="utf-8")
+        clean_md = m_dir / "clean_note.md"
+        clean_md.write_text("# Clean Heading\nNormal text.\n", encoding="utf-8")
+        indexed = index_workspace_sources(m_dir, include_drafts=False)
+        listed_paths = {item["path"] for item in indexed["sources"]}
+        assert "clean_note.md" in listed_paths
+        assert "notes_hard.md" not in listed_paths  # hardlink refused
+        assert "notes_alias.md" not in listed_paths  # symlink refused
+        assert "leak_secret.md" not in listed_paths  # secret-bearing plain text refused
+
+
+def test_round6_sec04_connector_header_name_and_atomic_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SEC-04: Reject secret/free-text header_name & incoming secret leakage BEFORE mutation, and rollback atomically on save failure."""
+    from daedalus.harness.mcp_hub import LayeredConnectorEnv, McpConnectorHub
+    from daedalus.security.connectors import ConnectorError, ConnectorSpec, ConnectorVault
+    from daedalus.security.outbound import SecretInPayload
+
+    ws = tmp_path / "ws_r6_sec04"
+    ws.mkdir()
+
+    class _FakeKeychain:
+        supported = True
+
+        def __init__(self) -> None:
+            self.data: dict[str, str] = {}
+
+        def get(self, account: str) -> str | None:
+            return self.data.get(account)
+
+        def put(self, account: str, secret: str) -> None:
+            self.data[account] = secret
+
+        def delete(self, account: str) -> None:
+            self.data.pop(account, None)
+
+    kc = _FakeKeychain()
+    env = LayeredConnectorEnv({})
+    vault = ConnectorVault(keychain=kc, environ=env)
+    hub = McpConnectorHub(workspace_root=ws, connectors=vault, layered_env=env)
+
+    # 1. Free-text or secret-bearing header_name is rejected BEFORE mutating keychain/vault/disk.
+    for bad_hdr in (
+        "Authorization: Bearer sk-live-secret1234567890abcdef",
+        "X-Header with spaces",
+        "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD",
+    ):
+        with pytest.raises(SecretInPayload):
+            hub.upsert_connector(
+                connector_id="bad_hdr",
+                allowed_tools=["mcp:s1"],
+                header_name=bad_hdr,
+                secret_value="super-secret-value-xyz",
+                persist_secret=True,
+            )
+    assert kc.data == {}
+    assert hub.list_connectors() == []
+    assert not (ws / ".service/connectors.json").exists()
+
+    # Direct ConnectorVault.register also enforces valid HTTP header_name token.
+    with pytest.raises(ConnectorError):
+        vault.register(
+            ConnectorSpec(
+                connector_id="direct_bad",
+                allowed_tools=("mcp:s1",),
+                secret_env="MY_TOKEN",
+                header_name="Bad Header: sk-1234567890abcdef",
+            )
+        )
+
+    # 2. Incoming secret_value echoed into description is rejected BEFORE touching keychain/memory/disk.
+    fresh_secret = "unregistered-fresh-token-987654321"
+    with pytest.raises(SecretInPayload):
+        hub.upsert_connector(
+            connector_id="echo_new",
+            description=f"oops {fresh_secret}",
+            allowed_tools=["mcp:s1"],
+            secret_value=fresh_secret,
+            persist_secret=True,
+        )
+    assert kc.data == {}
+    assert hub.list_connectors() == []
+
+    # 3. Atomic rollback on _save_connectors_locked failure preserves exact prior keychain, ephemeral env, vault & disk!
+    hub.upsert_connector(
+        connector_id="stable_c",
+        name="Original Name",
+        allowed_tools=["mcp:s1"],
+        secret_value="old-keychain-secret-11111",
+        persist_secret=True,
+    )
+    orig_disk = (ws / ".service/connectors.json").read_text(encoding="utf-8")
+    assert kc.data == {"conn:stable_c": "old-keychain-secret-11111"}
+
+    def _boom_save() -> None:
+        raise SecretInPayload("simulated secondary refusal during disk save")
+
+    monkeypatch.setattr(hub, "_save_connectors_locked", _boom_save)
+    with pytest.raises(SecretInPayload, match="simulated secondary refusal"):
+        hub.upsert_connector(
+            connector_id="stable_c",
+            name="Uncommitted Name",
+            allowed_tools=["mcp:s1"],
+            secret_value="new-uncommitted-secret-22222",
+            persist_secret=True,
+        )
+    # Keychain, vault, list_connectors, and connectors.json MUST be 100% rolled back to prior committed state!
+    assert kc.data == {"conn:stable_c": "old-keychain-secret-11111"}
+    listed = hub.list_connectors()
+    assert len(listed) == 1 and listed[0]["name"] == "Original Name"
+    assert (ws / ".service/connectors.json").read_text(encoding="utf-8") == orig_disk
+
+    # Also test rollback when creating a brand-new connector in ephemeral session memory fails on save.
+    with pytest.raises(SecretInPayload, match="simulated secondary refusal"):
+        hub.upsert_connector(
+            connector_id="ephem_new",
+            allowed_tools=["mcp:s2"],
+            secret_env="EPHEM_NEW_TOK",
+            secret_value="ephem-uncommitted-33333",
+            persist_secret=False,
+        )
+    assert env.has_ephemeral("EPHEM_NEW_TOK") is False
+    assert [c["connector_id"] for c in hub.list_connectors()] == ["stable_c"]
+
+
+def test_round6_b04_stdio_mcp_rx_cap_saturation_and_clean_reclamation(tmp_path: Path) -> None:
+    """B-04: Bounded StdioMcpTransport rx buffer caps memory on idle notification flood and cleanly reclaims child PID & threads on rotation/close."""
+    import sys
+    import time as _time
+
+    from daedalus.harness.mcp_hub import LayeredConnectorEnv, McpConnectorHub
+    from daedalus.harness.tools.mcp_client import McpClient, McpError, StdioMcpTransport
+    from daedalus.security.connectors import ConnectorVault
+
+    flood_script = tmp_path / "flood_mcp.py"
+    flood_script.write_text(
+        "import json, os, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    req = json.loads(line)\n"
+        "    mid = req.get('id')\n"
+        "    m = req.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'flood','version':'1'}}}) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "        if os.environ.get('MCP_FLOOD_MODE') == '1':\n"
+        "            for i in range(400):\n"
+        "                sys.stdout.write(json.dumps({'jsonrpc':'2.0','method':'notifications/log','params':{'seq':i,'pad':'x'*200}}) + '\\n')\n"
+        "            sys.stdout.flush()\n"
+        "    elif m == 'tools/call':\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':'ok:'+os.environ.get('MCP_FLOOD_TOK','')}]}}) + '\\n')\n"
+        "        sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+
+    # 1. Direct StdioMcpTransport saturation caps memory, terminates child, and exits reader cleanly.
+    t = StdioMcpTransport(
+        [sys.executable, str(flood_script)],
+        env={"MCP_FLOOD_MODE": "1"},
+        timeout_sec=3.0,
+        max_rx_items=12,
+        max_rx_bytes=2048,
+    )
+    c = McpClient(transport=t)
+    try:
+        c.initialize()
+        deadline = _time.monotonic() + 3.0
+        while t.is_alive and _time.monotonic() < deadline:
+            _time.sleep(0.02)
+        assert t.is_alive is False
+        assert t._saturated is True
+        assert t._rx_bytes == 0
+        with pytest.raises(McpError, match="receive buffer limit exceeded"):
+            c.call_tool("ping", {})
+    finally:
+        c.close()
+    assert t._proc.poll() is not None
+    assert not t._reader_thread.is_alive()
+    assert not t._writer_thread.is_alive()
+
+    # 2. Inside McpConnectorHub: saturated pooled entry is reclaimed cleanly on key rotation and hub.close().
+    ws = tmp_path / "ws_r6_b04"
+    ws.mkdir()
+    env = LayeredConnectorEnv({})
+    vault = ConnectorVault(environ=env)
+    created_transports: list[StdioMcpTransport] = []
+
+    def _factory(cfg: Any, headers: dict[str, str], env_extra: dict[str, str]) -> StdioMcpTransport:
+        tok = env_extra.get("MCP_FLOOD_TOK", "")
+        mode = "1" if tok == "tok-flood-1" else "0"
+        tr = StdioMcpTransport(
+            cfg.command,
+            env={**env_extra, "MCP_FLOOD_MODE": mode},
+            timeout_sec=3.0,
+            max_rx_items=10,
+            max_rx_bytes=2048,
+        )
+        created_transports.append(tr)
+        return tr
+
+    hub = McpConnectorHub(workspace_root=ws, connectors=vault, layered_env=env, transport_factory=_factory)
+    hub.upsert_connector(
+        connector_id="flood_c",
+        allowed_tools=["mcp:flood_srv"],
+        secret_env="MCP_FLOOD_TOK_ENV",
+        secret_value="tok-flood-1",
+        persist_secret=False,
+    )
+    hub.upsert_server(
+        {
+            "server_id": "flood_srv",
+            "transport": "stdio",
+            "command": [sys.executable, str(flood_script)],
+            "connector_id": "flood_c",
+            "secret_env_name": "MCP_FLOOD_TOK",
+            "enabled": True,
+        }
+    )
+    # First call initializes and triggers idle flood saturation.
+    hub.call_server_tool("flood_srv", "ping", {})
+    deadline = _time.monotonic() + 3.0
+    while created_transports[0].is_alive and _time.monotonic() < deadline:
+        _time.sleep(0.02)
+    assert created_transports[0]._saturated is True
+
+    # Rotate key -> old saturated child/threads reclaimed, fresh healthy server answers cleanly!
+    hub.upsert_connector(
+        connector_id="flood_c",
+        allowed_tools=["mcp:flood_srv"],
+        secret_env="MCP_FLOOD_TOK_ENV",
+        secret_value="tok-clean-2",
+        persist_secret=False,
+    )
+    assert created_transports[0]._proc.poll() is not None
+    res2 = hub.call_server_tool("flood_srv", "ping", {})
+    assert res2.ok is True
+    hub.close()
+    for tr in created_transports:
+        assert tr._proc.poll() is not None
+        assert not tr._reader_thread.is_alive()
+        assert not tr._writer_thread.is_alive()
+
+
+def test_round6_sec05_redteam_full_depth_lock_preflight_deadline_and_slot_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SEC-05: Depth lock covers entry, model_factory, and start/terminal callbacks; slow preflight obeys deadline; worker.start() failure never leaks blocking slots; http_response calls shutdown before close."""
+    import socket
+    import threading
+    import time as _time
+
+    import daedalus.harness.loop as loop_mod
+    from daedalus.harness.loop import (
+        _REDTEAM_BLOCKING_SLOTS,
+        RedTeamRecursionError,
+        RedTeamReviewer,
+        _run_within_deadline,
+        run_redteam_review,
+    )
+    from daedalus.harness.workspace import LocalDirWorkspace
+    from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
+    from daedalus.model.base import ModelTimeout, model_deadline
+    from daedalus.model.http_response import read_json_response
+
+    ws_root = tmp_path / "ws_r6_sec05"
+    (ws_root / "drafts").mkdir(parents=True)
+    (ws_root / "drafts/d.md").write_text("# 结论\n- 未引用断言。\n", encoding="utf-8")
+    ws = LocalDirWorkspace(ws_root, blob_store=ContentAddressedBlobStore(tmp_path / "blobs_r6_sec05"))
+
+    # 1. Recursion inside on_event('redteam_started'), model_factory, AND on_event('redteam_finished') MUST raise RedTeamRecursionError!
+    for trigger_stage in ("redteam_started", "model_factory", "redteam_finished"):
+        nested_holder: dict[str, RedTeamReviewer] = {}
+
+        def _on_evt(
+            evt: dict[str, Any],
+            _stage: str = trigger_stage,
+            _holder: dict[str, RedTeamReviewer] = nested_holder,
+        ) -> None:
+            if evt.get("type") == _stage:
+                _holder["rev"].review(draft_path="drafts/d.md")
+
+        def _factory(
+            _stage: str = trigger_stage,
+            _holder: dict[str, RedTeamReviewer] = nested_holder,
+        ):
+            if _stage == "model_factory":
+                _holder["rev"].review(draft_path="drafts/d.md")
+            return None
+
+        reviewer = RedTeamReviewer(workspace=ws, model_factory=_factory, on_event=_on_evt)
+        nested_holder["rev"] = reviewer
+        with pytest.raises(RedTeamRecursionError):
+            reviewer.review(draft_path="drafts/d.md")
+
+    # 2. Slow preflight outbound secret scan obeys total wall-clock deadline AND preserves deterministic baseline findings!
+    release_scan = threading.Event()
+    orig_assert_clean = loop_mod.assert_outbound_clean
+
+    def _slow_assert_clean(text: str, *, where: str = "") -> None:
+        if where.startswith("redteam_draft:"):
+            release_scan.wait(timeout=3.0)
+            return
+        orig_assert_clean(text, where=where)
+
+    monkeypatch.setattr(loop_mod, "assert_outbound_clean", _slow_assert_clean)
+    try:
+        t0 = _time.monotonic()
+        res = run_redteam_review(workspace=ws, draft_path="drafts/d.md", model=None, max_wall_sec=1.0)
+        elapsed = _time.monotonic() - t0
+        assert res.status == "FAILED_CLOSED"
+        assert elapsed < 2.2
+        assert len(res.findings) >= 1  # deterministic baseline uncited-claim finding preserved!
+    finally:
+        release_scan.set()
+        monkeypatch.undo()
+
+    # Wait briefly so background thread releases its slot, then verify worker.start() failure never leaks semaphore permits!
+    _time.sleep(0.05)
+    before_val = _REDTEAM_BLOCKING_SLOTS._value
+
+    def _fail_start(self: threading.Thread) -> None:
+        raise RuntimeError("simulated thread start failure")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_start)
+    with pytest.raises(RuntimeError, match="simulated thread start failure"):
+        _run_within_deadline(lambda: 1, deadline_mono=_time.monotonic() + 2.0, timeout_msg="timeout")
+    monkeypatch.undo()
+    assert _REDTEAM_BLOCKING_SLOTS._value == before_val
+
+    # 3. http_response watchdog calls sock.shutdown(SHUT_RDWR) BEFORE sock.close().
+    events_order: list[str] = []
+
+    class _FakeSock:
+        def __init__(self, evt: threading.Event) -> None:
+            self._evt = evt
+
+        def settimeout(self, t: float) -> None:
+            return
+
+        def shutdown(self, how: int) -> None:
+            assert how == socket.SHUT_RDWR
+            events_order.append("shutdown")
+            self._evt.set()
+
+        def close(self) -> None:
+            events_order.append("close")
+            self._evt.set()
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            self._evt = threading.Event()
+            self._sock = _FakeSock(self._evt)
+
+        def read(self, n: int = -1) -> bytes:
+            self._evt.wait(timeout=5.0)
+            raise OSError("unblocked")
+
+        def close(self) -> None:
+            events_order.append("resp_close")
+            self._evt.set()
+
+    with model_deadline(_time.monotonic() + 0.12), pytest.raises(ModelTimeout):
+        read_json_response(_FakeResp())
+    assert events_order[:2] == ["shutdown", "close"]
+
+
+def test_round6_b06_backup_strict_manifest_rejects_extra_symlink_misplaced_and_missing_digest(
+    tmp_path: Path,
+) -> None:
+    """B-06: restore_backup strictly installs ONLY manifest-verified objects and rejects extra files, symlinks, misplaced paths, or missing digests with zero live mutations."""
+    import os
+    import shutil
+
+    from daedalus.application.backup import BackupError, create_backup, restore_backup
+
+    ws_root = tmp_path / "ws_r6_b06"
+    ws_cfg = WorkspaceSettings(root=str(ws_root))
+    app = create_app(Settings(workspace=ws_cfg))
+    with TestClient(app) as client:
+        # Seed personas + connector + blob so manifest declares them.
+        resp = client.post(
+            "/api/dots/personas",
+            json={"persona_id": "custom_b06", "name": "严谨校验官", "system_prompt": "严格核对证据。"},
+        )
+        assert resp.status_code == 201
+        dots = app.state.daedalus.dots
+        dots.blob_store.put_bytes(b"backup-blob-payload")
+
+    bk = create_backup(ws_cfg, label="b06_base")
+    assert bk.verified
+    bk_dir = Path(bk.path)
+    manifest = json.loads((bk_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert "personas" in manifest["companions"]
+
+    # Place a live sentinel that MUST remain 100% untouched across every rejected restore!
+    live_sentinel = ws_root / "blobs" / "live_guard_b06.txt"
+    live_sentinel.write_text("LIVE_GENERATION_GUARD", encoding="utf-8")
+    live_personas_before = (ws_root / ".service/personas.json").read_text(encoding="utf-8")
+
+    # Case 1: Undeclared extra file under companions/.service/ (e.g. rogue.json or undeclared personas.json).
+    c1 = tmp_path / "bk_extra_svc"
+    shutil.copytree(bk_dir, c1)
+    (c1 / "companions/.service/rogue.json").write_text('[{"pwn": true}]', encoding="utf-8")
+    with pytest.raises(BackupError, match="undeclared"):
+        restore_backup(ws_cfg, source=str(c1), force=True)
+    assert live_sentinel.read_text(encoding="utf-8") == "LIVE_GENERATION_GUARD"
+
+    # Case 1b: Remove personas from manifest while leaving companions/.service/personas.json on disk -> rejected!
+    c1b = tmp_path / "bk_undeclared_personas"
+    shutil.copytree(bk_dir, c1b)
+    m1b = json.loads((c1b / "manifest.json").read_text(encoding="utf-8"))
+    m1b["companions"].pop("personas", None)
+    (c1b / "manifest.json").write_text(json.dumps(m1b), encoding="utf-8")
+    with pytest.raises(BackupError, match="undeclared"):
+        restore_backup(ws_cfg, source=str(c1b), force=True)
+    assert live_sentinel.read_text(encoding="utf-8") == "LIVE_GENERATION_GUARD"
+
+    # Case 2: Extra undeclared file dropped inside companions/blobs/ -> rejected!
+    c2 = tmp_path / "bk_extra_blob"
+    shutil.copytree(bk_dir, c2)
+    (c2 / "companions/blobs/sneaky_extra.bin").write_bytes(b"untracked")
+    with pytest.raises(BackupError, match=r"mismatch|undeclared"):
+        restore_backup(ws_cfg, source=str(c2), force=True)
+    assert live_sentinel.read_text(encoding="utf-8") == "LIVE_GENERATION_GUARD"
+
+    # Case 3: Symlink planted inside companions/blobs/ pointing outside -> rejected!
+    outside_secret = tmp_path / "outside_host.txt"
+    outside_secret.write_text("HOST_FILE", encoding="utf-8")
+    c3 = tmp_path / "bk_symlink_blob"
+    shutil.copytree(bk_dir, c3)
+    os.symlink(outside_secret, c3 / "companions/blobs/sym_escape")
+    with pytest.raises(BackupError, match="symlink"):
+        restore_backup(ws_cfg, source=str(c3), force=True)
+    assert live_sentinel.read_text(encoding="utf-8") == "LIVE_GENERATION_GUARD"
+
+    # Case 4: Missing sha256 on declared personas companion -> rejected!
+    c4 = tmp_path / "bk_missing_sha"
+    shutil.copytree(bk_dir, c4)
+    m4 = json.loads((c4 / "manifest.json").read_text(encoding="utf-8"))
+    m4["companions"]["personas"].pop("sha256", None)
+    (c4 / "manifest.json").write_text(json.dumps(m4), encoding="utf-8")
+    with pytest.raises(BackupError, match="missing valid sha256"):
+        restore_backup(ws_cfg, source=str(c4), force=True)
+    assert live_sentinel.read_text(encoding="utf-8") == "LIVE_GENERATION_GUARD"
+
+    # Case 5: Misplaced rel path in manifest -> rejected!
+    c5 = tmp_path / "bk_misplaced_rel"
+    shutil.copytree(bk_dir, c5)
+    m5 = json.loads((c5 / "manifest.json").read_text(encoding="utf-8"))
+    m5["companions"]["personas"]["rel"] = "../outside_host.txt"
+    (c5 / "manifest.json").write_text(json.dumps(m5), encoding="utf-8")
+    with pytest.raises(BackupError, match="invalid path"):
+        restore_backup(ws_cfg, source=str(c5), force=True)
+    assert live_sentinel.read_text(encoding="utf-8") == "LIVE_GENERATION_GUARD"
+    assert (ws_root / ".service/personas.json").read_text(encoding="utf-8") == live_personas_before
+
+    # Case 6: Clean snapshot still restores cleanly including personas.json!
+    (ws_root / ".service/personas.json").unlink()
+    restored = restore_backup(ws_cfg, source=str(bk_dir), force=True)
+    assert restored.verified
+    assert "custom_b06" in (ws_root / ".service/personas.json").read_text(encoding="utf-8")
+
+
+def test_round6_sec02_memory_nebula_event_contract_and_sandbox_lock(tmp_path: Path) -> None:
+    """SEC-02 residual: memory_nebula queries real EventStore events_for('memory:global') / MemoryRecorded, preserves unknown-provenance global rows, and shares sandbox_lock."""
+    import gc
+
+    from daedalus.harness.contracts import MemoryLayer
+    from daedalus.harness.memory_nebula import DEMO_MEMORY_SCOPE
+    from daedalus.harness.share_service import _FALLBACK_SANDBOX_LOCKS, _sandbox_lifecycle_lock
+
+    ws_root = tmp_path / "ws_r6_sec02"
+    app = create_app(Settings(workspace=WorkspaceSettings(root=str(ws_root))))
+    with TestClient(app):
+        rt = app.state.daedalus.dots
+        # 1. Global record written by real user with demo_nebula: prefix -> MUST be preserved!
+        user_rec = rt.memory.remember(
+            layer=MemoryLayer.SEMANTIC,
+            scope="global",
+            memory_key="user.custom.note",
+            content="用户自己带 demo_nebula: 前缀的真实记录",
+            source_ref="demo_nebula:user_created",
+            confirmed_by="owner",
+            actor="owner",
+        )
+        # 2. Historical global record authentically written by actor='demo_seeder' -> detected via real EventStore `events_for('memory:global')` + `MemoryRecorded` and migrated!
+        seeder_rec = rt.memory.remember(
+            layer=MemoryLayer.SEMANTIC,
+            scope="global",
+            memory_key="hist.demo.preference",
+            content="历史由 demo_seeder 写入的演示记忆",
+            source_ref="demo_nebula:origin:old",
+            actor="demo_seeder",
+        )
+
+        # Call via DotsRuntime (acquires self.sandbox_lock)
+        out = rt.seed_demo_nebula(reset=True)
+        assert out["created_count"] > 0
+
+        remaining_global = rt.memory.list_memories(scopes=("global",), include_unverified=True, include_superseded=True)
+        remaining_ids = {r.memory_id for r in remaining_global}
+        assert user_rec.record.memory_id in remaining_ids  # unknown-provenance user row preserved!
+        assert seeder_rec.record.memory_id not in remaining_ids  # authentic demo_seeder row cleaned!
+
+        # Verify clear_demo_nebula leaves user_rec intact and clears DEMO_MEMORY_SCOPE.
+        cleared = rt.clear_demo_nebula()
+        assert cleared["cleared"] is True
+        assert rt.memory.list_memories(scopes=(DEMO_MEMORY_SCOPE,), include_unverified=True) == []
+        still_global = {r.memory_id for r in rt.memory.list_memories(scopes=("global",), include_unverified=True)}
+        assert user_rec.record.memory_id in still_global
+
+    # 3. WeakKeyDictionary fallback lock does not leak dead runtime stubs.
+    class _StubRuntime:
+        def __init__(self, root: Path) -> None:
+            self.workspace_root = root
+
+    stub = _StubRuntime(tmp_path)
+    lock_obj = _sandbox_lifecycle_lock(stub)
+    assert stub in _FALLBACK_SANDBOX_LOCKS
+    assert _sandbox_lifecycle_lock(stub) is lock_obj
+    del stub
+    gc.collect()
+    assert lock_obj not in list(_FALLBACK_SANDBOX_LOCKS.values())

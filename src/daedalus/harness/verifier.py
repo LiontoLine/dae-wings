@@ -420,11 +420,11 @@ def _resolve_verified_deliverable(root: Path, rel: str) -> tuple[Path | None, st
     if not clean or "\x00" in clean or clean.startswith(("/", "~")) or ".." in clean.split("/"):
         return None, "", f"unsafe claimed file path: {rel!r}"
     norm_in = normalize_path(clean)
-    if not norm_in or matches_any(ALWAYS_DENIED_PATHS, norm_in.casefold()):
+    if not norm_in or matches_any(ALWAYS_DENIED_PATHS, norm_in, case_sensitive=False):
         return None, "", f"claimed file path denied by platform policy: {rel!r}"
     root_abs = root.resolve()
     parts = norm_in.split("/")
-    strict_symlink = parts[0] == "sources"
+    strict_symlink = parts[0].casefold() == "sources"
     cur = root_abs
     for idx, part in enumerate(parts):
         cur = cur / part
@@ -435,7 +435,7 @@ def _resolve_verified_deliverable(root: Path, rel: str) -> tuple[Path | None, st
     if not resolved.is_relative_to(root_abs):
         return None, "", f"claimed file escapes workspace: {rel!r}"
     norm_rel = normalize_path(resolved.relative_to(root_abs).as_posix())
-    if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel.casefold()):
+    if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel, case_sensitive=False):
         return None, "", f"resolved file path denied by platform policy: {norm_rel or rel!r}"
     try:
         st = resolved.lstat()

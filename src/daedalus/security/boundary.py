@@ -132,7 +132,7 @@ class BoundaryGuard:
             path = normalize_path(raw)
             if not path:
                 continue
-            if matches_any(ALWAYS_DENIED_PATHS, path):
+            if matches_any(ALWAYS_DENIED_PATHS, path, case_sensitive=False):
                 violations.append(f"path always denied by the platform policy: {path}")
                 continue
             if self.meta.is_protected(path):

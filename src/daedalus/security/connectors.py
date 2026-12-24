@@ -15,6 +15,7 @@ Security invariants:
 from __future__ import annotations
 
 import os
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -24,6 +25,10 @@ from daedalus.errors import DaedalusError
 from daedalus.infrastructure.keychain import MacOSKeychain, SecureCredentialError
 from daedalus.infrastructure.redact import REDACTED, is_secret_key, redact_text, register_secret_value
 from daedalus.security.egress import check_egress
+from daedalus.security.outbound import scan_text
+
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+_HEADER_PREFIX_RE = re.compile(r"^(?:[A-Za-z0-9._-]{1,24}\s?)?$")
 
 
 class ConnectorError(DaedalusError):
@@ -89,6 +94,12 @@ class ConnectorVault:
             raise ConnectorError(f"connector {cid!r} must declare at least one allowed tool")
         if not spec.secret_env and not spec.keychain_account:
             raise ConnectorError(f"connector {cid!r} must declare secret_env or keychain_account")
+        hdr_name = str(spec.header_name or "").strip()
+        if not _HEADER_NAME_RE.match(hdr_name) or scan_text(hdr_name):
+            raise ConnectorError(f"connector {cid!r} header_name must be a valid non-secret HTTP header token")
+        hdr_prefix = str(spec.header_prefix if spec.header_prefix is not None else "")
+        if not _HEADER_PREFIX_RE.match(hdr_prefix) or scan_text(hdr_prefix):
+            raise ConnectorError(f"connector {cid!r} header_prefix must be a short non-secret auth prefix")
         with self._lock:
             self._connectors[cid] = spec
 

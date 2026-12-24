@@ -193,7 +193,7 @@ def _scan_scoped_subdir(
             rel_parts = tuple(rel.split("/"))
             if any(part in _SKIP_DIR_NAMES or part.startswith(".") for part in rel_parts):
                 continue
-            if matches_any(ALWAYS_DENIED_PATHS, rel):
+            if matches_any(ALWAYS_DENIED_PATHS, rel, case_sensitive=False):
                 continue
             if resolved.suffix.lower() not in _ALLOWED_TEXT_SUFFIXES:
                 continue

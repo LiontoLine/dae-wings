@@ -14,17 +14,24 @@ Supported syntax:
 from __future__ import annotations
 
 import re
+import unicodedata
 
-_CACHE: dict[str, re.Pattern[str]] = {}
+_CACHE: dict[tuple[str, bool], re.Pattern[str]] = {}
 
 
-def _compile(pattern: str) -> re.Pattern[str]:
-    cached = _CACHE.get(pattern)
+def _casefold_norm(value: str) -> str:
+    return unicodedata.normalize("NFC", normalize_path(value)).casefold()
+
+
+def _compile(pattern: str, *, case_sensitive: bool = True) -> re.Pattern[str]:
+    norm_pat = normalize_path(pattern) if case_sensitive else _casefold_norm(pattern)
+    key = (norm_pat, bool(case_sensitive))
+    cached = _CACHE.get(key)
     if cached is not None:
         return cached
 
     out: list[str] = ["^"]
-    segments = pattern.split("/")
+    segments = norm_pat.split("/")
     for index, segment in enumerate(segments):
         last = index == len(segments) - 1
         if segment == "**":
@@ -36,7 +43,7 @@ def _compile(pattern: str) -> re.Pattern[str]:
             out.append("/")
     out.append("$")
     compiled = re.compile("".join(out))
-    _CACHE[pattern] = compiled
+    _CACHE[key] = compiled
     return compiled
 
 
@@ -70,13 +77,14 @@ def normalize_path(path: str) -> str:
     return "/".join(parts)
 
 
-def path_matches(pattern: str, path: str) -> bool:
+def path_matches(pattern: str, path: str, *, case_sensitive: bool = True) -> bool:
     """True when `path` (repo-relative) is covered by `pattern`."""
-    return bool(_compile(normalize_path(pattern)).match(normalize_path(path)))
+    target = normalize_path(path) if case_sensitive else _casefold_norm(path)
+    return bool(_compile(pattern, case_sensitive=case_sensitive).match(target))
 
 
-def matches_any(patterns: list[str] | tuple[str, ...], path: str) -> bool:
-    return any(path_matches(pattern, path) for pattern in patterns)
+def matches_any(patterns: list[str] | tuple[str, ...], path: str, *, case_sensitive: bool = True) -> bool:
+    return any(path_matches(pattern, path, case_sensitive=case_sensitive) for pattern in patterns)
 
 
 def glob_depth(pattern: str) -> int:

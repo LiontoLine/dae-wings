@@ -507,7 +507,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
     if target.is_file():
         norm_leaf = normalize_path(target.name)
-        if not norm_leaf or target.name.startswith(".") or matches_any(ALWAYS_DENIED_PATHS, norm_leaf):
+        if not norm_leaf or target.name.startswith(".") or matches_any(ALWAYS_DENIED_PATHS, norm_leaf, case_sensitive=False):
             raise SourceEvidenceError(f"refusing to ingest hidden or denied file: {args.path!r}")
         if target.suffix.lower() not in _SOURCE_SUFFIXES:
             raise SourceEvidenceError(f"unsupported source file format: {target.suffix!r}")
@@ -529,10 +529,10 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                         continue
                     rel_posix = f"{rel_dir}/{ename}" if rel_dir else ename
                     norm_rel = normalize_path(rel_posix)
-                    if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
+                    if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel, case_sensitive=False):
                         continue
                     if entry.is_dir(follow_symlinks=False):
-                        if matches_any(ALWAYS_DENIED_PATHS, f"{norm_rel}/_"):
+                        if matches_any(ALWAYS_DENIED_PATHS, f"{norm_rel}/_", case_sensitive=False):
                             continue
                         sub_dirs.append((Path(entry.path), norm_rel))
                         continue

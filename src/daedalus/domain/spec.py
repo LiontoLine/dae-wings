@@ -471,7 +471,7 @@ class BoundarySpec:
         normalised = normalize_path(path)
         if not normalised:
             return False
-        if self.fs_denylist and matches_any(self.fs_denylist, normalised):
+        if self.fs_denylist and matches_any(self.fs_denylist, normalised, case_sensitive=False):
             return False
         return matches_any(self.fs_whitelist, normalised)
 
@@ -584,7 +584,7 @@ class MetaSpec:
             raise SpecError("Meta-Spec may not allow control-plane self-modification")
 
     def is_protected(self, path: str) -> bool:
-        return matches_any(self.protected_paths, path)
+        return matches_any(self.protected_paths, path, case_sensitive=False)
 
     def is_agent_writable(self, path: str) -> bool:
         normalised = normalize_path(path)
