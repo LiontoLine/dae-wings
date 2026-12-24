@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from contextlib import suppress
 from http.client import IncompleteRead
 
@@ -12,12 +13,8 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _DEADLINE_CHUNK_BYTES = 16384
 
 
-def _tighten_response_socket_timeout(response, timeout_sec: float) -> None:
-    """Clamp the underlying HTTP response socket timeout to remaining wall-clock budget."""
-    clamped = max(0.05, float(timeout_sec))
-    candidates = [
-        getattr(response, "_sock", None),
-    ]
+def _extract_response_socket(response):
+    candidates = [getattr(response, "_sock", None)]
     fp = getattr(response, "fp", None)
     if fp is not None:
         candidates.append(getattr(fp, "_sock", None))
@@ -25,11 +22,19 @@ def _tighten_response_socket_timeout(response, timeout_sec: float) -> None:
         if raw is not None:
             candidates.append(getattr(raw, "_sock", None))
     for sock in candidates:
-        settimeout = getattr(sock, "settimeout", None)
-        if callable(settimeout):
-            with suppress(OSError, AttributeError, ValueError):
-                settimeout(clamped)
-            return
+        if sock is not None:
+            return sock
+    return None
+
+
+def _tighten_response_socket_timeout(response, timeout_sec: float) -> None:
+    """Clamp the underlying HTTP response socket timeout to remaining wall-clock budget."""
+    clamped = max(0.05, float(timeout_sec))
+    sock = _extract_response_socket(response)
+    settimeout = getattr(sock, "settimeout", None)
+    if callable(settimeout):
+        with suppress(OSError, AttributeError, ValueError):
+            settimeout(clamped)
 
 
 def read_json_response(response):
@@ -47,33 +52,60 @@ def read_json_response(response):
             with suppress(Exception):
                 response.close()
             raise ModelTimeout("模型响应读取已达到剩余墙钟期限")
+        deadline_fired = threading.Event()
+
+        def _force_abort_on_deadline() -> None:
+            deadline_fired.set()
+            sock = _extract_response_socket(response)
+            if sock is not None:
+                with suppress(Exception):
+                    sock.close()
+            with suppress(Exception):
+                response.close()
+
+        watchdog = threading.Timer(max(0.05, rem), _force_abort_on_deadline)
+        watchdog.daemon = True
+        watchdog.start()
         chunks = bytearray()
-        while True:
-            rem = remaining_deadline_sec()
-            if rem is not None and rem <= 0.0:
-                with suppress(Exception):
-                    response.close()
-                raise ModelTimeout("模型响应流式读取已达到剩余墙钟期限")
-            if rem is not None:
-                _tighten_response_socket_timeout(response, rem)
-            to_read = min(_DEADLINE_CHUNK_BYTES, MAX_RESPONSE_BYTES + 1 - len(chunks))
-            try:
-                chunk = response.read(to_read)
-            except TimeoutError:
-                with suppress(Exception):
-                    response.close()
-                raise ModelTimeout("模型响应流式读取超时") from None
-            except IncompleteRead as error:
-                if error.partial:
-                    chunks.extend(error.partial)
-                recovered = True
-                break
-            if not chunk:
-                break
-            chunks.extend(chunk)
-            if len(chunks) > MAX_RESPONSE_BYTES:
-                raise ModelError("model response exceeds the size limit")
-        raw = bytes(chunks)
+        try:
+            while True:
+                rem = remaining_deadline_sec()
+                if deadline_fired.is_set() or (rem is not None and rem <= 0.0):
+                    with suppress(Exception):
+                        response.close()
+                    raise ModelTimeout("模型响应流式读取已达到剩余墙钟期限")
+                if rem is not None:
+                    _tighten_response_socket_timeout(response, rem)
+                to_read = min(_DEADLINE_CHUNK_BYTES, MAX_RESPONSE_BYTES + 1 - len(chunks))
+                try:
+                    chunk = response.read(to_read)
+                except (TimeoutError, OSError, ValueError):
+                    if deadline_fired.is_set() or (remaining_deadline_sec() or 0.0) <= 0.0:
+                        with suppress(Exception):
+                            response.close()
+                        raise ModelTimeout("模型响应流式读取超时") from None
+                    raise
+                except IncompleteRead as error:
+                    if deadline_fired.is_set() or (remaining_deadline_sec() or 0.0) <= 0.0:
+                        with suppress(Exception):
+                            response.close()
+                        raise ModelTimeout("模型响应流式读取超时") from None
+                    if error.partial:
+                        chunks.extend(error.partial)
+                    recovered = True
+                    break
+                if deadline_fired.is_set():
+                    with suppress(Exception):
+                        response.close()
+                    raise ModelTimeout("模型响应流式读取已达到剩余墙钟期限")
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                if len(chunks) > MAX_RESPONSE_BYTES:
+                    raise ModelError("model response exceeds the size limit")
+            raw = bytes(chunks)
+        finally:
+            watchdog.cancel()
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ModelError("model response exceeds the size limit")
     try:

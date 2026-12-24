@@ -13,7 +13,7 @@ from daedalus.domain.pathglob import matches_any, normalize_path
 from daedalus.domain.spec import MetaSpec
 from daedalus.errors import BoundaryViolation
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
-from daedalus.harness.evidence import is_source_tainted, sha256_text
+from daedalus.harness.evidence import assert_source_bytes_clean, is_source_tainted, sha256_text
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.harness.workspace import ExecutionWorkspace, SnapshotRecord, workspace_edit_lock
 from daedalus.infrastructure.fs_atomic import atomic_json
@@ -133,12 +133,22 @@ def register_filesystem_tools(
             raise BoundaryViolation(f"path is protected by Meta-Spec and cannot be modified: {norm}")
         if not meta_spec.is_agent_writable(norm):
             raise BoundaryViolation(f"path is outside Meta-Spec agent-writable scope: {norm}")
+        resolved = workspace.resolve_path(relative_path, for_write=True)
+        try:
+            resolved_rel = normalize_path(resolved.relative_to(workspace.root).as_posix())
+        except ValueError:
+            raise BoundaryViolation(f"resolved path escapes workspace root: {relative_path!r}") from None
+        if meta_spec.is_protected(resolved_rel):
+            raise BoundaryViolation(f"resolved path is protected by Meta-Spec and cannot be modified: {resolved_rel}")
+        if not meta_spec.is_agent_writable(resolved_rel):
+            raise BoundaryViolation(f"resolved path is outside Meta-Spec agent-writable scope: {resolved_rel}")
 
     def _handle_read(args: dict[str, Any]) -> ToolResult:
         path = str(args["path"])
         max_bytes = int(args.get("max_bytes", 128_000))
         norm = normalize_path(path)
         with workspace_edit_lock:
+            resolved = workspace.resolve_path(path, for_write=False)
             content = workspace.read_text(path, max_bytes=max_bytes)
             content_sha = sha256_text(content)
             tainted_source = is_source_tainted(
@@ -155,11 +165,15 @@ def register_filesystem_tools(
                 and norm
                 and not (norm.startswith("drafts/") or norm.startswith("reports/"))
                 and "\x00" not in content
-                and len(content.encode("utf-8")) <= 512_000
                 and not scan_text(content)
             ):
                 with suppress(Exception):
-                    on_source_read(norm, content)
+                    # Archive ONLY untruncated complete files after full format-aware secret scanning (SEC-06).
+                    st_size = resolved.stat().st_size if resolved.is_file() else 0
+                    encoded = content.encode("utf-8")
+                    if 0 < st_size <= min(max_bytes, 512_000) and len(encoded) == st_size:
+                        assert_source_bytes_clean(resolved.name, encoded)
+                        on_source_read(norm, content)
         return ToolResult(call_id="", tool_name="fs_read", ok=True, output=content, tainted=tainted_source)
 
     def _handle_list(args: dict[str, Any]) -> ToolResult:

@@ -635,6 +635,37 @@ def clear_demo_nebula(memory: PersonalMemoryStore, *, actor: str = "owner") -> d
     return {"cleared": True, "removed_count": len(removed_ids), "removed_ids": removed_ids}
 
 
+def _is_verified_legacy_demo_record(
+    rec: MemoryRecord,
+    memory: PersonalMemoryStore,
+    *,
+    referenced_ids: set[str],
+) -> bool:
+    """True ONLY when a pre-v0.7 global row has verifiable demo provenance and no evolution chain."""
+    if rec.scope != "global":
+        return False
+    # Never delete or disturb any record participating in a real cognitive evolution chain.
+    if rec.superseded_by or rec.memory_id in referenced_ids:
+        return False
+    # 1. Exact pre-v0.7 legacy demo migration sentinel (`legacy.demo.*` + `demo_nebula:legacy`).
+    if rec.source_ref == f"{DEMO_SOURCE_PREFIX}legacy" and rec.memory_key.startswith("legacy.demo."):
+        return True
+    # 2. Authoritative EventStore provenance proving the record was emitted by `demo_seeder`.
+    store = getattr(memory, "store", None)
+    if store is not None:
+        try:
+            for evt in store.events_after("memory", 0):
+                if (
+                    evt.event_type == "memory_recorded"
+                    and str(evt.payload.get("memory_id") or "") == rec.memory_id
+                    and str(evt.actor or "") == "demo_seeder"
+                ):
+                    return True
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
 def seed_demo_nebula(
     memory: PersonalMemoryStore,
     *,
@@ -645,36 +676,39 @@ def seed_demo_nebula(
 
     Keeping demo records inside `scope='demo_nebula'` guarantees real conversations
     (which recall only `global` + `mission:<id>`) NEVER absorb synthetic demo facts
-    or preferences.
+    or preferences. Unverified non-demo records are NEVER deleted even if they happen
+    to carry a `demo_nebula:` prefix in `source_ref`.
     """
-    existing_demo = [
-        r
-        for r in memory.list_memories(
-            scopes=(),
-            include_unverified=True,
-            include_tainted=True,
-            include_superseded=True,
-            limit=500,
-        )
-        if r.scope == DEMO_MEMORY_SCOPE or str(r.source_ref or "").startswith(DEMO_SOURCE_PREFIX)
+    existing_demo = memory.list_memories(
+        scopes=(DEMO_MEMORY_SCOPE,),
+        include_unverified=True,
+        include_tainted=True,
+        include_superseded=True,
+        limit=500,
+    )
+    global_rows = memory.list_memories(
+        scopes=("global",),
+        include_unverified=True,
+        include_tainted=True,
+        include_superseded=True,
+        limit=500,
+    )
+    referenced_ids = {r.superseded_by for r in global_rows if r.superseded_by}
+    verified_legacy = [
+        r for r in global_rows if _is_verified_legacy_demo_record(r, memory, referenced_ids=referenced_ids)
     ]
+    for legacy_rec in verified_legacy:
+        memory.forget(legacy_rec.memory_id, actor=actor)
+
     if existing_demo and not reset:
-        # Migrate any legacy global-scoped demo memories into the isolated demo_nebula scope cleanly.
-        if any(r.scope != DEMO_MEMORY_SCOPE for r in existing_demo):
-            reset = True
-        else:
-            return {
-                "seeded": False,
-                "already_present": True,
-                "demo_count": len(existing_demo),
-                "created_count": 0,
-            }
+        return {
+            "seeded": False,
+            "already_present": True,
+            "demo_count": len(existing_demo),
+            "created_count": 0,
+        }
     if existing_demo and reset:
         clear_demo_nebula(memory, actor=actor)
-        # Complete one-time migration of any pre-v0.7 legacy global-scoped `demo_nebula:` records.
-        for rec in existing_demo:
-            if rec.scope != DEMO_MEMORY_SCOPE and str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX):
-                memory.forget(rec.memory_id, actor=actor)
 
     origin_weekly = f"{DEMO_SOURCE_PREFIX}origin:weekly_w48|第 48 周项目周报整理"
     origin_profile = f"{DEMO_SOURCE_PREFIX}origin:org_align|工作习惯与团队背景对齐"

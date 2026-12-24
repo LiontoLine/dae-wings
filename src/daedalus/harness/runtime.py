@@ -1219,6 +1219,8 @@ class DotsRuntime:
         self.mcp_hub.close()
         self.triggers.stop()
         self._pool.shutdown(wait=True)
+        # Second idempotent sweep guarantees zero MCP connections survive background worker drain (A-03).
+        self.mcp_hub.close()
         self.radar.close()
         self.mobile.close()
         self._writer_lock.release()

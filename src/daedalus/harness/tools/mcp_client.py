@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import os
-import select
+import queue
 import subprocess
 import threading
 import time
@@ -41,7 +41,9 @@ class McpTransport(Protocol):
 
 
 class StdioMcpTransport:
-    """Newline-delimited JSON-RPC 2.0 client over a bounded child subprocess."""
+    """Newline-delimited JSON-RPC 2.0 client over a bounded child subprocess (POSIX & Windows pipe safe)."""
+
+    _MAX_RESPONSE_BYTES = 1_000_000
 
     def __init__(
         self,
@@ -58,13 +60,14 @@ class StdioMcpTransport:
         self.timeout_sec = max(0.5, float(timeout_sec))
         self._next_id = 0
         # Pass only a minimal clean environment unless explicitly supplemented.
-        safe_env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
+        safe_env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "COMSPEC") if k in os.environ}
         if env:
             safe_env.update(env)
-        self._rx_buf = bytearray()
         self._io_lock = threading.Lock()
         self._close_lock = threading.Lock()
         self._closed = False
+        self._rx_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._tx_queue: queue.Queue[tuple[bytes, threading.Event, list[BaseException]] | None] = queue.Queue()
         self._owns_session = os.name == "posix"
         try:
             self._proc = subprocess.Popen(
@@ -89,12 +92,79 @@ class StdioMcpTransport:
                 bufsize=0,
                 start_new_session=False,
             )
+        # Dedicated daemon reader/writer threads work natively on POSIX & Windows anonymous pipes
+        # without calling `select.select()` on non-socket file descriptors (`A-07`).
+        self._reader_thread = threading.Thread(
+            target=self._stdout_reader_loop,
+            name="daedalus-mcp-stdio-rx",
+            daemon=True,
+        )
+        self._writer_thread = threading.Thread(
+            target=self._stdin_writer_loop,
+            name="daedalus-mcp-stdio-tx",
+            daemon=True,
+        )
+        self._reader_thread.start()
+        self._writer_thread.start()
+
+    def _stdout_reader_loop(self) -> None:
+        pipe = self._proc.stdout
+        if pipe is None:
+            self._rx_queue.put(("eof", None))
+            return
+        buf = bytearray()
         try:
-            assert self._proc.stdin is not None
-            os.set_blocking(self._proc.stdin.fileno(), False)
-        except BaseException:
-            self.close()
-            raise
+            while not self._closed:
+                chunk = pipe.read(65536)
+                if not chunk:
+                    if buf:
+                        self._rx_queue.put(("line", bytes(buf)))
+                        buf.clear()
+                    self._rx_queue.put(("eof", None))
+                    return
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        break
+                    line_bytes = bytes(buf[: nl + 1])
+                    del buf[: nl + 1]
+                    if len(line_bytes) > self._MAX_RESPONSE_BYTES:
+                        self._rx_queue.put(("oversize", None))
+                        return
+                    self._rx_queue.put(("line", line_bytes))
+                if len(buf) > self._MAX_RESPONSE_BYTES:
+                    self._rx_queue.put(("oversize", None))
+                    return
+        except (OSError, ValueError) as err:
+            if self._closed:
+                self._rx_queue.put(("closed", None))
+            else:
+                self._rx_queue.put(("error", str(err)))
+
+    def _stdin_writer_loop(self) -> None:
+        pipe = self._proc.stdin
+        while True:
+            item = self._tx_queue.get()
+            if item is None:
+                return
+            wire, done_evt, err_box = item
+            try:
+                if self._closed or pipe is None:
+                    err_box.append(McpError("stdio MCP transport closed"))
+                else:
+                    view = memoryview(wire)
+                    while view:
+                        written = pipe.write(view)
+                        if not written:
+                            raise OSError("short zero-byte write on stdio MCP pipe")
+                        view = view[written:]
+                    with suppress(OSError, ValueError):
+                        pipe.flush()
+            except BaseException as err:  # noqa: BLE001
+                err_box.append(err)
+            finally:
+                done_evt.set()
 
     def _remaining(self, deadline: float) -> float:
         if self._closed:
@@ -105,28 +175,21 @@ class StdioMcpTransport:
         return remaining
 
     def _read_line_with_timeout(self, deadline: float) -> str:
-        assert self._proc.stdout is not None
-        fd = self._proc.stdout.fileno()
         while True:
             remaining = self._remaining(deadline)
-            nl = self._rx_buf.find(b"\n")
-            if nl != -1:
-                line_bytes = bytes(self._rx_buf[: nl + 1])
-                del self._rx_buf[: nl + 1]
-                return line_bytes.decode("utf-8", errors="replace")
-            ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
-            if not ready:
+            try:
+                kind, payload = self._rx_queue.get(timeout=min(remaining, 0.25))
+            except queue.Empty:
                 continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                if self._rx_buf:
-                    tail = bytes(self._rx_buf).decode("utf-8", errors="replace")
-                    self._rx_buf.clear()
-                    return tail
-                raise McpError("stdio MCP server closed stdout unexpectedly")
-            self._rx_buf.extend(chunk)
-            if len(self._rx_buf) > 1_000_000:
+            if kind == "line":
+                return bytes(payload).decode("utf-8", errors="replace")
+            if kind == "closed":
+                raise McpError("stdio MCP transport closed")
+            if kind == "oversize":
                 raise McpError("stdio MCP response exceeded limit")
+            if kind == "eof":
+                raise McpError("stdio MCP server closed stdout unexpectedly")
+            raise McpError(f"stdio MCP read failed: {payload}")
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._io_lock:
@@ -137,7 +200,6 @@ class StdioMcpTransport:
             raise McpError("stdio MCP transport closed")
         if self._proc.poll() is not None:
             raise McpError(f"stdio MCP server already exited with code {self._proc.returncode}")
-        assert self._proc.stdin is not None
         self._next_id += 1
         req_id = self._next_id
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
@@ -145,13 +207,18 @@ class StdioMcpTransport:
             payload["params"] = params
         wire = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         deadline = time.monotonic() + self.timeout_sec
-        fd = self._proc.stdin.fileno()
-        pending = memoryview(wire)
-        while pending:
-            _, writable, _ = select.select([], [fd], [], min(self._remaining(deadline), 0.25))
-            if writable:
-                with suppress(BlockingIOError):
-                    pending = pending[os.write(fd, pending) :]
+
+        write_done = threading.Event()
+        write_err: list[BaseException] = []
+        self._tx_queue.put((wire, write_done, write_err))
+        while not write_done.is_set():
+            if write_done.wait(timeout=min(self._remaining(deadline), 0.25)):
+                break
+        if write_err:
+            err = write_err[0]
+            if isinstance(err, McpError):
+                raise err
+            raise McpError(f"stdio MCP write failed on {method}: {err}") from err
 
         # A stream of notifications must not extend the request deadline.
         while True:
@@ -168,21 +235,23 @@ class StdioMcpTransport:
             return result if isinstance(result, dict) else {"value": result}
 
     def close(self) -> None:
-        # Interrupt an in-flight request before joining it. Don't close a descriptor
-        # while another thread can still call os.read/os.write on its integer fd.
+        # Interrupt any in-flight request before joining reader/writer threads and closing pipes.
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
+            self._tx_queue.put(None)
+            self._rx_queue.put(("closed", None))
             try:
                 _terminate(self._proc)
             finally:
                 with self._io_lock:
                     for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
                         if pipe is not None:
-                            with suppress(OSError):
+                            with suppress(OSError, ValueError):
                                 pipe.close()
-                    self._rx_buf.clear()
+                self._reader_thread.join(timeout=0.5)
+                self._writer_thread.join(timeout=0.5)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):

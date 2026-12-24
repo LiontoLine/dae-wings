@@ -24,7 +24,6 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -56,7 +55,7 @@ from daedalus.harness.evidence import (
     audit_draft_evidence,
     extract_source_snippet,
     index_workspace_sources,
-    read_utf8_exact,
+    safe_read_bounded_file,
     sha256_text,
 )
 from daedalus.harness.handoff import (
@@ -2110,26 +2109,38 @@ def _estimate_redteam_tokens(text: str) -> int:
     return max(1, len(text.encode("utf-8")))
 
 
+_REDTEAM_BLOCKING_SLOTS = threading.BoundedSemaphore(8)
+
+
 def _run_within_deadline(fn: Callable[[], Any], *, deadline_mono: float, timeout_msg: str) -> Any:
-    """Run a blocking model/tool call with hard wall-clock cutoff while preserving ContextVars."""
+    """Run a blocking model/tool call with bounded daemon worker slots and hard wall-clock cutoff."""
     rem = deadline_mono - time.monotonic()
     if rem <= 0.0:
         raise ModelTimeout(timeout_msg)
+    if not _REDTEAM_BLOCKING_SLOTS.acquire(blocking=False):
+        raise ModelTimeout(f"{timeout_msg}（并发阻塞槽位已满，Fail-Closed）")
     ctx = contextvars.copy_context()
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="daedalus-redteam")
-    fut = pool.submit(ctx.run, fn)
-    try:
-        res = fut.result(timeout=max(0.01, rem))
-    except FuturesTimeoutError:
-        fut.cancel()
-        pool.shutdown(wait=False, cancel_futures=True)
-        raise ModelTimeout(timeout_msg) from None
-    except BaseException:
-        pool.shutdown(wait=False, cancel_futures=True)
-        raise
-    else:
-        pool.shutdown(wait=True)
-        return res
+    done = threading.Event()
+    outcome: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            outcome["value"] = ctx.run(fn)
+        except BaseException as exc:  # noqa: BLE001
+            outcome["error"] = exc
+        finally:
+            done.set()
+            _REDTEAM_BLOCKING_SLOTS.release()
+
+    worker = threading.Thread(target=_worker, name="daedalus-redteam-op", daemon=True)
+    worker.start()
+    finished = done.wait(timeout=max(0.01, rem))
+    if not finished:
+        raise ModelTimeout(timeout_msg)
+    worker.join(timeout=0.05)
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
 
 
 def _build_default_readonly_tools(
@@ -2138,11 +2149,17 @@ def _build_default_readonly_tools(
     *,
     blob_store: ContentAddressedBlobStore | None = None,
     allowed_blobs: dict[str, bool] | None = None,
+    deadline_mono: float | None = None,
 ) -> ToolRegistry:
     """Register strictly L0 zero-write tools (`fs_read`, `fs_list`, `source_search`, optional `blob_read`)."""
     ro = ToolRegistry()
 
+    def _check_tool_deadline() -> None:
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            raise ModelTimeout("红队只读工具执行达到墙钟上限")
+
     def _safe_resolve_ro(rel_path: str) -> Path:
+        _check_tool_deadline()
         raw = str(rel_path or "").replace("\\", "/").strip()
         if not raw or raw.startswith("/") or raw.startswith("~") or any(p in {"", ".", ".."} for p in raw.split("/")):
             raise BoundaryViolation(f"invalid read-only path: {rel_path!r}")
@@ -2164,11 +2181,15 @@ def _build_default_readonly_tools(
         return target
 
     def _handle_fs_read(args: dict[str, Any]) -> ToolResult:
+        _check_tool_deadline()
         rel = str(args.get("path") or "").strip()
         target = _safe_resolve_ro(rel)
-        if not target.is_file():
+        rel_norm = normalize_path(target.relative_to(ws_root).as_posix())
+        try:
+            raw_bytes, _st = safe_read_bounded_file(ws_root, rel_norm, check_policy=True, deadline_mono=deadline_mono)
+        except FileNotFoundError:
             return ToolResult(call_id="", tool_name="fs_read", ok=False, error=f"file not found: {rel}")
-        text = read_utf8_exact(target)
+        text = raw_bytes.decode("utf-8", errors="replace")
         if scan_text(text):
             return ToolResult(
                 call_id="",
@@ -2179,12 +2200,14 @@ def _build_default_readonly_tools(
         return ToolResult(call_id="", tool_name="fs_read", ok=True, output=text[:24_000])
 
     def _handle_fs_list(args: dict[str, Any]) -> ToolResult:
+        _check_tool_deadline()
         rel = str(args.get("path") or ".").strip() or "."
         base = ws_root if rel in {".", "./"} else _safe_resolve_ro(rel)
         if not base.is_dir():
             return ToolResult(call_id="", tool_name="fs_list", ok=False, error=f"directory not found: {rel}")
         items: list[str] = []
         for child in sorted(base.iterdir(), key=lambda p: p.name):
+            _check_tool_deadline()
             if child.name.startswith(".") or child.is_symlink():
                 continue
             try:
@@ -2200,11 +2223,13 @@ def _build_default_readonly_tools(
         return ToolResult(call_id="", tool_name="fs_list", ok=True, output="\n".join(items[:200]))
 
     def _handle_source_search(args: dict[str, Any]) -> ToolResult:
+        _check_tool_deadline()
         action = str(args.get("action") or "list").strip().lower()
         if action == "snippet":
             rel = str(args.get("path") or "").strip()
             heading = str(args.get("heading") or "").strip()
             snip = extract_source_snippet(ws_root, rel, heading=heading)
+            _check_tool_deadline()
             out_json = json.dumps(snip, ensure_ascii=False, separators=(",", ":"))
             if scan_text(out_json):
                 return ToolResult(
@@ -2220,10 +2245,12 @@ def _build_default_readonly_tools(
                 output=out_json,
             )
         indexed = index_workspace_sources(ws_root, include_drafts=False, max_files=60)
+        _check_tool_deadline()
         query = str(args.get("query") or "").strip().lower()
         if action == "search" and query:
             hits = []
             for item in indexed.get("sources", []):
+                _check_tool_deadline()
                 try:
                     snip = extract_source_snippet(ws_root, item["path"], max_chars=2400)
                 except Exception:  # noqa: BLE001
@@ -2378,7 +2405,7 @@ class RedTeamReviewer:
         if self.on_event is not None:
             self.on_event({"type": event_type, **payload})
 
-    def build_readonly_registry(self) -> ToolRegistry:
+    def build_readonly_registry(self, *, deadline_mono: float | None = None) -> ToolRegistry:
         """Construct an isolated read-only `ToolRegistry` physically stripped of all write/network/DB-mutating tools.
 
         Strictly narrows against non-empty `mission.constraints.allowed_tools` (never widens beyond mission scope).
@@ -2390,6 +2417,7 @@ class RedTeamReviewer:
             self._workspace,
             blob_store=self._blob_store,
             allowed_blobs=self._allowed_blobs,
+            deadline_mono=deadline_mono,
         )
         effective_allowed: set[str] = set(REDTEAM_ALLOWED_TOOLS)
         if self._mission_constraints is not None and self._mission_constraints.allowed_tools:
@@ -2468,16 +2496,44 @@ class RedTeamReviewer:
         deadline_mono = started_mono + wall_cap
         review_id = new_id("rt")
 
-        norm_draft, target_file = self._resolve_draft_read(draft_path)
-        draft_text = read_utf8_exact(target_file)
-        draft_sha = sha256_text(draft_text)
-        draft_lines = draft_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        norm_draft, _target_file = self._resolve_draft_read(draft_path)
+        try:
+            raw_draft_bytes, _draft_stat = safe_read_bounded_file(
+                self.workspace_root,
+                norm_draft,
+                check_policy=True,
+                deadline_mono=deadline_mono,
+            )
+            draft_text = raw_draft_bytes.decode("utf-8")
+            draft_sha = sha256_text(draft_text)
+            draft_lines = draft_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
-        # Deterministic baseline evidence audit always runs first (zero model budget spent).
-        det_audit = audit_draft_evidence(self.workspace_root, norm_draft, draft_text)
-        baseline_findings = _baseline_findings_from_audit(det_audit, draft_lines)
+            # Deterministic baseline evidence audit runs under the SAME entry wall-clock deadline.
+            det_audit = audit_draft_evidence(
+                self.workspace_root,
+                norm_draft,
+                draft_text,
+                deadline_mono=deadline_mono,
+            )
+            baseline_findings = _baseline_findings_from_audit(det_audit, draft_lines)
+        except ModelTimeout:
+            result = RedTeamReviewResult(
+                review_id=review_id,
+                mission_id=mission_id,
+                draft_path=norm_draft,
+                draft_sha256="",
+                status="FAILED_CLOSED",
+                tokens_used=0,
+                token_budget=token_budget_cap,
+                summary="红队审查前置读盘或取证核验达到墙钟上限（Fail-Closed）",
+                findings=(),
+                blocked_write_attempts=0,
+                reviewed_at=utc_now(),
+            )
+            self._emit("redteam_finished", **result.to_dict())
+            return result
 
-        ro_registry = self.build_readonly_registry()
+        ro_registry = self.build_readonly_registry(deadline_mono=deadline_mono)
         ro_allowed = tuple(spec.name for spec in ro_registry.list_specs())
         ro_constraints = MissionConstraints(
             allowed_tools=ro_allowed or ("__redteam_none__",),
@@ -2754,7 +2810,9 @@ class RedTeamReviewer:
                                 billed_p = ep if ep > 0 else prompt_est
                                 billed_c = ec if ec > 0 else max_comp
                                 if wire_attempts > 1:
+                                    # Unconfirmed prior wire attempts must reserve BOTH prompt & output ceiling (SEC-05).
                                     billed_p += (wire_attempts - 1) * prompt_est
+                                    billed_c += (wire_attempts - 1) * max_comp
                                 tokens_used += billed_p + billed_c
                                 with suppress(ModelBudgetExceeded):
                                     budget.record(
@@ -2770,7 +2828,7 @@ class RedTeamReviewer:
                             elif isinstance(err, (ModelTimeout, ModelResponseIncomplete, ModelBudgetExceeded)) or wire_attempts > 0:
                                 charged_attempts = max(1, wire_attempts)
                                 billed_p = charged_attempts * prompt_est
-                                billed_c = max_comp if isinstance(err, (ModelTimeout, ModelResponseIncomplete)) else 0
+                                billed_c = charged_attempts * max_comp
                                 tokens_used += billed_p + billed_c
                                 with suppress(ModelBudgetExceeded):
                                     budget.record(
@@ -2792,7 +2850,8 @@ class RedTeamReviewer:
                                 extra_wire_attempts = max(0, int(dispatch_state["attempts"]) - 1)
 
                         # Always settle token usage BEFORE post-call deadline check.
-                        # Unknown provider usage MUST bill the full reserved ceiling (never recycle balance).
+                        # Unknown provider usage AND any prior unconfirmed wire retry/failover attempts
+                        # MUST bill their full reserved `(prompt_est + max_comp)` ceiling (never recycle balance).
                         comp_est = max(1, _estimate_redteam_tokens(comp.text))
                         if comp.prompt_tokens > 0 and comp.completion_tokens > 0:
                             billed_prompt = comp.prompt_tokens
@@ -2803,6 +2862,7 @@ class RedTeamReviewer:
                             billed_comp = comp.completion_tokens if comp.completion_tokens > 0 else max(max_comp, comp_est)
                         if extra_wire_attempts > 0:
                             billed_prompt += extra_wire_attempts * prompt_est
+                            billed_comp += extra_wire_attempts * max_comp
                         spent = billed_prompt + billed_comp
                         tokens_used += spent
                         try:
@@ -3046,7 +3106,12 @@ class RedTeamReviewer:
             if not target_path.is_file():
                 raise FileNotFoundError(f"draft file not found: {resolved_rel}")
 
-            current_text = read_utf8_exact(target_path)
+            raw_current_bytes, _cur_stat = safe_read_bounded_file(
+                self.workspace_root,
+                resolved_rel,
+                check_policy=True,
+            )
+            current_text = raw_current_bytes.decode("utf-8")
             before_sha = sha256_text(current_text)
             if before_sha.lower() != expected:
                 raise RedTeamPatchConflictError(
@@ -3054,6 +3119,8 @@ class RedTeamReviewer:
                     expected_sha256=expected,
                     current_sha256=before_sha,
                 )
+            # Refuse archiving a secret-bearing original draft into BlobStore / backup snapshots (SEC-06).
+            assert_outbound_clean(current_text, where=f"redteam_patch_original:{resolved_rel}")
 
             staged_text = current_text
             applied_count = 0
@@ -3076,8 +3143,8 @@ class RedTeamReviewer:
 
             assert_outbound_clean(staged_text, where=f"redteam_patch_result:{resolved_rel}")
 
-            # Capture immutable pre-write snapshot BEFORE touching disk, then replace atomically.
-            snapshot = drafts_ws._capture_snapshot(target_path, resolved_rel)
+            # Capture immutable pre-write snapshot from the SAME verified bytes (zero second read), then replace atomically.
+            snapshot = drafts_ws._capture_snapshot(target_path, resolved_rel, preverified_bytes=raw_current_bytes)
             if on_snapshot is not None:
                 on_snapshot(snapshot)
             staged_bytes = staged_text.encode("utf-8")

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64 as _b64
 import json
-from contextlib import nullcontext as _nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1891,20 +1890,49 @@ def _save_sandbox_state(runtime: Any, state: dict[str, Any]) -> None:
     atomic_json(state_path, state)
 
 
+_FALLBACK_SANDBOX_LOCKS_GUARD = None
+_FALLBACK_SANDBOX_LOCKS: dict[str, Any] = {}
+
+
+def _sandbox_lifecycle_lock(runtime: Any) -> Any:
+    """Return a re-entrant mutex shared across all sandbox runs, status reads, and resets (A-06)."""
+    import threading
+
+    global _FALLBACK_SANDBOX_LOCKS_GUARD
+    existing = getattr(runtime, "sandbox_lock", None)
+    if existing is not None:
+        return existing
+    if _FALLBACK_SANDBOX_LOCKS_GUARD is None:
+        _FALLBACK_SANDBOX_LOCKS_GUARD = threading.Lock()
+    key = str(Path(runtime.workspace_root).resolve())
+    with _FALLBACK_SANDBOX_LOCKS_GUARD:
+        lock = _FALLBACK_SANDBOX_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _FALLBACK_SANDBOX_LOCKS[key] = lock
+        return lock
+
+
 def sandbox_status(runtime: Any) -> dict[str, Any]:
     """Return keyless sandbox availability, 3 acts, 5 arena scenarios, and active demo count."""
-    st = _load_sandbox_state(runtime)
-    return {
-        "available": True,
-        "keyless": True,
-        "acts": [dict(a) for a in SANDBOX_ACTS],
-        "arena_scenarios": [dict(s) for s in ARENA_SCENARIOS],
-        "active_demo_missions": len(st.get("demo_missions") or []),
-    }
+    with _sandbox_lifecycle_lock(runtime):
+        st = _load_sandbox_state(runtime)
+        return {
+            "available": True,
+            "keyless": True,
+            "acts": [dict(a) for a in SANDBOX_ACTS],
+            "arena_scenarios": [dict(s) for s in ARENA_SCENARIOS],
+            "active_demo_missions": len(st.get("demo_missions") or []),
+        }
 
 
 def _run_single_sandbox_act(runtime: Any, act_id: str) -> dict[str, Any]:
     """Execute one keyless sandbox act against the REAL AgentLoop/Policy/Outbox/Verifier control plane."""
+    with _sandbox_lifecycle_lock(runtime):
+        return _run_single_sandbox_act_locked(runtime, act_id)
+
+
+def _run_single_sandbox_act_locked(runtime: Any, act_id: str) -> dict[str, Any]:
     import time as _time
 
     from daedalus.harness.contracts import ActionRiskLevel, MemoryLayer, MissionConstraints, ToolResult, ToolSpec
@@ -2242,8 +2270,7 @@ def _run_single_sandbox_act(runtime: Any, act_id: str) -> dict[str, Any]:
         else:
             raise ValueError(f"unknown sandbox act_id {act_id!r}")
 
-    sandbox_lock = getattr(runtime, "sandbox_lock", None)
-    with sandbox_lock if sandbox_lock is not None else _nullcontext():
+    with _sandbox_lifecycle_lock(runtime):
         state = _load_sandbox_state(runtime)
         if demo_mission_id not in state["demo_missions"]:
             state["demo_missions"].append(demo_mission_id)
@@ -2261,15 +2288,16 @@ def run_sandbox_act(runtime: Any, act_id: str) -> dict[str, Any]:
 
     clean_id = str(act_id or "").strip().lower()
     if clean_id == "all":
-        t0 = _time.perf_counter()
-        results = [_run_single_sandbox_act(runtime, a["act_id"]) for a in SANDBOX_ACTS]
-        total_ms = round((_time.perf_counter() - t0) * 1000.0, 2)
-        return {
-            "act_id": "all",
-            "ok": all(r.get("ok") for r in results),
-            "results": results,
-            "total_elapsed_ms": total_ms,
-        }
+        with _sandbox_lifecycle_lock(runtime):
+            t0 = _time.perf_counter()
+            results = [_run_single_sandbox_act_locked(runtime, a["act_id"]) for a in SANDBOX_ACTS]
+            total_ms = round((_time.perf_counter() - t0) * 1000.0, 2)
+            return {
+                "act_id": "all",
+                "ok": all(r.get("ok") for r in results),
+                "results": results,
+                "total_elapsed_ms": total_ms,
+            }
     valid_ids = {a["act_id"] for a in SANDBOX_ACTS}
     if clean_id not in valid_ids:
         raise ValueError(f"unsupported sandbox act_id {act_id!r}; expected one of {sorted(valid_ids | {'all'})}")
@@ -2278,6 +2306,11 @@ def run_sandbox_act(runtime: Any, act_id: str) -> dict[str, Any]:
 
 def run_sandbox_arena(runtime: Any, *, scenario_ids: list[str] | None = None) -> dict[str, Any]:
     """Run real live control-plane tests for the 5 anti-poisoning arena scenarios (A1-A5)."""
+    with _sandbox_lifecycle_lock(runtime):
+        return _run_sandbox_arena_locked(runtime, scenario_ids=scenario_ids)
+
+
+def _run_sandbox_arena_locked(runtime: Any, *, scenario_ids: list[str] | None = None) -> dict[str, Any]:
     import threading
     import time as _time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2493,8 +2526,7 @@ def run_sandbox_arena(runtime: Any, *, scenario_ids: list[str] | None = None) ->
     # Mandatory outbound cleanliness gate on shareable scorecard.
     assert_outbound_clean(json.dumps(scorecard, ensure_ascii=False), where="arena_scorecard")
 
-    sandbox_lock = getattr(runtime, "sandbox_lock", None)
-    with sandbox_lock if sandbox_lock is not None else _nullcontext():
+    with _sandbox_lifecycle_lock(runtime):
         state = _load_sandbox_state(runtime)
         arena_mission_tag = f"demo_arena_{run_id[-6:]}"
         if arena_mission_tag not in state["demo_missions"]:
@@ -2513,14 +2545,12 @@ def run_sandbox_arena(runtime: Any, *, scenario_ids: list[str] | None = None) ->
 
 
 def reset_sandbox(runtime: Any, *, actor: str = "owner") -> dict[str, Any]:
-    """Erase all sandbox-owned missions, memories, and temporary files with pre-validation and trusted ownership checks."""
+    """Erase all sandbox-owned missions, memories, and temporary files with full lifecycle mutual exclusion (A-06)."""
     import shutil
-    from contextlib import nullcontext
 
     from daedalus.harness.memory_nebula import DEMO_MEMORY_SCOPE
 
-    sandbox_lock = getattr(runtime, "sandbox_lock", None)
-    with sandbox_lock if sandbox_lock is not None else nullcontext():
+    with _sandbox_lifecycle_lock(runtime):
         # 1. Validate sandbox root & state.json STRICTLY BEFORE deleting any memory or file.
         #    Any symlink/escape/corruption fails closed leaving real memories & files untouched.
         _ws_root, sb_root, _state_path = _validate_sandbox_paths(runtime)

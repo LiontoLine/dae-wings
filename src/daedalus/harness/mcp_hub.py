@@ -21,6 +21,7 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
@@ -43,8 +44,9 @@ from daedalus.harness.tools.mcp_client import (
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.infrastructure.keychain import SecureCredentialError
-from daedalus.infrastructure.redact import assert_clean, redact_text, register_secret_value
+from daedalus.infrastructure.redact import assert_clean, is_secret_key, redact_text, register_secret_value, registered_secret_values
 from daedalus.security.connectors import ConnectorError, ConnectorSpec, ConnectorVault
+from daedalus.security.outbound import SecretInPayload, assert_outbound_clean, scan_text
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
@@ -280,6 +282,89 @@ class McpServerConfig:
 TransportFactory = Callable[[McpServerConfig, dict[str, str], dict[str, str]], McpTransport]
 
 
+_ALLOWED_REF_FIELDS = frozenset(
+    {"secret_env", "secret_env_name", "keychain_account", "header_name", "header_prefix", "connector_id"}
+)
+_ALLOWED_ENUM_MAP_FIELDS = frozenset({"risk_overrides"})
+_CLI_SECRET_FLAGS = frozenset(
+    {
+        "--token",
+        "--api-key",
+        "--apikey",
+        "--api_key",
+        "--secret",
+        "--secret-key",
+        "--password",
+        "--passwd",
+        "--auth",
+        "--bearer",
+        "--credential",
+        "--access-token",
+        "--access_token",
+    }
+)
+_URL_SECRET_QUERY_KEYS = frozenset(
+    {"key", "api_key", "apikey", "token", "access_token", "secret", "password", "passwd", "auth", "credential"}
+)
+
+
+def _strip_allowed_reference_keys(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _ALLOWED_REF_FIELDS:
+                out[k] = ""
+            elif k in _ALLOWED_ENUM_MAP_FIELDS and isinstance(v, dict):
+                # Keep tool names visible for value-pattern scans while stripping validated ActionRiskLevel enum values.
+                out[k] = [str(tk) for tk in v]
+            else:
+                out[k] = _strip_allowed_reference_keys(v)
+        return out
+    if isinstance(obj, list):
+        return [_strip_allowed_reference_keys(item) for item in obj]
+    return obj
+
+
+def _assert_clean_mcp_config(payload: Any, *, where: str) -> None:
+    """Refuse plaintext secrets in non-secret MCP/connector metadata, URLs, CLI args, and serialized JSON (SEC-04)."""
+    if isinstance(payload, dict):
+        prefix_val = payload.get("header_prefix")
+        if isinstance(prefix_val, str) and prefix_val.strip() and (len(prefix_val.strip().split()) > 1 or scan_text(prefix_val)):
+            raise SecretInPayload(f"{where}: header_prefix 不得包含明文凭据，请仅填写认证前缀（如 'Bearer '）")
+        url_val = payload.get("url")
+        if isinstance(url_val, str) and url_val.strip():
+            parsed = urllib.parse.urlsplit(url_val)
+            if parsed.username or parsed.password:
+                raise SecretInPayload(f"{where}: MCP URL 不得内嵌用户名/密码凭据，请通过 Connector Vault 引用")
+            for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+                if qv and (qk.strip().lower() in _URL_SECRET_QUERY_KEYS or is_secret_key(qk)):
+                    raise SecretInPayload(f"{where}: MCP URL 查询参数疑似包含明文凭据（{qk}），请改用 Connector Vault")
+        cmd_val = payload.get("command")
+        if isinstance(cmd_val, (list, tuple)):
+            args_list = [str(a) for a in cmd_val]
+            for idx, arg in enumerate(args_list):
+                low_arg = arg.strip().lower()
+                if "=" in arg:
+                    lhs, rhs = arg.split("=", 1)
+                    lhs_clean = lhs.strip().lstrip("-").replace("-", "_")
+                    if rhs.strip() and (lhs.strip().lower() in _CLI_SECRET_FLAGS or is_secret_key(lhs_clean)):
+                        raise SecretInPayload(f"{where}: stdio 命令参数疑似包含明文凭据，请改用 secret_env / Connector Vault")
+                elif low_arg in _CLI_SECRET_FLAGS and idx + 1 < len(args_list) and args_list[idx + 1].strip():
+                    raise SecretInPayload(f"{where}: stdio 命令参数 {low_arg} 不得携带明文凭据，请改用 secret_env / Connector Vault")
+
+    stripped = _strip_allowed_reference_keys(payload)
+    stripped_json = json.dumps(stripped, ensure_ascii=False, sort_keys=True)
+    raw_serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    for dyn_secret in registered_secret_values():
+        if dyn_secret and dyn_secret in raw_serialized:
+            raise SecretInPayload(f"{where}: 配置载荷包含运行期已登记凭据明文，已拒绝落盘；请仅通过 Connector Vault 引用凭据")
+    findings = scan_text(stripped_json)
+    if findings:
+        kinds = ", ".join(sorted({f.kind for f in findings}))
+        raise SecretInPayload(f"{where}: 配置载荷检测到疑似明文凭据（{kinds}），已拒绝落盘；请仅通过 Connector Vault 引用凭据")
+    assert_outbound_clean(stripped_json, where=where)
+
+
 @dataclass
 class _PooledMcpConnection:
     """Pooled live MCP client/transport keyed strictly by `(server_id, auth_digest)`."""
@@ -292,6 +377,8 @@ class _PooledMcpConnection:
     last_used_at: float
     config_gen: int = 0
     cred_gen: int = 0
+    active_leases: int = 0
+    retired: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def is_alive(self) -> bool:
@@ -365,6 +452,7 @@ class McpConnectorHub:
         self._server_cred_gen: dict[str, int] = {}
         self._server_latest_digest: dict[str, str] = {}
         self._server_connect_locks: dict[str, threading.RLock] = {}
+        self._closed = False
         self._pool: dict[tuple[str, str], _PooledMcpConnection] = {}
         self._pool_hits = 0
         self._pool_misses = 0
@@ -475,15 +563,18 @@ class McpConnectorHub:
         return len(to_close)
 
     def evict_idle(self, *, now: float | None = None) -> int:
-        """Destroy all pooled connections whose idle time exceeds `pool_idle_ttl_sec`."""
+        """Destroy all IDLE pooled connections whose idle time exceeds `pool_idle_ttl_sec` (never kills active leases)."""
         ts = time.monotonic() if now is None else float(now)
         to_close: list[_PooledMcpConnection] = []
         with self._lock:
             for key in list(self._pool):
                 entry = self._pool[key]
-                if not entry.is_alive() or (ts - entry.last_used_at) > self._pool_idle_ttl_sec:
+                is_dead = not entry.is_alive()
+                is_idle_expired = entry.active_leases == 0 and (ts - entry.last_used_at) > self._pool_idle_ttl_sec
+                if is_dead or is_idle_expired:
                     popped = self._pool.pop(key, None)
                     if popped is not None:
+                        popped.retired = True
                         to_close.append(popped)
                         self._pool_evictions += 1
             if to_close:
@@ -492,11 +583,14 @@ class McpConnectorHub:
         return len(to_close)
 
     def close(self) -> None:
-        """Close and destroy all pooled MCP client connections immediately."""
+        """Mark hub closed (blocking new borrows/commits) and destroy all pooled MCP connections immediately."""
         with self._lock:
+            self._closed = True
             for sid in set(self._servers) | set(self._server_gen) | {k[0] for k in self._pool}:
                 self._bump_server_gen_locked(sid)
             to_close = list(self._pool.values())
+            for entry in to_close:
+                entry.retired = True
             self._pool.clear()
             self._pool_evictions += len(to_close)
             self._refresh_finalizer_locked()
@@ -584,6 +678,8 @@ class McpConnectorHub:
                     "updated_at": meta.get("updated_at") or utc_now(),
                 }
             )
+        for row in rows:
+            _assert_clean_mcp_config(row, where="connectors.json")
         atomic_json(self._connectors_path, rows)
         _chmod_private(self._connectors_path)
 
@@ -610,6 +706,8 @@ class McpConnectorHub:
     def _save_servers_locked(self) -> None:
         self._ensure_safe_service_file(self._mcp_path)
         rows = [self._servers[k].to_dict() for k in sorted(self._servers)]
+        for row in rows:
+            _assert_clean_mcp_config(row, where="mcp_servers.json")
         atomic_json(self._mcp_path, rows)
         _chmod_private(self._mcp_path)
 
@@ -669,6 +767,23 @@ class McpConnectorHub:
         clean_header = str(header_name or "Authorization").strip()[:64] or "Authorization"
         clean_prefix = str(header_prefix if header_prefix is not None else "Bearer ")[:32]
         raw_secret = str(secret_value or "").strip()
+        clean_name = str(name or cid).strip()[:80] or cid
+        clean_desc = str(description or "").strip()[:240]
+
+        # Validate non-secret connector metadata BEFORE mutating keychain, ephemeral memory, or disk (SEC-04).
+        _assert_clean_mcp_config(
+            {
+                "connector_id": cid,
+                "name": clean_name,
+                "description": clean_desc,
+                "allowed_tools": list(clean_tools),
+                "allowed_domains": list(clean_domains),
+                "secret_env": clean_env,
+                "header_name": clean_header,
+                "header_prefix": clean_prefix,
+            },
+            where=f"connector_config:{cid}",
+        )
 
         keychain = self.connectors._keychain
         keychain_supported = bool(getattr(keychain, "supported", False))
@@ -797,7 +912,9 @@ class McpConnectorHub:
             return self._servers.get(clean)
 
     def upsert_server(self, payload: dict[str, Any]) -> dict[str, Any]:
+        _assert_clean_mcp_config(payload, where=f"mcp_server_payload:{payload.get('server_id', '')}")
         cfg = McpServerConfig.from_dict(payload)
+        _assert_clean_mcp_config(cfg.to_dict(), where=f"mcp_server_config:{cfg.server_id}")
         if cfg.connector_id and self.connectors.get(cfg.connector_id) is None:
             raise McpHubError(f"bound connector {cfg.connector_id!r} does not exist; create it in Connector Vault first")
         to_close: list[_PooledMcpConnection] = []
@@ -931,15 +1048,23 @@ class McpConnectorHub:
         cfg: McpServerConfig,
         *,
         expected_gen: int,
+        lease: bool = False,
     ) -> _PooledMcpConnection:
         """Acquire a healthy pooled connection bound to `(server_id, auth_digest, config_gen, cred_gen)`.
 
         Per-server handshake serialization + post-handshake credential re-verification guarantees
         that a slow handshake for an older external credential can NEVER overwrite a newer pooled
-        connection when env/keychain secrets rotate concurrently.
+        connection when env/keychain secrets rotate concurrently. Honors hub `_closed` shutdown
+        barrier (`A-03`) and `active_leases` protection against TTL eviction (`A-04`).
         """
+        with self._lock:
+            if self._closed:
+                raise McpHubError("MCP connector hub is closed")
         connect_lock = self._connect_lock_for(cfg.server_id)
         with connect_lock:
+            with self._lock:
+                if self._closed:
+                    raise McpHubError("MCP connector hub is closed")
             try:
                 headers, env_extra = self._resolve_server_auth(cfg)
             except Exception:
@@ -953,6 +1078,8 @@ class McpConnectorHub:
 
             stale_to_close: list[_PooledMcpConnection] = []
             with self._lock:
+                if self._closed:
+                    raise McpHubError("MCP connector hub is closed")
                 cur_cfg = self._servers.get(cfg.server_id)
                 cur_gen = self._server_gen.get(cfg.server_id, 0)
                 if cur_cfg is None or not cur_cfg.enabled or cur_gen != expected_gen:
@@ -961,17 +1088,19 @@ class McpConnectorHub:
                     self._server_cred_gen[cfg.server_id] = self._server_cred_gen.get(cfg.server_id, 0) + 1
                     self._server_latest_digest[cfg.server_id] = auth_digest
                 target_cred_gen = self._server_cred_gen.get(cfg.server_id, 0)
-                # 1. Evict any rotated/mismatched auth_digest or stale-generation entries immediately.
+                # 1. Evict rotated/mismatched/dead entries immediately; TTL expiry ONLY evicts idle entries (active_leases == 0).
                 for key in list(self._pool):
                     sid, digest = key
                     cand = self._pool[key]
                     is_stale_for_server = sid == cfg.server_id and (
                         digest != auth_digest or cand.config_gen != expected_gen or cand.cred_gen != target_cred_gen
                     )
-                    is_dead_or_idle = not cand.is_alive() or (now - cand.last_used_at) > self._pool_idle_ttl_sec
-                    if is_stale_for_server or is_dead_or_idle:
+                    is_dead = not cand.is_alive()
+                    is_idle_expired = cand.active_leases == 0 and (now - cand.last_used_at) > self._pool_idle_ttl_sec
+                    if is_stale_for_server or is_dead or is_idle_expired:
                         popped = self._pool.pop(key, None)
                         if popped is not None:
+                            popped.retired = True
                             stale_to_close.append(popped)
                             self._pool_evictions += 1
                 if stale_to_close:
@@ -979,11 +1108,14 @@ class McpConnectorHub:
                 existing = self._pool.get(pool_key)
                 if (
                     existing is not None
+                    and not existing.retired
                     and existing.is_alive()
                     and existing.config_gen == expected_gen
                     and existing.cred_gen == target_cred_gen
                 ):
                     existing.last_used_at = now
+                    if lease:
+                        existing.active_leases += 1
                     self._pool_hits += 1
                     hit = existing
                 else:
@@ -1036,17 +1168,25 @@ class McpConnectorHub:
             )
             replaced: list[_PooledMcpConnection] = []
             aborted = False
+            aborted_closed = False
             with self._lock:
                 cur_cfg = self._servers.get(cfg.server_id)
                 cur_gen = self._server_gen.get(cfg.server_id, 0)
                 cur_cred_gen = self._server_cred_gen.get(cfg.server_id, 0)
-                if (
+                if self._closed:
+                    created.retired = True
+                    replaced.append(created)
+                    aborted = True
+                    aborted_closed = True
+                    chosen = created
+                elif (
                     cur_cfg is None
                     or not cur_cfg.enabled
                     or cur_gen != expected_gen
                     or cur_cred_gen != target_cred_gen
                     or self._server_latest_digest.get(cfg.server_id) != auth_digest
                 ):
+                    created.retired = True
                     replaced.append(created)
                     aborted = True
                     chosen = created
@@ -1054,28 +1194,58 @@ class McpConnectorHub:
                     prev_same = self._pool.get(pool_key)
                     if (
                         prev_same is not None
+                        and not prev_same.retired
                         and prev_same.is_alive()
                         and prev_same.config_gen == expected_gen
                         and prev_same.cred_gen == target_cred_gen
                     ):
                         prev_same.last_used_at = time.monotonic()
+                        if lease:
+                            prev_same.active_leases += 1
                         self._pool_hits += 1
                         chosen = prev_same
+                        created.retired = True
                         replaced.append(created)
                     else:
-                        replaced.extend(self._pop_server_connections_locked(cfg.server_id))
+                        old_entries = self._pop_server_connections_locked(cfg.server_id)
+                        for oe in old_entries:
+                            oe.retired = True
+                        replaced.extend(old_entries)
+                        if lease:
+                            created.active_leases += 1
                         self._pool[pool_key] = created
                         self._pool_misses += 1
                         self._refresh_finalizer_locked()
                         chosen = created
             _close_pool_entries(replaced)
+            if aborted_closed:
+                raise McpHubError("MCP connector hub closed during handshake; new connection rejected and closed")
             if aborted:
                 raise McpHubError(f"MCP server {cfg.server_id!r} changed or disabled during handshake; stale connection closed")
             return chosen
 
+    def _release_pooled_connection(self, entry: _PooledMcpConnection, *, failed: bool = False) -> None:
+        key = (entry.server_id, entry.auth_digest)
+        should_close = False
+        with self._lock:
+            entry.active_leases = max(0, entry.active_leases - 1)
+            entry.last_used_at = time.monotonic()
+            still_pooled = self._pool.get(key) is entry
+            if failed or self._closed or entry.retired or not still_pooled:
+                entry.retired = True
+                if still_pooled:
+                    self._pool.pop(key, None)
+                    self._pool_evictions += 1
+                    self._refresh_finalizer_locked()
+                if entry.active_leases == 0:
+                    should_close = True
+        if should_close:
+            entry.close()
+
     def _discard_connection(self, entry: _PooledMcpConnection) -> None:
         key = (entry.server_id, entry.auth_digest)
         with self._lock:
+            entry.retired = True
             if self._pool.get(key) is entry:
                 self._pool.pop(key, None)
                 self._pool_evictions += 1
@@ -1086,22 +1256,27 @@ class McpConnectorHub:
         """Connect, run `initialize` + `tools/list`, cache scrubbed schemas, and reject stale write-back."""
         cid = _validate_slug(server_id, label="server_id")
         with self._lock:
+            if self._closed:
+                raise McpHubError("MCP connector hub is closed")
             cfg = self._servers.get(cid)
             if cfg is None:
                 raise McpHubError(f"unknown MCP server {cid!r}")
             gen = self._server_gen.get(cid, 0)
         now = utc_now()
         pooled_entry: _PooledMcpConnection | None = None
+        probe_failed = False
         try:
             if cfg.enabled:
-                pooled_entry = self._acquire_pooled_connection(cfg, expected_gen=gen)
+                pooled_entry = self._acquire_pooled_connection(cfg, expected_gen=gen, lease=True)
                 with pooled_entry.lock:
                     with self._lock:
                         cur_cfg = self._servers.get(cid)
                         cur_gen = self._server_gen.get(cid, 0)
                         cur_cred_gen = self._server_cred_gen.get(cid, 0)
                         if (
-                            cur_cfg is None
+                            self._closed
+                            or pooled_entry.retired
+                            or cur_cfg is None
                             or not cur_cfg.enabled
                             or cur_gen != gen
                             or cur_cred_gen != pooled_entry.cred_gen
@@ -1132,21 +1307,24 @@ class McpConnectorHub:
                 self._save_servers_locked()
             return {"ok": True, "server": self._describe_server_scrubbed(updated)}
         except (McpError, McpHubError, ConnectorError, BrokenPipeError, EOFError, TimeoutError, OSError, ValueError) as err:
-            if pooled_entry is not None:
-                self._discard_connection(pooled_entry)
-            else:
+            probe_failed = True
+            if pooled_entry is None:
                 self._evict_server(cid)
             err_msg = self.connectors.scrub_text(redact_text(str(err)))[:300]
             with self._lock:
                 cur_cfg = self._servers.get(cid)
-                if cur_cfg is not None and self._server_gen.get(cid, 0) == gen:
+                if cur_cfg is not None and self._server_gen.get(cid, 0) == gen and not self._closed:
                     updated = replace(cur_cfg, last_probed_at=now, last_error=err_msg)
                     self._servers[cid] = updated
-                    self._save_servers_locked()
+                    with suppress(SecretInPayload):
+                        self._save_servers_locked()
                     server_desc = self._describe_server_scrubbed(updated)
                 else:
                     server_desc = self._describe_server_scrubbed(cur_cfg) if cur_cfg is not None else self._describe_server_scrubbed(cfg)
             return {"ok": False, "error": err_msg, "server": server_desc}
+        finally:
+            if pooled_entry is not None:
+                self._release_pooled_connection(pooled_entry, failed=probe_failed)
 
     def call_server_tool(
         self,
@@ -1162,6 +1340,14 @@ class McpConnectorHub:
         cid = _validate_slug(server_id, label="server_id")
         local_name = f"mcp.{cid}.{remote_tool_name}"
         with self._lock:
+            if self._closed:
+                return ToolResult(
+                    call_id="",
+                    tool_name=local_name,
+                    ok=False,
+                    error="MCP connector hub is closed",
+                    tainted=True,
+                )
             cfg = self._servers.get(cid)
             gen = self._server_gen.get(cid, 0)
         if cfg is None or not cfg.enabled:
@@ -1199,8 +1385,9 @@ class McpConnectorHub:
             )
 
         entry: _PooledMcpConnection | None = None
+        call_failed = False
         try:
-            entry = self._acquire_pooled_connection(cfg, expected_gen=gen)
+            entry = self._acquire_pooled_connection(cfg, expected_gen=gen, lease=True)
             with entry.lock:
                 with self._lock:
                     cur_cfg = self._servers.get(cid)
@@ -1208,7 +1395,9 @@ class McpConnectorHub:
                     cur_cred_gen = self._server_cred_gen.get(cid, 0)
                     still_pooled = self._pool.get((cid, entry.auth_digest)) is entry
                     if (
-                        cur_cfg is None
+                        self._closed
+                        or entry.retired
+                        or cur_cfg is None
                         or not cur_cfg.enabled
                         or cur_gen != gen
                         or cur_cred_gen != entry.cred_gen
@@ -1232,9 +1421,8 @@ class McpConnectorHub:
                 tainted=cfg.tainted_output,
             )
         except (McpError, McpHubError, ConnectorError, BrokenPipeError, EOFError, TimeoutError, OSError) as err:
-            if entry is not None:
-                self._discard_connection(entry)
-            else:
+            call_failed = True
+            if entry is None:
                 self._evict_server(cid)
             safe_err = self.connectors.scrub_text(redact_text(str(err)))[:500]
             return ToolResult(
@@ -1244,6 +1432,9 @@ class McpConnectorHub:
                 error=safe_err,
                 tainted=True if expected_tainted is None else bool(expected_tainted or cfg.tainted_output),
             )
+        finally:
+            if entry is not None:
+                self._release_pooled_connection(entry, failed=call_failed)
 
     def enabled_tool_names(self) -> tuple[str, ...]:
         """Return all `mcp.<server>.<tool>` names currently available from enabled servers."""

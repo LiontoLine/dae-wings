@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
@@ -16,6 +17,7 @@ from daedalus.harness.evidence import (
     index_workspace_sources,
     is_source_tainted,
     parse_markdown_document,
+    safe_read_bounded_file,
 )
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.harness.workspace import ExecutionWorkspace, workspace_edit_lock
@@ -42,7 +44,18 @@ def register_source_tools(
         if on_source_read is None or not rel_path:
             return
         with suppress(Exception):
-            body = text if text is not None else workspace.read_text(rel_path, max_bytes=MAX_SOURCE_UPLOAD_BYTES)
+            if text is not None:
+                body = text
+            else:
+                # Never archive a truncated slice; read complete bounded file and run full format-aware secret check (SEC-06).
+                raw_bytes, _st = safe_read_bounded_file(
+                    workspace.root,
+                    rel_path,
+                    max_bytes=MAX_SOURCE_UPLOAD_BYTES,
+                    check_policy=True,
+                )
+                doc = extract_source_document(raw_bytes, filename=Path(rel_path).name, scan_secrets=True)
+                body = doc["text"]
             if body and "\x00" not in body and not scan_text(body):
                 on_source_read(rel_path, body)
 
@@ -171,8 +184,8 @@ def register_source_tools(
                 idx = index_workspace_sources(workspace.root, include_drafts=False, max_files=100)
                 for item in idx["sources"]:
                     try:
-                        resolved = workspace.resolve_path(item["path"], for_write=False)
-                        doc = extract_source_document(resolved, filename=resolved.name, scan_secrets=True)
+                        raw_bytes, _st = safe_read_bounded_file(workspace.root, item["path"], check_policy=True)
+                        doc = extract_source_document(raw_bytes, filename=Path(item["path"]).name, scan_secrets=True)
                         text = doc["text"]
                     except Exception:  # noqa: BLE001
                         continue

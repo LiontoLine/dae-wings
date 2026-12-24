@@ -1760,8 +1760,13 @@ def safe_read_bounded_file(
     *,
     max_bytes: int | None = None,
     check_policy: bool = True,
+    deadline_mono: float | None = None,
 ) -> tuple[bytes, os.stat_result]:
     """Open one regular, unlinked file beneath `root` via step-by-step `O_NOFOLLOW` `dir_fd` walk."""
+    from daedalus.errors import ModelTimeout
+
+    if deadline_mono is not None and time.monotonic() >= deadline_mono:
+        raise ModelTimeout(f"文件读取已达到墙钟期限：{rel_path!r}")
     resolved_root = Path(root).resolve()
     clean = str(rel_path or "").strip().replace("\\", "/")
     if not clean or "\x00" in clean or clean.startswith("/") or clean.startswith("~") or _WIN_DRIVE_RE.match(clean):
@@ -1797,6 +1802,8 @@ def safe_read_bounded_file(
         parent = os.open(resolved_root, base_flags | dir_flag)
         try:
             for part in parts[:-1]:
+                if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                    raise ModelTimeout(f"路径遍历已达到墙钟期限：{rel_path!r}")
                 child = os.open(part, base_flags | dir_flag, dir_fd=parent)
                 os.close(parent)
                 parent = child
@@ -1809,11 +1816,23 @@ def safe_read_bounded_file(
                 raise BoundaryViolation(f"refusing non-regular or hardlinked file: {rel_path!r}")
             if info.st_size > limit:
                 raise SourceEvidenceError(f"file exceeds safe read limit ({limit} bytes): {rel_path!r}")
-            raw = stream.read(info.st_size + 1)
+            if deadline_mono is None:
+                raw = stream.read(info.st_size + 1)
+            else:
+                buf = bytearray()
+                target_read = info.st_size + 1
+                while len(buf) < target_read:
+                    if time.monotonic() >= deadline_mono:
+                        raise ModelTimeout(f"分块读取文件已达到墙钟期限：{rel_path!r}")
+                    chunk = stream.read(min(65536, target_read - len(buf)))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                raw = bytes(buf)
             if len(raw) != info.st_size:
                 raise SourceEvidenceError(f"file changed during read: {rel_path!r}")
             return raw, info
-    except (FileNotFoundError, BoundaryViolation, SourceEvidenceError):
+    except (FileNotFoundError, BoundaryViolation, SourceEvidenceError, ModelTimeout):
         raise
     except OSError as err:
         raise BoundaryViolation(f"unable to open file safely (symlink/escape refused): {rel_path!r}") from err
@@ -2035,6 +2054,7 @@ def audit_draft_evidence(
     *,
     preindexed_sources: dict[str, tuple[str, list[str]]] | None = None,
     bundle_sources: dict[str, bytes] | None = None,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any]:
     """Deterministically inspect citation validity (version + heading), tables, prose & gaps.
 
@@ -2045,6 +2065,13 @@ def audit_draft_evidence(
     - Separates machine-verifiable checks (`version_verified`, `heading_verified`) from
       human fact sign-off (`human_verified=False`).
     """
+    from daedalus.errors import ModelTimeout
+
+    def _check_deadline() -> None:
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            raise ModelTimeout("证据引用核验已达到墙钟期限")
+
+    _check_deadline()
     lines = draft_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     citations: list[dict[str, Any]] = []
     broken_citations: list[dict[str, Any]] = []
@@ -2060,6 +2087,7 @@ def audit_draft_evidence(
     anchor_matches: dict[tuple[str, str], bool] = {}
 
     def _resolve_file_meta(rel: str) -> tuple[str, list[str]] | None:
+        _check_deadline()
         if rel in file_meta_cache:
             return file_meta_cache[rel]
         try:
@@ -2071,7 +2099,8 @@ def audit_draft_evidence(
             if bundle_sources is None and preindexed_sources is not None and rel in preindexed_sources:
                 return preindexed_sources[rel]
 
-            raw = _read_evidence_bytes(workspace_root, rel)
+            raw = _read_evidence_bytes(workspace_root, rel, deadline_mono=deadline_mono)
+            _check_deadline()
             doc = extract_source_document(raw, filename=Path(rel).name, scan_secrets=True)
             headings = [str(h["text"]).strip().lower() for h in doc["parsed"]["headings"]]
             file_meta_cache[rel] = (doc["sha256"], headings)
@@ -2080,6 +2109,8 @@ def audit_draft_evidence(
                 structured_text[rel] = doc["text"]
             if bundle_sources is not None:
                 bundle_sources[rel] = raw
+        except ModelTimeout:
+            raise
         except (OSError, BoundaryViolation, SourceEvidenceError, SecretInPayload, ValueError) as err:
             if bundle_sources is not None:
                 raise SourceEvidenceError("无法安全读取或完整检查被引用的原文，已拒绝导出证据包。") from err
@@ -2110,6 +2141,8 @@ def audit_draft_evidence(
     conflict_count = 0
 
     for idx, line in enumerate(lines):
+        if idx % 128 == 0:
+            _check_deadline()
         line_no = idx + 1
         stripped = line.strip()
         if fence_state is not None:
@@ -2792,40 +2825,25 @@ def _authorize_evidence_path(rel: str, writable_paths: tuple[str, ...] = ()) -> 
     assert_outbound_clean(rel, where="evidence_path")
 
 
-def _read_evidence_bytes(root: Path, rel: str, writable_paths: tuple[str, ...] = ()) -> bytes:
+def _read_evidence_bytes(
+    root: Path,
+    rel: str,
+    writable_paths: tuple[str, ...] = (),
+    *,
+    deadline_mono: float | None = None,
+) -> bytes:
     """Open beneath the workspace by descriptor; never follow even an exchanged parent link."""
-    import stat
-
     _authorize_evidence_path(rel, writable_paths)
     validate_storage_path(root, directory=True)
-    resolved_root = root.resolve()
     limit = MAX_OOXML_ARCHIVE_BYTES if Path(rel).suffix.lower() in _OOXML_SUFFIXES else MAX_TEXT_EXTRACT_BYTES
-    parts = rel.split("/")
-    flags = os.O_RDONLY | os.O_NOFOLLOW
-    try:
-        parent = os.open(resolved_root, flags | os.O_DIRECTORY)
-        try:
-            for part in parts[:-1]:
-                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
-                os.close(parent)
-                parent = child
-            fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=parent)
-        finally:
-            os.close(parent)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise BoundaryViolation("evidence must be a regular, unlinked workspace file")
-            if info.st_size > limit:
-                raise SourceEvidenceError("evidence exceeds inspection size limit")
-            raw = stream.read(info.st_size + 1)
-            if len(raw) != info.st_size:
-                raise SourceEvidenceError("evidence changed during inspection")
-            return raw
-    except FileNotFoundError:
-        raise
-    except OSError as err:
-        raise BoundaryViolation("unable to open evidence safely") from err
+    raw, _info = safe_read_bounded_file(
+        root,
+        rel,
+        max_bytes=limit,
+        check_policy=True,
+        deadline_mono=deadline_mono,
+    )
+    return raw
 
 
 class ExportDraft:

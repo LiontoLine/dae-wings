@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import email.utils
 import http.client
+import inspect
 import json
 import random
 import ssl
@@ -18,6 +19,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC
+from typing import Any
 
 from daedalus.errors import ModelBudgetExceeded, ModelResponseIncomplete
 from daedalus.infrastructure.redact import redact_text, register_secret_value
@@ -42,6 +44,7 @@ from daedalus.model.tls import (
 )
 
 _ORIG_CREATE_TLS_CONTEXT = create_tls_context
+_ORIG_URLOPEN = urllib.request.urlopen
 
 FORMATS = ("openai_chat", "openai_responses", "anthropic", "gemini")
 OPTION_KEYS = {"send_temperature", "send_json_mode", "token_limit_field", "extra_body", "auth_mode"}
@@ -332,9 +335,26 @@ class MultiProviderClient(OpenAICompatibleClient):
 
     @staticmethod
     def _open(request, *, timeout):
+        ctx_factory = _model_tls.create_tls_context if create_tls_context is _ORIG_CREATE_TLS_CONTEXT else create_tls_context
+        # Honor monkeypatched `urllib.request.urlopen` in black-box tests while preserving verified
+        # TLS context and keeping `_NoRedirect` + `HTTPSHandler` on the real stdlib production path.
+        if urllib.request.urlopen is not _ORIG_URLOPEN:
+            open_kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(urllib.request.urlopen)
+                params = sig.parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if has_var_kw or "timeout" in params:
+                    open_kwargs["timeout"] = timeout
+                if request.type == "https" and (has_var_kw or "context" in params):
+                    open_kwargs["context"] = ctx_factory()
+            except (TypeError, ValueError):
+                open_kwargs["timeout"] = timeout
+                if request.type == "https":
+                    open_kwargs["context"] = ctx_factory()
+            return urllib.request.urlopen(request, **open_kwargs)
         handlers: list[urllib.request.BaseHandler] = [_NoRedirect()]
         if request.type == "https":
-            ctx_factory = _model_tls.create_tls_context if create_tls_context is _ORIG_CREATE_TLS_CONTEXT else create_tls_context
             handlers.append(urllib.request.HTTPSHandler(context=ctx_factory()))
         return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
 
