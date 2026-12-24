@@ -660,6 +660,10 @@ class MetaSpec:
                 "**/.demo_sandbox/**",
                 ".runtime_writer.lock",
                 "**/.runtime_writer.lock",
+                # Recovery uses the journal and staged files to decide which generation owns the WAL.
+                "**/.restore-journal.json",
+                "**/.restore-staging-*",
+                "**/.restore-staging-*/**",
             )
         )
 
