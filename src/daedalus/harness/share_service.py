@@ -1301,6 +1301,7 @@ def ingest_source_files_extended(
                         "metadata": doc["metadata"],
                         "size_bytes": len(raw_bytes),
                         "sha256": full_sha,
+                        "raw_sha256": _hashlib.sha256(raw_bytes).hexdigest(),
                         "short_hash": short_hash(full_sha),
                         "previous_sha256": receipt["previous_sha256"],
                         "readonly_protected": True,
@@ -1332,6 +1333,7 @@ def ingest_source_files_extended(
                 {
                     "path": s["path"],
                     "sha256": s["sha256"],
+                    "raw_sha256": s["raw_sha256"],
                     "previous_sha256": s["previous_sha256"],
                     "short_hash": s["short_hash"],
                     "size_bytes": s["size_bytes"],
@@ -1486,6 +1488,7 @@ def handle_capture_clip(
         {
             "item_id": share_item.share_id,
             "path": rel_path,
+            "sha256": content_hash,
             "short_hash": sh,
             "tainted": True,
             "url": clean_url,
@@ -1512,15 +1515,28 @@ def scan_inbox_directory(
     actor: str = "inbox_scanner",
 ) -> dict[str, Any]:
     """Scan `<workspace>/inbox/` and safely archive supported files into target mission `sources/`."""
+    import os
+    import stat
     from contextlib import suppress
 
     from daedalus.errors import BoundaryViolation
-    from daedalus.harness.evidence import _SOURCE_SUFFIXES, SourceEvidenceError, extract_source_document, short_hash
+    from daedalus.harness.evidence import (
+        _OOXML_SUFFIXES,
+        _SOURCE_SUFFIXES,
+        MAX_OOXML_ARCHIVE_BYTES,
+        MAX_SOURCES_PER_BATCH,
+        MAX_TEXT_EXTRACT_BYTES,
+        SourceEvidenceError,
+        extract_source_document,
+        safe_read_bounded_file,
+        short_hash,
+    )
     from daedalus.infrastructure.blob_store import validate_storage_path
     from daedalus.infrastructure.fs_atomic import atomic_json
     from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
     from daedalus.security.outbound import SecretInPayload
 
+    max_batch_bytes = 32 * 1024 * 1024
     inbox_raw = Path(inbox_dir) if inbox_dir is not None else (Path(runtime.workspace_root).resolve() / "inbox")
     validate_storage_path(inbox_raw, directory=True)
     inbox = inbox_raw.resolve()
@@ -1564,40 +1580,49 @@ def scan_inbox_directory(
     ingested: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    cumulative_bytes = 0
 
-    for entry in sorted(inbox.iterdir(), key=lambda p: p.name):
-        if entry.name.startswith("."):
-            continue
-        if entry.is_symlink():
-            rejected.append({"name": entry.name, "reason": "symlink_refused"})
-            continue
-        if not entry.is_file():
+    with os.scandir(inbox) as dir_it:
+        entries = sorted(dir_it, key=lambda e: e.name)
+
+    for entry in entries:
+        entry_name = entry.name
+        if entry_name.startswith("."):
             continue
         try:
-            resolved = entry.resolve()
-            if not resolved.is_relative_to(inbox):
-                rejected.append({"name": entry.name, "reason": "path_escape_refused"})
+            if entry.is_symlink():
+                rejected.append({"name": entry_name, "reason": "symlink_refused"})
+                continue
+            if not entry.is_file(follow_symlinks=False):
                 continue
         except OSError:
-            rejected.append({"name": entry.name, "reason": "unreadable_path"})
+            rejected.append({"name": entry_name, "reason": "unreadable_path"})
             continue
 
-        norm_name = normalize_path(entry.name)
+        norm_name = normalize_path(entry_name)
         if not norm_name or matches_any(ALWAYS_DENIED_PATHS, norm_name):
-            rejected.append({"name": entry.name, "reason": "denied_by_security_policy"})
+            rejected.append({"name": entry_name, "reason": "denied_by_security_policy"})
             continue
 
-        suffix = resolved.suffix.lower()
+        suffix = Path(entry_name).suffix.lower()
         if suffix not in _SOURCE_SUFFIXES:
-            rejected.append({"name": entry.name, "reason": f"unsupported_suffix:{suffix}"})
+            rejected.append({"name": entry_name, "reason": f"unsupported_suffix:{suffix}"})
+            continue
+
+        if len(ingested) >= MAX_SOURCES_PER_BATCH:
+            rejected.append({"name": entry_name, "reason": "batch_count_limit_exceeded"})
             continue
 
         try:
-            safe_name = sanitize_source_filename(entry.name)
-            raw_bytes = resolved.read_bytes()
+            safe_name = sanitize_source_filename(entry_name)
+            file_cap = MAX_OOXML_ARCHIVE_BYTES if suffix in _OOXML_SUFFIXES else MAX_TEXT_EXTRACT_BYTES
+            raw_bytes, st_read = safe_read_bounded_file(inbox, entry_name, max_bytes=file_cap, check_policy=True)
+            if cumulative_bytes + len(raw_bytes) > max_batch_bytes:
+                rejected.append({"name": entry_name, "reason": "batch_size_limit_exceeded"})
+                continue
             doc = extract_source_document(raw_bytes, filename=safe_name, scan_secrets=True)
         except (SourceEvidenceError, SecretInPayload, BoundaryViolation, OSError) as err:
-            rejected.append({"name": entry.name, "reason": str(err)})
+            rejected.append({"name": entry_name, "reason": str(err)})
             continue
 
         content_sha = doc["sha256"]
@@ -1605,7 +1630,7 @@ def scan_inbox_directory(
         if idemp_key in processed_hashes:
             skipped.append(
                 {
-                    "name": entry.name,
+                    "name": entry_name,
                     "path": processed_hashes[idemp_key].get("path", ""),
                     "short_hash": short_hash(content_sha),
                     "reason": "already_ingested",
@@ -1614,7 +1639,7 @@ def scan_inbox_directory(
             continue
 
         payload: dict[str, Any] = {"name": safe_name}
-        if suffix in {".docx", ".xlsx", ".pptx"}:
+        if suffix in _OOXML_SUFFIXES:
             payload["content_base64"] = _b64.b64encode(raw_bytes).decode("ascii")
         else:
             try:
@@ -1632,9 +1657,10 @@ def scan_inbox_directory(
                 taint_origin="inbox",
             )
         except (SourceEvidenceError, SecretInPayload, BoundaryViolation, DotsRuntimeError) as err:
-            rejected.append({"name": entry.name, "reason": str(err)})
+            rejected.append({"name": entry_name, "reason": str(err)})
             continue
 
+        cumulative_bytes += len(raw_bytes)
         saved = (res.get("sources") or [{}])[0]
         rel_path = str(saved.get("path") or f"sources/{safe_name}")
         validate_storage_path(processed_dir, directory=True, within=inbox)
@@ -1643,8 +1669,20 @@ def scan_inbox_directory(
         if dest.exists() or dest.is_symlink():
             dest = processed_dir / f"{Path(safe_name).stem}_{short_hash(content_sha)}{Path(safe_name).suffix}"
         validate_storage_path(dest, within=inbox)
+        # Re-verify file identity (`st_dev`, `st_ino`, `st_mtime_ns`, `st_size`, non-symlink)
+        # before moving into `.processed/` so a concurrent swap cannot redirect the move.
+        src_entry_path = inbox / entry_name
         with suppress(OSError):
-            resolved.replace(dest)
+            st_now = os.lstat(src_entry_path)
+            if (
+                stat.S_ISREG(st_now.st_mode)
+                and st_now.st_nlink == 1
+                and st_now.st_dev == st_read.st_dev
+                and st_now.st_ino == st_read.st_ino
+                and st_now.st_mtime_ns == st_read.st_mtime_ns
+                and st_now.st_size == st_read.st_size
+            ):
+                src_entry_path.replace(dest)
 
         processed_hashes[idemp_key] = {
             "path": rel_path,
@@ -1653,7 +1691,7 @@ def scan_inbox_directory(
         }
         ingested.append(
             {
-                "name": entry.name,
+                "name": entry_name,
                 "path": rel_path,
                 "format": doc["format"],
                 "sha256": content_sha,
@@ -2479,7 +2517,7 @@ def reset_sandbox(runtime: Any, *, actor: str = "owner") -> dict[str, Any]:
     import shutil
     from contextlib import nullcontext
 
-    from daedalus.harness.memory_nebula import DEMO_MEMORY_SCOPE, DEMO_SOURCE_PREFIX
+    from daedalus.harness.memory_nebula import DEMO_MEMORY_SCOPE
 
     sandbox_lock = getattr(runtime, "sandbox_lock", None)
     with sandbox_lock if sandbox_lock is not None else nullcontext():
@@ -2489,13 +2527,12 @@ def reset_sandbox(runtime: Any, *, actor: str = "owner") -> dict[str, Any]:
         state = _load_sandbox_state(runtime, strict=True)
         removed_missions = len(state.get("demo_missions") or [])
 
-        # 2. Delete ONLY memories proven by trusted SQLite provenance to belong to demo domains
-        #    (exact demo scopes, mission:demo_* scopes, or demo source_ref prefixes). Untrusted
-        #    state.json IDs can NEVER widen deletion to real user memories.
+        # 2. Delete ONLY memories proven by controlled demo scopes (`demo_nebula`,
+        #    `demo_sandbox`, `mission:demo_*`). User-supplied `source_ref` on real
+        #    global/mission memories can NEVER widen deletion into real user data.
         target_ids = runtime.memory.list_memory_ids_matching(
             exact_scopes=(DEMO_MEMORY_SCOPE, DEMO_SANDBOX_SCOPE),
             scope_prefixes=("mission:demo_",),
-            source_ref_prefixes=(DEMO_SOURCE_PREFIX, "demo_sandbox:"),
         )
         removed_memories = 0
         for mid in target_ids:
@@ -2515,7 +2552,6 @@ def reset_sandbox(runtime: Any, *, actor: str = "owner") -> dict[str, Any]:
         residual_mem = runtime.memory.count_memories_matching(
             exact_scopes=(DEMO_MEMORY_SCOPE, DEMO_SANDBOX_SCOPE),
             scope_prefixes=("mission:demo_",),
-            source_ref_prefixes=(DEMO_SOURCE_PREFIX, "demo_sandbox:"),
         )
         residual_files = sum(1 for p in sb_root.rglob("*") if p.is_file() or p.is_symlink()) if sb_root.exists() else 0
         residual_total = residual_mem + residual_files

@@ -51,6 +51,8 @@ def create_tls_context() -> ssl.SSLContext:
             context.load_verify_locations(cafile=certifi.where())
         if additional:
             context.load_verify_locations(cafile=additional)
+    except (ssl.SSLCertVerificationError, ModelTLSVerificationError, ModelTLSConfigurationError):
+        raise
     except (OSError, ValueError):
         raise ModelTLSConfigurationError("无法加载 CA 证书，请提供有效的 PEM 证书文件或正确配置 SSL_CERT_FILE / SSL_CERT_DIR") from None
     if context.cert_store_stats()["x509_ca"] == 0 and not capath:

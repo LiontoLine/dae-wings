@@ -291,6 +291,7 @@ class _PooledMcpConnection:
     created_at: float
     last_used_at: float
     config_gen: int = 0
+    cred_gen: int = 0
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def is_alive(self) -> bool:
@@ -361,6 +362,9 @@ class McpConnectorHub:
         self._connector_meta: dict[str, dict[str, Any]] = {}
         self._servers: dict[str, McpServerConfig] = {}
         self._server_gen: dict[str, int] = {}
+        self._server_cred_gen: dict[str, int] = {}
+        self._server_latest_digest: dict[str, str] = {}
+        self._server_connect_locks: dict[str, threading.RLock] = {}
         self._pool: dict[tuple[str, str], _PooledMcpConnection] = {}
         self._pool_hits = 0
         self._pool_misses = 0
@@ -368,9 +372,19 @@ class McpConnectorHub:
         self._finalizer = weakref.finalize(self, _close_pool_entries, [])
         self._load_all()
 
+    def _connect_lock_for(self, server_id: str) -> threading.RLock:
+        with self._lock:
+            lock = self._server_connect_locks.get(server_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._server_connect_locks[server_id] = lock
+            return lock
+
     def _bump_server_gen_locked(self, server_id: str) -> int:
         next_gen = self._server_gen.get(server_id, 0) + 1
         self._server_gen[server_id] = next_gen
+        self._server_cred_gen[server_id] = self._server_cred_gen.get(server_id, 0) + 1
+        self._server_latest_digest.pop(server_id, None)
         return next_gen
 
     def _scrub_tool_entry(self, raw_tool: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -701,13 +715,16 @@ class McpConnectorHub:
                     self._layered_env.clear_ephemeral(old_secret_env)
                 self._layered_env.set_ephemeral(clean_env, raw_secret)
         elif not persist_secret and clean_env:
-            # Explicit switch to non-keychain env source: revoke old keychain account precedence.
+            # Explicit switch to backing env source (same-name or new-name): revoke old keychain
+            # AND clear any in-memory ephemeral override for BOTH old and target env names.
             if old_kc_account and keychain_supported:
                 with suppress(SecureCredentialError):
                     keychain.delete(old_kc_account)
             kc_account = ""
-            if self._layered_env is not None and old_secret_env and old_secret_env != clean_env:
-                self._layered_env.clear_ephemeral(old_secret_env)
+            if self._layered_env is not None:
+                for env_name in {clean_env, old_secret_env}:
+                    if env_name:
+                        self._layered_env.clear_ephemeral(env_name)
         elif not clean_env and not kc_account:
             if keychain_supported:
                 kc_account = f"conn:{cid}"
@@ -803,7 +820,14 @@ class McpConnectorHub:
                 self._bump_server_gen_locked(cfg.server_id)
                 to_close = self._pop_server_connections_locked(cfg.server_id)
                 self._servers[cfg.server_id] = cfg
-                self._save_servers_locked()
+                try:
+                    self._save_servers_locked()
+                except Exception:
+                    if prev is None:
+                        self._servers.pop(cfg.server_id, None)
+                    else:
+                        self._servers[cfg.server_id] = prev
+                    raise
         finally:
             _close_pool_entries(to_close)
         return self._describe_server_scrubbed(cfg)
@@ -821,7 +845,11 @@ class McpConnectorHub:
                 if not updated.enabled:
                     to_close = self._pop_server_connections_locked(cid)
                 self._servers[cid] = updated
-                self._save_servers_locked()
+                try:
+                    self._save_servers_locked()
+                except Exception:
+                    self._servers[cid] = prev
+                    raise
         finally:
             _close_pool_entries(to_close)
         return self._describe_server_scrubbed(updated)
@@ -831,12 +859,17 @@ class McpConnectorHub:
         to_close: list[_PooledMcpConnection] = []
         try:
             with self._lock:
-                if cid not in self._servers:
+                prev = self._servers.get(cid)
+                if prev is None:
                     return False
                 self._bump_server_gen_locked(cid)
                 to_close = self._pop_server_connections_locked(cid)
                 self._servers.pop(cid, None)
-                self._save_servers_locked()
+                try:
+                    self._save_servers_locked()
+                except Exception:
+                    self._servers[cid] = prev
+                    raise
         finally:
             _close_pool_entries(to_close)
         return True
@@ -899,100 +932,146 @@ class McpConnectorHub:
         *,
         expected_gen: int,
     ) -> _PooledMcpConnection:
-        """Acquire a healthy pooled connection bound to `(server_id, auth_digest, config_gen)`.
+        """Acquire a healthy pooled connection bound to `(server_id, auth_digest, config_gen, cred_gen)`.
 
-        Any concurrent rotation, disable, edit, or hub close detected before or after handshake
-        immediately closes the stale connection and fails closed without inserting it into the pool.
+        Per-server handshake serialization + post-handshake credential re-verification guarantees
+        that a slow handshake for an older external credential can NEVER overwrite a newer pooled
+        connection when env/keychain secrets rotate concurrently.
         """
-        try:
-            headers, env_extra = self._resolve_server_auth(cfg)
-        except Exception:
-            # Credential resolution failure (revoked/unset env/missing keychain/scope denied) MUST
-            # immediately evict and terminate any previously pooled connection for this server.
-            self._evict_server(cfg.server_id)
-            raise
-        auth_digest = self._compute_auth_digest(cfg, headers, env_extra)
-        pool_key = (cfg.server_id, auth_digest)
-        now = time.monotonic()
+        connect_lock = self._connect_lock_for(cfg.server_id)
+        with connect_lock:
+            try:
+                headers, env_extra = self._resolve_server_auth(cfg)
+            except Exception:
+                # Credential resolution failure (revoked/unset env/missing keychain/scope denied) MUST
+                # immediately evict and terminate any previously pooled connection for this server.
+                self._evict_server(cfg.server_id)
+                raise
+            auth_digest = self._compute_auth_digest(cfg, headers, env_extra)
+            pool_key = (cfg.server_id, auth_digest)
+            now = time.monotonic()
 
-        stale_to_close: list[_PooledMcpConnection] = []
-        with self._lock:
-            cur_cfg = self._servers.get(cfg.server_id)
-            cur_gen = self._server_gen.get(cfg.server_id, 0)
-            if cur_cfg is None or not cur_cfg.enabled or cur_gen != expected_gen:
-                raise McpHubError(f"MCP server {cfg.server_id!r} configuration changed or disabled during acquire")
-            # 1. Evict any rotated/mismatched auth_digest or stale-generation entries immediately.
-            for key in list(self._pool):
-                sid, digest = key
-                cand = self._pool[key]
-                is_stale_for_server = sid == cfg.server_id and (digest != auth_digest or cand.config_gen != expected_gen)
-                is_dead_or_idle = not cand.is_alive() or (now - cand.last_used_at) > self._pool_idle_ttl_sec
-                if is_stale_for_server or is_dead_or_idle:
-                    popped = self._pool.pop(key, None)
-                    if popped is not None:
-                        stale_to_close.append(popped)
-                        self._pool_evictions += 1
-            if stale_to_close:
-                self._refresh_finalizer_locked()
-            existing = self._pool.get(pool_key)
-            if existing is not None and existing.is_alive() and existing.config_gen == expected_gen:
-                existing.last_used_at = now
-                self._pool_hits += 1
-                hit = existing
-            else:
-                hit = None
-        _close_pool_entries(stale_to_close)
-        if hit is not None:
-            return hit
-
-        # Build & initialize fresh connection outside the global hub lock so slow handshakes don't stall other servers.
-        client, transport = self._build_client_and_transport(cfg, headers, env_extra)
-        try:
-            client.initialize()
-        except Exception:
-            with suppress(Exception):
-                client.close()
-            with suppress(Exception):
-                transport.close()
-            raise
-
-        created = _PooledMcpConnection(
-            server_id=cfg.server_id,
-            auth_digest=auth_digest,
-            client=client,
-            transport=transport,
-            created_at=now,
-            last_used_at=time.monotonic(),
-            config_gen=expected_gen,
-        )
-        replaced: list[_PooledMcpConnection] = []
-        aborted = False
-        with self._lock:
-            cur_cfg = self._servers.get(cfg.server_id)
-            cur_gen = self._server_gen.get(cfg.server_id, 0)
-            if cur_cfg is None or not cur_cfg.enabled or cur_gen != expected_gen:
-                # Server was rotated, modified, disabled, deleted, or closed while handshaking!
-                # Never insert stale connection into pool.
-                replaced.append(created)
-                aborted = True
-                chosen = created
-            else:
-                prev_same = self._pool.get(pool_key)
-                if prev_same is not None and prev_same.is_alive() and prev_same.config_gen == expected_gen:
-                    prev_same.last_used_at = time.monotonic()
-                    self._pool_hits += 1
-                    chosen = prev_same
-                    replaced.append(created)
-                else:
-                    replaced.extend(self._pop_server_connections_locked(cfg.server_id))
-                    self._pool[pool_key] = created
-                    self._pool_misses += 1
+            stale_to_close: list[_PooledMcpConnection] = []
+            with self._lock:
+                cur_cfg = self._servers.get(cfg.server_id)
+                cur_gen = self._server_gen.get(cfg.server_id, 0)
+                if cur_cfg is None or not cur_cfg.enabled or cur_gen != expected_gen:
+                    raise McpHubError(f"MCP server {cfg.server_id!r} configuration changed or disabled during acquire")
+                if self._server_latest_digest.get(cfg.server_id) != auth_digest:
+                    self._server_cred_gen[cfg.server_id] = self._server_cred_gen.get(cfg.server_id, 0) + 1
+                    self._server_latest_digest[cfg.server_id] = auth_digest
+                target_cred_gen = self._server_cred_gen.get(cfg.server_id, 0)
+                # 1. Evict any rotated/mismatched auth_digest or stale-generation entries immediately.
+                for key in list(self._pool):
+                    sid, digest = key
+                    cand = self._pool[key]
+                    is_stale_for_server = sid == cfg.server_id and (
+                        digest != auth_digest or cand.config_gen != expected_gen or cand.cred_gen != target_cred_gen
+                    )
+                    is_dead_or_idle = not cand.is_alive() or (now - cand.last_used_at) > self._pool_idle_ttl_sec
+                    if is_stale_for_server or is_dead_or_idle:
+                        popped = self._pool.pop(key, None)
+                        if popped is not None:
+                            stale_to_close.append(popped)
+                            self._pool_evictions += 1
+                if stale_to_close:
                     self._refresh_finalizer_locked()
+                existing = self._pool.get(pool_key)
+                if (
+                    existing is not None
+                    and existing.is_alive()
+                    and existing.config_gen == expected_gen
+                    and existing.cred_gen == target_cred_gen
+                ):
+                    existing.last_used_at = now
+                    self._pool_hits += 1
+                    hit = existing
+                else:
+                    hit = None
+            _close_pool_entries(stale_to_close)
+            if hit is not None:
+                return hit
+
+            # Build & initialize fresh connection serialized per server (never holding global hub lock).
+            client, transport = self._build_client_and_transport(cfg, headers, env_extra)
+            try:
+                client.initialize()
+            except Exception:
+                with suppress(Exception):
+                    client.close()
+                with suppress(Exception):
+                    transport.close()
+                raise
+
+            # Re-verify external env/keychain credential freshness AFTER handshake before committing.
+            try:
+                post_headers, post_env = self._resolve_server_auth(cfg)
+                post_digest = self._compute_auth_digest(cfg, post_headers, post_env)
+            except Exception:
+                with suppress(Exception):
+                    client.close()
+                with suppress(Exception):
+                    transport.close()
+                self._evict_server(cfg.server_id)
+                raise
+            if post_digest != auth_digest:
+                with suppress(Exception):
+                    client.close()
+                with suppress(Exception):
+                    transport.close()
+                self._evict_server(cfg.server_id)
+                raise McpHubError(
+                    f"MCP server {cfg.server_id!r} credentials rotated during handshake; stale connection closed"
+                )
+
+            created = _PooledMcpConnection(
+                server_id=cfg.server_id,
+                auth_digest=auth_digest,
+                client=client,
+                transport=transport,
+                created_at=now,
+                last_used_at=time.monotonic(),
+                config_gen=expected_gen,
+                cred_gen=target_cred_gen,
+            )
+            replaced: list[_PooledMcpConnection] = []
+            aborted = False
+            with self._lock:
+                cur_cfg = self._servers.get(cfg.server_id)
+                cur_gen = self._server_gen.get(cfg.server_id, 0)
+                cur_cred_gen = self._server_cred_gen.get(cfg.server_id, 0)
+                if (
+                    cur_cfg is None
+                    or not cur_cfg.enabled
+                    or cur_gen != expected_gen
+                    or cur_cred_gen != target_cred_gen
+                    or self._server_latest_digest.get(cfg.server_id) != auth_digest
+                ):
+                    replaced.append(created)
+                    aborted = True
                     chosen = created
-        _close_pool_entries(replaced)
-        if aborted:
-            raise McpHubError(f"MCP server {cfg.server_id!r} changed or disabled during handshake; stale connection closed")
-        return chosen
+                else:
+                    prev_same = self._pool.get(pool_key)
+                    if (
+                        prev_same is not None
+                        and prev_same.is_alive()
+                        and prev_same.config_gen == expected_gen
+                        and prev_same.cred_gen == target_cred_gen
+                    ):
+                        prev_same.last_used_at = time.monotonic()
+                        self._pool_hits += 1
+                        chosen = prev_same
+                        replaced.append(created)
+                    else:
+                        replaced.extend(self._pop_server_connections_locked(cfg.server_id))
+                        self._pool[pool_key] = created
+                        self._pool_misses += 1
+                        self._refresh_finalizer_locked()
+                        chosen = created
+            _close_pool_entries(replaced)
+            if aborted:
+                raise McpHubError(f"MCP server {cfg.server_id!r} changed or disabled during handshake; stale connection closed")
+            return chosen
 
     def _discard_connection(self, entry: _PooledMcpConnection) -> None:
         key = (entry.server_id, entry.auth_digest)
@@ -1018,8 +1097,20 @@ class McpConnectorHub:
                 pooled_entry = self._acquire_pooled_connection(cfg, expected_gen=gen)
                 with pooled_entry.lock:
                     with self._lock:
-                        if self._server_gen.get(cid, 0) != gen or not self._servers.get(cid, cfg).enabled:
-                            raise McpHubError(f"MCP server {cid!r} changed during probe")
+                        cur_cfg = self._servers.get(cid)
+                        cur_gen = self._server_gen.get(cid, 0)
+                        cur_cred_gen = self._server_cred_gen.get(cid, 0)
+                        if (
+                            cur_cfg is None
+                            or not cur_cfg.enabled
+                            or cur_gen != gen
+                            or cur_cred_gen != pooled_entry.cred_gen
+                            or self._pool.get((cid, pooled_entry.auth_digest)) is not pooled_entry
+                        ):
+                            raise McpHubError(f"MCP server {cid!r} changed or evicted during probe")
+                    live_h, live_e = self._resolve_server_auth(cur_cfg)
+                    if self._compute_auth_digest(cur_cfg, live_h, live_e) != pooled_entry.auth_digest:
+                        raise McpHubError(f"MCP server {cid!r} credentials rotated before probe")
                     raw_tools = pooled_entry.client.list_tools()
                     pooled_entry.last_used_at = time.monotonic()
             else:
@@ -1114,9 +1205,19 @@ class McpConnectorHub:
                 with self._lock:
                     cur_cfg = self._servers.get(cid)
                     cur_gen = self._server_gen.get(cid, 0)
+                    cur_cred_gen = self._server_cred_gen.get(cid, 0)
                     still_pooled = self._pool.get((cid, entry.auth_digest)) is entry
-                    if cur_cfg is None or not cur_cfg.enabled or cur_gen != gen or not still_pooled:
+                    if (
+                        cur_cfg is None
+                        or not cur_cfg.enabled
+                        or cur_gen != gen
+                        or cur_cred_gen != entry.cred_gen
+                        or not still_pooled
+                    ):
                         raise McpHubError(f"MCP server {cid!r} changed or evicted before dispatch")
+                live_h, live_e = self._resolve_server_auth(cur_cfg)
+                if self._compute_auth_digest(cur_cfg, live_h, live_e) != entry.auth_digest:
+                    raise McpHubError(f"MCP server {cid!r} credentials rotated before dispatch")
                 resp = entry.client.call_tool(remote_tool_name, arguments)
                 entry.last_used_at = time.monotonic()
             is_error = bool(resp.get("isError", False))

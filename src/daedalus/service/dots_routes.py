@@ -898,16 +898,23 @@ def dots_router(state: Any) -> APIRouter:
     @router.post("/memories", status_code=201)
     @_guarded
     def save_memory(body: SaveMemoryRequest) -> dict[str, Any]:
+        clean_scope = str(body.scope or "global").strip()
+        clean_ref = str(body.source_ref or "console").strip()
+        low_scope = clean_scope.lower()
+        if low_scope in {"demo_nebula", "demo_sandbox"} or low_scope.startswith("mission:demo_"):
+            raise HTTPException(status_code=422, detail="reserved demo memory scope cannot be written via /api/dots/memories")
+        if clean_ref.lower().startswith(("demo_nebula:", "demo_sandbox:")):
+            raise HTTPException(status_code=422, detail="reserved demo source_ref prefix is forbidden on user memories")
         return _dots().save_memory(
             layer=body.layer,
             content=body.content,
-            scope=body.scope,
+            scope=clean_scope or "global",
             memory_key=body.memory_key,
             importance=body.importance,
             pinned=body.pinned,
             confirmed_by=body.confirmed_by,
             tainted=body.tainted,
-            source_ref=body.source_ref,
+            source_ref=clean_ref or "console",
         )
 
     @router.post("/memories/{memory_id}/confirm")

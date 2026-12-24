@@ -220,6 +220,19 @@ class LocalDirWorkspace:
         if ephemeral:
             self.kind = WorkspaceKind.EPHEMERAL
 
+    _INTERNAL_PROTECTED_GLOBS: tuple[str, ...] = (
+        ".service/**",
+        "**/.service/**",
+        ".dots_snapshots/**",
+        "**/.dots_snapshots/**",
+        ".dots_pending/**",
+        "**/.dots_pending/**",
+        ".demo_sandbox/**",
+        "**/.demo_sandbox/**",
+        ".runtime_writer.lock",
+        "**/.runtime_writer.lock",
+    )
+
     def resolve_path(self, relative_path: str, *, for_write: bool = False) -> Path:
         raw = str(relative_path or "").replace("\\", "/").strip()
         if not raw or raw.startswith("/") or raw.startswith("~"):
@@ -229,19 +242,37 @@ class LocalDirWorkspace:
         normalized = normalize_path(raw)
         if not normalized:
             raise BoundaryViolation(f"workspace path must not be empty: {relative_path!r}")
-        if matches_any(ALWAYS_DENIED_PATHS, normalized):
+        if matches_any(ALWAYS_DENIED_PATHS, normalized) or matches_any(self._INTERNAL_PROTECTED_GLOBS, normalized):
             raise BoundaryViolation(f"path denied by platform policy: {normalized}")
 
         raw_target = self.root / normalized
-        if for_write and raw_target.is_symlink():
-            raise BoundaryViolation(f"refusing to write through a leaf symlink: {relative_path!r}")
+        if for_write:
+            if raw_target.is_symlink():
+                raise BoundaryViolation(f"refusing to write through a symbolic link: {relative_path!r}")
+            cur = self.root
+            for part in normalized.split("/")[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    cur_resolved = cur.resolve()
+                    try:
+                        cur_rel = cur_resolved.relative_to(self.root).as_posix()
+                    except ValueError:
+                        raise BoundaryViolation(f"refusing to write through escaping symbolic link: {relative_path!r}") from None
+                    if (
+                        matches_any(ALWAYS_DENIED_PATHS, cur_rel)
+                        or matches_any(ALWAYS_DENIED_PATHS, f"{cur_rel}/_")
+                        or matches_any(self._INTERNAL_PROTECTED_GLOBS, cur_rel)
+                        or matches_any(self._INTERNAL_PROTECTED_GLOBS, f"{cur_rel}/_")
+                        or (self.readonly_globs and matches_any(self.readonly_globs, f"{cur_rel}/_"))
+                    ):
+                        raise BoundaryViolation(f"refusing to write through protected symbolic link: {relative_path!r}")
         candidate = raw_target.resolve()
         try:
             rel_resolved = candidate.relative_to(self.root).as_posix()
         except ValueError:
             raise BoundaryViolation(f"resolved path (including symlinks) escapes workspace root: {relative_path!r}") from None
 
-        if matches_any(ALWAYS_DENIED_PATHS, rel_resolved):
+        if matches_any(ALWAYS_DENIED_PATHS, rel_resolved) or matches_any(self._INTERNAL_PROTECTED_GLOBS, rel_resolved):
             raise BoundaryViolation(f"resolved path denied by platform policy: {rel_resolved}")
         if for_write and self.readonly_globs and matches_any(self.readonly_globs, rel_resolved):
             raise BoundaryViolation(f"path is protected read-only source and cannot be modified: {rel_resolved}")

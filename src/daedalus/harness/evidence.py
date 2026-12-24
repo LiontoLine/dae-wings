@@ -251,13 +251,25 @@ def _content_declares_tainted_frontmatter(content: str) -> bool:
     if not content:
         return False
     lines = content.replace("\r\n", "\n").split("\n", 32)
-    if not lines or lines[0].strip() != "---":
+    if not lines:
         return False
-    for ln in lines[1:30]:
-        if ln.strip() == "---":
-            break
-        if _FRONTMATTER_TAINT_RE.match(ln):
-            return True
+    first = lines[0].strip()
+    if first == "---":
+        for ln in lines[1:30]:
+            if ln.strip() == "---":
+                break
+            if _FRONTMATTER_TAINT_RE.match(ln):
+                return True
+        return False
+    if first.startswith("<!--") and "Cross-Mission Share Mount" in first:
+        for ln in lines[1:16]:
+            if "-->" in ln:
+                break
+            low = ln.strip().lower()
+            if low.startswith("source_app:"):
+                app_val = low.split(":", 1)[1].strip()
+                if app_val in {"bookmarklet", "web", "inbox"}:
+                    return True
     return False
 
 
@@ -1286,6 +1298,10 @@ def chunk_document_to_blobs(
     max_chunk_bytes: int = CHUNK_MAX_BYTES,
 ) -> dict[str, Any]:
     """Deterministically chunk a large document (<= 64 KB/chunk) into content-addressed BlobStore."""
+    from daedalus.security.outbound import assert_outbound_clean
+
+    assert_outbound_clean(str(rel_path or ""), where="chunk_document_path")
+    assert_outbound_clean(text, where=f"chunk_document:{rel_path}")
     cap = max(1024, min(int(max_chunk_bytes), CHUNK_MAX_BYTES))
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     full_sha = sha256_text(text)
@@ -1350,33 +1366,42 @@ def chunk_document_to_blobs(
     if cur_lines:
         _flush(len(lines))
 
-    manifest_chunks: list[dict[str, Any]] = []
-    for c_idx, (anchor, l_start, l_end, c_text) in enumerate(raw_chunks):
-        c_bytes = c_text.encode("utf-8")
-        ref = blob_store.put_bytes(c_bytes, media_type="text/plain; charset=utf-8")
-        manifest_chunks.append(
-            {
-                "chunk_index": c_idx,
-                "anchor": anchor,
-                "line_start": l_start,
-                "line_end": l_end,
-                "byte_len": len(c_bytes),
-                "blob_sha256": ref.sha256,
-                "short_hash": short_hash(ref.sha256),
-            }
-        )
+    def _write_chunks(target_store: Any) -> dict[str, Any]:
+        manifest_chunks: list[dict[str, Any]] = []
+        for c_idx, (anchor, l_start, l_end, c_text) in enumerate(raw_chunks):
+            c_bytes = c_text.encode("utf-8")
+            ref = target_store.put_bytes(c_bytes, media_type="text/plain; charset=utf-8")
+            manifest_chunks.append(
+                {
+                    "chunk_index": c_idx,
+                    "anchor": anchor,
+                    "line_start": l_start,
+                    "line_end": l_end,
+                    "byte_len": len(c_bytes),
+                    "blob_sha256": ref.sha256,
+                    "short_hash": short_hash(ref.sha256),
+                }
+            )
 
-    manifest_payload = {
-        "rel_path": rel_path,
-        "total_bytes": total_bytes,
-        "content_sha256": full_sha,
-        "short_hash": short_hash(full_sha),
-        "chunk_count": len(manifest_chunks),
-        "chunks": manifest_chunks,
-    }
-    manifest_ref = blob_store.put_json(manifest_payload)
-    manifest_payload["manifest_blob_sha256"] = manifest_ref.sha256
-    return manifest_payload
+        manifest_payload = {
+            "rel_path": rel_path,
+            "total_bytes": total_bytes,
+            "content_sha256": full_sha,
+            "short_hash": short_hash(full_sha),
+            "chunk_count": len(manifest_chunks),
+            "chunks": manifest_chunks,
+        }
+        manifest_ref = target_store.put_json(manifest_payload)
+        manifest_payload["manifest_blob_sha256"] = manifest_ref.sha256
+        return manifest_payload
+
+    batch_fn = getattr(blob_store, "batch", None)
+    if callable(batch_fn):
+        staged_store = batch_fn()
+        manifest = _write_chunks(staged_store)
+        staged_store.commit()
+        return manifest
+    return _write_chunks(blob_store)
 
 
 def find_obsidian_vault(workspace_root: Path) -> tuple[Path, str] | None:
@@ -1729,6 +1754,71 @@ def _slice_heading_snippet(
     )
 
 
+def safe_read_bounded_file(
+    root: Path,
+    rel_path: str,
+    *,
+    max_bytes: int | None = None,
+    check_policy: bool = True,
+) -> tuple[bytes, os.stat_result]:
+    """Open one regular, unlinked file beneath `root` via step-by-step `O_NOFOLLOW` `dir_fd` walk."""
+    resolved_root = Path(root).resolve()
+    clean = str(rel_path or "").strip().replace("\\", "/")
+    if not clean or "\x00" in clean or clean.startswith("/") or clean.startswith("~") or _WIN_DRIVE_RE.match(clean):
+        raise BoundaryViolation(f"invalid relative path: {rel_path!r}")
+    parts = clean.split("/")
+    if not parts or any(not p or p in {".", ".."} or p.strip() != p for p in parts):
+        raise BoundaryViolation(f"path traversal refused: {rel_path!r}")
+    if check_policy:
+        if any(p.startswith(".") or p.casefold() in _IGNORED_DIRS for p in parts):
+            raise BoundaryViolation(f"hidden or ignored path segment refused: {rel_path!r}")
+        norm_rel = normalize_path(clean)
+        if (
+            not norm_rel
+            or matches_any(ALWAYS_DENIED_PATHS, norm_rel)
+            or matches_any(ALWAYS_DENIED_PATHS, norm_rel.casefold())
+            or Path(norm_rel).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES
+        ):
+            raise BoundaryViolation(f"path denied by platform policy: {norm_rel or rel_path}")
+
+    suffix = Path(parts[-1]).suffix.lower()
+    if max_bytes is not None:
+        limit = int(max_bytes)
+    elif suffix in _OOXML_SUFFIXES:
+        limit = MAX_OOXML_ARCHIVE_BYTES
+    else:
+        limit = MAX_TEXT_EXTRACT_BYTES
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    dir_flag = getattr(os, "O_DIRECTORY", 0)
+    base_flags = os.O_RDONLY | nofollow
+    try:
+        parent = os.open(resolved_root, base_flags | dir_flag)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, base_flags | dir_flag, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            fd = os.open(parts[-1], base_flags | nonblock, dir_fd=parent)
+        finally:
+            os.close(parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise BoundaryViolation(f"refusing non-regular or hardlinked file: {rel_path!r}")
+            if info.st_size > limit:
+                raise SourceEvidenceError(f"file exceeds safe read limit ({limit} bytes): {rel_path!r}")
+            raw = stream.read(info.st_size + 1)
+            if len(raw) != info.st_size:
+                raise SourceEvidenceError(f"file changed during read: {rel_path!r}")
+            return raw, info
+    except (FileNotFoundError, BoundaryViolation, SourceEvidenceError):
+        raise
+    except OSError as err:
+        raise BoundaryViolation(f"unable to open file safely (symlink/escape refused): {rel_path!r}") from err
+
+
 def extract_source_snippet(
     workspace_root: Path,
     rel_path: str,
@@ -1740,6 +1830,8 @@ def extract_source_snippet(
     blob_store: Any = None,
 ) -> dict[str, Any]:
     """Resolve a cited source path + optional heading using the exact platform read boundary."""
+    from daedalus.security.outbound import assert_outbound_clean
+
     root = workspace_root.resolve()
     clean = str(rel_path or "").strip().replace("\\", "/")
     if not clean or "\x00" in clean or clean.startswith("/") or clean.startswith("~"):
@@ -1748,41 +1840,67 @@ def extract_source_snippet(
     if not parts or any(p in {".", ".."} for p in parts):
         raise BoundaryViolation(f"source path traversal refused: {rel_path!r}")
     norm_input = normalize_path(clean)
-    if not norm_input or matches_any(ALWAYS_DENIED_PATHS, norm_input):
+    if (
+        not norm_input
+        or any(p.startswith(".") for p in parts)
+        or matches_any(ALWAYS_DENIED_PATHS, norm_input)
+        or Path(norm_input).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES
+    ):
         raise BoundaryViolation(f"source path denied by platform policy: {norm_input or clean}")
 
-    candidate = root.joinpath(*parts)
-    # Allow shorthand filename lookup inside sources/ when model cited `meeting.md` directly.
-    if not candidate.exists() and len(parts) == 1:
-        alt = root / "sources" / parts[0]
-        if alt.is_file() and not alt.is_symlink():
-            candidate = alt
-
-    if candidate.is_symlink():
+    norm_rel = norm_input
+    direct_candidate = root.joinpath(*parts)
+    if direct_candidate.is_symlink():
         raise BoundaryViolation(f"symlink source refused: {rel_path!r}")
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(root):
-        raise BoundaryViolation(f"source path escapes workspace: {rel_path!r}")
-    norm_rel = normalize_path(resolved.relative_to(root).as_posix())
-    if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
-        raise BoundaryViolation(f"resolved source path denied by platform policy: {norm_rel}")
-    if not resolved.is_file():
-        raise FileNotFoundError(f"source file not found: {clean!r}")
+    # Allow shorthand filename lookup inside sources/ when model cited `meeting.md` directly.
+    if not direct_candidate.exists() and len(parts) == 1:
+        alt = root / "sources" / parts[0]
+        if alt.is_symlink():
+            raise BoundaryViolation(f"symlink source refused: {rel_path!r}")
+        if alt.exists():
+            norm_rel = normalize_path(f"sources/{parts[0]}")
 
-    suffix = resolved.suffix.lower()
-    file_size = resolved.stat().st_size
+    suffix = Path(norm_rel).suffix.lower()
     max_preview_bytes = MAX_SOURCE_UPLOAD_BYTES * 2
+    if suffix in _OOXML_SUFFIXES:
+        read_limit = MAX_OOXML_ARCHIVE_BYTES
+    elif suffix in _RICH_SOURCE_SUFFIXES or blob_store is not None:
+        read_limit = MAX_TEXT_EXTRACT_BYTES
+    else:
+        read_limit = max_preview_bytes
 
-    # Fast path: if an indexed chunk manifest exists in SourceIndex and blob_store is available,
-    # retrieve the exact chunk for >512KB files without loading the whole file.
+    try:
+        raw, file_stat = safe_read_bounded_file(root, norm_rel, max_bytes=read_limit, check_policy=True)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"source file not found: {clean!r}") from None
+    except SourceEvidenceError as err:
+        if "exceeds safe read limit" in str(err) and suffix not in _RICH_SOURCE_SUFFIXES and blob_store is None:
+            raise SourceEvidenceError(f"source file exceeds preview limit ({max_preview_bytes // 1024} KB): {clean!r}") from None
+        raise
+
+    file_size = int(file_stat.st_size)
+
+    # Fast path: use indexed chunk manifest ONLY when live `(mtime_ns, size_bytes)` matches
+    # the secret-scanned indexed record AND cached chunks pass outbound secret verification.
     chunk_manifest: dict[str, Any] | None = None
     if blob_store is not None and file_size > CHUNK_THRESHOLD_BYTES:
         with suppress(Exception):
             idx_obj = SourceIndex(root, blob_store=blob_store)
             try:
                 rec = idx_obj.get_file_record(norm_rel)
-                if rec and rec.get("chunk_manifest"):
-                    chunk_manifest = rec["chunk_manifest"]
+                if (
+                    rec
+                    and rec.get("chunk_manifest")
+                    and int(rec.get("mtime_ns", -1)) == int(file_stat.st_mtime_ns)
+                    and int(rec.get("size_bytes", -1)) == file_size
+                ):
+                    manifest_cand = rec["chunk_manifest"]
+                    if suffix not in _RICH_SOURCE_SUFFIXES:
+                        live_sha = sha256_text(raw.decode("utf-8", errors="replace"))
+                        if live_sha == str(manifest_cand.get("content_sha256") or ""):
+                            chunk_manifest = manifest_cand
+                    else:
+                        chunk_manifest = manifest_cand
             finally:
                 idx_obj.close()
 
@@ -1806,6 +1924,7 @@ def extract_source_snippet(
                     chunk_texts.append(blob_store.get_text(str(c["blob_sha256"])))
             if chunk_texts:
                 combined = "\n".join(chunk_texts)
+                assert_outbound_clean(combined, where=f"source_snippet_cached:{norm_rel}")
                 matched_h = str(chosen_chunks[0].get("anchor") or "")
                 h_exact = bool(target_h and matched_h.lower() == target_h.lower()) if target_h else True
                 h_found = bool(matched_h and (not target_h or target_h.lower() in matched_h.lower()))
@@ -1833,24 +1952,14 @@ def extract_source_snippet(
                     "obsidian_uri": build_obsidian_uri(root, norm_rel, heading=matched_h),
                 }
 
-    if suffix in _RICH_SOURCE_SUFFIXES:
-        doc = extract_source_document(resolved, filename=resolved.name, scan_secrets=False)
-        text = doc["text"]
-        full_sha = doc["sha256"]
-    else:
-        if file_size > max_preview_bytes and blob_store is None:
-            raise SourceEvidenceError(f"source file exceeds preview limit ({max_preview_bytes // 1024} KB): {clean!r}")
-        if file_size > MAX_TEXT_EXTRACT_BYTES:
-            raise SourceEvidenceError(f"source file exceeds extract limit ({MAX_TEXT_EXTRACT_BYTES // (1024 * 1024)} MB): {clean!r}")
-        raw = resolved.read_bytes()
-        if b"\x00" in raw:
-            raise SourceEvidenceError(f"binary file cannot be previewed as source snippet: {clean!r}")
-        text = raw.decode("utf-8", errors="replace")
-        full_sha = sha256_text(text)
+    # Always run full format + secret verification on the single immutable bytes snapshot
+    # BEFORE any chunk persistence to BlobStore or snippet return (SEC-06 / P1-REQ-18).
+    doc = extract_source_document(raw, filename=Path(norm_rel).name, scan_secrets=True)
+    text = doc["text"]
+    full_sha = doc["sha256"]
 
     if blob_store is not None and len(text.encode("utf-8")) > CHUNK_THRESHOLD_BYTES:
-        with suppress(Exception):
-            chunk_document_to_blobs(norm_rel, text, blob_store)
+        chunk_document_to_blobs(norm_rel, text, blob_store)
 
     cur_short = short_hash(full_sha)
     (
@@ -2417,15 +2526,8 @@ class SourceIndex:
                         skipped += 1
                         continue
 
-                    candidate = Path(entry.path)
-                    try:
-                        resolved = candidate.resolve()
-                        if not resolved.is_relative_to(root) or not resolved.is_file():
-                            continue
-                        norm_rel = normalize_path(resolved.relative_to(root).as_posix())
-                        if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
-                            continue
-                    except OSError:
+                    norm_rel = normalize_path(rel)
+                    if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
                         continue
 
                     rel = norm_rel
@@ -2433,8 +2535,10 @@ class SourceIndex:
                     seen_paths.add(rel)
 
                     try:
-                        doc = extract_source_document(resolved, filename=fname, scan_secrets=True)
-                    except (SourceEvidenceError, SecretInPayload, OSError) as err:
+                        raw_bytes, st_open = safe_read_bounded_file(root, rel, check_policy=True)
+                        sig = (int(st_open.st_mtime_ns), int(st_open.st_size))
+                        doc = extract_source_document(raw_bytes, filename=fname, scan_secrets=True)
+                    except (SourceEvidenceError, SecretInPayload, BoundaryViolation, OSError) as err:
                         rejected.append({"path": rel, "reason": str(err)})
                         # Ensure any previously indexed version of a now-rejected file is removed.
                         if rel in existing:

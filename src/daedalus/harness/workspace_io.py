@@ -10,6 +10,9 @@ from typing import Any
 
 from daedalus.errors import BoundaryViolation, DaedalusError
 from daedalus.harness.evidence import (
+    _DISALLOWED_SOURCE_SUFFIXES,
+    _RICH_SOURCE_SUFFIXES,
+    CHUNK_THRESHOLD_BYTES,
     MAX_SOURCE_UPLOAD_BYTES,
     MAX_SOURCES_PER_BATCH,
     SourceEvidenceError,
@@ -32,6 +35,7 @@ from daedalus.harness.proactive_actions import ProactiveActionError
 from daedalus.harness.workspace import SourceBatch
 from daedalus.infrastructure.redact import redact_text
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
+from daedalus.security.outbound import SecretInPayload, assert_outbound_clean
 
 _IGNORED_WORKSPACE_DIRS = frozenset({".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"})
 _PREVIEWABLE_SUFFIXES = frozenset(
@@ -249,6 +253,25 @@ def ingest_sources(
         raise SourceEvidenceError("请至少提供一个素材文件")
     if len(files) > MAX_SOURCES_PER_BATCH:
         raise SourceEvidenceError(f"单次最多上传 {MAX_SOURCES_PER_BATCH} 个素材文件")
+    if any(
+        isinstance(item, dict)
+        and (
+            bool(str(item.get("content_base64") or "").strip())
+            or Path(str(item.get("name") or item.get("filename") or "")).suffix.lower() in _RICH_SOURCE_SUFFIXES
+            or len(str(item.get("content") or "").encode("utf-8")) > CHUNK_THRESHOLD_BYTES
+        )
+        for item in files
+    ):
+        from daedalus.harness.share_service import ingest_source_files_extended
+
+        return ingest_source_files_extended(
+            runtime,
+            mission_id,
+            files,
+            actor=actor,
+            tainted=tainted,
+            taint_origin=taint_origin,
+        )
     root = mission_workspace_dir(runtime, mission_id)
     batch = SourceBatch(root, runtime.blob_store)
     staged: list[tuple[dict[str, Any], str, str, dict[str, Any]]] = []
@@ -284,6 +307,7 @@ def ingest_sources(
                         "name": safe_name,
                         "size_bytes": receipt["size_bytes"],
                         "sha256": full_sha,
+                        "raw_sha256": str(receipt.get("raw_sha256") or full_sha),
                         "short_hash": short_hash(full_sha),
                         "previous_sha256": receipt["previous_sha256"],
                         "readonly_protected": True,
@@ -302,13 +326,16 @@ def ingest_sources(
         {
             "actor": actor,
             "count": len(ingested),
+            "tainted": bool(tainted),
             "sources": [
                 {
                     "path": s["path"],
                     "sha256": s["sha256"],
+                    "raw_sha256": s["raw_sha256"],
                     "previous_sha256": s["previous_sha256"],
                     "short_hash": s["short_hash"],
                     "size_bytes": s["size_bytes"],
+                    "tainted": bool(tainted),
                     "headings": [h["text"] for h in s["headings"][:6]],
                 }
                 for s in ingested
@@ -429,10 +456,21 @@ def archive_workspace_source(runtime: Any, mission_id: str, rel_path: str, text:
     emit zero redundant events while enabling historical diff when the note changes externally.
     """
     norm_rel = normalize_path(str(rel_path or "").strip().replace("\\", "/").lstrip("/"))
-    if not norm_rel or not text or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
+    if (
+        not norm_rel
+        or not text
+        or "\x00" in text
+        or matches_any(ALWAYS_DENIED_PATHS, norm_rel)
+        or Path(norm_rel).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES
+    ):
         return ""
     raw_bytes = text.encode("utf-8")
     if len(raw_bytes) > MAX_SOURCE_UPLOAD_BYTES:
+        return ""
+    try:
+        assert_outbound_clean(norm_rel, where="archive_workspace_source_path")
+        assert_outbound_clean(text, where=f"archive_workspace_source:{norm_rel}")
+    except SecretInPayload:
         return ""
     full_sha = sha256_text(text)
     cache = getattr(runtime, "_archived_source_versions", None)

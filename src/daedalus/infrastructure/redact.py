@@ -129,13 +129,13 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "pem_private_key",
         re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:\r?\n[A-Za-z0-9+/=]{16,})+)"
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:\s+[A-Za-z0-9+/=]{16,})+)"
         ),
     ),
     ("device_token", re.compile(r"(?<![A-Za-z0-9_])dwdev_[A-Za-z0-9_\-]{12,}(?![A-Za-z0-9_])")),
-    ("openai_key", re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_\-]{16,}(?![A-Za-z0-9_])")),
-    ("anthropic_key", re.compile(r"(?<![A-Za-z0-9_])sk-ant-[A-Za-z0-9_\-]{16,}(?![A-Za-z0-9_])")),
-    ("github_token", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_])")),
+    ("openai_key", re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_\-]{12,}(?![A-Za-z0-9_])")),
+    ("anthropic_key", re.compile(r"(?<![A-Za-z0-9_])sk-ant-[A-Za-z0-9_\-]{12,}(?![A-Za-z0-9_])")),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,})(?![A-Za-z0-9_])")),
     ("aws_key", re.compile(r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])")),
     ("slack_token", re.compile(r"(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9\-]{10,}(?![A-Za-z0-9_])")),
     ("google_key", re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_\-]{35}(?![A-Za-z0-9_])")),
@@ -146,7 +146,8 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?i)(?<![A-Za-z0-9_])("
             r"(?:[A-Za-z0-9]+[_-])*"
-            r"(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|secret|token|password|passwd|credential)"
+            r"(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
+            r"signing[ _-]?key|encryption[ _-]?key|secret|token|password|passwd|credential)"
             r")(?![A-Za-z0-9_])\s*[:=：]\s*"
             # A quoted literal remains credential-shaped even with punctuation.
             # An unquoted Python call/subscript is a computed value, not a
@@ -173,7 +174,7 @@ def is_secret_key(name: str) -> bool:
     keys such as `tokens_used` are never masked — over-redaction silently destroys the
     audit trail this system exists to produce.
     """
-    upper = name.upper().strip().replace("-", "_")
+    upper = re.sub(r"[\s\-]+", "_", name.upper().strip())
     if not upper or upper in NON_SECRET_NAMES:
         return False
     if upper in SECRET_EXACT_NAMES:

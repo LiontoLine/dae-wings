@@ -13,11 +13,12 @@ from daedalus.domain.pathglob import matches_any, normalize_path
 from daedalus.domain.spec import MetaSpec
 from daedalus.errors import BoundaryViolation
 from daedalus.harness.contracts import ActionRiskLevel, ToolResult, ToolSpec
-from daedalus.harness.evidence import is_source_tainted
+from daedalus.harness.evidence import is_source_tainted, sha256_text
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.harness.workspace import ExecutionWorkspace, SnapshotRecord, workspace_edit_lock
 from daedalus.infrastructure.fs_atomic import atomic_json
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS
+from daedalus.security.outbound import scan_text
 
 
 def _is_sensitive_path(relative_path: str, *, is_dir: bool = False) -> bool:
@@ -120,6 +121,7 @@ def register_filesystem_tools(
     meta: MetaSpec | None = None,
     snapshots: SnapshotLedger | None = None,
     on_source_read: Callable[[str, str], None] | None = None,
+    authoritative_taint_check: Callable[[str, str, str], bool] | None = None,
 ) -> SnapshotLedger:
     """Register `fs_read`, `fs_list`, `fs_write`, `fs_delete`, and `fs_rollback`."""
     ledger = snapshots if snapshots is not None else SnapshotLedger()
@@ -138,14 +140,26 @@ def register_filesystem_tools(
         norm = normalize_path(path)
         with workspace_edit_lock:
             content = workspace.read_text(path, max_bytes=max_bytes)
-            tainted_source = is_source_tainted(workspace.root, norm, content=content)
-            if on_source_read is not None and content and norm and not (norm.startswith("drafts/") or norm.startswith("reports/")):
+            content_sha = sha256_text(content)
+            tainted_source = is_source_tainted(
+                workspace.root,
+                norm,
+                content=content,
+                content_sha256=content_sha,
+            )
+            if not tainted_source and authoritative_taint_check is not None:
+                tainted_source = bool(authoritative_taint_check(norm, content, content_sha))
+            if (
+                on_source_read is not None
+                and content
+                and norm
+                and not (norm.startswith("drafts/") or norm.startswith("reports/"))
+                and "\x00" not in content
+                and len(content.encode("utf-8")) <= 512_000
+                and not scan_text(content)
+            ):
                 with suppress(Exception):
-                    full_path = workspace.resolve_path(path, for_write=False)
-                    if full_path.is_file() and full_path.stat().st_size <= 512_000:
-                        raw = full_path.read_bytes()
-                        if b"\x00" not in raw:
-                            on_source_read(norm, raw.decode("utf-8", errors="replace"))
+                    on_source_read(norm, content)
         return ToolResult(call_id="", tool_name="fs_read", ok=True, output=content, tainted=tainted_source)
 
     def _handle_list(args: dict[str, Any]) -> ToolResult:
@@ -265,6 +279,7 @@ def register_filesystem_tools(
                 ok=False,
                 error=f"unknown snapshot_id: {snap_id!r}",
             )
+        _assert_meta_writable(snap.relative_path)
         workspace.rollback_snapshot(snap)
         return ToolResult(
             call_id="",

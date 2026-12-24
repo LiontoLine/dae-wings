@@ -445,11 +445,27 @@ def cmd_brief(args: argparse.Namespace) -> int:
 
 def cmd_ingest(args: argparse.Namespace) -> int:
     import base64
+    import os
 
-    from daedalus.harness.evidence import _OOXML_SUFFIXES, _SOURCE_SUFFIXES, SourceEvidenceError
+    from daedalus.harness.evidence import (
+        _IGNORED_DIRS,
+        _OOXML_SUFFIXES,
+        _SOURCE_SUFFIXES,
+        MAX_OOXML_ARCHIVE_BYTES,
+        MAX_SOURCES_PER_BATCH,
+        MAX_TEXT_EXTRACT_BYTES,
+        SourceEvidenceError,
+        extract_source_document,
+        safe_read_bounded_file,
+        sanitize_source_filename,
+    )
     from daedalus.harness.share_service import ingest_source_files_extended
+    from daedalus.security.boundary import ALWAYS_DENIED_PATHS, matches_any, normalize_path
 
+    max_batch_bytes = 32 * 1024 * 1024
     target = Path(args.path).expanduser()
+    if target.is_symlink():
+        raise SourceEvidenceError(f"refusing to ingest symlink path: {args.path!r}")
     if not target.exists():
         err_payload = {"ok": False, "error": f"path not found: {args.path}"}
         if getattr(args, "as_json", False):
@@ -457,36 +473,85 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         else:
             print(f"error: {err_payload['error']}", file=sys.stderr)
         return 1
-    if target.is_symlink():
-        raise SourceEvidenceError(f"refusing to ingest symlink path: {args.path!r}")
 
-    file_paths: list[Path] = []
+    uploads: list[dict[str, str]] = []
+    seen_safe_names: dict[str, str] = {}
+    total_bytes = 0
+
+    def _stage_one(base_root: Path, rel_posix: str) -> None:
+        nonlocal total_bytes
+        if len(uploads) >= MAX_SOURCES_PER_BATCH:
+            raise SourceEvidenceError(f"单次最多摄取 {MAX_SOURCES_PER_BATCH} 个素材文件")
+        leaf_name = rel_posix.rsplit("/", 1)[-1]
+        safe_name = sanitize_source_filename(leaf_name)
+        if safe_name in seen_safe_names:
+            raise SourceEvidenceError(
+                f"目录内存在重名素材冲突：{safe_name!r}（{seen_safe_names[safe_name]} 与 {rel_posix}），已拒绝静默覆盖"
+            )
+        suffix = Path(leaf_name).suffix.lower()
+        file_cap = MAX_OOXML_ARCHIVE_BYTES if suffix in _OOXML_SUFFIXES else MAX_TEXT_EXTRACT_BYTES
+        raw, _st = safe_read_bounded_file(base_root, rel_posix, max_bytes=file_cap, check_policy=True)
+        if total_bytes + len(raw) > max_batch_bytes:
+            raise SourceEvidenceError(f"单次摄取总体积超过上限（{max_batch_bytes // (1024 * 1024)} MB）")
+        # Stream-validate format limits & credentials BEFORE opening runtime or touching workspace.
+        extract_source_document(raw, filename=safe_name, scan_secrets=True)
+        seen_safe_names[safe_name] = rel_posix
+        total_bytes += len(raw)
+        if suffix in _OOXML_SUFFIXES:
+            uploads.append({"name": safe_name, "content_base64": base64.b64encode(raw).decode("ascii")})
+        else:
+            try:
+                uploads.append({"name": safe_name, "content": raw.decode("utf-8")})
+            except UnicodeDecodeError:
+                uploads.append({"name": safe_name, "content_base64": base64.b64encode(raw).decode("ascii")})
+
     if target.is_file():
-        file_paths.append(target)
+        norm_leaf = normalize_path(target.name)
+        if not norm_leaf or target.name.startswith(".") or matches_any(ALWAYS_DENIED_PATHS, norm_leaf):
+            raise SourceEvidenceError(f"refusing to ingest hidden or denied file: {args.path!r}")
+        if target.suffix.lower() not in _SOURCE_SUFFIXES:
+            raise SourceEvidenceError(f"unsupported source file format: {target.suffix!r}")
+        _stage_one(target.parent.resolve(), target.name)
     elif target.is_dir():
-        for p in sorted(target.rglob("*")):
-            if p.name.startswith(".") or p.is_symlink() or not p.is_file():
-                continue
-            if p.suffix.lower() in _SOURCE_SUFFIXES:
-                file_paths.append(p)
-    if not file_paths:
+        root_dir = target.resolve()
+        dir_stack: list[tuple[Path, str]] = [(root_dir, "")]
+        while dir_stack:
+            cur_dir, rel_dir = dir_stack.pop()
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+            sub_dirs: list[tuple[Path, str]] = []
+            for entry in entries:
+                ename = entry.name
+                if ename.startswith(".") or ename.casefold() in _IGNORED_DIRS:
+                    continue
+                try:
+                    if entry.is_symlink():
+                        continue
+                    rel_posix = f"{rel_dir}/{ename}" if rel_dir else ename
+                    norm_rel = normalize_path(rel_posix)
+                    if not norm_rel or matches_any(ALWAYS_DENIED_PATHS, norm_rel):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if matches_any(ALWAYS_DENIED_PATHS, f"{norm_rel}/_"):
+                            continue
+                        sub_dirs.append((Path(entry.path), norm_rel))
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                if Path(ename).suffix.lower() in _SOURCE_SUFFIXES:
+                    _stage_one(root_dir, norm_rel)
+            for sd in reversed(sub_dirs):
+                dir_stack.append(sd)
+
+    if not uploads:
         err_payload = {"ok": False, "error": f"no supported source files found at {args.path}"}
         if getattr(args, "as_json", False):
             print(json.dumps(err_payload, ensure_ascii=False))
         else:
             print(f"error: {err_payload['error']}", file=sys.stderr)
         return 1
-
-    uploads: list[dict[str, str]] = []
-    for fp in file_paths:
-        raw = fp.read_bytes()
-        if fp.suffix.lower() in _OOXML_SUFFIXES:
-            uploads.append({"name": fp.name, "content_base64": base64.b64encode(raw).decode("ascii")})
-        else:
-            try:
-                uploads.append({"name": fp.name, "content": raw.decode("utf-8")})
-            except UnicodeDecodeError:
-                uploads.append({"name": fp.name, "content_base64": base64.b64encode(raw).decode("ascii")})
 
     settings = _resolve_settings(args)
     store, runtime = _open_cli_runtime(settings)

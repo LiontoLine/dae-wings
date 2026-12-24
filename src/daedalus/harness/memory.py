@@ -1553,34 +1553,37 @@ class PersonalMemoryStore:
         source_ref_prefixes: Sequence[str] = (),
         memory_ids: Sequence[str] = (),
     ) -> list[str]:
-        """Unbounded SQL lookup of owned memory IDs (never truncated by temperature/limit).
+        """Unbounded SQL lookup of owned memory IDs strictly within controlled scopes.
 
-        Trusted ownership predicates (`exact_scopes`, `scope_prefixes`, `source_ref_prefixes`)
-        are mandatory; `memory_ids` may ONLY narrow within trusted ownership (AND), never widen
-        to arbitrary non-owned rows.
+        Controlled scope predicates (`exact_scopes` / `scope_prefixes`) are MANDATORY;
+        untrusted/caller-supplied metadata (`source_ref_prefixes`, `memory_ids`) may ONLY
+        narrow within those scopes (AND), never widen deletion into `global` or normal missions.
         """
-        ownership_clauses: list[str] = []
+        scope_clauses: list[str] = []
         params: list[Any] = []
         clean_scopes = [str(s) for s in exact_scopes if str(s)]
         if clean_scopes:
             placeholders = ",".join("?" for _ in clean_scopes)
-            ownership_clauses.append(f"scope IN ({placeholders})")
+            scope_clauses.append(f"scope IN ({placeholders})")
             params.extend(clean_scopes)
         for sprefix in scope_prefixes:
             sp = str(sprefix or "")
             if sp:
                 escaped = sp.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                ownership_clauses.append("scope LIKE ? ESCAPE '\\'")
+                scope_clauses.append("scope LIKE ? ESCAPE '\\'")
                 params.append(f"{escaped}%")
+        if not scope_clauses:
+            return []
+        where_expr = f"({' OR '.join(scope_clauses)})"
+        ref_clauses: list[str] = []
         for prefix in source_ref_prefixes:
             p = str(prefix or "")
             if p:
                 escaped = p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                ownership_clauses.append("source_ref LIKE ? ESCAPE '\\'")
+                ref_clauses.append("source_ref LIKE ? ESCAPE '\\'")
                 params.append(f"{escaped}%")
-        if not ownership_clauses:
-            return []
-        where_expr = f"({' OR '.join(ownership_clauses)})"
+        if ref_clauses:
+            where_expr = f"{where_expr} AND ({' OR '.join(ref_clauses)})"
         clean_ids = [str(m) for m in memory_ids if str(m)]
         if clean_ids:
             placeholders = ",".join("?" for _ in clean_ids)
@@ -1610,11 +1613,7 @@ class PersonalMemoryStore:
 
     @staticmethod
     def _is_isolated_demo_record(rec: MemoryRecord) -> bool:
-        return (
-            rec.scope in {"demo_nebula", "demo_sandbox"}
-            or rec.scope.startswith("mission:demo_")
-            or str(rec.source_ref or "").startswith(("demo_nebula:", "demo_sandbox:"))
-        )
+        return rec.scope in {"demo_nebula", "demo_sandbox"} or rec.scope.startswith("mission:demo_")
 
     def core_memories(
         self,
@@ -2053,13 +2052,28 @@ def register_memory_tools(
         denied = _scope_write_denied(scope, tool_name="memory_save")
         if denied is not None:
             return denied
+        raw_source_ref = str(args.get("source_ref", "agent_tool")).strip()
+        if scope.lower() in {"demo_nebula", "demo_sandbox"} or scope.lower().startswith("mission:demo_"):
+            return ToolResult(
+                call_id="",
+                tool_name="memory_save",
+                ok=False,
+                error=f"demo_memory_scope_reserved: cannot write agent memories into reserved demo scope {scope!r}",
+            )
+        if raw_source_ref.lower().startswith(("demo_nebula:", "demo_sandbox:")):
+            return ToolResult(
+                call_id="",
+                tool_name="memory_save",
+                ok=False,
+                error="demo_source_ref_reserved: reserved demo source_ref prefix is forbidden for agent writes",
+            )
         outcome = memory_store.remember(
             layer=layer,
             content=content,
             scope=scope,
             memory_key=key,
             importance=float(importance) if importance is not None else None,
-            source_ref=str(args.get("source_ref", "agent_tool")),
+            source_ref=raw_source_ref or "agent_tool",
             tainted=tainted,
         )
         return ToolResult(
@@ -2084,11 +2098,26 @@ def register_memory_tools(
         denied = _scope_write_denied(scope, tool_name="memory_propose_preference")
         if denied is not None:
             return denied
+        raw_source_ref = str(args.get("source_ref", "agent_proposal")).strip()
+        if scope.lower() in {"demo_nebula", "demo_sandbox"} or scope.lower().startswith("mission:demo_"):
+            return ToolResult(
+                call_id="",
+                tool_name="memory_propose_preference",
+                ok=False,
+                error=f"demo_memory_scope_reserved: cannot propose preference inside reserved demo scope {scope!r}",
+            )
+        if raw_source_ref.lower().startswith(("demo_nebula:", "demo_sandbox:")):
+            return ToolResult(
+                call_id="",
+                tool_name="memory_propose_preference",
+                ok=False,
+                error="demo_source_ref_reserved: reserved demo source_ref prefix is forbidden for agent proposals",
+            )
         outcome = memory_store.propose_preference(
             memory_key=str(args["memory_key"]),
             content=str(args["content"]),
             scope=scope,
-            source_ref=str(args.get("source_ref", "agent_proposal")),
+            source_ref=raw_source_ref or "agent_proposal",
             tainted=bool(args.get("tainted", False)) or (bool(taint_provider()) if taint_provider is not None else False),
         )
         return ToolResult(

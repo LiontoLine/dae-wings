@@ -3,21 +3,77 @@
 from __future__ import annotations
 
 import json
+from contextlib import suppress
 from http.client import IncompleteRead
 
-from daedalus.model.base import ModelError, token_usage_details
+from daedalus.model.base import ModelError, ModelTimeout, remaining_deadline_sec, token_usage_details
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_DEADLINE_CHUNK_BYTES = 16384
+
+
+def _tighten_response_socket_timeout(response, timeout_sec: float) -> None:
+    """Clamp the underlying HTTP response socket timeout to remaining wall-clock budget."""
+    clamped = max(0.05, float(timeout_sec))
+    candidates = [
+        getattr(response, "_sock", None),
+    ]
+    fp = getattr(response, "fp", None)
+    if fp is not None:
+        candidates.append(getattr(fp, "_sock", None))
+        raw = getattr(fp, "raw", None)
+        if raw is not None:
+            candidates.append(getattr(raw, "_sock", None))
+    for sock in candidates:
+        settimeout = getattr(sock, "settimeout", None)
+        if callable(settimeout):
+            with suppress(OSError, AttributeError, ValueError):
+                settimeout(clamped)
+            return
 
 
 def read_json_response(response):
     recovered = False
-    try:
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
-    except IncompleteRead as error:
-        # A missing chunk terminator can accompany an otherwise complete JSON body.
-        # Never concatenate another request or expose partial response content.
-        raw, recovered = error.partial, True
+    rem = remaining_deadline_sec()
+    if rem is None:
+        try:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+        except IncompleteRead as error:
+            # A missing chunk terminator can accompany an otherwise complete JSON body.
+            # Never concatenate another request or expose partial response content.
+            raw, recovered = error.partial, True
+    else:
+        if rem <= 0.0:
+            with suppress(Exception):
+                response.close()
+            raise ModelTimeout("模型响应读取已达到剩余墙钟期限")
+        chunks = bytearray()
+        while True:
+            rem = remaining_deadline_sec()
+            if rem is not None and rem <= 0.0:
+                with suppress(Exception):
+                    response.close()
+                raise ModelTimeout("模型响应流式读取已达到剩余墙钟期限")
+            if rem is not None:
+                _tighten_response_socket_timeout(response, rem)
+            to_read = min(_DEADLINE_CHUNK_BYTES, MAX_RESPONSE_BYTES + 1 - len(chunks))
+            try:
+                chunk = response.read(to_read)
+            except TimeoutError:
+                with suppress(Exception):
+                    response.close()
+                raise ModelTimeout("模型响应流式读取超时") from None
+            except IncompleteRead as error:
+                if error.partial:
+                    chunks.extend(error.partial)
+                recovered = True
+                break
+            if not chunk:
+                break
+            chunks.extend(chunk)
+            if len(chunks) > MAX_RESPONSE_BYTES:
+                raise ModelError("model response exceeds the size limit")
+        raw = bytes(chunks)
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ModelError("model response exceeds the size limit")
     try:

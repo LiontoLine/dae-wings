@@ -1592,6 +1592,82 @@ class DotsRuntime:
             merged[sha] = bool(merged.get(sha, False) or tainted)
         return merged
 
+    def _mission_taint_oracle(self, mission_id: str, ws_root: Path) -> Callable[[str, str, str], bool]:
+        """Authoritative EventStore-backed taint cross-check immune to workspace ledger tampering."""
+        from daedalus.domain.pathglob import normalize_path
+        from daedalus.harness.evidence import _load_source_taint_ledger, sha256_text
+
+        def _check(rel_path: str, content: str, content_sha256: str) -> bool:
+            try:
+                events = self.events.events_after(mission_id, 0)
+            except Exception:  # noqa: BLE001
+                return True
+
+            tainted_paths: set[str] = set()
+            tainted_hashes: set[str] = set()
+            for evt in events:
+                payload = evt.payload if isinstance(evt.payload, dict) else {}
+                if evt.event_type == "sources_ingested":
+                    top_tainted = bool(payload.get("tainted"))
+                    for src in payload.get("sources") or ():
+                        if not isinstance(src, dict):
+                            continue
+                        if top_tainted or bool(src.get("tainted")):
+                            sp = normalize_path(str(src.get("path") or "").strip().replace("\\", "/").lstrip("/"))
+                            if sp:
+                                tainted_paths.add(sp)
+                            for hk in ("sha256", "raw_sha256"):
+                                hv = str(src.get(hk) or "").strip().lower()
+                                if len(hv) == 64:
+                                    tainted_hashes.add(hv)
+                elif evt.event_type == "capture_clipped":
+                    if payload.get("tainted", True) is not False:
+                        sp = normalize_path(str(payload.get("path") or "").strip().replace("\\", "/").lstrip("/"))
+                        if sp:
+                            tainted_paths.add(sp)
+                        hv = str(payload.get("sha256") or "").strip().lower()
+                        if len(hv) == 64:
+                            tainted_hashes.add(hv)
+                elif evt.event_type == "source_snapshot_archived" and bool(payload.get("tainted")):
+                    sp = normalize_path(str(payload.get("path") or "").strip().replace("\\", "/").lstrip("/"))
+                    if sp:
+                        tainted_paths.add(sp)
+                    for hk in ("sha256", "blob_sha256"):
+                        hv = str(payload.get(hk) or "").strip().lower()
+                        if len(hv) == 64:
+                            tainted_hashes.add(hv)
+
+            if not tainted_paths and not tainted_hashes:
+                return False
+
+            norm_rel = normalize_path(str(rel_path or "").strip().replace("\\", "/").lstrip("/"))
+            if norm_rel:
+                if norm_rel in tainted_paths:
+                    return True
+                if "/" not in norm_rel and f"sources/{norm_rel}" in tainted_paths:
+                    return True
+            clean_sha = str(content_sha256 or "").strip().lower()
+            if clean_sha and clean_sha in tainted_hashes:
+                return True
+            if content and tainted_hashes and sha256_text(content) in tainted_hashes:
+                return True
+
+            # Fail closed if the workspace taint ledger was deleted, symlinked, or stripped of
+            # any tainted source recorded in the authoritative SQLite EventStore.
+            try:
+                ledger_path = ws_root / ".service" / "source_taint.json"
+                if not ledger_path.is_file() or ledger_path.is_symlink():
+                    return True
+                ledger = _load_source_taint_ledger(ws_root)
+                ledger_paths = ledger.get("paths") or {}
+                if any(tp not in ledger_paths for tp in tainted_paths):
+                    return True
+            except Exception:  # noqa: BLE001
+                return True
+            return False
+
+        return _check
+
     def _build_loop_for_mission(
         self,
         mission: MissionRecord,
@@ -1617,17 +1693,24 @@ class DotsRuntime:
         def _on_source_read(rel_path: str, text: str) -> None:
             _ws_io.archive_workspace_source(self, mission.mission_id, rel_path, text)
 
+        taint_oracle = self._mission_taint_oracle(mission.mission_id, ws_path)
         ledger = register_filesystem_tools(
             registry,
             workspace,
             snapshots=snap_ledger,
             on_source_read=_on_source_read,
+            authoritative_taint_check=taint_oracle,
         )
         with self._lock:
             self._snapshot_ledgers.append(ledger)
             if len(self._snapshot_ledgers) > 64:
                 del self._snapshot_ledgers[:-64]
-        register_source_tools(registry, workspace, on_source_read=_on_source_read)
+        register_source_tools(
+            registry,
+            workspace,
+            on_source_read=_on_source_read,
+            authoritative_taint_check=taint_oracle,
+        )
         shell_boundary = BoundarySpec(
             boundary_id="dots-shell-boundary",
             goal_id="dots-shell",

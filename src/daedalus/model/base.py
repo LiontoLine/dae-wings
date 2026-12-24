@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -27,6 +28,7 @@ from daedalus.errors import (
 )
 
 _CALL_DEADLINE_MONO: ContextVar[float | None] = ContextVar("daedalus-model-call-deadline", default=None)
+_DISPATCH_GUARD: ContextVar[Callable[[], None] | None] = ContextVar("daedalus-model-dispatch-guard", default=None)
 
 
 @contextmanager
@@ -47,6 +49,30 @@ def remaining_deadline_sec() -> float | None:
     if deadline is None:
         return None
     return deadline - time.monotonic()
+
+
+@contextmanager
+def model_dispatch_guard(guard: Callable[[], None]):
+    """Bind a pre-wire gate invoked immediately before each network attempt, retry, or failover."""
+    prev = _DISPATCH_GUARD.get()
+
+    def _chained() -> None:
+        if prev is not None:
+            prev()
+        guard()
+
+    token = _DISPATCH_GUARD.set(_chained)
+    try:
+        yield
+    finally:
+        _DISPATCH_GUARD.reset(token)
+
+
+def check_model_dispatch() -> None:
+    """Invoke the active pre-wire dispatch gate (if any) before sending a model HTTP request."""
+    guard = _DISPATCH_GUARD.get()
+    if guard is not None:
+        guard()
 
 
 def token_usage_details(usage: Any) -> dict[str, Any]:

@@ -18,10 +18,13 @@ Design principles:
 
 from __future__ import annotations
 
+import contextvars
 import json
+import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -69,7 +72,7 @@ from daedalus.harness.workspace import LocalDirWorkspace, SnapshotRecord, worksp
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore, validate_storage_path
 from daedalus.infrastructure.fs_atomic import atomic_bytes
 from daedalus.infrastructure.redact import redact_text
-from daedalus.model.base import Completion, Message, ModelClient, TokenBudget, model_deadline
+from daedalus.model.base import Completion, Message, ModelClient, TokenBudget, model_deadline, model_dispatch_guard
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS
 from daedalus.security.outbound import SecretInPayload, assert_outbound_clean, scan_text
 
@@ -2101,12 +2104,32 @@ def _parse_model_redteam_findings(raw_list: Any, *, max_line: int) -> list[RedTe
 
 
 def _estimate_redteam_tokens(text: str) -> int:
-    """Conservative mixed ASCII/CJK token estimate so pre-dispatch reservations never undercount."""
+    """Strict UTF-8 byte upper bound so pre-dispatch reservations never undercount any tokenizer."""
     if not text:
         return 0
-    non_ascii = sum(1 for ch in text if ord(ch) > 127)
-    ascii_chars = len(text) - non_ascii
-    return max(1, (ascii_chars + 2) // 3 + non_ascii)
+    return max(1, len(text.encode("utf-8")))
+
+
+def _run_within_deadline(fn: Callable[[], Any], *, deadline_mono: float, timeout_msg: str) -> Any:
+    """Run a blocking model/tool call with hard wall-clock cutoff while preserving ContextVars."""
+    rem = deadline_mono - time.monotonic()
+    if rem <= 0.0:
+        raise ModelTimeout(timeout_msg)
+    ctx = contextvars.copy_context()
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="daedalus-redteam")
+    fut = pool.submit(ctx.run, fn)
+    try:
+        res = fut.result(timeout=max(0.01, rem))
+    except FuturesTimeoutError:
+        fut.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise ModelTimeout(timeout_msg) from None
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+        return res
 
 
 def _build_default_readonly_tools(
@@ -2441,6 +2464,8 @@ class RedTeamReviewer:
         token_budget_cap = max(256, min(int(max_tokens or REDTEAM_DEFAULT_MAX_TOKENS), REDTEAM_HARD_MAX_TOKENS))
         turns_cap = max(1, min(int(max_turns or REDTEAM_MAX_TURNS), REDTEAM_MAX_TURNS))
         wall_cap = max(1.0, min(float(max_wall_sec or REDTEAM_MAX_WALL_SEC), REDTEAM_MAX_WALL_SEC))
+        started_mono = time.monotonic()
+        deadline_mono = started_mono + wall_cap
         review_id = new_id("rt")
 
         norm_draft, target_file = self._resolve_draft_read(draft_path)
@@ -2517,11 +2542,34 @@ class RedTeamReviewer:
             self._emit("redteam_finished", **result.to_dict())
             return result
 
+        if time.monotonic() >= deadline_mono:
+            merged = _normalize_redteam_findings(baseline_findings, ())
+            result = RedTeamReviewResult(
+                review_id=review_id,
+                mission_id=mission_id,
+                draft_path=norm_draft,
+                draft_sha256=draft_sha,
+                status="FAILED_CLOSED",
+                tokens_used=0,
+                token_budget=token_budget_cap,
+                summary="红队审查前置准备阶段达到墙钟上限，已 Fail-Closed 保留确定性审计项",
+                findings=merged,
+                blocked_write_attempts=0,
+                reviewed_at=utc_now(),
+            )
+            self._emit("redteam_finished", **result.to_dict())
+            return result
+
         active_model = self.model
         model_init_error = ""
         if active_model is None and self._model_factory is not None:
             try:
-                active_model = self._model_factory()
+                with model_deadline(deadline_mono):
+                    active_model = _run_within_deadline(
+                        self._model_factory,
+                        deadline_mono=deadline_mono,
+                        timeout_msg="红队模型初始化达到墙钟上限",
+                    )
             except RedTeamRecursionError:
                 raise
             except Exception as err:  # noqa: BLE001
@@ -2533,6 +2581,24 @@ class RedTeamReviewer:
                 else:
                     model_init_error = redact_text(str(err))[:180]
                     active_model = None
+
+        if active_model is not None and time.monotonic() >= deadline_mono:
+            merged = _normalize_redteam_findings(baseline_findings, ())
+            result = RedTeamReviewResult(
+                review_id=review_id,
+                mission_id=mission_id,
+                draft_path=norm_draft,
+                draft_sha256=draft_sha,
+                status="FAILED_CLOSED",
+                tokens_used=0,
+                token_budget=token_budget_cap,
+                summary="红队模型初始化后达到墙钟上限，已 Fail-Closed 保留确定性审计项",
+                findings=merged,
+                blocked_write_attempts=0,
+                reviewed_at=utc_now(),
+            )
+            self._emit("redteam_finished", **result.to_dict())
+            return result
 
         if active_model is None:
             merged = _normalize_redteam_findings(baseline_findings, ())
@@ -2568,27 +2634,23 @@ class RedTeamReviewer:
         sys_msg = Message(
             role="system",
             content=(
-                "You are Dae-Wings Read-Only Red-Team Reviewer (is_redteam=True, recursion_depth=1).\n"
-                "You have STRICT ZERO WRITE permissions and NO network access. Never attempt to write, "
-                "delete, run shell/MCP tools, or invoke another red-team review.\n"
-                "Reply ONLY with a single JSON object in one of two formats:\n"
-                '1. {"action":"tool_calls","thought":"...","tool_calls":'
-                '[{"tool_name":"fs_read|fs_list|source_search|blob_read","arguments":{...}}]}\n'
-                '2. {"action":"final","summary":"...","findings":[{"severity":"critical|major|minor",'
+                "Dae-Wings Read-Only Red-Team Reviewer (is_redteam=True, recursion_depth=1). "
+                "ZERO write/network/shell/MCP/redteam recursion allowed. Reply ONLY one JSON object:\n"
+                '1.{"action":"tool_calls","thought":"...","tool_calls":[{"tool_name":"fs_read|fs_list|source_search|blob_read","arguments":{}}]}\n'
+                '2.{"action":"final","summary":"...","findings":[{"severity":"critical|major|minor",'
                 '"category":"uncited_claim|source_conflict|stale_citation|logic_gap|missing_owner_due",'
                 '"draft_line":1,"excerpt":"...","evidence_ref":"...","challenge":"...",'
                 '"suggested_patch":{"target_text":"...","replacement_text":"..."}}]}\n'
-                f"=== REGISTERED READ-ONLY TOOLS ===\n{tool_specs_json}"
+                f"TOOLS:{tool_specs_json}"
             ),
         )
+        baseline_compact = json.dumps([f.to_dict() for f in baseline_findings], ensure_ascii=False, separators=(",", ":"))
         user_msg = Message(
             role="user",
             content=(
-                f"Review focus: {clean_focus}\n"
-                f"Draft path: {norm_draft} (sha256={draft_sha})\n"
-                f"Deterministic baseline findings count: {len(baseline_findings)}\n"
-                f"Baseline summary: {json.dumps([f.to_dict() for f in baseline_findings], ensure_ascii=False)}\n\n"
-                f"=== DRAFT CONTENT (1-BASED LINES) ===\n{numbered_draft}"
+                f"Focus:{clean_focus} Draft:{norm_draft} sha256={draft_sha} "
+                f"Baseline({len(baseline_findings)}):{baseline_compact}\n"
+                f"DRAFT(1-based):\n{numbered_draft}"
             ),
         )
         messages: list[Message] = [sys_msg, user_msg]
@@ -2598,8 +2660,6 @@ class RedTeamReviewer:
         status = "FAILED_CLOSED"
         model_findings: list[RedTeamFinding] = []
         summary = ""
-        started_mono = time.monotonic()
-        deadline_mono = started_mono + wall_cap
 
         depth_token = _REDTEAM_RECURSION_DEPTH.set(1)
         try:
@@ -2626,8 +2686,8 @@ class RedTeamReviewer:
                     summary = "红队出站消息检出疑似明文凭据，已拒绝向模型发送（Fail-Closed），仅保留脱敏确定性审计项"
                     break
 
-                # Conservative full input + output token reservation BEFORE spending model budget.
-                prompt_est = sum(_estimate_redteam_tokens(m.content) + 8 for m in messages)
+                # Strict UTF-8 upper-bound input + output reservation BEFORE spending model budget.
+                prompt_est = sum(_estimate_redteam_tokens(m.content) + 16 for m in messages)
                 remaining_tokens = token_budget_cap - tokens_used
                 available_output = remaining_tokens - prompt_est
                 if available_output <= 0:
@@ -2638,25 +2698,63 @@ class RedTeamReviewer:
                 reserve_total = prompt_est + max_comp
 
                 budget_exhausted = False
+                unknown_usage_seen = False
+                dispatch_lock = threading.Lock()
+                dispatch_state: dict[str, Any] = {"attempts": 0, "abandoned": False}
+
+                def _turn_dispatch_guard(
+                    _lock: threading.Lock = dispatch_lock,
+                    _state: dict[str, Any] = dispatch_state,
+                    _used: int = tokens_used,
+                    _res_total: int = reserve_total,
+                ) -> None:
+                    with _lock:
+                        if _state["abandoned"] or time.monotonic() >= deadline_mono:
+                            raise ModelTimeout("红队审查已达到墙钟上限，禁止继续发起模型请求")
+                        attempt_idx = int(_state["attempts"])
+                        if attempt_idx > 0:
+                            cumulative_worst_case = (attempt_idx + 1) * _res_total
+                            if _used + cumulative_worst_case > token_budget_cap:
+                                raise ModelBudgetExceeded(
+                                    "红队重试或主备切换将超出独立 Token 预算上限，已拒绝外发",
+                                    used=_used + attempt_idx * _res_total,
+                                    reserved=_res_total,
+                                    limit=token_budget_cap,
+                                    scope="step",
+                                )
+                        _state["attempts"] = attempt_idx + 1
+
                 try:
-                    with budget.reservation(reserve_total) as ticket, model_deadline(deadline_mono):
+                    with (
+                        budget.reservation(reserve_total) as ticket,
+                        model_deadline(deadline_mono),
+                        model_dispatch_guard(_turn_dispatch_guard),
+                    ):
                         try:
-                            comp = active_model.complete(
-                                messages,
-                                temperature=0.0,
-                                max_tokens=max_comp,
-                                response_format_json=True,
+                            comp = _run_within_deadline(
+                                lambda _msgs=messages, _mc=max_comp: active_model.complete(
+                                    _msgs,
+                                    temperature=0.0,
+                                    max_tokens=_mc,
+                                    response_format_json=True,
+                                ),
+                                deadline_mono=deadline_mono,
+                                timeout_msg="红队模型调用达到墙钟上限",
                             )
                         except RedTeamRecursionError:
                             raise
                         except (ModelError, ModelTimeout, ModelBudgetExceeded, ModelResponseIncomplete, Exception) as err:  # noqa: BLE001
+                            with dispatch_lock:
+                                dispatch_state["abandoned"] = True
+                                wire_attempts = int(dispatch_state["attempts"])
                             err_usage = getattr(err, "context", {}).get("usage")
                             if isinstance(err_usage, dict):
                                 ep = int(err_usage.get("prompt_tokens", 0) or 0)
                                 ec = int(err_usage.get("completion_tokens", 0) or 0)
-                                billed_err = (ep + ec) if (ep > 0 or ec > 0) else prompt_est
-                                billed_p = ep if ep > 0 else billed_err
-                                billed_c = ec if ec > 0 else 0
+                                billed_p = ep if ep > 0 else prompt_est
+                                billed_c = ec if ec > 0 else max_comp
+                                if wire_attempts > 1:
+                                    billed_p += (wire_attempts - 1) * prompt_est
                                 tokens_used += billed_p + billed_c
                                 with suppress(ModelBudgetExceeded):
                                     budget.record(
@@ -2669,15 +2767,18 @@ class RedTeamReviewer:
                                         ),
                                         reservation=ticket,
                                     )
-                            elif isinstance(err, (ModelTimeout, ModelResponseIncomplete)):
-                                tokens_used += prompt_est
+                            elif isinstance(err, (ModelTimeout, ModelResponseIncomplete, ModelBudgetExceeded)) or wire_attempts > 0:
+                                charged_attempts = max(1, wire_attempts)
+                                billed_p = charged_attempts * prompt_est
+                                billed_c = max_comp if isinstance(err, (ModelTimeout, ModelResponseIncomplete)) else 0
+                                tokens_used += billed_p + billed_c
                                 with suppress(ModelBudgetExceeded):
                                     budget.record(
                                         Completion(
                                             text="",
                                             model="",
-                                            prompt_tokens=prompt_est,
-                                            completion_tokens=0,
+                                            prompt_tokens=billed_p,
+                                            completion_tokens=billed_c,
                                             raw={"failed_response": True},
                                         ),
                                         reservation=ticket,
@@ -2685,15 +2786,23 @@ class RedTeamReviewer:
                             status = "FAILED_CLOSED"
                             summary = f"红队模型调用失败（Fail-Closed）：{redact_text(str(err))[:180]}"
                             break
+                        finally:
+                            with dispatch_lock:
+                                dispatch_state["abandoned"] = True
+                                extra_wire_attempts = max(0, int(dispatch_state["attempts"]) - 1)
 
-                        # Always settle token usage BEFORE post-call deadline check; bill conservatively when usage is missing.
+                        # Always settle token usage BEFORE post-call deadline check.
+                        # Unknown provider usage MUST bill the full reserved ceiling (never recycle balance).
                         comp_est = max(1, _estimate_redteam_tokens(comp.text))
-                        if comp.prompt_tokens > 0 or comp.completion_tokens > 0:
-                            billed_prompt = comp.prompt_tokens if comp.prompt_tokens > 0 else prompt_est
-                            billed_comp = comp.completion_tokens if comp.completion_tokens > 0 else comp_est
+                        if comp.prompt_tokens > 0 and comp.completion_tokens > 0:
+                            billed_prompt = comp.prompt_tokens
+                            billed_comp = comp.completion_tokens
                         else:
-                            billed_prompt = prompt_est
-                            billed_comp = comp_est
+                            unknown_usage_seen = True
+                            billed_prompt = comp.prompt_tokens if comp.prompt_tokens > 0 else prompt_est
+                            billed_comp = comp.completion_tokens if comp.completion_tokens > 0 else max(max_comp, comp_est)
+                        if extra_wire_attempts > 0:
+                            billed_prompt += extra_wire_attempts * prompt_est
                         spent = billed_prompt + billed_comp
                         tokens_used += spent
                         try:
@@ -2772,14 +2881,27 @@ class RedTeamReviewer:
                                 }
                             )
                             continue
-                        res = ro_executor.execute(
-                            call_obj,
-                            constraints=ro_constraints,
-                            mission_id=mission_id,
-                            session_id=review_id,
-                            turn=turn,
-                            session_tainted=True,
-                        )
+                        if time.monotonic() >= deadline_mono:
+                            status = "FAILED_CLOSED"
+                            summary = "红队工具执行前达到墙钟上限，已 Fail-Closed 保留确定性审计项"
+                            break
+                        try:
+                            res = _run_within_deadline(
+                                lambda _call=call_obj, _turn=turn: ro_executor.execute(
+                                    _call,
+                                    constraints=ro_constraints,
+                                    mission_id=mission_id,
+                                    session_id=review_id,
+                                    turn=_turn,
+                                    session_tainted=True,
+                                ),
+                                deadline_mono=deadline_mono,
+                                timeout_msg="红队只读工具调用达到墙钟上限",
+                            )
+                        except ModelTimeout:
+                            status = "FAILED_CLOSED"
+                            summary = "红队只读工具调用达到墙钟上限，已 Fail-Closed 保留确定性审计项"
+                            break
                         if not res.ok and (
                             res.error.startswith("policy_denied:") or res.error.startswith("unknown_tool:")
                         ):
@@ -2800,6 +2922,8 @@ class RedTeamReviewer:
                                 "error": redact_text(res.error)[:300],
                             }
                         )
+                    if time.monotonic() >= deadline_mono or (status == "FAILED_CLOSED" and summary):
+                        break
                     messages.append(Message(role="assistant", content=comp.text[:4000]))
                     messages.append(
                         Message(
@@ -2807,9 +2931,13 @@ class RedTeamReviewer:
                             content="TOOL_RESULTS:\n" + json.dumps(obs_list, ensure_ascii=False, separators=(",", ":")),
                         )
                     )
-                    if budget_exhausted or turn >= turns_cap:
+                    if budget_exhausted or unknown_usage_seen or turn >= turns_cap:
                         status = "FAILED_CLOSED"
-                        summary = "红队审查达到轮次或独立预算上限，已 Fail-Closed 保留确定性审计项"
+                        summary = (
+                            "模型未上报真实 Token 用量，已按预留上限记账并 Fail-Closed 停止后续轮次"
+                            if unknown_usage_seen and not budget_exhausted
+                            else "红队审查达到轮次或独立预算上限，已 Fail-Closed 保留确定性审计项"
+                        )
                         break
                     continue
 

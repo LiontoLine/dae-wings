@@ -19,6 +19,7 @@ from daedalus.harness.evidence import (
 )
 from daedalus.harness.tools.registry import ToolRegistry
 from daedalus.harness.workspace import ExecutionWorkspace, workspace_edit_lock
+from daedalus.security.outbound import scan_text
 
 
 def register_source_tools(
@@ -26,15 +27,23 @@ def register_source_tools(
     workspace: ExecutionWorkspace,
     *,
     on_source_read: Callable[[str, str], None] | None = None,
+    authoritative_taint_check: Callable[[str, str, str], bool] | None = None,
 ) -> None:
     """Register the L0 read-only `source_search` tool for cited Markdown/Obsidian retrieval."""
+
+    def _is_tainted(rel_path: str, *, content: str = "", content_sha256: str = "") -> bool:
+        if is_source_tainted(workspace.root, rel_path, content=content, content_sha256=content_sha256):
+            return True
+        if authoritative_taint_check is not None:
+            return bool(authoritative_taint_check(rel_path, content, content_sha256))
+        return False
 
     def _archive_path(rel_path: str, text: str | None = None) -> None:
         if on_source_read is None or not rel_path:
             return
         with suppress(Exception):
             body = text if text is not None else workspace.read_text(rel_path, max_bytes=MAX_SOURCE_UPLOAD_BYTES)
-            if body:
+            if body and "\x00" not in body and not scan_text(body):
                 on_source_read(rel_path, body)
 
     def _handle_source_search(args: dict[str, Any]) -> ToolResult:
@@ -51,7 +60,7 @@ def register_source_tools(
                 for item in idx["sources"]:
                     item_path = str(item.get("path") or "")
                     _archive_path(item_path)
-                    if is_source_tainted(workspace.root, item_path, content_sha256=str(item.get("sha256") or "")):
+                    if _is_tainted(item_path, content_sha256=str(item.get("sha256") or "")):
                         any_tainted = True
             compact = [
                 {
@@ -92,8 +101,7 @@ def register_source_tools(
                 snip = extract_source_snippet(workspace.root, path, heading=heading, blob_store=blob_store)
                 snip_path = str(snip.get("path") or path)
                 _archive_path(snip_path)
-                snip_tainted = is_source_tainted(
-                    workspace.root,
+                snip_tainted = _is_tainted(
                     snip_path,
                     content=str(snip.get("snippet") or ""),
                     content_sha256=str(snip.get("sha256") or ""),
@@ -138,7 +146,7 @@ def register_source_tools(
                 for hit in res["hits"]:
                     hit_path = str(hit.get("path") or "")
                     _archive_path(hit_path)
-                    if is_source_tainted(workspace.root, hit_path, content=str(hit.get("excerpt") or "")):
+                    if _is_tainted(hit_path, content=str(hit.get("excerpt") or "")):
                         any_tainted = True
             return ToolResult(
                 call_id="",
@@ -164,14 +172,13 @@ def register_source_tools(
                 for item in idx["sources"]:
                     try:
                         resolved = workspace.resolve_path(item["path"], for_write=False)
-                        doc = extract_source_document(resolved, filename=resolved.name, scan_secrets=False)
+                        doc = extract_source_document(resolved, filename=resolved.name, scan_secrets=True)
                         text = doc["text"]
                     except Exception:  # noqa: BLE001
                         continue
                     item_path = str(item["path"])
                     _archive_path(item_path, text)
-                    item_tainted = is_source_tainted(
-                        workspace.root,
+                    item_tainted = _is_tainted(
                         item_path,
                         content=text,
                         content_sha256=str(doc.get("sha256") or ""),

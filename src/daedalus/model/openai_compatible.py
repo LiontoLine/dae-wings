@@ -28,6 +28,7 @@ from daedalus.model.base import (
     ModelError,
     ModelTimeout,
     ModelUnavailable,
+    check_model_dispatch,
     remaining_deadline_sec,
     token_usage_details,
 )
@@ -75,12 +76,13 @@ class OpenAICompatibleClient:
         if response_format_json:
             body["response_format"] = {"type": "json_object"}
 
+        key = self._api_key()
         request = urllib.request.Request(
             url=f"{self.base_url.rstrip('/')}/chat/completions",
             data=json.dumps(body).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._api_key()}",
+                "Authorization": f"Bearer {key}",
                 **self.default_headers,
             },
             method="POST",
@@ -91,6 +93,7 @@ class OpenAICompatibleClient:
         if rem is not None and rem <= 0.0:
             raise ModelTimeout("模型调用已达到剩余墙钟期限", model=self.model)
         eff_timeout = float(self.timeout_sec) if rem is None else max(0.05, min(float(self.timeout_sec), rem))
+        check_model_dispatch()
         try:
             options: dict[str, Any] = {"timeout": eff_timeout}
             if request.type == "https":
@@ -122,12 +125,14 @@ class OpenAICompatibleClient:
             ):
                 err = verification_failure()
                 err.context["tls_verification_failed"] = True
-                raise err from None
+                safe_cause = reason if (isinstance(reason, BaseException) and (not key or key not in str(reason))) else None
+                raise err from safe_cause
             raise ModelUnavailable(f"model endpoint unreachable: {error.reason}") from error
-        except ssl.SSLCertVerificationError:
+        except ssl.SSLCertVerificationError as error:
             err = verification_failure()
             err.context["tls_verification_failed"] = True
-            raise err from None
+            safe_cause = error if (not key or key not in str(error)) else None
+            raise err from safe_cause
         except ssl.SSLError as error:
             if (
                 not isinstance(error, (ssl.SSLEOFError, ssl.SSLWantReadError, ssl.SSLWantWriteError, ssl.SSLZeroReturnError))

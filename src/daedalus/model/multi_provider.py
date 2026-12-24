@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC
 
-from daedalus.errors import ModelResponseIncomplete
+from daedalus.errors import ModelBudgetExceeded, ModelResponseIncomplete
 from daedalus.infrastructure.redact import redact_text, register_secret_value
 from daedalus.model import tls as _model_tls
 from daedalus.model.base import (
@@ -28,6 +28,7 @@ from daedalus.model.base import (
     ModelError,
     ModelTimeout,
     ModelUnavailable,
+    check_model_dispatch,
     remaining_deadline_sec,
     token_usage_details,
 )
@@ -268,6 +269,8 @@ class MultiProviderClient(OpenAICompatibleClient):
 
     @staticmethod
     def _should_failover(error: Exception) -> bool:
+        if isinstance(error, ModelBudgetExceeded):
+            return False
         if _is_tls_verification_error(error):
             return False
         status = getattr(error, "context", {}).get("status")
@@ -387,8 +390,17 @@ class MultiProviderClient(OpenAICompatibleClient):
         target_url = normalize_base_url(self.base_url, self.api_format) + suffix
         retries_allowed = max(0, int(self.max_retries))
 
+        def safe_tls_cause(error: BaseException) -> BaseException | None:
+            cause = getattr(error, "reason", None) if isinstance(error, urllib.error.URLError) else error
+            if not isinstance(cause, BaseException):
+                return None
+            if key and key in str(cause):
+                return None
+            return cause
+
         for attempt in range(retries_allowed + 1):
             req_timeout = self._effective_timeout_sec()
+            check_model_dispatch()
             request = urllib.request.Request(
                 target_url,
                 data=encoded_body,
@@ -424,15 +436,15 @@ class MultiProviderClient(OpenAICompatibleClient):
                     self._sleep_within_deadline(delay)
                     continue
                 raise ModelTimeout(f"模型调用超过 {self.timeout_sec} 秒") from None
-            except ssl.SSLCertVerificationError:
+            except ssl.SSLCertVerificationError as error:
                 err = verification_failure()
                 err.context["tls_verification_failed"] = True
-                raise err from None
+                raise err from safe_tls_cause(error)
             except ssl.SSLError as error:
                 if _is_tls_verification_error(error):
                     err = verification_failure()
                     err.context["tls_verification_failed"] = True
-                    raise err from None
+                    raise err from safe_tls_cause(error)
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
                     self._sleep_within_deadline(delay)
@@ -442,7 +454,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                 if _is_tls_verification_error(error):
                     err = verification_failure()
                     err.context["tls_verification_failed"] = True
-                    raise err from None
+                    raise err from safe_tls_cause(error)
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
                     self._sleep_within_deadline(delay)
@@ -452,7 +464,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                 if _is_tls_verification_error(error):
                     err = verification_failure()
                     err.context["tls_verification_failed"] = True
-                    raise err from None
+                    raise err from safe_tls_cause(error)
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
                     self._sleep_within_deadline(delay)

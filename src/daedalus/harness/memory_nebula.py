@@ -626,20 +626,12 @@ def build_memory_nebula(
 
 
 def clear_demo_nebula(memory: PersonalMemoryStore, *, actor: str = "owner") -> dict[str, Any]:
-    """Surgically delete ONLY reversible `demo_nebula` memories, leaving real memories untouched."""
-    records = memory.list_memories(
-        scopes=(),
-        include_unverified=True,
-        include_tainted=True,
-        include_superseded=True,
-        limit=500,
-    )
+    """Surgically delete ONLY reversible `demo_nebula`-scoped memories, leaving real memories untouched."""
+    target_ids = memory.list_memory_ids_matching(exact_scopes=(DEMO_MEMORY_SCOPE,))
     removed_ids: list[str] = []
-    for rec in records:
-        if (rec.scope == DEMO_MEMORY_SCOPE or str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX)) and memory.forget(
-            rec.memory_id, actor=actor
-        ):
-            removed_ids.append(rec.memory_id)
+    for mid in target_ids:
+        if memory.forget(mid, actor=actor):
+            removed_ids.append(mid)
     return {"cleared": True, "removed_count": len(removed_ids), "removed_ids": removed_ids}
 
 
@@ -679,6 +671,10 @@ def seed_demo_nebula(
             }
     if existing_demo and reset:
         clear_demo_nebula(memory, actor=actor)
+        # Complete one-time migration of any pre-v0.7 legacy global-scoped `demo_nebula:` records.
+        for rec in existing_demo:
+            if rec.scope != DEMO_MEMORY_SCOPE and str(rec.source_ref or "").startswith(DEMO_SOURCE_PREFIX):
+                memory.forget(rec.memory_id, actor=actor)
 
     origin_weekly = f"{DEMO_SOURCE_PREFIX}origin:weekly_w48|第 48 周项目周报整理"
     origin_profile = f"{DEMO_SOURCE_PREFIX}origin:org_align|工作习惯与团队背景对齐"

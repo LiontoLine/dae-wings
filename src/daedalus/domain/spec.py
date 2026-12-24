@@ -650,6 +650,16 @@ class MetaSpec:
                 "src/daedalus/__init__.py",
                 "src/daedalus/__main__.py",
                 "tests/gatekeeper/**",
+                ".service/**",
+                "**/.service/**",
+                ".dots_snapshots/**",
+                "**/.dots_snapshots/**",
+                ".dots_pending/**",
+                "**/.dots_pending/**",
+                ".demo_sandbox/**",
+                "**/.demo_sandbox/**",
+                ".runtime_writer.lock",
+                "**/.runtime_writer.lock",
             )
         )
 
