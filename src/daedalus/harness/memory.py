@@ -1549,31 +1549,44 @@ class PersonalMemoryStore:
         self,
         *,
         exact_scopes: Sequence[str] = (),
+        scope_prefixes: Sequence[str] = (),
         source_ref_prefixes: Sequence[str] = (),
         memory_ids: Sequence[str] = (),
     ) -> list[str]:
-        """Unbounded SQL lookup of owned memory IDs (never truncated by temperature/limit)."""
-        clauses: list[str] = []
+        """Unbounded SQL lookup of owned memory IDs (never truncated by temperature/limit).
+
+        Trusted ownership predicates (`exact_scopes`, `scope_prefixes`, `source_ref_prefixes`)
+        are mandatory; `memory_ids` may ONLY narrow within trusted ownership (AND), never widen
+        to arbitrary non-owned rows.
+        """
+        ownership_clauses: list[str] = []
         params: list[Any] = []
         clean_scopes = [str(s) for s in exact_scopes if str(s)]
         if clean_scopes:
             placeholders = ",".join("?" for _ in clean_scopes)
-            clauses.append(f"scope IN ({placeholders})")
+            ownership_clauses.append(f"scope IN ({placeholders})")
             params.extend(clean_scopes)
+        for sprefix in scope_prefixes:
+            sp = str(sprefix or "")
+            if sp:
+                escaped = sp.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                ownership_clauses.append("scope LIKE ? ESCAPE '\\'")
+                params.append(f"{escaped}%")
         for prefix in source_ref_prefixes:
             p = str(prefix or "")
             if p:
                 escaped = p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                clauses.append("source_ref LIKE ? ESCAPE '\\'")
+                ownership_clauses.append("source_ref LIKE ? ESCAPE '\\'")
                 params.append(f"{escaped}%")
+        if not ownership_clauses:
+            return []
+        where_expr = f"({' OR '.join(ownership_clauses)})"
         clean_ids = [str(m) for m in memory_ids if str(m)]
         if clean_ids:
             placeholders = ",".join("?" for _ in clean_ids)
-            clauses.append(f"memory_id IN ({placeholders})")
+            where_expr = f"{where_expr} AND memory_id IN ({placeholders})"
             params.extend(clean_ids)
-        if not clauses:
-            return []
-        sql = f"SELECT memory_id FROM memories WHERE {' OR '.join(clauses)} ORDER BY memory_id ASC"
+        sql = f"SELECT memory_id FROM memories WHERE {where_expr} ORDER BY memory_id ASC"
         rows = self.store.connection.execute(sql, params).fetchall()
         return [str(r["memory_id"]) for r in rows]
 
@@ -1581,13 +1594,15 @@ class PersonalMemoryStore:
         self,
         *,
         exact_scopes: Sequence[str] = (),
+        scope_prefixes: Sequence[str] = (),
         source_ref_prefixes: Sequence[str] = (),
         memory_ids: Sequence[str] = (),
     ) -> int:
-        """Exhaustive SQL count of matching memories without any row limit."""
+        """Exhaustive SQL count of matching owned memories without any row limit."""
         return len(
             self.list_memory_ids_matching(
                 exact_scopes=exact_scopes,
+                scope_prefixes=scope_prefixes,
                 source_ref_prefixes=source_ref_prefixes,
                 memory_ids=memory_ids,
             )

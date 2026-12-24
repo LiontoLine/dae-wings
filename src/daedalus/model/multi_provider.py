@@ -21,12 +21,14 @@ from datetime import UTC
 
 from daedalus.errors import ModelResponseIncomplete
 from daedalus.infrastructure.redact import redact_text, register_secret_value
+from daedalus.model import tls as _model_tls
 from daedalus.model.base import (
     Completion,
     Message,
     ModelError,
     ModelTimeout,
     ModelUnavailable,
+    remaining_deadline_sec,
     token_usage_details,
 )
 from daedalus.model.http_response import read_json_response, reported_usage
@@ -37,6 +39,8 @@ from daedalus.model.tls import (
     create_tls_context,
     verification_failure,
 )
+
+_ORIG_CREATE_TLS_CONTEXT = create_tls_context
 
 FORMATS = ("openai_chat", "openai_responses", "anthropic", "gemini")
 OPTION_KEYS = {"send_temperature", "send_json_mode", "token_limit_field", "extra_body", "auth_mode"}
@@ -189,7 +193,12 @@ _TLS_FAIL_CLOSED_TOKENS = (
     "handshake failure",
     "handshake_failure",
     "tls verification",
+    "tls handshake",
     "ssl certificate",
+    "sslcertverificationerror",
+    "cert_verify_failed",
+    "bad cert",
+    "untrusted certificate",
     "tls 证书校验失败",
     "证书链校验失败",
 )
@@ -211,34 +220,8 @@ def _is_tls_verification_error(error: BaseException) -> bool:
         if getattr(cur, "code", "") in {"model_tls_verification_failed", "model_tls_configuration_error"}:
             return True
         if isinstance(cur, ssl.SSLError) and not isinstance(cur, _TRANSIENT_SSL_ERRORS):
-            reason_s = str(getattr(cur, "reason", "") or "").lower()
             msg_s = str(cur).lower()
-            if (
-                "timed out" not in msg_s
-                and "eof" not in msg_s
-                and any(
-                    tok in reason_s or tok in msg_s
-                    for tok in (
-                        "cert",
-                        "verify",
-                        "ca",
-                        "hostname",
-                        "self-signed",
-                        "self signed",
-                        "untrusted",
-                        "expired",
-                        "revoked",
-                        "mismatch",
-                        "chain",
-                        "alert",
-                        "handshake",
-                        "wrong_version",
-                        "wrong version",
-                        "unknown_protocol",
-                        "unknown protocol",
-                    )
-                )
-            ):
+            if "timed out" not in msg_s and "eof" not in msg_s:
                 return True
         msg_lower = str(cur).lower()
         if any(tok in msg_lower for tok in _TLS_FAIL_CLOSED_TOKENS):
@@ -348,8 +331,26 @@ class MultiProviderClient(OpenAICompatibleClient):
     def _open(request, *, timeout):
         handlers: list[urllib.request.BaseHandler] = [_NoRedirect()]
         if request.type == "https":
-            handlers.append(urllib.request.HTTPSHandler(context=create_tls_context()))
+            ctx_factory = _model_tls.create_tls_context if create_tls_context is _ORIG_CREATE_TLS_CONTEXT else create_tls_context
+            handlers.append(urllib.request.HTTPSHandler(context=ctx_factory()))
         return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
+
+    def _effective_timeout_sec(self) -> float:
+        rem = remaining_deadline_sec()
+        if rem is None:
+            return float(self.timeout_sec)
+        if rem <= 0.0:
+            raise ModelTimeout("模型调用已达到剩余墙钟期限")
+        return max(0.05, min(float(self.timeout_sec), rem))
+
+    def _sleep_within_deadline(self, delay: float) -> None:
+        rem = remaining_deadline_sec()
+        if rem is not None and (rem <= 0.0 or delay >= rem):
+            raise ModelTimeout("模型退避等待将超出剩余墙钟期限")
+        self.sleep_fn(delay)
+        rem_after = remaining_deadline_sec()
+        if rem_after is not None and rem_after <= 0.0:
+            raise ModelTimeout("模型退避等待后已达到剩余墙钟期限")
 
     def _json(self, suffix: str, body: dict | None = None):
         key = self._api_key()
@@ -387,6 +388,7 @@ class MultiProviderClient(OpenAICompatibleClient):
         retries_allowed = max(0, int(self.max_retries))
 
         for attempt in range(retries_allowed + 1):
+            req_timeout = self._effective_timeout_sec()
             request = urllib.request.Request(
                 target_url,
                 data=encoded_body,
@@ -394,7 +396,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                 method="POST" if body is not None else "GET",
             )
             try:
-                with self._open(request, timeout=self.timeout_sec) as response:
+                with self._open(request, timeout=req_timeout) as response:
                     payload, recovered = read_json_response(response)
                 if recovered and reported_usage(payload, self.api_format) is None:
                     raise ModelError("incomplete HTTP framing without complete provider usage", transport_incomplete=True)
@@ -409,14 +411,17 @@ class MultiProviderClient(OpenAICompatibleClient):
                 is_retryable = self._is_retryable_status(code)
                 if is_retryable and attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt, ra_raw)
-                    self.sleep_fn(delay)
+                    self._sleep_within_deadline(delay)
                     continue
                 kind = ModelUnavailable if is_retryable else ModelError
                 raise kind(f"模型接口 HTTP {code}", status=code) from None
             except (TimeoutError, ModelTimeout):
+                rem = remaining_deadline_sec()
+                if rem is not None and rem <= 0.0:
+                    raise ModelTimeout("模型调用已达到剩余墙钟期限") from None
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
-                    self.sleep_fn(delay)
+                    self._sleep_within_deadline(delay)
                     continue
                 raise ModelTimeout(f"模型调用超过 {self.timeout_sec} 秒") from None
             except ssl.SSLCertVerificationError:
@@ -430,7 +435,7 @@ class MultiProviderClient(OpenAICompatibleClient):
                     raise err from None
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
-                    self.sleep_fn(delay)
+                    self._sleep_within_deadline(delay)
                     continue
                 raise ModelUnavailable("模型接口 TLS 连接异常") from None
             except urllib.error.URLError as error:
@@ -440,13 +445,17 @@ class MultiProviderClient(OpenAICompatibleClient):
                     raise err from None
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
-                    self.sleep_fn(delay)
+                    self._sleep_within_deadline(delay)
                     continue
                 raise ModelUnavailable("模型接口不可达") from None
-            except (http.client.HTTPException, ConnectionError):
+            except (http.client.HTTPException, ConnectionError) as error:
+                if _is_tls_verification_error(error):
+                    err = verification_failure()
+                    err.context["tls_verification_failed"] = True
+                    raise err from None
                 if attempt < retries_allowed:
                     delay = self._compute_backoff_delay(attempt)
-                    self.sleep_fn(delay)
+                    self._sleep_within_deadline(delay)
                     continue
                 raise ModelUnavailable("模型接口连接中断") from None
             except (ValueError, UnicodeError):
@@ -476,6 +485,9 @@ class MultiProviderClient(OpenAICompatibleClient):
                 raise
             last_error: Exception = primary_error
             for fb in self.fallback_clients:
+                rem = remaining_deadline_sec()
+                if rem is not None and rem <= 0.0:
+                    raise ModelTimeout("主备切换前已达到剩余墙钟期限") from None
                 if id(fb) in visited:
                     continue
                 try:

@@ -135,16 +135,17 @@ def register_filesystem_tools(
     def _handle_read(args: dict[str, Any]) -> ToolResult:
         path = str(args["path"])
         max_bytes = int(args.get("max_bytes", 128_000))
-        content = workspace.read_text(path, max_bytes=max_bytes)
         norm = normalize_path(path)
-        tainted_source = is_source_tainted(workspace.root, norm, content=content)
-        if on_source_read is not None and content and norm and not (norm.startswith("drafts/") or norm.startswith("reports/")):
-            with suppress(Exception):
-                full_path = workspace.resolve_path(path, for_write=False)
-                if full_path.is_file() and full_path.stat().st_size <= 512_000:
-                    raw = full_path.read_bytes()
-                    if b"\x00" not in raw:
-                        on_source_read(norm, raw.decode("utf-8", errors="replace"))
+        with workspace_edit_lock:
+            content = workspace.read_text(path, max_bytes=max_bytes)
+            tainted_source = is_source_tainted(workspace.root, norm, content=content)
+            if on_source_read is not None and content and norm and not (norm.startswith("drafts/") or norm.startswith("reports/")):
+                with suppress(Exception):
+                    full_path = workspace.resolve_path(path, for_write=False)
+                    if full_path.is_file() and full_path.stat().st_size <= 512_000:
+                        raw = full_path.read_bytes()
+                        if b"\x00" not in raw:
+                            on_source_read(norm, raw.decode("utf-8", errors="replace"))
         return ToolResult(call_id="", tool_name="fs_read", ok=True, output=content, tainted=tainted_source)
 
     def _handle_list(args: dict[str, Any]) -> ToolResult:

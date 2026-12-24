@@ -8,6 +8,7 @@ bill.
 from __future__ import annotations
 
 import threading
+import time
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -24,6 +25,28 @@ from daedalus.errors import (
 from daedalus.errors import (
     ModelUnavailable as ModelUnavailable,
 )
+
+_CALL_DEADLINE_MONO: ContextVar[float | None] = ContextVar("daedalus-model-call-deadline", default=None)
+
+
+@contextmanager
+def model_deadline(deadline_monotonic: float):
+    """Bind a hard monotonic wall-clock deadline for nested model transport, retries, and failover."""
+    cur = _CALL_DEADLINE_MONO.get()
+    effective = float(deadline_monotonic) if cur is None else min(cur, float(deadline_monotonic))
+    token = _CALL_DEADLINE_MONO.set(effective)
+    try:
+        yield effective
+    finally:
+        _CALL_DEADLINE_MONO.reset(token)
+
+
+def remaining_deadline_sec() -> float | None:
+    """Return remaining seconds until the active `model_deadline`, or `None` when unbounded."""
+    deadline = _CALL_DEADLINE_MONO.get()
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
 
 
 def token_usage_details(usage: Any) -> dict[str, Any]:

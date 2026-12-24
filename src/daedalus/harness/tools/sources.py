@@ -18,7 +18,7 @@ from daedalus.harness.evidence import (
     parse_markdown_document,
 )
 from daedalus.harness.tools.registry import ToolRegistry
-from daedalus.harness.workspace import ExecutionWorkspace
+from daedalus.harness.workspace import ExecutionWorkspace, workspace_edit_lock
 
 
 def register_source_tools(
@@ -45,13 +45,14 @@ def register_source_tools(
         max_results = max(1, min(int(args.get("max_results", 25)), 60))
 
         if action == "list":
-            idx = index_workspace_sources(workspace.root, include_drafts=False, max_files=max_results)
-            any_tainted = False
-            for item in idx["sources"]:
-                item_path = str(item.get("path") or "")
-                _archive_path(item_path)
-                if is_source_tainted(workspace.root, item_path, content_sha256=str(item.get("sha256") or "")):
-                    any_tainted = True
+            with workspace_edit_lock:
+                idx = index_workspace_sources(workspace.root, include_drafts=False, max_files=max_results)
+                any_tainted = False
+                for item in idx["sources"]:
+                    item_path = str(item.get("path") or "")
+                    _archive_path(item_path)
+                    if is_source_tainted(workspace.root, item_path, content_sha256=str(item.get("sha256") or "")):
+                        any_tainted = True
             compact = [
                 {
                     "path": item["path"],
@@ -87,15 +88,16 @@ def register_source_tools(
                     error="source_search(action='snippet') requires 'path'",
                 )
             blob_store = getattr(workspace, "blob_store", None)
-            snip = extract_source_snippet(workspace.root, path, heading=heading, blob_store=blob_store)
-            snip_path = str(snip.get("path") or path)
-            _archive_path(snip_path)
-            snip_tainted = is_source_tainted(
-                workspace.root,
-                snip_path,
-                content=str(snip.get("snippet") or ""),
-                content_sha256=str(snip.get("sha256") or ""),
-            )
+            with workspace_edit_lock:
+                snip = extract_source_snippet(workspace.root, path, heading=heading, blob_store=blob_store)
+                snip_path = str(snip.get("path") or path)
+                _archive_path(snip_path)
+                snip_tainted = is_source_tainted(
+                    workspace.root,
+                    snip_path,
+                    content=str(snip.get("snippet") or ""),
+                    content_sha256=str(snip.get("sha256") or ""),
+                )
             return ToolResult(
                 call_id="",
                 tool_name="source_search",
@@ -128,15 +130,16 @@ def register_source_tools(
                     error="source_search(action='search') requires non-empty 'query'",
                 )
             blob_store = getattr(workspace, "blob_store", None)
-            with SourceIndex(workspace.root, blob_store=blob_store) as sidx:
-                sidx.sync(include_drafts=False)
-                res = sidx.search(query, max_results=max_results)
-            any_tainted = False
-            for hit in res["hits"]:
-                hit_path = str(hit.get("path") or "")
-                _archive_path(hit_path)
-                if is_source_tainted(workspace.root, hit_path, content=str(hit.get("excerpt") or "")):
-                    any_tainted = True
+            with workspace_edit_lock:
+                with SourceIndex(workspace.root, blob_store=blob_store) as sidx:
+                    sidx.sync(include_drafts=False)
+                    res = sidx.search(query, max_results=max_results)
+                any_tainted = False
+                for hit in res["hits"]:
+                    hit_path = str(hit.get("path") or "")
+                    _archive_path(hit_path)
+                    if is_source_tainted(workspace.root, hit_path, content=str(hit.get("excerpt") or "")):
+                        any_tainted = True
             return ToolResult(
                 call_id="",
                 tool_name="source_search",
@@ -153,44 +156,44 @@ def register_source_tools(
                 tainted=any_tainted,
             )
 
-        idx = index_workspace_sources(workspace.root, include_drafts=False, max_files=100)
-
         if action == "tasks":
             tasks: list[dict[str, Any]] = []
             any_tainted = False
-            for item in idx["sources"]:
-                try:
-                    resolved = workspace.resolve_path(item["path"], for_write=False)
-                    doc = extract_source_document(resolved, filename=resolved.name, scan_secrets=False)
-                    text = doc["text"]
-                except Exception:  # noqa: BLE001
-                    continue
-                item_path = str(item["path"])
-                _archive_path(item_path, text)
-                item_tainted = is_source_tainted(
-                    workspace.root,
-                    item_path,
-                    content=text,
-                    content_sha256=str(doc.get("sha256") or ""),
-                )
-                parsed = parse_markdown_document(text)
-                for task in parsed["open_tasks"]:
-                    if item_tainted:
-                        any_tainted = True
-                    cite_target = f"{item['path']}#{task['heading']}" if task["heading"] else item["path"]
-                    tasks.append(
-                        {
-                            "path": item["path"],
-                            "heading": task["heading"],
-                            "line": task["line"],
-                            "text": task["text"],
-                            "cite_tag": f"[来源: {cite_target} @{item['short_hash']}]",
-                        }
+            with workspace_edit_lock:
+                idx = index_workspace_sources(workspace.root, include_drafts=False, max_files=100)
+                for item in idx["sources"]:
+                    try:
+                        resolved = workspace.resolve_path(item["path"], for_write=False)
+                        doc = extract_source_document(resolved, filename=resolved.name, scan_secrets=False)
+                        text = doc["text"]
+                    except Exception:  # noqa: BLE001
+                        continue
+                    item_path = str(item["path"])
+                    _archive_path(item_path, text)
+                    item_tainted = is_source_tainted(
+                        workspace.root,
+                        item_path,
+                        content=text,
+                        content_sha256=str(doc.get("sha256") or ""),
                     )
+                    parsed = parse_markdown_document(text)
+                    for task in parsed["open_tasks"]:
+                        if item_tainted:
+                            any_tainted = True
+                        cite_target = f"{item['path']}#{task['heading']}" if task["heading"] else item["path"]
+                        tasks.append(
+                            {
+                                "path": item["path"],
+                                "heading": task["heading"],
+                                "line": task["line"],
+                                "text": task["text"],
+                                "cite_tag": f"[来源: {cite_target} @{item['short_hash']}]",
+                            }
+                        )
+                        if len(tasks) >= max_results:
+                            break
                     if len(tasks) >= max_results:
                         break
-                if len(tasks) >= max_results:
-                    break
             return ToolResult(
                 call_id="",
                 tool_name="source_search",

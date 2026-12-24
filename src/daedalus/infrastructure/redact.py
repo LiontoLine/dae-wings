@@ -123,6 +123,8 @@ NON_SECRET_NAMES = frozenset(
 )
 
 # Value-shaped patterns, applied even when the key name looks innocent.
+# Use ASCII word boundaries `(?<![A-Za-z0-9_])` / `(?![A-Za-z0-9_])` instead of Unicode `\b`
+# so credentials placed directly adjacent to CJK characters (e.g. `密钥sk-...`) are never missed.
 _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "pem_private_key",
@@ -130,19 +132,22 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:\r?\n[A-Za-z0-9+/=]{16,})+)"
         ),
     ),
-    ("device_token", re.compile(r"\bdwdev_[A-Za-z0-9_\-]{12,}\b")),
-    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b")),
-    ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{16,}\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b")),
-    ("aws_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b")),
-    ("google_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
-    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b")),
-    ("bearer", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{12,}")),
+    ("device_token", re.compile(r"(?<![A-Za-z0-9_])dwdev_[A-Za-z0-9_\-]{12,}(?![A-Za-z0-9_])")),
+    ("openai_key", re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_\-]{16,}(?![A-Za-z0-9_])")),
+    ("anthropic_key", re.compile(r"(?<![A-Za-z0-9_])sk-ant-[A-Za-z0-9_\-]{16,}(?![A-Za-z0-9_])")),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_])")),
+    ("aws_key", re.compile(r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])")),
+    ("slack_token", re.compile(r"(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9\-]{10,}(?![A-Za-z0-9_])")),
+    ("google_key", re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_\-]{35}(?![A-Za-z0-9_])")),
+    ("jwt", re.compile(r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(?![A-Za-z0-9_])")),
+    ("bearer", re.compile(r"(?i)(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._\-]{12,}")),
     (
         "key_value",
         re.compile(
-            r"(?i)\b(api[_-]?key|secret|token|password|passwd|credential)\b\s*[:=]\s*"
+            r"(?i)(?<![A-Za-z0-9_])("
+            r"(?:[A-Za-z0-9]+[_-])*"
+            r"(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|secret|token|password|passwd|credential)"
+            r")(?![A-Za-z0-9_])\s*[:=：]\s*"
             # A quoted literal remains credential-shaped even with punctuation.
             # An unquoted Python call/subscript is a computed value, not a
             # hard-coded credential. Requiring a complete bare value prevents
@@ -168,7 +173,7 @@ def is_secret_key(name: str) -> bool:
     keys such as `tokens_used` are never masked — over-redaction silently destroys the
     audit trail this system exists to produce.
     """
-    upper = name.upper().strip()
+    upper = name.upper().strip().replace("-", "_")
     if not upper or upper in NON_SECRET_NAMES:
         return False
     if upper in SECRET_EXACT_NAMES:
@@ -250,7 +255,11 @@ def redact_text(text: str) -> str:
             result = pattern.sub(f"Bearer {REDACTED}", result)
         elif name == "key_value":
             result = pattern.sub(
-                lambda m, source=result: m.group(0) if is_symbolic_secret_reference(source, m) else f"{m.group(1)}={REDACTED}",
+                lambda m, source=result: (
+                    m.group(0)
+                    if (not is_secret_key(m.group(1)) or is_symbolic_secret_reference(source, m))
+                    else f"{m.group(1)}={REDACTED}"
+                ),
                 result,
             )
         else:

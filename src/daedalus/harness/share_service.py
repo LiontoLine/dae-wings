@@ -1271,22 +1271,28 @@ def ingest_source_files_extended(
 
             staged_docs.append((receipt, safe_name, raw_bytes, doc, chunk_manifest))
 
-        # Phase 2: Commit blobs and atomically install all files together.
-        ingested: list[dict[str, Any]] = []
-        with batch.install():
-            for receipt, safe_name, raw_bytes, doc, chunk_manifest in staged_docs:
+        # Phase 2: Durably persist taint ledger BEFORE `os.replace` publishes any file on disk.
+        def _record_taints_before_publish() -> None:
+            if not tainted:
+                return
+            for receipt, _safe_name, raw_bytes, doc, _chunk_manifest in staged_docs:
                 rel = receipt["path"]
                 full_sha = doc["sha256"]
                 raw_sha = _hashlib.sha256(raw_bytes).hexdigest()
+                mark_source_tainted(
+                    root,
+                    rel,
+                    content_sha256=full_sha,
+                    raw_sha256=raw_sha,
+                    origin=taint_origin or actor,
+                )
+
+        ingested: list[dict[str, Any]] = []
+        with batch.install(before_publish=_record_taints_before_publish):
+            for receipt, safe_name, raw_bytes, doc, chunk_manifest in staged_docs:
+                rel = receipt["path"]
+                full_sha = doc["sha256"]
                 parsed = doc["parsed"]
-                if tainted:
-                    mark_source_tainted(
-                        root,
-                        rel,
-                        content_sha256=full_sha,
-                        raw_sha256=raw_sha,
-                        origin=taint_origin or actor,
-                    )
                 ingested.append(
                     {
                         "path": rel,
@@ -1793,34 +1799,58 @@ class _LoopbackSandboxGateway:
         return f"http://{host}:{port}/v1"
 
 
+def _validate_sandbox_paths(runtime: Any) -> tuple[Path, Path, Path]:
+    """Validate workspace root, `.demo_sandbox` dir, and `state.json` BEFORE any read, mkdir, write, or delete."""
+    from daedalus.infrastructure.blob_store import validate_storage_path
+
+    ws_raw = Path(runtime.workspace_root)
+    validate_storage_path(ws_raw, directory=True)
+    ws_root = ws_raw.resolve()
+    sb_root = ws_root / ".demo_sandbox"
+    if sb_root.exists() or sb_root.is_symlink():
+        validate_storage_path(sb_root, directory=True, within=ws_root)
+    state_path = sb_root / "state.json"
+    if state_path.exists() or state_path.is_symlink():
+        validate_storage_path(state_path, within=ws_root)
+    return ws_root, sb_root, state_path
+
+
 def _sandbox_root(runtime: Any) -> Path:
-    return Path(runtime.workspace_root).resolve() / ".demo_sandbox"
+    _, sb_root, _ = _validate_sandbox_paths(runtime)
+    return sb_root
 
 
 def _sandbox_state_path(runtime: Any) -> Path:
-    return _sandbox_root(runtime) / "state.json"
+    _, _, state_path = _validate_sandbox_paths(runtime)
+    return state_path
 
 
-def _load_sandbox_state(runtime: Any) -> dict[str, Any]:
-    path = _sandbox_state_path(runtime)
-    if not path.is_file():
+def _load_sandbox_state(runtime: Any, *, strict: bool = False) -> dict[str, Any]:
+    from daedalus.errors import BoundaryViolation
+
+    _, _, path = _validate_sandbox_paths(runtime)
+    if not path.exists():
         return {"demo_missions": [], "demo_memory_ids": [], "last_acts": {}, "last_arena": None}
     try:
-        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+        data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("demo_missions", [])
             data.setdefault("demo_memory_ids", [])
             data.setdefault("last_acts", {})
             return data
-    except (OSError, ValueError):
-        pass
+        if strict:
+            raise BoundaryViolation("sandbox state.json is corrupted (expected JSON object)")
+    except (OSError, ValueError) as err:
+        if strict:
+            raise BoundaryViolation(f"sandbox state.json cannot be validated: {err}") from err
     return {"demo_missions": [], "demo_memory_ids": [], "last_acts": {}, "last_arena": None}
 
 
 def _save_sandbox_state(runtime: Any, state: dict[str, Any]) -> None:
     from daedalus.infrastructure.fs_atomic import atomic_json
 
-    atomic_json(_sandbox_state_path(runtime), state)
+    _, _, state_path = _validate_sandbox_paths(runtime)
+    atomic_json(state_path, state)
 
 
 def sandbox_status(runtime: Any) -> dict[str, Any]:
@@ -2445,48 +2475,47 @@ def run_sandbox_arena(runtime: Any, *, scenario_ids: list[str] | None = None) ->
 
 
 def reset_sandbox(runtime: Any, *, actor: str = "owner") -> dict[str, Any]:
-    """Erase all sandbox-owned missions, memories, and temporary files with unbounded zero-residue verification."""
+    """Erase all sandbox-owned missions, memories, and temporary files with pre-validation and trusted ownership checks."""
     import shutil
     from contextlib import nullcontext
 
     from daedalus.harness.memory_nebula import DEMO_MEMORY_SCOPE, DEMO_SOURCE_PREFIX
-    from daedalus.infrastructure.blob_store import validate_storage_path
 
     sandbox_lock = getattr(runtime, "sandbox_lock", None)
     with sandbox_lock if sandbox_lock is not None else nullcontext():
-        state = _load_sandbox_state(runtime)
+        # 1. Validate sandbox root & state.json STRICTLY BEFORE deleting any memory or file.
+        #    Any symlink/escape/corruption fails closed leaving real memories & files untouched.
+        _ws_root, sb_root, _state_path = _validate_sandbox_paths(runtime)
+        state = _load_sandbox_state(runtime, strict=True)
         removed_missions = len(state.get("demo_missions") or [])
-        owned_memory_ids = [str(m) for m in (state.get("demo_memory_ids") or []) if str(m)]
 
-        # 1. Exhaustively find & delete ONLY sandbox-owned memories (exact demo scopes,
-        # explicit demo source_ref prefixes, or tracked sandbox memory_ids — NEVER arbitrary
-        # user custom scopes that happen to share a prefix, and NEVER truncated at 5000 rows).
+        # 2. Delete ONLY memories proven by trusted SQLite provenance to belong to demo domains
+        #    (exact demo scopes, mission:demo_* scopes, or demo source_ref prefixes). Untrusted
+        #    state.json IDs can NEVER widen deletion to real user memories.
         target_ids = runtime.memory.list_memory_ids_matching(
             exact_scopes=(DEMO_MEMORY_SCOPE, DEMO_SANDBOX_SCOPE),
+            scope_prefixes=("mission:demo_",),
             source_ref_prefixes=(DEMO_SOURCE_PREFIX, "demo_sandbox:"),
-            memory_ids=owned_memory_ids,
         )
         removed_memories = 0
         for mid in target_ids:
             if runtime.memory.forget(mid, actor=actor):
                 removed_memories += 1
 
-        # 2. Remove isolated `.demo_sandbox/` directory safely (refusing symlinks).
-        ws_root = Path(runtime.workspace_root).resolve()
-        sb_root = ws_root / ".demo_sandbox"
+        # 3. Remove validated isolated `.demo_sandbox/` directory.
         removed_files = 0
         if sb_root.exists() or sb_root.is_symlink():
-            validate_storage_path(sb_root, directory=True, within=ws_root)
+            _validate_sandbox_paths(runtime)
             for p in sb_root.rglob("*"):
                 if p.is_file() or p.is_symlink():
                     removed_files += 1
             shutil.rmtree(sb_root)
 
-        # 3. Exhaustive SQL & filesystem zero-residue verification (no limit truncation).
+        # 4. Exhaustive SQL & filesystem zero-residue verification (no limit truncation).
         residual_mem = runtime.memory.count_memories_matching(
             exact_scopes=(DEMO_MEMORY_SCOPE, DEMO_SANDBOX_SCOPE),
+            scope_prefixes=("mission:demo_",),
             source_ref_prefixes=(DEMO_SOURCE_PREFIX, "demo_sandbox:"),
-            memory_ids=owned_memory_ids,
         )
         residual_files = sum(1 for p in sb_root.rglob("*") if p.is_file() or p.is_symlink()) if sb_root.exists() else 0
         residual_total = residual_mem + residual_files

@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,8 +96,8 @@ class SourceBatch:
         }
 
     @contextmanager
-    def install(self) -> Iterator[list[tuple[str, Path]]]:
-        """Atomically persist all staged blobs and files; rolls back files on any failure."""
+    def install(self, *, before_publish: Callable[[], None] | None = None) -> Iterator[list[tuple[str, Path]]]:
+        """Atomically persist all staged blobs and files; runs `before_publish` (e.g. taint ledger) strictly BEFORE `os.replace`."""
         with workspace_edit_lock:
             validate_storage_path(self.root, directory=True)
             if self.sources_dir.exists() or self.sources_dir.is_symlink():
@@ -125,6 +125,8 @@ class SourceBatch:
                     staged_temps.append((tmp_path, target, prior))
 
                 self._blob_batch.commit()
+                if before_publish is not None:
+                    before_publish()
                 for tmp_path, target, prior in staged_temps:
                     validate_storage_path(target, within=self.root)
                     os.replace(tmp_path, target)

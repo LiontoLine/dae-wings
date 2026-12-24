@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from daedalus.errors import DaedalusError
 from daedalus.infrastructure.redact import (
     _PATTERNS,
+    REDACTED,
+    is_secret_key,
     is_symbolic_secret_reference,
     json_objects,
     registered_secret_values,
@@ -67,7 +69,10 @@ def scan_text(text: str) -> tuple[SecretFinding, ...]:
             match
             for match in pattern.finditer(text)
             if not any(start <= match.start() < end for start, end, _ in objects)
-            and (name != "key_value" or not is_symbolic_secret_reference(text, match))
+            and (
+                name != "key_value"
+                or (is_secret_key(match.group(1)) and not is_symbolic_secret_reference(text, match))
+            )
         ]
         if matches:
             line = text.count("\n", 0, matches[0].start()) + 1
@@ -102,8 +107,22 @@ def scan_text(text: str) -> tuple[SecretFinding, ...]:
         while pending:
             item = pending.pop()
             if isinstance(item, dict):
-                pending.extend(item.keys())
-                pending.extend(item.values())
+                for k, v in item.items():
+                    if (
+                        isinstance(k, str)
+                        and is_secret_key(k)
+                        and isinstance(v, str)
+                        and len(v.strip()) >= 8
+                        and v.strip() != REDACTED
+                    ):
+                        previous = findings.get("key_value")
+                        findings["key_value"] = SecretFinding(
+                            kind="key_value",
+                            count=1 + (previous.count if previous else 0),
+                            sample_line=min(line, previous.sample_line) if previous else line,
+                        )
+                    pending.append(k)
+                    pending.append(v)
             elif isinstance(item, list):
                 pending.extend(item)
             elif isinstance(item, str):

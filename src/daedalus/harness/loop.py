@@ -31,7 +31,7 @@ from typing import Any
 from daedalus.domain.fsm import RunState
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.domain.pathglob import matches_any, normalize_path
-from daedalus.errors import BoundaryViolation, DaedalusError, ModelBudgetExceeded, ModelError, ModelResponseIncomplete
+from daedalus.errors import BoundaryViolation, DaedalusError, ModelBudgetExceeded, ModelError, ModelResponseIncomplete, ModelTimeout
 from daedalus.harness.context_engine import (
     ContextAssembler,
     ContextBudgetPolicy,
@@ -49,6 +49,7 @@ from daedalus.harness.contracts import (
     ToolSpec,
 )
 from daedalus.harness.evidence import (
+    _DISALLOWED_SOURCE_SUFFIXES,
     audit_draft_evidence,
     extract_source_snippet,
     index_workspace_sources,
@@ -65,12 +66,12 @@ from daedalus.harness.memory import PersonalMemoryStore
 from daedalus.harness.policy import ActionPolicyEngine, PolicyVerdict
 from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
 from daedalus.harness.workspace import LocalDirWorkspace, SnapshotRecord, workspace_edit_lock
-from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
+from daedalus.infrastructure.blob_store import ContentAddressedBlobStore, validate_storage_path
 from daedalus.infrastructure.fs_atomic import atomic_bytes
 from daedalus.infrastructure.redact import redact_text
-from daedalus.model.base import Completion, Message, ModelClient, TokenBudget
+from daedalus.model.base import Completion, Message, ModelClient, TokenBudget, model_deadline
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS
-from daedalus.security.outbound import assert_outbound_clean
+from daedalus.security.outbound import SecretInPayload, assert_outbound_clean, scan_text
 
 EventHook = Callable[[dict[str, Any]], None]
 
@@ -2099,6 +2100,15 @@ def _parse_model_redteam_findings(raw_list: Any, *, max_line: int) -> list[RedTe
     return parsed
 
 
+def _estimate_redteam_tokens(text: str) -> int:
+    """Conservative mixed ASCII/CJK token estimate so pre-dispatch reservations never undercount."""
+    if not text:
+        return 0
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    ascii_chars = len(text) - non_ascii
+    return max(1, (ascii_chars + 2) // 3 + non_ascii)
+
+
 def _build_default_readonly_tools(
     ws_root: Path,
     workspace: LocalDirWorkspace | None,
@@ -2110,19 +2120,23 @@ def _build_default_readonly_tools(
     ro = ToolRegistry()
 
     def _safe_resolve_ro(rel_path: str) -> Path:
-        if workspace is not None:
-            return workspace.resolve_path(rel_path, for_write=False)
         raw = str(rel_path or "").replace("\\", "/").strip()
-        if not raw or raw.startswith("/") or raw.startswith("~") or any(p == ".." for p in raw.split("/")):
+        if not raw or raw.startswith("/") or raw.startswith("~") or any(p in {"", ".", ".."} for p in raw.split("/")):
             raise BoundaryViolation(f"invalid read-only path: {rel_path!r}")
         norm = normalize_path(raw)
-        if not norm or matches_any(ALWAYS_DENIED_PATHS, norm):
+        if not norm or matches_any(ALWAYS_DENIED_PATHS, norm) or Path(norm).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES:
             raise BoundaryViolation(f"path denied by platform policy: {norm or rel_path}")
-        target = (ws_root / norm).resolve()
+        if workspace is not None:
+            target = workspace.resolve_path(norm, for_write=False)
+            validate_storage_path(target, within=ws_root)
+            return target
+        raw_target = ws_root / norm
+        validate_storage_path(raw_target, within=ws_root)
+        target = raw_target.resolve()
         if not target.is_relative_to(ws_root):
             raise BoundaryViolation(f"path escapes workspace: {rel_path!r}")
         rel_res = normalize_path(target.relative_to(ws_root).as_posix())
-        if matches_any(ALWAYS_DENIED_PATHS, rel_res):
+        if matches_any(ALWAYS_DENIED_PATHS, rel_res) or Path(rel_res).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES:
             raise BoundaryViolation(f"resolved path denied by platform policy: {rel_res}")
         return target
 
@@ -2132,6 +2146,13 @@ def _build_default_readonly_tools(
         if not target.is_file():
             return ToolResult(call_id="", tool_name="fs_read", ok=False, error=f"file not found: {rel}")
         text = read_utf8_exact(target)
+        if scan_text(text):
+            return ToolResult(
+                call_id="",
+                tool_name="fs_read",
+                ok=False,
+                error="redteam_secret_refused: file contains credential-shaped content",
+            )
         return ToolResult(call_id="", tool_name="fs_read", ok=True, output=text[:24_000])
 
     def _handle_fs_list(args: dict[str, Any]) -> ToolResult:
@@ -2161,11 +2182,19 @@ def _build_default_readonly_tools(
             rel = str(args.get("path") or "").strip()
             heading = str(args.get("heading") or "").strip()
             snip = extract_source_snippet(ws_root, rel, heading=heading)
+            out_json = json.dumps(snip, ensure_ascii=False, separators=(",", ":"))
+            if scan_text(out_json):
+                return ToolResult(
+                    call_id="",
+                    tool_name="source_search",
+                    ok=False,
+                    error="redteam_secret_refused: snippet contains credential-shaped content",
+                )
             return ToolResult(
                 call_id="",
                 tool_name="source_search",
                 ok=True,
-                output=json.dumps(snip, ensure_ascii=False, separators=(",", ":")),
+                output=out_json,
             )
         indexed = index_workspace_sources(ws_root, include_drafts=False, max_files=60)
         query = str(args.get("query") or "").strip().lower()
@@ -2176,12 +2205,15 @@ def _build_default_readonly_tools(
                     snip = extract_source_snippet(ws_root, item["path"], max_chars=2400)
                 except Exception:  # noqa: BLE001
                     continue
-                if query in snip.get("snippet", "").lower() or query in str(item["path"]).lower():
+                snippet_body = str(snip.get("snippet") or "")
+                if scan_text(snippet_body):
+                    continue
+                if query in snippet_body.lower() or query in str(item["path"]).lower():
                     hits.append(
                         {
                             "path": item["path"],
                             "short_hash": item["short_hash"],
-                            "snippet": snip.get("snippet", "")[:400],
+                            "snippet": snippet_body[:400],
                         }
                     )
                 if len(hits) >= 8:
@@ -2244,6 +2276,13 @@ def _build_default_readonly_tools(
             offset = max(0, int(args.get("offset") or 0))
             limit = max(1, min(int(args.get("limit") or 4000), 16_000))
             text = blob_store.get_text(sha)
+            if scan_text(text):
+                return ToolResult(
+                    call_id="",
+                    tool_name="blob_read",
+                    ok=False,
+                    error="redteam_secret_refused: blob contains credential-shaped content",
+                )
             return ToolResult(
                 call_id="",
                 tool_name="blob_read",
@@ -2317,7 +2356,10 @@ class RedTeamReviewer:
             self.on_event({"type": event_type, **payload})
 
     def build_readonly_registry(self) -> ToolRegistry:
-        """Construct an isolated read-only `ToolRegistry` physically stripped of all write/network/DB-mutating tools."""
+        """Construct an isolated read-only `ToolRegistry` physically stripped of all write/network/DB-mutating tools.
+
+        Strictly narrows against non-empty `mission.constraints.allowed_tools` (never widens beyond mission scope).
+        """
         # Always use the pure side-effect-free read-only tool handlers so no external
         # handler (such as SourceIndex DB-creating source_search) can write disk or memory.
         ro = _build_default_readonly_tools(
@@ -2326,8 +2368,12 @@ class RedTeamReviewer:
             blob_store=self._blob_store,
             allowed_blobs=self._allowed_blobs,
         )
+        effective_allowed: set[str] = set(REDTEAM_ALLOWED_TOOLS)
+        if self._mission_constraints is not None and self._mission_constraints.allowed_tools:
+            mission_allowed = {str(t).strip() for t in self._mission_constraints.allowed_tools if str(t).strip()}
+            effective_allowed &= mission_allowed
         # Final defensive assertion: guarantee zero non-L0 or non-whitelisted tools exist.
-        ro.retain_only(REDTEAM_ALLOWED_TOOLS)
+        ro.retain_only(frozenset(effective_allowed))
         for spec in ro.list_specs():
             if spec.risk_level is not ActionRiskLevel.READ_ONLY or spec.requires_network:
                 raise RedTeamError(f"refusing unsafe tool in redteam sandbox: {spec.name!r}")
@@ -2335,27 +2381,40 @@ class RedTeamReviewer:
 
     def _resolve_draft_read(self, draft_path: str) -> tuple[str, Path]:
         raw = str(draft_path or "").replace("\\", "/").strip()
-        if not raw or raw.startswith("/") or raw.startswith("~") or any(p == ".." for p in raw.split("/")):
+        parts = raw.split("/") if raw else []
+        if (
+            not raw
+            or raw.startswith("/")
+            or raw.startswith("~")
+            or any(p in {"", ".", ".."} or p.startswith(".") for p in parts)
+        ):
             raise BoundaryViolation(f"invalid draft path: {draft_path!r}")
         norm = normalize_path(raw)
-        if not norm or matches_any(ALWAYS_DENIED_PATHS, norm):
-            raise BoundaryViolation(f"draft path denied by platform policy: {norm or draft_path}")
-        if self._workspace is not None:
-            target = self._workspace.resolve_path(norm, for_write=False)
-        else:
-            raw_target = self.workspace_root / norm
-            if raw_target.is_symlink():
-                raise BoundaryViolation(f"symlink draft path refused: {draft_path!r}")
-            target = raw_target.resolve()
-            if not target.is_relative_to(self.workspace_root):
-                raise BoundaryViolation(f"draft path escapes workspace: {draft_path!r}")
-            norm_res = normalize_path(target.relative_to(self.workspace_root).as_posix())
-            if matches_any(ALWAYS_DENIED_PATHS, norm_res):
-                raise BoundaryViolation(f"resolved draft path denied by platform policy: {norm_res}")
-            norm = norm_res
+        if (
+            not norm
+            or not norm.startswith("drafts/")
+            or matches_any(ALWAYS_DENIED_PATHS, norm)
+            or Path(norm).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES
+        ):
+            raise BoundaryViolation(f"redteam draft read is restricted strictly to authorized drafts/: {norm or draft_path!r}")
+        if self._writable_globs and not matches_any(self._writable_globs, norm):
+            raise BoundaryViolation(f"draft path outside mission authorized draft scope: {norm!r}")
+        raw_target = self.workspace_root / norm
+        validate_storage_path(raw_target, within=self.workspace_root)
+        target = self._workspace.resolve_path(norm, for_write=False) if self._workspace is not None else raw_target.resolve()
+        if not target.is_relative_to(self.workspace_root):
+            raise BoundaryViolation(f"draft path escapes workspace: {draft_path!r}")
+        norm_res = normalize_path(target.relative_to(self.workspace_root).as_posix())
+        if (
+            not norm_res.startswith("drafts/")
+            or matches_any(ALWAYS_DENIED_PATHS, norm_res)
+            or Path(norm_res).suffix.lower() in _DISALLOWED_SOURCE_SUFFIXES
+            or (self._writable_globs and not matches_any(self._writable_globs, norm_res))
+        ):
+            raise BoundaryViolation(f"resolved draft path outside authorized drafts/ scope: {norm_res}")
         if not target.is_file():
-            raise FileNotFoundError(f"draft file not found: {norm}")
-        return norm, target
+            raise FileNotFoundError(f"draft file not found: {norm_res}")
+        return norm_res, target
 
     def review(
         self,
@@ -2396,7 +2455,7 @@ class RedTeamReviewer:
         ro_registry = self.build_readonly_registry()
         ro_allowed = tuple(spec.name for spec in ro_registry.list_specs())
         ro_constraints = MissionConstraints(
-            allowed_tools=ro_allowed,
+            allowed_tools=ro_allowed or ("__redteam_none__",),
             allowed_egress_domains=(),
             allowed_egress_methods=(),
             writable_paths=(),
@@ -2427,6 +2486,36 @@ class RedTeamReviewer:
             is_redteam=True,
             recursion_depth=1,
         )
+
+        # Outbound secret refusal on the COMPLETE untruncated draft BEFORE any model init/dispatch.
+        try:
+            assert_outbound_clean(norm_draft, where="redteam_draft_path")
+            assert_outbound_clean(draft_text, where=f"redteam_draft:{norm_draft}")
+        except SecretInPayload as sec_err:
+            self._emit(
+                "redteam_outbound_secret_blocked",
+                review_id=review_id,
+                mission_id=mission_id,
+                draft_path=norm_draft,
+                stage="draft_preflight",
+                findings_count=len(sec_err.context.get("findings") or ()),
+            )
+            merged = _normalize_redteam_findings(baseline_findings, ())
+            result = RedTeamReviewResult(
+                review_id=review_id,
+                mission_id=mission_id,
+                draft_path=norm_draft,
+                draft_sha256=draft_sha,
+                status="FAILED_CLOSED",
+                tokens_used=0,
+                token_budget=token_budget_cap,
+                summary="草稿疑似包含明文凭据，已拒绝向模型外发（Fail-Closed），仅保留脱敏确定性审计项",
+                findings=merged,
+                blocked_write_attempts=0,
+                reviewed_at=utc_now(),
+            )
+            self._emit("redteam_finished", **result.to_dict())
+            return result
 
         active_model = self.model
         model_init_error = ""
@@ -2510,64 +2599,126 @@ class RedTeamReviewer:
         model_findings: list[RedTeamFinding] = []
         summary = ""
         started_mono = time.monotonic()
+        deadline_mono = started_mono + wall_cap
 
         depth_token = _REDTEAM_RECURSION_DEPTH.set(1)
         try:
             for turn in range(1, turns_cap + 1):
-                if (time.monotonic() - started_mono) >= wall_cap:
+                if time.monotonic() >= deadline_mono:
                     status = "FAILED_CLOSED"
                     summary = "红队审查达到墙钟上限，已 Fail-Closed 保留确定性审计项"
                     break
-                # Pre-check budget using prompt size estimate BEFORE spending model tokens.
-                prompt_est = max(1, sum(len(m.content) for m in messages) // 4)
-                try:
-                    budget.check(estimated=prompt_est if tokens_used > 0 else min(prompt_est, max(0, token_budget_cap - 1)))
-                except ModelBudgetExceeded:
-                    status = "FAILED_CLOSED"
-                    summary = "红队独立 Token 预算已耗尽，已 Fail-Closed 保留确定性审计项"
-                    break
 
-                remaining_tokens = token_budget_cap - tokens_used
-                if remaining_tokens <= 0:
-                    status = "FAILED_CLOSED"
-                    summary = "红队独立 Token 预算已耗尽，已 Fail-Closed 保留确定性审计项"
-                    break
-                max_comp = max(1, min(2048, remaining_tokens))
+                # Outbound secret refusal on EVERY message payload right before dispatch.
                 try:
-                    comp = active_model.complete(
-                        messages,
-                        temperature=0.0,
-                        max_tokens=max_comp,
-                        response_format_json=True,
+                    for msg_idx, msg in enumerate(messages):
+                        assert_outbound_clean(msg.content, where=f"redteam_turn_{turn}_msg_{msg_idx}")
+                except SecretInPayload as sec_err:
+                    self._emit(
+                        "redteam_outbound_secret_blocked",
+                        review_id=review_id,
+                        mission_id=mission_id,
+                        draft_path=norm_draft,
+                        stage=f"turn_{turn}",
+                        findings_count=len(sec_err.context.get("findings") or ()),
                     )
-                except RedTeamRecursionError:
-                    raise
-                except (ModelError, ModelBudgetExceeded, ModelResponseIncomplete, Exception) as err:  # noqa: BLE001
                     status = "FAILED_CLOSED"
-                    summary = f"红队模型调用失败（Fail-Closed）：{redact_text(str(err))[:180]}"
+                    summary = "红队出站消息检出疑似明文凭据，已拒绝向模型发送（Fail-Closed），仅保留脱敏确定性审计项"
                     break
 
-                if (time.monotonic() - started_mono) >= wall_cap:
+                # Conservative full input + output token reservation BEFORE spending model budget.
+                prompt_est = sum(_estimate_redteam_tokens(m.content) + 8 for m in messages)
+                remaining_tokens = token_budget_cap - tokens_used
+                available_output = remaining_tokens - prompt_est
+                if available_output <= 0:
                     status = "FAILED_CLOSED"
-                    summary = "红队审查达到墙钟上限，已 Fail-Closed 保留确定性审计项"
+                    summary = "红队独立 Token 预算不足以覆盖完整输入与输出预留，已 Fail-Closed 保留确定性审计项"
                     break
+                max_comp = min(2048, available_output)
+                reserve_total = prompt_est + max_comp
 
-                spent = comp.total_tokens if comp.total_tokens > 0 else max(1, len(comp.text) // 4)
-                tokens_used += spent
                 budget_exhausted = False
                 try:
-                    budget.record(
-                        Completion(
-                            text=comp.text,
-                            model=comp.model,
-                            prompt_tokens=comp.prompt_tokens if comp.total_tokens > 0 else spent,
-                            completion_tokens=comp.completion_tokens if comp.total_tokens > 0 else 0,
-                        )
-                    )
+                    with budget.reservation(reserve_total) as ticket, model_deadline(deadline_mono):
+                        try:
+                            comp = active_model.complete(
+                                messages,
+                                temperature=0.0,
+                                max_tokens=max_comp,
+                                response_format_json=True,
+                            )
+                        except RedTeamRecursionError:
+                            raise
+                        except (ModelError, ModelTimeout, ModelBudgetExceeded, ModelResponseIncomplete, Exception) as err:  # noqa: BLE001
+                            err_usage = getattr(err, "context", {}).get("usage")
+                            if isinstance(err_usage, dict):
+                                ep = int(err_usage.get("prompt_tokens", 0) or 0)
+                                ec = int(err_usage.get("completion_tokens", 0) or 0)
+                                billed_err = (ep + ec) if (ep > 0 or ec > 0) else prompt_est
+                                billed_p = ep if ep > 0 else billed_err
+                                billed_c = ec if ec > 0 else 0
+                                tokens_used += billed_p + billed_c
+                                with suppress(ModelBudgetExceeded):
+                                    budget.record(
+                                        Completion(
+                                            text="",
+                                            model=str(getattr(err, "context", {}).get("model", "")),
+                                            prompt_tokens=billed_p,
+                                            completion_tokens=billed_c,
+                                            raw={"failed_response": True},
+                                        ),
+                                        reservation=ticket,
+                                    )
+                            elif isinstance(err, (ModelTimeout, ModelResponseIncomplete)):
+                                tokens_used += prompt_est
+                                with suppress(ModelBudgetExceeded):
+                                    budget.record(
+                                        Completion(
+                                            text="",
+                                            model="",
+                                            prompt_tokens=prompt_est,
+                                            completion_tokens=0,
+                                            raw={"failed_response": True},
+                                        ),
+                                        reservation=ticket,
+                                    )
+                            status = "FAILED_CLOSED"
+                            summary = f"红队模型调用失败（Fail-Closed）：{redact_text(str(err))[:180]}"
+                            break
+
+                        # Always settle token usage BEFORE post-call deadline check; bill conservatively when usage is missing.
+                        comp_est = max(1, _estimate_redteam_tokens(comp.text))
+                        if comp.prompt_tokens > 0 or comp.completion_tokens > 0:
+                            billed_prompt = comp.prompt_tokens if comp.prompt_tokens > 0 else prompt_est
+                            billed_comp = comp.completion_tokens if comp.completion_tokens > 0 else comp_est
+                        else:
+                            billed_prompt = prompt_est
+                            billed_comp = comp_est
+                        spent = billed_prompt + billed_comp
+                        tokens_used += spent
+                        try:
+                            budget.record(
+                                Completion(
+                                    text=comp.text,
+                                    model=comp.model,
+                                    prompt_tokens=billed_prompt,
+                                    completion_tokens=billed_comp,
+                                ),
+                                reservation=ticket,
+                            )
+                        except ModelBudgetExceeded:
+                            budget_exhausted = True
+                        if tokens_used > token_budget_cap:
+                            budget_exhausted = True
                 except ModelBudgetExceeded:
-                    budget_exhausted = True
-                if tokens_used > token_budget_cap:
-                    budget_exhausted = True
+                    status = "FAILED_CLOSED"
+                    summary = "红队独立 Token 预算已耗尽，已 Fail-Closed 保留确定性审计项"
+                    break
+
+                if time.monotonic() >= deadline_mono:
+                    status = "FAILED_CLOSED"
+                    summary = "红队审查达到墙钟上限，已 Fail-Closed 保留确定性审计项"
+                    break
 
                 cleaned = _strip_json_fences(comp.text)
                 try:
@@ -2603,7 +2754,7 @@ class RedTeamReviewer:
                             tool_name=tname,
                             arguments=targs,
                         )
-                        if "redteam" in tname.lower() or tname not in REDTEAM_ALLOWED_TOOLS or ro_registry.get(tname) is None:
+                        if "redteam" in tname.lower() or tname not in ro_allowed or ro_registry.get(tname) is None:
                             blocked_write_attempts += 1
                             self._emit(
                                 "redteam_tool_denied",

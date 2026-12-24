@@ -28,6 +28,7 @@ from daedalus.model.base import (
     ModelError,
     ModelTimeout,
     ModelUnavailable,
+    remaining_deadline_sec,
     token_usage_details,
 )
 from daedalus.model.http_response import read_json_response, reported_usage
@@ -86,8 +87,12 @@ class OpenAICompatibleClient:
         )
 
         started = time.monotonic()
+        rem = remaining_deadline_sec()
+        if rem is not None and rem <= 0.0:
+            raise ModelTimeout("模型调用已达到剩余墙钟期限", model=self.model)
+        eff_timeout = float(self.timeout_sec) if rem is None else max(0.05, min(float(self.timeout_sec), rem))
         try:
-            options: dict[str, Any] = {"timeout": self.timeout_sec}
+            options: dict[str, Any] = {"timeout": eff_timeout}
             if request.type == "https":
                 options["context"] = create_tls_context()
             with urllib.request.urlopen(request, **options) as response:
@@ -106,13 +111,33 @@ class OpenAICompatibleClient:
                 status=error.code,
             ) from error
         except TimeoutError as error:
-            raise ModelTimeout(f"model call exceeded {self.timeout_sec}s", model=self.model) from error
+            raise ModelTimeout(f"model call exceeded {eff_timeout}s", model=self.model) from error
         except urllib.error.URLError as error:
-            if isinstance(error.reason, ssl.SSLCertVerificationError):
-                raise verification_failure() from None
+            reason = error.reason
+            if isinstance(reason, ssl.SSLCertVerificationError) or (
+                isinstance(reason, ssl.SSLError)
+                and not isinstance(reason, (ssl.SSLEOFError, ssl.SSLWantReadError, ssl.SSLWantWriteError, ssl.SSLZeroReturnError))
+                and "timed out" not in str(reason).lower()
+                and "eof" not in str(reason).lower()
+            ):
+                err = verification_failure()
+                err.context["tls_verification_failed"] = True
+                raise err from None
             raise ModelUnavailable(f"model endpoint unreachable: {error.reason}") from error
         except ssl.SSLCertVerificationError:
-            raise verification_failure() from None
+            err = verification_failure()
+            err.context["tls_verification_failed"] = True
+            raise err from None
+        except ssl.SSLError as error:
+            if (
+                not isinstance(error, (ssl.SSLEOFError, ssl.SSLWantReadError, ssl.SSLWantWriteError, ssl.SSLZeroReturnError))
+                and "timed out" not in str(error).lower()
+                and "eof" not in str(error).lower()
+            ):
+                err = verification_failure()
+                err.context["tls_verification_failed"] = True
+                raise err from None
+            raise ModelUnavailable(f"model endpoint TLS error: {error}") from error
 
         self.requests_made += 1
         latency_ms = int((time.monotonic() - started) * 1000)

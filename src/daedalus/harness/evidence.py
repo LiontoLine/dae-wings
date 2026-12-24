@@ -191,14 +191,27 @@ def _load_source_taint_ledger(workspace_root: Path) -> dict[str, Any]:
     path = _source_taint_path(workspace_root)
     if not path.exists():
         return {"paths": {}, "hashes": {}}
-    raw = json.loads(path.read_text(encoding="utf-8") or "{}")
+    raw_text = path.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        raise SourceEvidenceError("corrupted source taint ledger: empty file")
+    raw = json.loads(raw_text)
     if not isinstance(raw, dict):
-        raise SourceEvidenceError("corrupted source taint ledger")
+        raise SourceEvidenceError("corrupted source taint ledger: root must be a JSON object")
+    if "paths" not in raw or "hashes" not in raw:
+        raise SourceEvidenceError("corrupted source taint ledger: missing required 'paths' or 'hashes'")
     paths = raw.get("paths")
     hashes = raw.get("hashes")
+    if not isinstance(paths, dict) or not isinstance(hashes, dict):
+        raise SourceEvidenceError("corrupted source taint ledger: 'paths' and 'hashes' must be JSON objects")
+    for k, v in paths.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, dict) or v.get("tainted") is not True:
+            raise SourceEvidenceError("corrupted source taint ledger: invalid entry in 'paths'")
+    for k, v in hashes.items():
+        if not isinstance(k, str) or not k.strip() or v is not True:
+            raise SourceEvidenceError("corrupted source taint ledger: invalid entry in 'hashes'")
     return {
-        "paths": dict(paths) if isinstance(paths, dict) else {},
-        "hashes": dict(hashes) if isinstance(hashes, dict) else {},
+        "paths": dict(paths),
+        "hashes": dict(hashes),
     }
 
 
@@ -256,10 +269,13 @@ def is_source_tainted(
     content_sha256: str = "",
 ) -> bool:
     """Check whether a source path or content carries persisted external taint (fail-closed on ledger error)."""
+    from daedalus.harness.workspace import workspace_edit_lock
+
     if _content_declares_tainted_frontmatter(content):
         return True
     try:
-        ledger = _load_source_taint_ledger(workspace_root)
+        with workspace_edit_lock:
+            ledger = _load_source_taint_ledger(workspace_root)
     except (OSError, ValueError, BoundaryViolation, SourceEvidenceError):
         return True
     norm_rel = normalize_path(str(rel_path or "").strip().replace("\\", "/").lstrip("/"))
@@ -304,6 +320,8 @@ def _scan_eml_message_clean(msg: Message, raw_bytes: bytes) -> None:
                     decoded = payload.decode("utf-8", errors="replace")
                 if isinstance(decoded, str):
                     _assert_clean_text(decoded)
+                    if ctype == "text/html":
+                        _assert_clean_text(_strip_html_for_eml(decoded))
             elif fname and Path(str(fname)).suffix.lower() in _OOXML_SUFFIXES:
                 _safe_read_ooxml_members(payload, filename=str(fname), scan_secrets=True)
             elif payload and b"\x00" in payload:
@@ -591,13 +609,26 @@ def _safe_read_ooxml_members(
                 text = _xml_text(data) if is_xml else _decode_text(data)
                 if scan_secrets:
                     _assert_clean_text(text)
-                    if is_xml and ("&" in text or "</" in text):
-                        # Character references and rich-text runs can split a token
-                        # even in an unused header, comment or hidden worksheet.
+                    if is_xml:
+                        # Scan raw XML, full concatenated text (catches split runs), line-separated text
+                        # (prevents adjacent cells/paragraphs from gluing onto token boundaries),
+                        # per-block container text (`p`/`si`/`c`), and all XML attribute values.
                         root = _safe_parse_xml(text, member=name)
                         _assert_clean_text("".join(root.itertext()))
-                        if "&" in text:
-                            _assert_clean_text("\n".join(v for el in root.iter() for v in el.attrib.values()))
+                        _assert_clean_text("\n".join(t for t in root.itertext() if t))
+                        block_texts: list[str] = []
+                        attr_vals: list[str] = []
+                        for el in root.iter():
+                            if _local_tag(el.tag) in {"p", "si", "c", "txBody"}:
+                                bt = "".join(el.itertext())
+                                if bt:
+                                    block_texts.append(bt)
+                            if el.attrib:
+                                attr_vals.extend(el.attrib.values())
+                        if block_texts:
+                            _assert_clean_text("\n".join(block_texts))
+                        if attr_vals:
+                            _assert_clean_text("\n".join(attr_vals))
                         del root
                 if is_xml:
                     members[name] = text
@@ -622,10 +653,17 @@ def _local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
-def extract_docx_bytes(raw_bytes: bytes, *, filename: str = "document.docx") -> dict[str, Any]:
+def extract_docx_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str = "document.docx",
+    scan_secrets: bool = True,
+) -> dict[str, Any]:
     """Extract normalized Markdown text and deterministic anchors from a `.docx` archive."""
     budget = _TextBudget()
-    members = _safe_read_ooxml_members(raw_bytes, filename=filename)
+    if scan_secrets:
+        _check_source_name(filename)
+    members = _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=scan_secrets)
     doc_xml = members.get("word/document.xml")
     if doc_xml is None:
         raise SourceEvidenceError(f"缺少 word/document.xml，不是有效的 .docx 文档：{filename!r}")
@@ -722,6 +760,8 @@ def extract_docx_bytes(raw_bytes: bytes, *, filename: str = "document.docx") -> 
             lines.append("")
 
     text = "\n".join(lines).strip()
+    if scan_secrets:
+        _assert_clean_text(text)
     return {
         "format": "docx",
         "text": text,
@@ -747,10 +787,17 @@ def _col_letters_to_index(ref: str) -> int:
     return col_idx
 
 
-def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> dict[str, Any]:
+def extract_xlsx_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str = "workbook.xlsx",
+    scan_secrets: bool = True,
+) -> dict[str, Any]:
     """Extract normalized Markdown text and sheet/row anchors from an `.xlsx` archive."""
     budget = _TextBudget()
-    members = _safe_read_ooxml_members(raw_bytes, filename=filename)
+    if scan_secrets:
+        _check_source_name(filename)
+    members = _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=scan_secrets)
     wb_xml = members.get("xl/workbook.xml")
     if wb_xml is None:
         raise SourceEvidenceError(f"缺少 xl/workbook.xml，不是有效的 .xlsx 文档：{filename!r}")
@@ -878,6 +925,8 @@ def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> 
             lines.append("")
 
     text = "\n".join(lines).strip()
+    if scan_secrets:
+        _assert_clean_text(text)
     return {
         "format": "xlsx",
         "text": text,
@@ -888,10 +937,17 @@ def extract_xlsx_bytes(raw_bytes: bytes, *, filename: str = "workbook.xlsx") -> 
     }
 
 
-def extract_pptx_bytes(raw_bytes: bytes, *, filename: str = "deck.pptx") -> dict[str, Any]:
+def extract_pptx_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str = "deck.pptx",
+    scan_secrets: bool = True,
+) -> dict[str, Any]:
     """Extract normalized Markdown text and `#Slide-<n>` anchors from a `.pptx` archive."""
     budget = _TextBudget()
-    members = _safe_read_ooxml_members(raw_bytes, filename=filename)
+    if scan_secrets:
+        _check_source_name(filename)
+    members = _safe_read_ooxml_members(raw_bytes, filename=filename, scan_secrets=scan_secrets)
     slide_entries: list[tuple[int, str]] = []
     for name in members:
         m = _SLIDE_XML_RE.match(name)
@@ -961,6 +1017,8 @@ def extract_pptx_bytes(raw_bytes: bytes, *, filename: str = "deck.pptx") -> dict
         lines.append("")
 
     text = "\n".join(lines).strip()
+    if scan_secrets:
+        _assert_clean_text(text)
     return {
         "format": "pptx",
         "text": text,
@@ -971,15 +1029,24 @@ def extract_pptx_bytes(raw_bytes: bytes, *, filename: str = "deck.pptx") -> dict
     }
 
 
-def extract_eml_bytes(raw_bytes: bytes, *, filename: str = "message.eml") -> dict[str, Any]:
+def extract_eml_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str = "message.eml",
+    scan_secrets: bool = True,
+) -> dict[str, Any]:
     """Extract normalized Markdown text (`# Header`, `# Body`, `# Part-n`) from an `.eml` email."""
     if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
         raise SourceEvidenceError(f"EML 文件超过大小上限：{filename!r}")
+    if scan_secrets:
+        _check_source_name(filename)
     budget = _TextBudget()
     try:
         msg = BytesParser(policy=email.policy.default).parsebytes(raw_bytes)
     except (MessageError, ValueError) as err:
         raise SourceEvidenceError(f"EML 解析失败：{filename!r}") from err
+    if scan_secrets:
+        _scan_eml_message_clean(msg, raw_bytes)
     subject = str(msg.get("subject") or "").strip()
     sender = str(msg.get("from") or "").strip()
     recipient = str(msg.get("to") or "").strip()
@@ -1048,6 +1115,8 @@ def extract_eml_bytes(raw_bytes: bytes, *, filename: str = "message.eml") -> dic
             lines.append(part_txt)
             lines.append("")
     text = "\n".join(lines).strip()
+    if scan_secrets:
+        _assert_clean_text(text)
     return {
         "format": "eml",
         "text": text,
@@ -1060,13 +1129,24 @@ def extract_eml_bytes(raw_bytes: bytes, *, filename: str = "message.eml") -> dic
     }
 
 
-def extract_srt_bytes(raw_bytes: bytes, *, filename: str = "subtitles.srt") -> dict[str, Any]:
+def extract_srt_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str = "subtitles.srt",
+    scan_secrets: bool = True,
+) -> dict[str, Any]:
     """Extract normalized Markdown text with `#HH:MM:SS` anchors from an `.srt` subtitle file."""
     if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
         raise SourceEvidenceError(f"SRT 文件超过大小上限：{filename!r}")
     if b"\x00" in raw_bytes:
         raise SourceEvidenceError(f"SRT 文件包含非法二进制字节：{filename!r}")
+    if scan_secrets:
+        _check_source_name(filename)
     raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
+    if scan_secrets:
+        _assert_clean_text(raw_text)
+        if "<" in raw_text:
+            _assert_clean_text(re.sub(r"<[^>]+>", "", raw_text))
     raw_lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
     cues: list[tuple[str, float, str]] = []  # (hhmmss, end_sec, text)
@@ -1119,6 +1199,8 @@ def extract_srt_bytes(raw_bytes: bytes, *, filename: str = "subtitles.srt") -> d
         out_lines.append("")
 
     text = "\n".join(out_lines).strip()
+    if scan_secrets:
+        _assert_clean_text(text)
     return {
         "format": "srt",
         "text": text,
@@ -1157,15 +1239,15 @@ def extract_source_document(
         assert_source_bytes_clean(fname, raw_bytes)
 
     if suffix == ".docx":
-        extracted = extract_docx_bytes(raw_bytes, filename=fname)
+        extracted = extract_docx_bytes(raw_bytes, filename=fname, scan_secrets=False)
     elif suffix == ".xlsx":
-        extracted = extract_xlsx_bytes(raw_bytes, filename=fname)
+        extracted = extract_xlsx_bytes(raw_bytes, filename=fname, scan_secrets=False)
     elif suffix == ".pptx":
-        extracted = extract_pptx_bytes(raw_bytes, filename=fname)
+        extracted = extract_pptx_bytes(raw_bytes, filename=fname, scan_secrets=False)
     elif suffix == ".eml":
-        extracted = extract_eml_bytes(raw_bytes, filename=fname)
+        extracted = extract_eml_bytes(raw_bytes, filename=fname, scan_secrets=False)
     elif suffix == ".srt":
-        extracted = extract_srt_bytes(raw_bytes, filename=fname)
+        extracted = extract_srt_bytes(raw_bytes, filename=fname, scan_secrets=False)
     else:
         if len(raw_bytes) > MAX_TEXT_EXTRACT_BYTES:
             raise SourceEvidenceError(f"文本文件超过提取上限（{MAX_TEXT_EXTRACT_BYTES // (1024 * 1024)} MB）：{fname!r}")
@@ -1496,7 +1578,7 @@ def index_workspace_sources(
         try:
             suffix = resolved.suffix.lower()
             if suffix in _RICH_SOURCE_SUFFIXES:
-                doc = extract_source_document(resolved, filename=fname, scan_secrets=False)
+                doc = extract_source_document(resolved, filename=fname, scan_secrets=True)
                 text = doc["text"]
                 full_sha = doc["sha256"]
                 parsed = doc["parsed"]

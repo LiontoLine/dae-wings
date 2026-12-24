@@ -186,8 +186,19 @@ def _invalidate_source_indexes(root: Path, *, staged_db: Path | None = None) -> 
                         if not conn.execute(
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_index_files'"
                         ).fetchone():
+                            logger.warning(
+                                "skipping external source index %s whose ownership could not be confirmed; "
+                                "file preserved untouched and automatic index rebuild is not guaranteed",
+                                db,
+                            )
                             continue
-                except sqlite3.DatabaseError:
+                except sqlite3.DatabaseError as db_err:
+                    logger.warning(
+                        "skipping unreadable/corrupted external source index %s (%s); "
+                        "file preserved untouched and automatic index rebuild is not guaranteed",
+                        db,
+                        db_err,
+                    )
                     continue
             for suffix in _INDEX_SUFFIXES:
                 db.with_name(db.name + suffix).unlink(missing_ok=True)

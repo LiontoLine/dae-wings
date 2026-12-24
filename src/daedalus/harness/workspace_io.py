@@ -235,7 +235,15 @@ def read_workspace_file(runtime: Any, mission_id: str, rel_path: str, *, max_byt
     }
 
 
-def ingest_sources(runtime: Any, mission_id: str, files: list[dict[str, str]], *, actor: str = "user") -> dict[str, Any]:
+def ingest_sources(
+    runtime: Any,
+    mission_id: str,
+    files: list[dict[str, str]],
+    *,
+    actor: str = "user",
+    tainted: bool = False,
+    taint_origin: str = "",
+) -> dict[str, Any]:
     """Safely upload user files into the agent-immutable `sources/` folder (all-or-nothing batch)."""
     if not files:
         raise SourceEvidenceError("请至少提供一个素材文件")
@@ -254,7 +262,19 @@ def ingest_sources(runtime: Any, mission_id: str, files: list[dict[str, str]], *
             parsed = parse_markdown_document(clean_content)
             staged.append((receipt, safe_name, full_sha, parsed))
 
-        with batch.install():
+        def _record_taints_before_publish() -> None:
+            if not tainted:
+                return
+            for receipt, _safe_name, full_sha, _parsed in staged:
+                mark_source_tainted(
+                    root,
+                    receipt["path"],
+                    content_sha256=full_sha,
+                    raw_sha256=str(receipt.get("raw_sha256") or ""),
+                    origin=taint_origin or actor,
+                )
+
+        with batch.install(before_publish=_record_taints_before_publish):
             ingested: list[dict[str, Any]] = []
             for receipt, safe_name, full_sha, parsed in staged:
                 rel = receipt["path"]
@@ -267,6 +287,7 @@ def ingest_sources(runtime: Any, mission_id: str, files: list[dict[str, str]], *
                         "short_hash": short_hash(full_sha),
                         "previous_sha256": receipt["previous_sha256"],
                         "readonly_protected": True,
+                        "tainted": bool(tainted),
                         "headings": parsed["headings"][:20],
                         "tags": parsed["tags"][:15],
                         "open_tasks_count": len(parsed["open_tasks"]),
@@ -372,13 +393,22 @@ def mount_shared_sources_to_mission(
         mounted_content = header + mount_text
         if len(mounted_content.encode("utf-8")) > MAX_SOURCE_UPLOAD_BYTES:
             mounted_content = mount_text
-        ing_items = ingest_sources(runtime, clean_target, [{"name": mounted_name, "content": mounted_content}], actor=actor).get("sources") or []
+        should_taint = is_source_tainted(src_root, rel_clean, content=mount_text) or str(item.source_app or "").lower() in {
+            "bookmarklet",
+            "web",
+            "inbox",
+        }
+        ing_items = ingest_sources(
+            runtime,
+            clean_target,
+            [{"name": mounted_name, "content": mounted_content}],
+            actor=actor,
+            tainted=should_taint,
+            taint_origin=f"share:{item.source_app}",
+        ).get("sources") or []
         mounted_info = ing_items[0] if ing_items else {}
         mounted_rel = str(mounted_info.get("path") or f"sources/{mounted_name}")
         mounted_sha = str(mounted_info.get("sha256") or sha256_text(mounted_content))
-        if is_source_tainted(src_root, rel_clean, content=mount_text) or str(item.source_app or "").lower() in {"bookmarklet", "web", "inbox"}:
-            target_root = mission_workspace_dir(runtime, clean_target)
-            mark_source_tainted(target_root, mounted_rel, content_sha256=mounted_sha, origin=f"share:{item.source_app}")
         results.append(
             {
                 **item.to_dict(),

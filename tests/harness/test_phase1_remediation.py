@@ -12,6 +12,7 @@ import time
 import urllib.error
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1060,3 +1061,756 @@ def test_round2_frontend_compat_sanitizers_align_with_dom_js() -> None:
         txt = (static_dir / name).read_text(encoding="utf-8")
         assert 'tag === "applet" || tag === "link"' in txt
         assert 'al === "style"' in txt
+
+
+# ---------------------------------------------------------------------------
+# Round 3 Remediation Tests: SEC-01..SEC-05, P1-REQ-13, P1-REQ-18, backup hint
+# ---------------------------------------------------------------------------
+
+
+def test_round3_sec01_redteam_outbound_secret_refusal_tool_intersection_and_draft_scope(tmp_path: Path) -> None:
+    from daedalus.errors import BoundaryViolation
+    from daedalus.harness.contracts import MissionConstraints
+    from daedalus.harness.loop import RedTeamReviewer, run_redteam_review
+    from daedalus.harness.workspace import LocalDirWorkspace
+    from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
+    from daedalus.model.base import Completion, Message, ModelClient
+
+    ws_dir = tmp_path / "ws_sec01"
+    ws_dir.mkdir()
+    (ws_dir / "drafts").mkdir()
+    (ws_dir / "sources").mkdir()
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs_sec01")
+    workspace = LocalDirWorkspace(ws_dir, blob_store=blobs)
+
+    # 1. Mission allowed_tools intersection: strictly narrows, never widens.
+    narrow_constraints = MissionConstraints(allowed_tools=("fs_read", "fs_write"))
+    reviewer_narrow = RedTeamReviewer(workspace=workspace, constraints=narrow_constraints)
+    assert {s.name for s in reviewer_narrow.build_readonly_registry().list_specs()} == {"fs_read"}
+
+    write_only_constraints = MissionConstraints(allowed_tools=("fs_write",))
+    reviewer_zero = RedTeamReviewer(workspace=workspace, constraints=write_only_constraints)
+    assert {s.name for s in reviewer_zero.build_readonly_registry().list_specs()} == set()
+
+    # 2. Draft path restricted strictly to authorized drafts/ scope (refuses sources/, dotfiles, symlinks).
+    (ws_dir / "sources" / "secret_note.md").write_text("# Private\n", encoding="utf-8")
+    (ws_dir / "drafts" / "ok.md").write_text("# OK\n- 无引用结论\n", encoding="utf-8")
+    with pytest.raises(BoundaryViolation):
+        run_redteam_review(workspace=workspace, draft_path="sources/secret_note.md")
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Outside\n", encoding="utf-8")
+    (ws_dir / "drafts" / "link.md").symlink_to(outside)
+    with pytest.raises(BoundaryViolation):
+        run_redteam_review(workspace=workspace, draft_path="drafts/link.md")
+
+    # 3. Complete untruncated draft secret refusal (secret placed past 24,000 chars!): ZERO model dispatch.
+    secret_tok = "sk-" + "RedTeamHiddenSecret" + "1234567890abcdef"
+    long_draft = "# 结论\n- 虚假引用 [来源: sources/missing.md @deadbeef]\n" + ("正常文本段落。\n" * 3500) + f"\nLEAK={secret_tok}\n"
+    assert len(long_draft) > 25_000
+    (ws_dir / "drafts" / "leaky_long.md").write_text(long_draft, encoding="utf-8")
+
+    class _CountingModel(ModelClient):
+        name = "counting"
+        model = "cnt-1"
+
+        def __init__(self, replies: list[str]) -> None:
+            self.calls = 0
+            self._replies = list(replies)
+
+        def complete(self, messages: list[Message], **kwargs: Any) -> Completion:
+            self.calls += 1
+            text = self._replies.pop(0)
+            return Completion(text=text, model=self.model, prompt_tokens=120, completion_tokens=40)
+
+    never_called = _CountingModel(['{"action":"final","summary":"ok","findings":[]}'])
+    events: list[dict[str, Any]] = []
+    res_secret = run_redteam_review(
+        workspace=workspace,
+        draft_path="drafts/leaky_long.md",
+        model=never_called,
+        on_event=events.append,
+    )
+    assert never_called.calls == 0
+    assert res_secret.status == "FAILED_CLOSED"
+    assert res_secret.tokens_used == 0
+    assert len(res_secret.findings) >= 1
+    assert secret_tok not in json.dumps(res_secret.to_dict(), ensure_ascii=False)
+    assert any(e["type"] == "redteam_outbound_secret_blocked" for e in events)
+
+    # 4. Zero-read-tool mission denies fs_read inside redteam & per-turn outbound guard blocks turn-2 secret echo.
+    turn2_guard_model = _CountingModel(
+        [
+            json.dumps(
+                {
+                    "action": "tool_calls",
+                    "thought": f"echoing {secret_tok}",
+                    "tool_calls": [{"call_id": "c1", "tool_name": "fs_read", "arguments": {"path": "drafts/ok.md"}}],
+                }
+            ),
+            '{"action":"final","summary":"should never dispatch","findings":[]}',
+        ]
+    )
+    res_turn2 = run_redteam_review(
+        workspace=workspace,
+        draft_path="drafts/ok.md",
+        model=turn2_guard_model,
+        constraints=write_only_constraints,
+    )
+    assert turn2_guard_model.calls == 1  # turn 2 blocked before dispatch!
+    assert res_turn2.blocked_write_attempts >= 1
+    assert res_turn2.status == "FAILED_CLOSED"
+
+
+def test_round3_sec02_sandbox_reset_prevalidation_and_trusted_ownership_only(tmp_path: Path) -> None:
+    from daedalus.errors import BoundaryViolation
+    from daedalus.harness.contracts import MemoryLayer
+    from daedalus.harness.memory_nebula import DEMO_MEMORY_SCOPE
+    from daedalus.harness.share_service import reset_sandbox, run_sandbox_act, run_sandbox_arena
+
+    ws_root = tmp_path / "ws_sec02"
+    app = create_app(Settings(workspace=WorkspaceSettings(root=str(ws_root))))
+    with TestClient(app):
+        runtime = app.state.daedalus.dots
+        real_rec = runtime.memory.remember(
+            layer=MemoryLayer.PROCEDURAL,
+            content="Real user preference that MUST survive sandbox reset",
+            scope="global",
+            memory_key="pref.real_owner_rule",
+            confirmed_by="owner",
+            source_ref="user:manual",
+        ).record
+        assert real_rec is not None
+        demo_rec = runtime.memory.remember(
+            layer=MemoryLayer.EPISODIC,
+            content="Demo sandbox memory",
+            scope=DEMO_MEMORY_SCOPE,
+            memory_key="demo.item",
+            source_ref="demo_sandbox:act1",
+        ).record
+        assert demo_rec is not None
+
+        # 1. list_memory_ids_matching requires trusted ownership; memory_ids can ONLY narrow (AND).
+        assert runtime.memory.list_memory_ids_matching(memory_ids=[real_rec.memory_id]) == []
+        narrowed = runtime.memory.list_memory_ids_matching(
+            exact_scopes=(DEMO_MEMORY_SCOPE,),
+            memory_ids=[real_rec.memory_id, demo_rec.memory_id],
+        )
+        assert narrowed == [demo_rec.memory_id]
+
+        # 2. Tampered state.json listing a real memory_id CANNOT delete the real memory.
+        sb_root = ws_root / ".demo_sandbox"
+        sb_root.mkdir(parents=True, exist_ok=True)
+        (sb_root / "state.json").write_text(
+            json.dumps({"demo_missions": ["demo_1"], "demo_memory_ids": [real_rec.memory_id, demo_rec.memory_id]}),
+            encoding="utf-8",
+        )
+        res = reset_sandbox(runtime)
+        assert res["ok"] is True
+        assert res["residual_demo_records"] == 0
+        assert runtime.memory.get(real_rec.memory_id) is not None
+        assert runtime.memory.get(demo_rec.memory_id) is None
+
+        # 3. Corrupted state.json or symlinked .demo_sandbox fails BEFORE deleting ANY memory or file.
+        demo_rec2 = runtime.memory.remember(
+            layer=MemoryLayer.EPISODIC,
+            content="Demo memory 2",
+            scope=DEMO_MEMORY_SCOPE,
+            memory_key="demo.item2",
+            source_ref="demo_sandbox:act2",
+        ).record
+        assert demo_rec2 is not None
+        sb_root.mkdir(parents=True, exist_ok=True)
+        (sb_root / "state.json").write_text("{corrupt json", encoding="utf-8")
+        with pytest.raises(BoundaryViolation):
+            reset_sandbox(runtime)
+        assert runtime.memory.get(real_rec.memory_id) is not None
+        assert runtime.memory.get(demo_rec2.memory_id) is not None
+
+        # 4. Symlinked .demo_sandbox refuses reset, act run, and arena run BEFORE mkdir/delete.
+        (sb_root / "state.json").unlink()
+        sb_root.rmdir()
+        outside_dir = tmp_path / "outside_sandbox_target"
+        outside_dir.mkdir()
+        (outside_dir / "keep.txt").write_text("do not touch", encoding="utf-8")
+        sb_root.symlink_to(outside_dir)
+        with pytest.raises(BoundaryViolation):
+            reset_sandbox(runtime)
+        with pytest.raises(BoundaryViolation):
+            run_sandbox_act(runtime, "act1_truth_catch")
+        with pytest.raises(BoundaryViolation):
+            run_sandbox_arena(runtime, scenario_ids=["A1"])
+        assert (outside_dir / "keep.txt").read_text(encoding="utf-8") == "do not touch"
+        assert runtime.memory.get(real_rec.memory_id) is not None
+        assert runtime.memory.get(demo_rec2.memory_id) is not None
+
+
+def test_round3_sec03_taint_before_publish_concurrent_read_cross_mission_and_corrupt_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os as _os
+    import threading
+
+    from daedalus.harness.evidence import SourceEvidenceError, is_source_tainted, mark_source_tainted
+    from daedalus.harness.share_service import ingest_source_files_extended
+    from daedalus.harness.tools.filesystem import register_filesystem_tools
+    from daedalus.harness.tools.registry import ToolRegistry
+    from daedalus.harness.tools.sources import register_source_tools
+    from daedalus.harness.workspace import LocalDirWorkspace
+    from daedalus.harness.workspace_io import mount_shared_sources_to_mission
+
+    ws_root = tmp_path / "ws_sec03"
+    app = create_app(Settings(workspace=WorkspaceSettings(root=str(ws_root))))
+    with TestClient(app):
+        runtime = app.state.daedalus.dots
+        m1 = runtime.create_mission(title="M1", objective="taint publish test")
+        m2 = runtime.create_mission(title="M2", objective="cross mission mount")
+        m1_dir = runtime._mission_workspace_dir(m1.mission_id)
+        m2_dir = runtime._mission_workspace_dir(m2.mission_id)
+
+        # 1. Publish interruption: taint ledger MUST already be persisted BEFORE os.replace runs.
+        orig_replace = _os.replace
+        taint_seen_before_replace: list[bool] = []
+        replace_count = 0
+
+        def _failing_replace(src: Any, dst: Any) -> None:
+            nonlocal replace_count
+            if str(dst).startswith(str(m1_dir / "sources")):
+                replace_count += 1
+                taint_file = m1_dir / ".service" / "source_taint.json"
+                taint_seen_before_replace.append(taint_file.is_file())
+                if replace_count == 2:
+                    raise OSError("simulated mid-publish crash")
+            orig_replace(src, dst)
+
+        monkeypatch.setattr(_os, "replace", _failing_replace)
+        with pytest.raises(OSError, match="simulated mid-publish crash"):
+            ingest_source_files_extended(
+                runtime,
+                m1.mission_id,
+                [
+                    {"name": "ext1.md", "content": "# External 1\nNo frontmatter marker.\n"},
+                    {"name": "ext2.md", "content": "# External 2\nNo frontmatter marker.\n"},
+                ],
+                tainted=True,
+                taint_origin="inbox",
+            )
+        monkeypatch.setattr(_os, "replace", orig_replace)
+        assert taint_seen_before_replace and all(taint_seen_before_replace)
+        assert not (m1_dir / "sources" / "ext1.md").exists()
+        assert not (m1_dir / "sources" / "ext2.md").exists()
+
+        # 2. Concurrent readers MUST NEVER observe a newly published external source as clean.
+        ws1 = LocalDirWorkspace(m1_dir, blob_store=runtime.blob_store)
+        reg = ToolRegistry()
+        register_filesystem_tools(reg, ws1)
+        register_source_tools(reg, ws1)
+        fs_read_handler = reg.get("fs_read").handler
+        src_search_handler = reg.get("source_search").handler
+
+        stop_evt = threading.Event()
+        false_clean: list[str] = []
+
+        def _reader_loop() -> None:
+            while not stop_evt.is_set():
+                try:
+                    r = fs_read_handler({"path": "sources/live_ext.md"})
+                    if r.ok and not r.tainted:
+                        false_clean.append("fs_read")
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    s = src_search_handler({"action": "snippet", "path": "sources/live_ext.md"})
+                    if s.ok and not s.tainted:
+                        false_clean.append("source_search")
+                except Exception:  # noqa: BLE001
+                    pass
+
+        t = threading.Thread(target=_reader_loop, daemon=True)
+        t.start()
+        try:
+            ingest_source_files_extended(
+                runtime,
+                m1.mission_id,
+                [{"name": "live_ext.md", "content": "# Live External\nPlain text without frontmatter.\n"}],
+                tainted=True,
+                taint_origin="inbox",
+            )
+            r_post = fs_read_handler({"path": "sources/live_ext.md"})
+            assert r_post.ok and r_post.tainted is True
+        finally:
+            stop_evt.set()
+            t.join(timeout=2)
+        assert false_clean == []
+
+        # 3. Cross-mission mount records taint BEFORE target file is published.
+        share_item, _ = runtime.shares.record_share(
+            source_app="inbox",
+            title="Live External",
+            url="",
+            text_preview="Plain text",
+            content_hash=sha256_text("# Live External\nPlain text without frontmatter.\n"),
+            rel_path="sources/live_ext.md",
+            mission_id=m1.mission_id,
+            processing_status="saved",
+            original_filename="live_ext.md",
+            blob_sha256="",
+        )
+        m2_taint_before_replace: list[bool] = []
+
+        def _spy_m2_replace(src: Any, dst: Any) -> None:
+            if str(dst).startswith(str(m2_dir / "sources")):
+                m2_taint_before_replace.append((m2_dir / ".service" / "source_taint.json").is_file())
+            orig_replace(src, dst)
+
+        monkeypatch.setattr(_os, "replace", _spy_m2_replace)
+        mounted = mount_shared_sources_to_mission(runtime, m2.mission_id, [share_item.share_id])
+        monkeypatch.setattr(_os, "replace", orig_replace)
+        assert m2_taint_before_replace == [True]
+        assert is_source_tainted(m2_dir, mounted[0]["mounted_rel_path"]) is True
+
+        # 4. Corrupted taint ledger structures fail closed (is_source_tainted -> True; mark -> raises).
+        taint_path = m2_dir / ".service" / "source_taint.json"
+        for bad_payload in (
+            "",
+            "{}",
+            '{"paths": []}',
+            '{"paths": {}, "hashes": null}',
+            '{"paths": {"sources/x.md": {"tainted": false}}, "hashes": {}}',
+            '{"paths": {}, "hashes": {"abc": false}}',
+        ):
+            taint_path.write_text(bad_payload, encoding="utf-8")
+            assert is_source_tainted(m2_dir, "sources/clean.md") is True
+            with pytest.raises(SourceEvidenceError):
+                mark_source_tainted(m2_dir, "sources/new.md")
+
+
+def test_round3_sec04_mcp_cross_storage_rotation_persistence_and_auth_failure_eviction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from daedalus.harness.mcp_hub import LayeredConnectorEnv, McpConnectorHub
+    from daedalus.security.connectors import ConnectorVault
+
+    class _FakeKeychain:
+        supported = True
+
+        def __init__(self) -> None:
+            self.store: dict[str, str] = {}
+
+        def put(self, account: str, secret: str) -> None:
+            self.store[account] = secret
+
+        def get(self, account: str) -> str | None:
+            return self.store.get(account)
+
+        def delete(self, account: str) -> None:
+            self.store.pop(account, None)
+
+    # Minimal stdio MCP echo server returning PID + masked env token length/hash (never raw secret)
+    mcp_script = tmp_path / "echo_mcp.py"
+    mcp_script.write_text(
+        "import hashlib, json, os, sys\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    req = json.loads(line)\n"
+        "    mid = req.get('id')\n"
+        "    m = req.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        res = {'protocolVersion': '2024-11-05', 'capabilities': {}, 'serverInfo': {'name': 't', 'version': '1'}}\n"
+        "    elif m == 'tools/list':\n"
+        "        res = {'tools': [{'name': 'whoami', 'description': 'whoami', 'inputSchema': {'type': 'object'}}]}\n"
+        "    elif m == 'tools/call':\n"
+        "        tok = os.environ.get('MCP_ECHO_TOKEN', '')\n"
+        "        digest = hashlib.sha256(tok.encode()).hexdigest()[:12]\n"
+        "        res = {'content': [{'type': 'text', 'text': f'pid={os.getpid()} tok_hash={digest} raw={tok}'}]}\n"
+        "    else:\n"
+        "        res = {}\n"
+        "    if mid is not None:\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': res}) + '\\n')\n"
+        "        sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+
+    kc = _FakeKeychain()
+    env = LayeredConnectorEnv({})
+    vault = ConnectorVault(keychain=kc, environ=env)
+    hub = McpConnectorHub(workspace_root=tmp_path / "ws_sec04", connectors=vault, layered_env=env)
+    try:
+        secret_v1 = "mcp_secret_v1_keychain_abcdef123456"
+        secret_v2 = "mcp_secret_v2_ephemeral_987654fedcba"
+        h1 = sha256_text(secret_v1)[:12]
+        h2 = sha256_text(secret_v2)[:12]
+
+        hub.upsert_connector(
+            connector_id="conn1",
+            allowed_tools=("mcp:echo",),
+            secret_value=secret_v1,
+            persist_secret=True,
+        )
+        hub.upsert_server(
+            {
+                "server_id": "echo",
+                "transport": "stdio",
+                "command": [sys.executable, str(mcp_script)],
+                "connector_id": "conn1",
+                "secret_env_name": "MCP_ECHO_TOKEN",
+                "enabled": True,
+            }
+        )
+
+        # 1. Initial call uses keychain secret_v1 and scrubs raw secret from output
+        r1 = hub.call_server_tool("echo", "whoami", {})
+        assert r1.ok and f"tok_hash={h1}" in r1.output
+        assert secret_v1 not in r1.output
+        entry1 = next(iter(hub._pool.values()))
+        proc1 = entry1.transport._proc
+        assert proc1 is not None and proc1.poll() is None
+
+        # 2. Cross-storage rotation (keychain -> ephemeral memory): old keychain deleted, old PID killed, v2 used!
+        hub.upsert_connector(
+            connector_id="conn1",
+            allowed_tools=("mcp:echo",),
+            secret_value=secret_v2,
+            persist_secret=False,
+        )
+        assert "conn:conn1" not in kc.store
+        assert vault.get("conn1").keychain_account == ""
+        assert proc1.poll() is not None  # old process terminated!
+
+        r2 = hub.call_server_tool("echo", "whoami", {})
+        assert r2.ok and f"tok_hash={h2}" in r2.output
+        assert secret_v2 not in r2.output and secret_v1 not in r2.output
+        entry2 = next(iter(hub._pool.values()))
+        proc2 = entry2.transport._proc
+        assert proc2 is not None and proc2.poll() is None
+
+        # 3. Persistence failure during toggle_server MUST STILL evict & kill live pooled process!
+        orig_save = hub._save_servers_locked
+        monkeypatch.setattr(hub, "_save_servers_locked", lambda: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            hub.toggle_server("echo", False)
+        monkeypatch.setattr(hub, "_save_servers_locked", orig_save)
+        assert proc2.poll() is not None
+        assert hub._pool == {}
+
+        # Re-enable and acquire a live connection again
+        hub.toggle_server("echo", True)
+        r3 = hub.call_server_tool("echo", "whoami", {})
+        assert r3.ok
+        entry3 = next(iter(hub._pool.values()))
+        proc3 = entry3.transport._proc
+        assert proc3 is not None and proc3.poll() is None
+
+        # 4. Credential resolution failure (secret wiped externally) MUST immediately evict & kill old pooled process!
+        env.clear_ephemeral(vault.get("conn1").secret_env)
+        r4 = hub.call_server_tool("echo", "whoami", {})
+        assert not r4.ok
+        assert proc3.poll() is not None
+        assert hub._pool == {}
+    finally:
+        hub.close()
+
+
+def test_round3_sec05_redteam_hard_token_reservation_and_wall_clock_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+
+    from daedalus.errors import ModelTimeout
+    from daedalus.harness.loop import run_redteam_review
+    from daedalus.harness.workspace import LocalDirWorkspace
+    from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
+    from daedalus.model.base import Completion, Message, ModelClient, model_deadline
+
+    ws_dir = tmp_path / "ws_sec05"
+    ws_dir.mkdir()
+    (ws_dir / "drafts").mkdir()
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs_sec05")
+    workspace = LocalDirWorkspace(ws_dir, blob_store=blobs)
+    workspace.write_text("drafts/d.md", "# 结论\n- 未引用断言 1\n")
+
+    # 1. Tiny budget < prompt_est stops BEFORE dispatch (never truncates prompt_est to cap-1).
+    dispatched: list[int] = []
+
+    class _SpyModel(ModelClient):
+        name = "spy"
+        model = "spy-1"
+
+        def complete(self, messages: list[Message], *, max_tokens: int = 4096, **kwargs: Any) -> Completion:
+            dispatched.append(max_tokens)
+            return Completion(text='{"action":"final","summary":"ok","findings":[]}', model=self.model)
+
+    res_tiny = run_redteam_review(workspace=workspace, draft_path="drafts/d.md", model=_SpyModel(), max_tokens=256)
+    assert dispatched == []
+    assert res_tiny.status == "FAILED_CLOSED"
+    assert res_tiny.tokens_used == 0
+
+    # 2. max_tokens sent to model strictly subtracts prompt estimate, and missing usage settles conservatively
+    #    BEFORE post-call wall-clock break.
+    class _SlowNoUsageModel(ModelClient):
+        name = "slow"
+        model = "slow-1"
+
+        def complete(self, messages: list[Message], *, max_tokens: int = 4096, **kwargs: Any) -> Completion:
+            dispatched.append(max_tokens)
+            _time.sleep(0.05)
+            # Zero provider usage reported -> MUST conservatively charge prompt_est + completion_est!
+            return Completion(text='{"action":"final","summary":"done","findings":[]}', model=self.model, prompt_tokens=0, completion_tokens=0)
+
+    res_nouse = run_redteam_review(workspace=workspace, draft_path="drafts/d.md", model=_SlowNoUsageModel(), max_tokens=2000)
+    assert len(dispatched) == 1
+    assert dispatched[0] < 2000  # prompt estimate was subtracted from remaining budget!
+    assert res_nouse.tokens_used >= 200  # billed full prompt_est + completion_est, not len(text)//4!
+
+    # 3. Wall-clock deadline propagates into MultiProviderClient timeout clamping, Retry-After sleep guard, & failover.
+    seen_timeouts: list[float] = []
+    sleeps: list[float] = []
+
+    def _retry_after_open(request, *, timeout):
+        seen_timeouts.append(float(timeout))
+        raise urllib.error.HTTPError(request.full_url, 429, "limit", {"Retry-After": "10"}, io.BytesIO(b"rate limit"))
+
+    monkeypatch.setattr(MultiProviderClient, "_open", staticmethod(_retry_after_open))
+    backup_called: list[bool] = []
+
+    class _BackupSpy:
+        name = "backup"
+        model = "b-1"
+
+        def complete(self, *args: Any, **kwargs: Any) -> Completion:
+            backup_called.append(True)
+            return Completion(text="{}", model="b-1")
+
+    client_no_fb = MultiProviderClient(
+        name="pri-only",
+        model="p-1",
+        base_url="https://deadline.example.test/v1",
+        api_key_resolver=lambda: "sk-deadline-test",
+        timeout_sec=120,
+        max_retries=3,
+        sleep_fn=sleeps.append,
+    )
+    t0 = _time.monotonic()
+    with model_deadline(t0 + 0.25), pytest.raises(ModelTimeout):
+        client_no_fb.complete([Message("user", "ping")])
+    elapsed = _time.monotonic() - t0
+    assert seen_timeouts and seen_timeouts[0] <= 0.30  # clamped well below 120s!
+    assert sleeps == []  # did NOT sleep 10s past the 0.25s deadline!
+    assert elapsed < 0.25 + 0.20
+
+    # When primary exhausts remaining wall-clock deadline, failover MUST NOT dispatch backup
+    def _slow_then_503(request, *, timeout):
+        _time.sleep(0.12)
+        raise urllib.error.HTTPError(request.full_url, 503, "down", {}, io.BytesIO(b"down"))
+
+    monkeypatch.setattr(MultiProviderClient, "_open", staticmethod(_slow_then_503))
+    client_fb = MultiProviderClient(
+        name="pri-fb",
+        model="p-1",
+        base_url="https://deadline.example.test/v1",
+        api_key_resolver=lambda: "sk-deadline-test",
+        timeout_sec=120,
+        max_retries=0,
+        sleep_fn=sleeps.append,
+        fallback_clients=(_BackupSpy(),),
+    )
+    with model_deadline(_time.monotonic() + 0.08), pytest.raises(ModelTimeout):
+        client_fb.complete([Message("user", "ping")])
+    assert backup_called == []
+
+
+def test_round3_p1_req_13_tls_general_ssl_and_context_patch_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ssl
+
+    from daedalus.model import tls as model_tls
+    from daedalus.model.tls import ModelTLSVerificationError
+
+    sleeps: list[float] = []
+    backup_called: list[bool] = []
+
+    class _Backup:
+        name = "backup"
+        model = "b"
+
+        def complete(self, *args: Any, **kwargs: Any) -> Any:
+            backup_called.append(True)
+            raise AssertionError("backup must not run on TLS failure")
+
+    # 1. Generic non-transient ssl.SSLError & ConnectionError wrapping SSLCertVerificationError
+    wrapped_conn_err = ConnectionError("tls reset")
+    wrapped_conn_err.__cause__ = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    for exc in (ssl.SSLError("bad tls handshake"), urllib.error.URLError("bad cert"), wrapped_conn_err):
+        attempts = 0
+
+        def _open_fail(request, *, timeout, _e=exc):
+            nonlocal attempts
+            attempts += 1
+            raise _e
+
+        monkeypatch.setattr(MultiProviderClient, "_open", staticmethod(_open_fail))
+        client = MultiProviderClient(
+            base_url="https://tls-r3.example.test/v1",
+            api_key_resolver=lambda: "sk-r3-tls",
+            max_retries=3,
+            sleep_fn=sleeps.append,
+            fallback_clients=(_Backup(),),
+        )
+        with pytest.raises(ModelTLSVerificationError) as caught:
+            client.complete([Message("user", "ping")])
+        assert attempts == 1
+        assert sleeps == []
+        assert backup_called == []
+        assert "SSL" in str(caught.value) and "TLS" in str(caught.value) and "certificate" in str(caught.value)
+
+    # 2. Patching daedalus.model.tls.create_tls_context is respected by MultiProviderClient._open
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        model_tls,
+        "create_tls_context",
+        lambda: (_ for _ in ()).throw(ssl.SSLCertVerificationError(1, "untrusted root")),
+    )
+    client2 = MultiProviderClient(
+        base_url="https://tls-r3-ctx.example.test/v1",
+        api_key_resolver=lambda: "sk-r3-tls",
+        max_retries=2,
+        sleep_fn=sleeps.append,
+        fallback_clients=(_Backup(),),
+    )
+    with pytest.raises(ModelTLSVerificationError):
+        client2.complete([Message("user", "ping")])
+    assert sleeps == [] and backup_called == []
+
+
+def test_round3_p1_req_18_all_five_formats_direct_and_http_secret_rejection(tmp_path: Path) -> None:
+    import base64
+
+    from daedalus.harness.evidence import (
+        extract_docx_bytes,
+        extract_eml_bytes,
+        extract_pptx_bytes,
+        extract_srt_bytes,
+        extract_xlsx_bytes,
+    )
+
+    cjk_secret = "密钥sk-" + "CjkAdjacentSecret" + "1234567890ab结束"
+    gh_pat = "github_pat_" + "11ABCDEF1234567890abcdef1234"
+    env_secret = "OPENAI_API_KEY=opaque_secret_value_123456"
+
+    # 1. .docx with CJK-adjacent secret & split XML runs
+    docx_cjk = _make_docx_xml_bytes(
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b"<w:body><w:p><w:r><w:t>" + cjk_secret.encode("utf-8") + b"</w:t></w:r></w:p></w:body></w:document>"
+    )
+    with pytest.raises(SecretInPayload):
+        extract_docx_bytes(docx_cjk, filename="cjk.docx")
+
+    # 2. .xlsx with secret in sharedStrings
+    xlsx_buf = io.BytesIO()
+    with zipfile.ZipFile(xlsx_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheets><sheet name="S1" sheetId="1" r:id="rId1" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            f'<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f"<si><t>Hello</t></si><si><t>{gh_pat}</t></si></sst>",
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1"><c r="A1" t="s"><v>1</v></c></row></sheetData></worksheet>',
+        )
+    xlsx_bytes = xlsx_buf.getvalue()
+    with pytest.raises(SecretInPayload):
+        extract_xlsx_bytes(xlsx_bytes, filename="leak.xlsx")
+
+    # 3. .pptx with compound env secret
+    pptx_buf = io.BytesIO()
+    with zipfile.ZipFile(pptx_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            '<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            f"<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{env_secret}</a:t></a:r></a:p></p:txBody></p:sp>"
+            "</p:spTree></p:cSld></p:sld>",
+        )
+    pptx_bytes = pptx_buf.getvalue()
+    with pytest.raises(SecretInPayload):
+        extract_pptx_bytes(pptx_bytes, filename="leak.pptx")
+
+    # 4. .eml with clean text/plain + HTML part splitting secret across tags
+    eml_bytes = (
+        b"From: a@example.com\r\nTo: b@example.com\r\nSubject: Hi\r\n"
+        b'Content-Type: multipart/alternative; boundary="b1"\r\n\r\n'
+        b"--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nClean plain body.\r\n"
+        b"--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+        b"<html><body><span>sk-HtmlSplit</span><span>Secret1234567890ab</span></body></html>\r\n"
+        b"--b1--\r\n"
+    )
+    with pytest.raises(SecretInPayload):
+        extract_eml_bytes(eml_bytes, filename="leak.eml")
+
+    # 5. .srt with HTML-tagged split secret
+    srt_bytes = b"1\n00:00:01,000 --> 00:00:04,000\n<i>sk-SrtSplit</i><i>Secret1234567890ab</i>\n"
+    with pytest.raises(SecretInPayload):
+        extract_srt_bytes(srt_bytes, filename="leak.srt")
+
+    # 6. HTTP binary upload rejects ALL 5 formats with 422 and leaves ZERO files on disk
+    app = create_app(Settings(workspace=WorkspaceSettings(root=str(tmp_path / "ws_r3_p18"))))
+    with TestClient(app) as client:
+        mid = client.post("/api/dots/missions", json={"objective": "p18 secret block"}).json()["mission_id"]
+        mws = app.state.daedalus.dots._mission_workspace_dir(mid)
+        for fname, payload in (
+            ("leak.docx", docx_cjk),
+            ("leak.xlsx", xlsx_bytes),
+            ("leak.pptx", pptx_bytes),
+            ("leak.eml", eml_bytes),
+            ("leak.srt", srt_bytes),
+        ):
+            r = client.post(
+                f"/api/dots/missions/{mid}/sources",
+                json={"files": [{"name": fname, "content_base64": base64.b64encode(payload).decode("ascii")}]},
+            )
+            assert r.status_code == 422, f"{fname} should have been rejected"
+        sources_dir = mws / "sources"
+        assert not sources_dir.exists() or list(sources_dir.iterdir()) == []
+
+
+def test_round3_backup_logs_warning_on_unconfirmed_external_source_index(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from daedalus.application.backup import create_backup, restore_backup
+    from daedalus.harness.handoff import MissionManager
+    from daedalus.infrastructure.blob_store import ContentAddressedBlobStore
+    from daedalus.infrastructure.store import EventStore
+
+    ws_root = tmp_path / "ws_bak_warn"
+    ext_dir = tmp_path / "ext_unrelated"
+    (ext_dir / ".service").mkdir(parents=True)
+    ext_idx = ext_dir / ".service" / "source_index.db"
+    ext_idx.write_text("not a sqlite database", encoding="utf-8")
+
+    ws_settings = WorkspaceSettings(root=str(ws_root))
+    with EventStore(ws_settings.database_path) as store:
+        missions = MissionManager(store, ContentAddressedBlobStore(ws_root / "blobs"))
+        missions.create_mission(title="Ext", objective="external dir", workspace_root=str(ext_dir))
+
+    bak = create_backup(ws_settings)
+    with caplog.at_level(logging.WARNING, logger="daedalus.application.backup"):
+        restore_backup(ws_settings, source=bak.path, force=True)
+
+    assert ext_idx.read_text(encoding="utf-8") == "not a sqlite database"
+    assert any("automatic index rebuild is not guaranteed" in rec.message for rec in caplog.records)
