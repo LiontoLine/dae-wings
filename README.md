@@ -10,10 +10,10 @@
 [![CI](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml/badge.svg)](https://github.com/LiontoLine/dae-wings/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-4C66FF?logo=python&logoColor=white)
 ![Local-First](https://img.shields.io/badge/local--first-zero--CDN-17B897)
-![Version v0.7.1](https://img.shields.io/badge/version-v0.7.1-5364FF)
+![Version v0.8.1](https://img.shields.io/badge/version-v0.8.1-5364FF)
 [![License: MIT](https://img.shields.io/badge/license-MIT-E69B38)](LICENSE)
 
-[🚀 最新更新亮点](#-最新更新亮点v071) · [📦 全平台独立安装包](#-安装与下载v071-全平台独立同构版) · [📸 动态演示与截图](#-动态演示与实机截图) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
+[🚀 最新更新亮点](#-最新更新亮点v081) · [📦 全平台独立安装包](#-安装与下载v081-全平台独立同构版) · [📸 动态演示与截图](#-动态演示与实机截图) · [✨ 为什么是 Dae-Wings](#-为什么是-dae-wings) · [🪶 核心特性](#-核心特性) · [🔥 热力学个人记忆](#-四层热力学个人记忆) · [⚡ 30 秒上手](#-30-秒本地上手) · [🗺️ 路线图](#️-演进路线图) · [🛡️ 安全边界](#️-安全与使用边界)
 
 </div>
 
@@ -24,9 +24,15 @@
 
 ---
 
-## 🚀 最新更新亮点（v0.7.1）
+## 🚀 最新更新亮点（v0.8.1）
 
-> 🎉 **v0.7.1 补丁版正式发布（2026-12-23）**：在 `v0.7.0` 可靠性封板基础上，全面落地 P0+P1 安全纵深加固（`IMP-01~IMP-10`）、统一 **Schema v9** 迁移收编、热力学记忆/星云性能与全引用 `BlobStore` GC、离线混合语义检索，以及 Android 凭据防备份与全量阻断级 CI 门禁。
+> 🎉 **v0.8.1 Phase 1 筑底与破冰版（2026-12-25）**：在 `v0.7.1` 安全基座上完整落地 `C01`–`C08`——原生 ES Modules 与严格 CSP 前端重构、L0 并发与 MCP 热池引擎提速、30 秒免 Key 沙盒与防投毒实弹靶场、零依赖多格式 OOXML/EML/SRT 与 FTS5 增量索引、双栏真相验真印章与一键只读红队挑刺官。
+
+### ⚡ v0.8.1 核心升级（Phase 1 · 筑底与破冰）
+
+- **零构建原生 ES Modules、严格 CSP 与效率主舞台（C01 · C04）**：新增 `static/js/` 模块化骨架、安全 DOM 构造层、外置 `android_preview_bridge.js`、严格 `script-src 'self'` CSP 与小屏断链修复；引入 `Cmd/Ctrl+K`、`@`/`/` 瞬时引用、`icons.svg`、Toast+Undo、自定义 Persona 与 SSE 驱动活体小鸮状态机。
+- **执行引擎提速与韧性层（C03）**：`AgentLoop` 同轮纯 L0 有界并发扇出与粘性污点保守归并、`McpHub` 按 `(server_id, auth_digest)` 隔离常驻连接池与凭据轮换销毁、快/深双模型路由与静态前缀缓存亲和、`multi_provider` `429/5xx` 退避与主备 Failover。
+- **30 秒免 Key 沙盒、多格式 FTS5 与双栏红队交付（C02 · C05 · C06 · C07 · C08）**：基于 `fake_gateway` 与隔离域提供免 Key 三幕剧场与 5 组防投毒靶场；纯 Python stdlib 直读 `.docx/.xlsx/.pptx/.eml/.srt`（含 Zip-bomb 熔断）与 SQLite FTS5 增量索引；支持实用 CLI（`doctor/brief/ingest/recipe/approvals`）、双栏证据工作室与真相印章、多格式证据包导出以及零写权限只读红队挑刺官。
 
 ### 🛡️ v0.7.1 核心升级（安全加固 · Schema v9 · 性能与 GC）
 
@@ -80,14 +86,14 @@
     4. **审批制跨 App 无障碍操作**：所有点击/输入需经明确审批后执行，自动跳过密码框。
 - **本地/线上 Git 与本机 Agent 成果雷达 + 透明贴边泡泡 🫧 + C 端可视化重构**：精简「今日简报 / 自动跟进 / 关于你」为直观图文卡片，开发者向控制收拢至「⚙️ 高级配置中心」。
 
-## 📦 安装与下载（v0.7.1 全平台独立同构版）
+## 📦 安装与下载（v0.8.1 全平台独立同构版）
 
-前往 [GitHub Releases v0.7.1](https://github.com/LiontoLine/dae-wings/releases/tag/v0.7.1) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
+前往 [GitHub Releases v0.8.1](https://github.com/LiontoLine/dae-wings/releases/tag/v0.8.1) 下载对应平台独立安装包（均免安装 Python 环境，各自完整独立运行）：
 
-- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.7.1-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
-- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.7.1-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
-- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.7.1-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
-- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.7.1-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
+- **Android（独立内嵌 Python 3.12 内核）**：`Dae-Wings-v0.8.1-android-release.apk`（支持 `arm64-v8a` / `x86_64`，装完即独立可用，系统分享/通知雷达/透明泡泡/无障碍一体化）
+- **macOS (Apple Silicon 原生窗口版)**：`Dae-Wings-v0.8.1-macos-arm64.dmg` / `.zip`（拖入 Applications，双击打开独立 Cocoa 原生窗口）
+- **Windows (x86_64 原生窗口版)**：`Dae-Wings-v0.8.1-windows-x86_64.zip`（双击 `Dae-Wings.exe` / `Launch-Dae-Wings.bat` 打开独立窗口，另附 `Launch-Dae-Wings-LAN-Server.bat` 供可选远程连接）
+- **Linux (x86_64 原生窗口版)**：`Dae-Wings-v0.8.1-linux-x86_64.tar.gz`（解压运行 `./install.sh` 或 `./Dae-Wings` 启动 WebKit2GTK 独立窗口；依赖宿主机 `gir1.2-webkit2-4.1`）
 
 ### 📱 （可选）跨设备与电脑联动配对
 
@@ -196,7 +202,7 @@ flowchart LR
 ## ⚡ 30 秒本地上手
 
 ### 环境要求
-- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.7.1](https://github.com/LiontoLine/dae-wings/releases/tag/v0.7.1) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
+- **macOS / Linux / Windows / Android 全端支持**（直接下载上方 [Releases v0.8.1](https://github.com/LiontoLine/dae-wings/releases/tag/v0.8.1) 独立安装包即装即用；源码开发运行需 **Python 3.12+** 与 **Git**，零 Node 前端构建依赖）
 
 ### 1. 克隆并安装
 
@@ -260,6 +266,9 @@ daedalus serve --config daedalus.toml --host 127.0.0.1 --port 13475
 - [x] **v0.7.1（P0+P1 安全纵深加固 · Schema v9 统一收编 · 性能与 GC）**：
   - `IMP-01~IMP-10`：`web_fetch` 逐跳 SSRF 与 DNS fail-closed、`dwdev_` 令牌隔离与撤销墓碑 fail-closed、`ConnectorVault` Keychain 修复、`fs_list` 敏感目录过滤、`SecretBroker` 动态脱敏与一次性授权、Android 凭据防备份规则
   - 统一 Schema v9 收编全部 8 张 Harness 业务表并清除重复 DDL；热力学记忆增量写回/星云缓存/单遍素材索引、离线混合向量召回平滑退化、6 类引用保护 `BlobStore` GC、全量阻断级 Ruff/覆盖率/Android 单测 CI 门禁
+- [x] **v0.8.1（Phase 1 筑底与破冰 · 原生 ES Modules/CSP · 引擎提速 · 免 Key 沙盒 · 多格式 FTS5 · 红队审校）**：
+  - 前端拆分原生 ES Modules 与严格 `script-src 'self'` CSP、小屏断链修复、`Cmd/Ctrl+K` / `@` / `/` 与活体小鸮状态机
+  - 纯 L0 并发扇出、MCP 热池按凭据摘要隔离、快/深模型路由与 429 Failover；免 Key 三幕沙盒与防投毒实弹靶场；零依赖 OOXML/EML/SRT + FTS5 增量索引、双栏证据真相印章、多格式导出与只读红队挑刺官
 - [ ] **Phase 5.5**：单点外部交付闭环（飞书优先：绑定正文版本哈希的最小授权审批、远端 `message_id` 回执对账与长连接回调；验证后再按需扩展 Office / Notion / 企微 / 钉钉）
 
 ---

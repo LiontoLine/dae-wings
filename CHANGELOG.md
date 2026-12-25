@@ -1,5 +1,20 @@
 # 更新记录
 
+## v0.8.1 · Phase 1 筑底与破冰：原生 ES Modules/CSP、引擎提速、免 Key 沙盒、多格式 FTS5 与只读红队 (2026-12-25)
+
+> 基于 Phase 1 独立隔离工作流放行候选 `b0bce9f`（父提交 `64108fd`，基线 `main@ba1dae7`）发布，完整落地 `C01`–`C08` 筑底与破冰能力，Android `versionCode` 同步递增为 `801`。本次按审阅者人工特批豁免放行（主回归 `561/561`、`ruff`、确定性等价基准与安全对抗 `20/20` 全绿，旧冻结盲测套件 `28/33` 保留原始记录并以 `norecursedirs` 归档于 `tests/blind/phase1/`）。
+
+### 前端模块化、安全 CSP 与效率主舞台（C01 · C04 · C07）
+- **零构建原生 ES Modules 与严格 CSP（C01）**：新增 `service/static/js/`（`app.js`、`api.js`、`dom.js`、`state.js`、组件与视图模块共 17 个 ES Modules），落地安全 DOM 构造层、外置 `android_preview_bridge.js`、启用 `script-src 'self'` 严格 CSP 并修复 `<=820px`/`<=600px` 移动端断链；同步纳入 `pyproject.toml` 嵌套打包清单、`startup_manifest.py` 与 `MetaSpec` 受保护路径。
+- **效率主舞台与活体小鸮（C04）**：新增 `Cmd/Ctrl+K` 命令面板、`/` 与 `@` 瞬时引用、`icons.svg` 图标体系、Toast+Undo、自定义 Persona 切换与 SSE 驱动小鸮状态机。
+- **双栏证据工作室与真相印章（C07）**：支持双栏原文对照、真相验真印章指标与 HTML / 净化 Markdown / `.docx` / `.xlsx` / 批量 `.ics` / `.zip` 证据包导出。
+
+### 执行引擎提速、多格式摄取与只读红队（C02 · C03 · C05 · C06 · C08）
+- **引擎提速与韧性层（C03）**：`AgentLoop` 支持同轮纯 L0 有界并发扇出与粘性污点保守归并；`McpHub` 支持按 `(server_id, auth_digest)` 隔离的常驻连接池与凭据轮换即时销毁；支持快/深双模型路由、静态前缀缓存亲和及 `multi_provider` `429/5xx` 退避与主备 Failover。
+- **30 秒免 Key 沙盒与防投毒靶场（C02）**：基于 `fake_gateway.py` 与隔离 `DEMO_MEMORY_SCOPE` 提供免 Key 三幕互动剧场、5 组防投毒实弹靶场与一键无痕清空。
+- **零依赖多格式直读与 FTS5 增量索引（C05 · C06）**：纯 Python stdlib 解析 `.docx/.xlsx/.pptx/.eml/.srt`（含 Zip-bomb 熔断与 `>512KB` 分片落 `BlobStore`）并接入 SQLite FTS5 增量索引与备份恢复校验；增强 `web_fetch` 正文净化、书签剪藏、`inbox/` 投递与 `doctor/brief/ingest/recipe/approvals` 实用 CLI。
+- **只读红队挑刺官（C08）**：后台派生零写权限、防递归、独立预算的只读红队审校与可回滚局部修订；强化恢复暂存与 `.restore-journal.json` 的 `MetaSpec` 边界保护。
+
 ## v0.7.1 · 安全加固、Schema v9 统一收编与架构治理 (2026-12-23)
 
 > 汇总 `v0.7.0` 之后在 `main` 落地的 P0+P1 改进（`IMP-01~IMP-10`）、验收修复（`AC-03.2/03.4`、`AC-07.4`、`AC-08.2`、`AC-09.1`、`AC-10.1`）与 CI 门禁增强；Android `versionCode` 同步递增为 `701`。

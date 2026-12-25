@@ -12,8 +12,8 @@ android {
         applicationId = "com.daewings.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 701
-        versionName = "0.7.1"
+        versionCode = 801
+        versionName = "0.8.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
