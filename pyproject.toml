@@ -35,7 +35,14 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-"daedalus.service" = ["templates/*.html", "static/*", "static/vendor/*"]
+"daedalus.service" = [
+    "templates/*.html",
+    "static/*",
+    "static/vendor/*",
+    "static/js/*.js",
+    "static/js/components/*.js",
+    "static/js/views/*.js",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
