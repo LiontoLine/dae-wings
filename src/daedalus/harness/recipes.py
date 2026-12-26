@@ -774,53 +774,70 @@ def extract_recipe_from_trace(
                 events.append(ev)
 
     if clean_mid:
+        import sqlite3
+
         _add_events(store.events_for(f"mission:{clean_mid}"))
         _add_events(store.events_for(f"dots_timeline:{clean_mid}"))
         session_ids: list[str] = []
-        with suppress(Exception):
+        try:
             s_rows = store.connection.execute(
-                "SELECT session_id, tainted FROM sessions WHERE mission_id = ? ORDER BY created_at ASC",
+                "SELECT session_id, tainted FROM sessions WHERE mission_id = ? "
+                "ORDER BY started_at ASC, updated_at ASC, session_id ASC",
                 (clean_mid,),
             ).fetchall()
-            for s_row in s_rows:
-                sid = str(s_row[0] or "").strip()
-                if s_row[1]:
-                    tainted_source = True
-                if sid:
-                    session_ids.append(sid)
-                    _add_events(store.events_for(f"session:{sid}"))
-        with suppress(Exception):
+        except sqlite3.OperationalError as err:
+            if "no such table" not in str(err).lower():
+                raise
+            s_rows = []
+        for s_row in s_rows:
+            sid = str(s_row[0] or "").strip()
+            if s_row[1]:
+                tainted_source = True
+            if sid:
+                session_ids.append(sid)
+                _add_events(store.events_for(f"session:{sid}"))
+
+        try:
             o_rows = store.connection.execute(
                 "SELECT outbox_id, tool_name, tainted_context FROM tool_outbox WHERE mission_id = ? ORDER BY created_at ASC",
                 (clean_mid,),
             ).fetchall()
-            for o_row in o_rows:
-                oid = str(o_row[0] or "").strip()
-                otool = str(o_row[1] or "").strip()
-                if o_row[2]:
-                    tainted_source = True
-                if otool and otool not in observed_tools:
-                    observed_tools.append(otool)
-                if oid:
-                    _add_events(store.events_for(f"outbox:{oid}"))
+        except sqlite3.OperationalError as err:
+            if "no such table" not in str(err).lower():
+                raise
+            o_rows = []
+        for o_row in o_rows:
+            oid = str(o_row[0] or "").strip()
+            otool = str(o_row[1] or "").strip()
+            if o_row[2]:
+                tainted_source = True
+            if otool and otool not in observed_tools:
+                observed_tools.append(otool)
+            if oid:
+                _add_events(store.events_for(f"outbox:{oid}"))
+
         # Also scan events tied via execution_id (mission_id or session_ids)
         exec_ids = [clean_mid, *session_ids]
-        with suppress(Exception):
-            placeholders = ",".join("?" for _ in exec_ids)
+        placeholders = ",".join("?" for _ in exec_ids)
+        try:
             e_rows = store.connection.execute(
                 f"SELECT event_id, event_type, payload FROM events WHERE execution_id IN ({placeholders}) ORDER BY rowid ASC",
                 exec_ids,
             ).fetchall()
-            for e_row in e_rows:
-                eid = str(e_row[0] or "")
-                if eid in seen_event_ids:
-                    continue
-                seen_event_ids.add(eid)
-                try:
-                    pl = json.loads(str(e_row[2] or "{}"))
-                except ValueError:
-                    pl = {}
-                events.append(type("_Ev", (), {"event_id": eid, "event_type": str(e_row[1] or ""), "payload": pl})())
+        except sqlite3.OperationalError as err:
+            if "no such table" not in str(err).lower():
+                raise
+            e_rows = []
+        for e_row in e_rows:
+            eid = str(e_row[0] or "")
+            if eid in seen_event_ids:
+                continue
+            seen_event_ids.add(eid)
+            try:
+                pl = json.loads(str(e_row[2] or "{}"))
+            except ValueError:
+                pl = {}
+            events.append(type("_Ev", (), {"event_id": eid, "event_type": str(e_row[1] or ""), "payload": pl})())
 
     for ev in events:
         ev_type = str(getattr(ev, "event_type", "") or "")

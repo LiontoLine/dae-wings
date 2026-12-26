@@ -901,7 +901,7 @@ def test_r3_fix_03_04_05_06_07_08_09_regressions(tmp_path: Path, monkeypatch: py
         lin_mock = get_credential_store("dae-wings", profile_id="work", platform_name="linux")
         assert lin_mock.supported is True
         lin_mock.put("acc_mock", "top-secret-val")
-        assert calls and calls[-1][1] == b"top-secret-val"
+        assert calls and calls[-1][1] == "top-secret-val"
         assert all("top-secret-val" not in arg for arg in calls[-1][0])
 
     # Headless Linux (sys.platform='linux', no D-Bus) must fail closed even when secret-tool binary exists
@@ -916,7 +916,7 @@ def test_r3_fix_03_04_05_06_07_08_09_regressions(tmp_path: Path, monkeypatch: py
     lin = get_credential_store("dae-wings", profile_id="work", platform_name="linux")
     assert lin.supported is True
     lin.put("acc1", "top-secret-val")
-    assert calls and calls[-1][1] == b"top-secret-val"
+    assert calls and calls[-1][1] == "top-secret-val"
     assert all("top-secret-val" not in arg for arg in calls[-1][0])
     assert lin.get("acc1") == "top-secret-val"
 
@@ -1203,6 +1203,60 @@ def test_r5_fix_01_to_05_final_convergence(tmp_path: Path) -> None:
     for verb_tool in ("overwriteFile", "upsertRow", "patchConfig", "dropTable"):
         with pytest.raises(PermissionError):
             harvest_mcp_readonly_source("srv", verb_tool, mcp_caller=lambda *_: [])
+
+
+def test_r6_fix_01_to_03_b1_and_nb_r6_1(tmp_path: Path) -> None:
+    from daedalus.harness.handoff import MissionManager
+
+    # R6-FIX-01 (B1): sessions.tainted=1 & session:{sid} events detected without any outbox or dots_timeline rows
+    store = _make_store(tmp_path)
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+    missions = MissionManager(store, blobs)
+    m = missions.create_mission(objective="session-only taint trace")
+    sess, _bundle = missions.start_session(m.mission_id)
+    missions.latch_session_taint(sess.session_id)
+    store.append(
+        aggregate_id=f"session:{sess.session_id}",
+        execution_id=sess.session_id,
+        event_type="DotsTimelineEvent",
+        actor="harness",
+        payload={"stream_event_type": "tool_result", "data": {"tool_name": "fs_read", "tainted": True}},
+    )
+    tr = extract_recipe_from_trace(store, m.mission_id)
+    assert tr["tainted_source"] is True
+    assert tr["event_count"] >= 1
+    assert any(s.get("tool_hint") == "fs_read" for s in tr["recipe"]["steps"])
+
+    # R6-FIX-02 (NB-R6-1a): escaped quotes inside JSON secret values never leak in sync or 1-byte streaming
+    embedded = 'resp={"api_key": "abc\\"def_secret_12345"}'
+    assert "def_secret_12345" not in redact_text(embedded)
+    sr_esc = StreamingRedactor()
+    out_esc = "".join(sr_esc.feed(ch) for ch in '{"api_key": "abc\\"def_secret_12345"}') + sr_esc.flush()
+    assert "def_secret_12345" not in out_esc
+
+    # R6-FIX-02 (NB-R6-1b): high-codepoint Unicode whitespace range custom rule never leaks across 1-byte chunks
+    clear_custom_redaction_rules()
+    try:
+        register_custom_redaction_rule("nb_r6_1b", r"[A-Z]{3}[\u2000-\u3005][0-9]{4}")
+        sr_uni = StreamingRedactor()
+        sample_uni = "pre ABC\u30009997 post"
+        out_uni = "".join(sr_uni.feed(ch) for ch in sample_uni) + sr_uni.flush()
+        assert "ABC\u30009997" not in out_uni
+    finally:
+        clear_custom_redaction_rules()
+
+    # R6-FIX-02: case-insensitive / branch-prefixed leftover custom rule does not delay unrelated streaming chunks
+    clear_custom_redaction_rules()
+    try:
+        register_custom_redaction_rule("ci_branch", r"(?i)(?:PROJ|DEPT)-[0-9]{4}")
+        sr_fast = StreamingRedactor()
+        first_out = sr_fast.feed("Hello ")
+        assert first_out == "Hello "
+        rest_out = sr_fast.feed("proj-12") + sr_fast.feed("34 done") + sr_fast.flush()
+        assert "proj-1234" not in rest_out.lower()
+    finally:
+        clear_custom_redaction_rules()
+
 
 
 

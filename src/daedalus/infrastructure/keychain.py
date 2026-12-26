@@ -382,7 +382,8 @@ class LinuxSecretServiceStore:
             # Secret strictly travels over stdin `input=`, never argv or environment.
             proc = subprocess.run(
                 [tool, "store", f"--label={label}", "service", self.service, "account", account],
-                input=raw,
+                input=payload,
+                text=True,
                 capture_output=True,
                 timeout=10.0,
                 check=False,
@@ -397,6 +398,7 @@ class LinuxSecretServiceStore:
         try:
             proc = subprocess.run(
                 [tool, "lookup", "service", self.service, "account", account],
+                text=True,
                 capture_output=True,
                 timeout=10.0,
                 check=False,
@@ -414,6 +416,7 @@ class LinuxSecretServiceStore:
         try:
             proc = subprocess.run(
                 [tool, "clear", "service", self.service, "account", account],
+                text=True,
                 capture_output=True,
                 timeout=10.0,
                 check=False,

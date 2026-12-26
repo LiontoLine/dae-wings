@@ -178,7 +178,11 @@ _QUOTED_KV_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?P<key>(?:[A-Za-z0-9]+[_-])*"
     r"(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
     r"signing[ _-]?key|encryption[ _-]?key|secret|token|password|passwd|credential))"
-    r"(?P<kq2>[\"'])\s*:\s*(?P<vq>[\"'])(?P<val>[^\r\n\"']{4,})(?P=vq)"
+    r"(?P<kq2>[\"'])\s*:\s*"
+    r"(?:"
+    r"\"(?P<val_d>(?:[^\"\r\n\\]|\\.)+)\""
+    r"|'(?P<val_s>(?:[^'\r\n\\]|\\.)+)'"
+    r")"
 )
 
 
@@ -286,18 +290,19 @@ def redact_text(text: str, *, profile_id: str | None = None) -> str:
         else:
             result = pattern.sub(REDACTED, result)
     if ":" in result and ('"' in result or "'" in result):
-        result = _QUOTED_KV_RE.sub(
-            lambda m: (
-                m.group(0)
-                if (
-                    (m.group("kq") and m.group("kq") != m.group("kq2"))
-                    or not is_secret_key(m.group("key"))
-                    or m.group("val") == REDACTED
-                )
-                else f'{m.group("kq")}{m.group("key")}{m.group("kq2")}: {m.group("vq")}{REDACTED}{m.group("vq")}'
-            ),
-            result,
-        )
+        def _sub_quoted_kv(m: re.Match[str]) -> str:
+            if m.group("kq") and m.group("kq") != m.group("kq2"):
+                return m.group(0)
+            if not is_secret_key(m.group("key")):
+                return m.group(0)
+            val_d = m.group("val_d")
+            vq = '"' if val_d is not None else "'"
+            val = val_d if val_d is not None else (m.group("val_s") or "")
+            if len(val) < 4 or val == REDACTED:
+                return m.group(0)
+            return f'{m.group("kq")}{m.group("key")}{m.group("kq2")}: {vq}{REDACTED}{vq}'
+
+        result = _QUOTED_KV_RE.sub(_sub_quoted_kv, result)
     dynamic_secrets = registered_secret_values()
     if dynamic_secrets:
         for secret in sorted(dynamic_secrets, key=len, reverse=True):
@@ -660,9 +665,13 @@ _STREAM_URL_SCHEMES: tuple[str, ...] = (
     "imaps://",
     "postgres://",
     "postgresql://",
+    "postgres+psycopg://",
+    "postgresql+asyncpg://",
     "mysql://",
     "redis://",
+    "rediss://",
     "mongodb://",
+    "mongodb+srv://",
     "amqp://",
     "ws://",
     "wss://",
@@ -677,27 +686,79 @@ _STREAM_KV_TAIL_RE = re.compile(
     r"(?i)[\"']?(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+[_-])*"
     r"(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
     r"signing[ _-]?key|encryption[ _-]?key|secret|token|password|passwd|credential)"
-    r"[\"']?(?:\s*[:=：]\s*(?:[\"'][^\r\n\"']*|[^\s\"',;()\[\]{}]*)?)?$"
+    r"[\"']?(?:\s*[:=：]\s*(?:"
+    r"\"(?:[^\"\r\n\\]|\\.)*\\?"
+    r"|'(?:[^'\r\n\\]|\\.)*\\?"
+    r"|[^\s\"',;()\[\]{}]*"
+    r")?)?$"
 )
 _STREAM_URL_TAIL_RE = re.compile(r"[a-z][a-z0-9+.\-]*:(?:/(?:/[^\s@\"'<>]*)?)?$", re.IGNORECASE)
 _STREAM_WORD_TAIL_RE = re.compile(r"[A-Za-z0-9_\-]+$")
 
+_UNICODE_WHITESPACE_CODEPOINTS: tuple[int, ...] = (
+    0x09,
+    0x0A,
+    0x0B,
+    0x0C,
+    0x0D,
+    0x1C,
+    0x1D,
+    0x1E,
+    0x1F,
+    0x20,
+    0x85,
+    0xA0,
+    0x1680,
+    0x2000,
+    0x2001,
+    0x2002,
+    0x2003,
+    0x2004,
+    0x2005,
+    0x2006,
+    0x2007,
+    0x2008,
+    0x2009,
+    0x200A,
+    0x2028,
+    0x2029,
+    0x202F,
+    0x205F,
+    0x3000,
+)
 
-def _extract_regex_literal_prefix(pattern: str) -> str:
-    """Extract leading literal characters of a regex pattern (case-sensitive) if any."""
-    try:
-        parsed = _re_parser.parse(pattern)
-    except re.error:
-        return ""
+
+def _extract_ast_literal_prefixes(parsed: Any) -> list[str]:
+    """Extract leading literal prefixes from parsed regex AST (supports SUBPATTERN & BRANCH)."""
     chars: list[str] = []
     for op, av in parsed:
         if op == _re_parser.LITERAL:
             chars.append(chr(av))
         elif op == _re_parser.AT:
             continue
+        elif op == _re_parser.SUBPATTERN and not chars:
+            return _extract_ast_literal_prefixes(av[3])
+        elif op == _re_parser.BRANCH and not chars:
+            prefixes: list[str] = []
+            for br in av[1]:
+                br_prefs = _extract_ast_literal_prefixes(br)
+                if not br_prefs or any(len(p) < 2 for p in br_prefs):
+                    return []
+                prefixes.extend(br_prefs)
+            return prefixes
         else:
             break
-    return "".join(chars)
+    pref = "".join(chars)
+    return [pref] if len(pref) >= 2 else []
+
+
+def _extract_regex_literal_prefixes(pattern: str) -> list[str]:
+    """Extract leading literal prefixes (length >= 2) of a regex pattern, or empty list."""
+    try:
+        parsed = _re_parser.parse(pattern)
+    except re.error:
+        return []
+    return _extract_ast_literal_prefixes(parsed)
 
 
 def _ast_may_match_whitespace(parsed: Any) -> bool:
@@ -720,7 +781,7 @@ def _ast_may_match_whitespace(parsed: Any) -> bool:
                         return True
                 elif sub_op is _re_parser.RANGE:
                     lo, hi = sub_av
-                    if any(chr(c).isspace() for c in range(max(0, lo), min(hi + 1, 0x21))) or (lo <= 0xA0 <= hi):
+                    if (hi - lo) > 64 or any(lo <= cp <= hi for cp in _UNICODE_WHITESPACE_CODEPOINTS):
                         return True
                 elif sub_op is _re_parser.CATEGORY:
                     if sub_av not in (_re_parser.CATEGORY_WORD, _re_parser.CATEGORY_DIGIT, _re_parser.CATEGORY_NOT_SPACE):
@@ -800,22 +861,27 @@ class StreamingRedactor:
         custom_pats = _snapshot_custom_patterns()
         if custom_pats:
             win = self._effective_window()
+            text_lower = text.lower()
             for pat in custom_pats:
                 for m in pat.finditer(text):
                     if m.end() >= n or (m.start() < safe_cut < m.end()):
                         safe_cut = min(safe_cut, m.start())
-                lit_pref = _extract_regex_literal_prefix(pat.pattern)
-                if len(lit_pref) >= 2 and not (pat.flags & re.IGNORECASE):
-                    p_idx = _partial_marker_pos(text, lit_pref)
-                    if p_idx is not None:
-                        safe_cut = min(safe_cut, p_idx)
-                    last_pref = text.rfind(lit_pref)
-                    if (
-                        last_pref != -1
-                        and (n - last_pref) < win
-                        and not any(m.start() == last_pref and m.end() < n for m in pat.finditer(text, last_pref))
-                    ):
-                        safe_cut = min(safe_cut, last_pref)
+                lit_prefs = _extract_regex_literal_prefixes(pat.pattern)
+                if lit_prefs:
+                    ci = bool(pat.flags & re.IGNORECASE)
+                    haystack = text_lower if ci else text
+                    for pref in lit_prefs:
+                        needle = pref.lower() if ci else pref
+                        p_idx = _partial_marker_pos(haystack, needle)
+                        if p_idx is not None:
+                            safe_cut = min(safe_cut, p_idx)
+                        last_pref = haystack.rfind(needle)
+                        if (
+                            last_pref != -1
+                            and (n - last_pref) < win
+                            and not any(m.start() == last_pref and m.end() < n for m in pat.finditer(text, last_pref))
+                        ):
+                            safe_cut = min(safe_cut, last_pref)
                 elif not _pattern_may_match_whitespace(pat.pattern):
                     # Cannot span whitespace -> holding only the trailing non-whitespace token suffices.
                     m_tail = re.search(r"\S+$", text)

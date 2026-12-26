@@ -80,8 +80,10 @@ class OpenAICompatibleClient:
         key = self._api_key()
         if key:
             register_secret_value(key)
+        clean_base = self.base_url.rstrip("/")
+        target_url = clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
         request = urllib.request.Request(
-            url=f"{self.base_url.rstrip('/')}/chat/completions",
+            url=target_url,
             data=json.dumps(body).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
@@ -176,8 +178,10 @@ class OpenAICompatibleClient:
         key = self._api_key()
         if key:
             register_secret_value(key)
+        clean_base = self.base_url.rstrip("/")
+        target_url = clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
         request = urllib.request.Request(
-            url=f"{self.base_url.rstrip('/')}/chat/completions",
+            url=target_url,
             data=json.dumps(body).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
