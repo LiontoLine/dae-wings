@@ -879,8 +879,8 @@ def dots_router(state: Any) -> APIRouter:
         _verify_owner_signature_if_enforced(
             rt,
             actor=approved_by,
-            subject=manifest_digest,
-            alt_subjects=(f"batch_approve:{manifest_digest}",),
+            subject=f"batch_approve:{manifest_digest}",
+            alt_subjects=(manifest_digest,),
             signature=signature,
             purpose="batch_approve",
         )
@@ -912,8 +912,8 @@ def dots_router(state: Any) -> APIRouter:
         _verify_owner_signature_if_enforced(
             rt,
             actor=rejected_by,
-            subject=manifest_digest,
-            alt_subjects=(f"batch_reject:{manifest_digest}",),
+            subject=f"batch_reject:{manifest_digest}",
+            alt_subjects=(manifest_digest,),
             signature=signature,
             purpose="batch_reject",
         )
@@ -1998,26 +1998,34 @@ def dots_router(state: Any) -> APIRouter:
         if is_tool_permanently_forbidden(clean_name, ""):
             return "privileged_irreversible"
         temp_reg = ToolRegistry()
-        try:
-            ws = LocalDirWorkspace(rt.workspace_root)
-            register_filesystem_tools(temp_reg, ws)
-            register_source_tools(temp_reg, ws)
-            register_shell_tool(temp_reg, ws)
+        ws = None
+        with suppress(Exception):
+            ws = LocalDirWorkspace(rt.workspace_root, blob_store=rt.blob_store)
+        if ws is not None:
+            with suppress(Exception):
+                register_filesystem_tools(temp_reg, ws)
+            with suppress(Exception):
+                register_source_tools(temp_reg, ws)
+            with suppress(Exception):
+                register_shell_tool(temp_reg, ws)
+        with suppress(Exception):
             register_web_fetch_tool(temp_reg)
+        with suppress(Exception):
             register_browser_tools(temp_reg, connectors=rt.connectors)
+        with suppress(Exception):
             rt.mcp_hub.register_enabled_tools(temp_reg, allowed_tools=())
-            with rt._lock:
-                plugins = list(rt._tool_plugins)
-            if plugins:
+        with rt._lock:
+            plugins = list(rt._tool_plugins)
+        if plugins:
+            target_mission = None
+            with suppress(Exception):
                 target_mission = rt.missions.get_mission(mission_id) if mission_id else None
                 if target_mission is None:
                     recent = rt.missions.list_missions(limit=1)
                     target_mission = recent[0] if recent else None
-                for reg_fn in plugins:
-                    with suppress(Exception):
-                        reg_fn(temp_reg, target_mission)
-        except Exception:  # noqa: BLE001
-            pass
+            for reg_fn in plugins:
+                with suppress(Exception):
+                    reg_fn(temp_reg, target_mission)
         entry = temp_reg.get(clean_name)
         if entry is None:
             return None
@@ -2067,7 +2075,6 @@ def dots_router(state: Any) -> APIRouter:
             rt,
             actor=actor,
             subject=f"reconcile:{outbox_id}:{outcome}",
-            alt_subjects=(outbox_id,),
             signature=signature,
             purpose="reconcile_outbox",
         )
@@ -2226,7 +2233,6 @@ def dots_router(state: Any) -> APIRouter:
             rt,
             actor=issued_by,
             subject=f"standing_grant:issue:{tool_name}:{mission_id}:{max_uses}:{expires_at}",
-            alt_subjects=(tool_name,),
             signature=signature,
             purpose="issue_standing_grant",
         )
@@ -2265,7 +2271,6 @@ def dots_router(state: Any) -> APIRouter:
             rt,
             actor=actor,
             subject=f"standing_grant:revoke:{grant_id}",
-            alt_subjects=(grant_id,),
             signature=signature,
             purpose="revoke_standing_grant",
         )
@@ -2415,10 +2420,18 @@ def dots_router(state: Any) -> APIRouter:
         try:
             for conn_meta in rt.connectors.list_connectors():
                 cid = str(conn_meta.get("connector_id") or conn_meta.get("id") or "")
-                if cid:
-                    secret_val = rt.connectors.resolve_secret(cid) if hasattr(rt.connectors, "resolve_secret") else ""
-                    if secret_val:
-                        extra_secrets.append(str(secret_val))
+                if not cid:
+                    continue
+                secret_val = ""
+                if hasattr(rt.connectors, "resolve_secret"):
+                    secret_val = str(rt.connectors.resolve_secret(cid) or "")
+                else:
+                    spec = rt.connectors.get(cid)
+                    if spec is not None and hasattr(rt.connectors, "_read_secret_raw"):
+                        with suppress(Exception):
+                            secret_val = str(rt.connectors._read_secret_raw(spec) or "")
+                if secret_val:
+                    extra_secrets.append(secret_val)
         except Exception:  # noqa: BLE001
             pass
         try:

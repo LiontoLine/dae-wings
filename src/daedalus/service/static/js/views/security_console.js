@@ -30,6 +30,10 @@ export function createSecurityConsoleView({ rootEl, api, store, toast }) {
   const approvalsBox = el("div", { className: "p2-card-body" });
   const grantsBox = el("div", { className: "p2-card-body" });
   const redactionBox = el("div", { className: "p2-card-body" });
+  const quietEnabledInput = el("input", { type: "checkbox" });
+  const quietStartInput = el("input", { type: "text", className: "wings-input", value: "22:00", placeholder: "开始 HH:MM" });
+  const quietEndInput = el("input", { type: "text", className: "wings-input", value: "08:00", placeholder: "结束 HH:MM" });
+  const quietTzInput = el("input", { type: "text", className: "wings-input", value: "UTC", placeholder: "IANA 时区" });
   const selectedOutbox = new Map();
 
   const missionIdInput = el("input", {
@@ -247,6 +251,13 @@ export function createSecurityConsoleView({ rootEl, api, store, toast }) {
           );
         }
       }).catch((e) => redactionBox.appendChild(el("p", { text: `脱敏规则失败：${e.message}` }))),
+      api.getQuietHours().then((res) => {
+        const qh = (res && res.quiet_hours) || {};
+        quietEnabledInput.checked = Boolean(qh.enabled);
+        quietStartInput.value = String(qh.start_hhmm || "22:00");
+        quietEndInput.value = String(qh.end_hhmm || "08:00");
+        quietTzInput.value = String(qh.timezone || "UTC");
+      }).catch(() => {}),
       refreshApprovals(),
     ];
     await Promise.all(tasks);
@@ -342,6 +353,35 @@ export function createSecurityConsoleView({ rootEl, api, store, toast }) {
         }),
       ]),
       redactionBox,
+    ]),
+    el("section", { className: "p2-card" }, [
+      el("h3", { text: "静音时段（Quiet Hours）" }),
+      el("div", { className: "p2-row" }, [
+        el("label", {}, [quietEnabledInput, " 启用静音时段"]),
+        quietStartInput,
+        quietEndInput,
+        quietTzInput,
+        el("button", {
+          type: "button",
+          className: "wings-btn ghost small",
+          text: "保存静音策略",
+          onClick: async () => {
+            try {
+              await api.updateQuietHours({
+                enabled: Boolean(quietEnabledInput.checked),
+                start_hhmm: (quietStartInput.value || "22:00").trim(),
+                end_hhmm: (quietEndInput.value || "08:00").trim(),
+                timezone: (quietTzInput.value || "UTC").trim() || "UTC",
+                allow_critical_override: true,
+                profile_id: "default",
+              });
+              notify("静音时段策略已保存");
+            } catch (e) {
+              notify(`静音策略保存失败：${e.message}`);
+            }
+          },
+        }),
+      ]),
     ]),
     el("section", { className: "p2-card" }, [el("h3", { text: "常驻信任授权（StandingGrant）" }), grantsBox]),
     el("section", { className: "p2-card" }, [el("h3", { text: "触发器执行台账" }), triggerRunsBox]),

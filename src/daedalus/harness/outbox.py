@@ -441,7 +441,9 @@ class ToolOutbox:
                 continue
             payload = ev.payload
             kind = str(payload.get("kind") or "")
-            if kind in {"outbox_approval_released", "outbox_reconciled"}:
+            if kind == "outbox_approval_released" or (
+                kind == "outbox_reconciled" and str(payload.get("reconciled_outcome") or "").upper() == "REAPPROVE"
+            ):
                 # Only care about starts AFTER the most recent release or REAPPROVE reconciliation
                 return False
             if kind == "outbox_execution_started":

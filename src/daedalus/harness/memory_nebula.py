@@ -1008,7 +1008,7 @@ def build_living_dossiers(memory_store: Any, *, include_tainted: bool = False) -
         temp = float(chosen.live_temperature())
         dossiers.append(
             {
-                "topic_key": topic_key,
+                "topic_key": redact_text(topic_key),
                 "active_memory": {
                     "memory_id": chosen.memory_id,
                     "content": redact_text(chosen.content),
@@ -1018,7 +1018,7 @@ def build_living_dossiers(memory_store: Any, *, include_tainted: bool = False) -
                     "tainted": bool(chosen.tainted),
                 },
                 "history_count": len(recs),
-                "source_missions": missions[:20],
+                "source_missions": [redact_text(m) for m in missions[:20]],
                 "band": _memory_temp_band(temp),
                 "updated_at": str(getattr(chosen, "updated_at", "") or ""),
             }
@@ -1028,14 +1028,20 @@ def build_living_dossiers(memory_store: Any, *, include_tainted: bool = False) -
 
 
 def detect_decision_conflicts(memory_store: Any, *, store: Any = None) -> list[dict[str, Any]]:
-    """Detect unresolved same-`topic_key` active memory conflicts (pure read + optional ledger merge)."""
+    """Detect unresolved same-`topic_key` conflicts (pure read + optional ledger merge).
+
+    Flags a topic as conflicted when either:
+    1. Multiple active (non-superseded) clean memories hold conflicting contents on the same key, OR
+    2. An unverified (`verified=False`) active memory auto-superseded an earlier conflicting clean
+       statement on the same key without explicit human confirmation.
+    """
     from daedalus.infrastructure.redact import redact_text
 
     records = memory_store.list_memories(
         scopes=(),
         include_unverified=True,
         include_tainted=False,
-        include_superseded=False,
+        include_superseded=True,
         limit=500,
     )
     by_key: dict[str, list[Any]] = {}
@@ -1046,25 +1052,32 @@ def detect_decision_conflicts(memory_store: Any, *, store: Any = None) -> list[d
         by_key.setdefault(key, []).append(rec)
 
     conflicts: list[dict[str, Any]] = []
-    for key, recs in sorted(by_key.items()):
-        unique_contents = {r.content.strip() for r in recs}
-        if len(recs) >= 2 and len(unique_contents) >= 2:
-            conflicts.append(
-                {
-                    "conflict_id": f"cmp:{key}",
-                    "topic_key": key,
-                    "status": "OPEN",
-                    "count": len(recs),
-                    "entries": [
-                        {
-                            "memory_id": r.memory_id,
-                            "content": redact_text(r.content)[:300],
-                            "updated_at": str(getattr(r, "updated_at", "") or ""),
-                        }
-                        for r in recs[:10]
-                    ],
-                }
-            )
+    for key, all_recs in sorted(by_key.items()):
+        active_recs = [r for r in all_recs if not getattr(r, "superseded_by", "")]
+        active_contents = {r.content.strip() for r in active_recs}
+        all_contents = {r.content.strip() for r in all_recs}
+        if len(active_recs) >= 2 and len(active_contents) >= 2:
+            conflict_entries = active_recs
+        elif len(active_recs) == 1 and not bool(getattr(active_recs[0], "verified", False)) and len(all_contents) >= 2:
+            conflict_entries = all_recs
+        else:
+            continue
+        conflicts.append(
+            {
+                "conflict_id": f"cmp:{key}",
+                "topic_key": key,
+                "status": "OPEN",
+                "count": len(conflict_entries),
+                "entries": [
+                    {
+                        "memory_id": r.memory_id,
+                        "content": redact_text(r.content)[:300],
+                        "updated_at": str(getattr(r, "updated_at", "") or ""),
+                    }
+                    for r in conflict_entries[:10]
+                ],
+            }
+        )
     if store is not None:
         try:
             rows = store.connection.execute(
@@ -1153,7 +1166,8 @@ def _scrub_privacy_text(text: str, *, max_len: int = 0) -> str:
     from daedalus.infrastructure.redact import redact_text
 
     s = redact_text(str(text or ""))
-    s = re.sub(r"/(?:Users|home|root|private/var|var/folders|tmp|etc)/[^\s\"'<>]+", "[PATH_REDACTED]", s)
+    s = re.sub(r"/(?:Users|home|root|private/var|var/folders|var|tmp|etc|opt|srv)/[^\s\"'<>]+", "[PATH_REDACTED]", s)
+    s = re.sub(r"~/[^\s\"'<>]+", "[PATH_REDACTED]", s)
     s = re.sub(r"[A-Za-z]:[\\/](?:Users|Documents and Settings|Windows|ProgramData|Temp)[\\/][^\s\"'<>]+", "[PATH_REDACTED]", s, flags=re.IGNORECASE)
     s = re.sub(r"[A-Za-z]:\\[^\s\"'<>]+", "[PATH_REDACTED]", s)
     return s[:max_len] if max_len > 0 else s

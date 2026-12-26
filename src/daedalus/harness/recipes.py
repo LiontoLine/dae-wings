@@ -931,6 +931,11 @@ class RecipeBaselineLedger:
         safe_summary = redact_text(str(summary or ""))[:600]
         comp = self.compare_with_baseline(clean_rid, output_digest=output_digest, summary=safe_summary)
         now = utc_now()
+        prev_summary = (
+            {k: v for k, v in comp["previous"].items() if k != "previous"}
+            if isinstance(comp["previous"], dict)
+            else None
+        )
         record: dict[str, Any] = {
             "recipe_id": clean_rid,
             "mission_id": str(mission_id or ""),
@@ -938,7 +943,7 @@ class RecipeBaselineLedger:
             "summary": safe_summary,
             "period_key": str(period_key or ""),
             "verified_at": now,
-            "previous": comp["previous"],
+            "previous": prev_summary,
             "changed": bool(comp["changed"]),
             "delta_summary": comp["delta_summary"],
         }
@@ -978,7 +983,10 @@ def _scan_forbidden_capsule_keys(obj: Any) -> str | None:
     return None
 
 
-def _strip_capsule_recipe_dict(raw: dict[str, Any]) -> dict[str, Any]:
+def _strip_capsule_value(raw: Any) -> Any:
+    """Recursively strip forbidden/secret keys, redact secrets, and scrub local privacy paths."""
+    import re
+
     from daedalus.infrastructure.redact import is_secret_key, redact_text
 
     def _clean(val: Any) -> Any:
@@ -993,14 +1001,16 @@ def _strip_capsule_recipe_dict(raw: dict[str, Any]) -> dict[str, Any]:
         if isinstance(val, str):
             s = redact_text(val)
             # Strip absolute POSIX / Windows user & private paths for capsule portability & privacy.
-            import re
-
             s = re.sub(r"/(?:Users|home|root|private/var|var/folders)/[^\s\"'<>]+", "<HOME>", s)
             s = re.sub(r"[A-Za-z]:[\\/]Users[\\/][^\s\"'<>]+", "<HOME>", s)
             return s
         return val
 
-    cleaned = _clean(raw)
+    return _clean(raw)
+
+
+def _strip_capsule_recipe_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    cleaned = _strip_capsule_value(raw)
     if isinstance(cleaned, dict):
         cleaned["schedule_kind"] = ""
         cleaned["schedule_spec"] = ""
@@ -1041,7 +1051,8 @@ def export_recipe_capsule(
             raise RecipeError("capsule export refused: secret value detected in recipe")
 
     clean_recipe = _strip_capsule_recipe_dict(raw_dict)
-    clean_meta = _strip_capsule_recipe_dict(raw_meta)
+    cleaned_meta_val = _strip_capsule_value(raw_meta)
+    clean_meta = cleaned_meta_val if isinstance(cleaned_meta_val, dict) else {}
     bad_key = _scan_forbidden_capsule_keys(clean_recipe) or _scan_forbidden_capsule_keys(clean_meta)
     if bad_key:
         raise RecipeError(f"capsule export refused: forbidden key {bad_key!r}")

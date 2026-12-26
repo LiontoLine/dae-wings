@@ -805,6 +805,14 @@ class AgentLoop:
             if not session_tainted:
                 session_tainted = self._active_tainted = True
                 self.missions.latch_session_taint(session.session_id)
+                sg_source = getattr(self.executor.policy, "standing_grants", None)
+                sg_store = getattr(sg_source, "grant_store", sg_source)
+                if sg_store is not None and hasattr(sg_store, "tripwire_on_taint"):
+                    with suppress(Exception):
+                        sg_store.tripwire_on_taint(
+                            mission_id=mission_id,
+                            reason="session_tainted",
+                        )
 
         # Execute explicitly human-approved outbox calls first so the resumed session sees results.
         if approved_calls:

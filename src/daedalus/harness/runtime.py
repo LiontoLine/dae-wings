@@ -1859,7 +1859,7 @@ class DotsRuntime:
         def _on_loop_event(evt: dict[str, Any]) -> None:
             etype = str(evt.get("type") or "loop_event")
             cleaned = {k: v for k, v in evt.items() if k != "type"}
-            if etype in {"session_tainted", "taint_detected", "tool_call_completed"} and (
+            if etype in {"session_tainted", "taint_detected", "tool_call_completed", "tool_result", "approved_tool_executed"} and (
                 etype == "session_tainted" or cleaned.get("tainted") is True
             ):
                 with suppress(Exception):

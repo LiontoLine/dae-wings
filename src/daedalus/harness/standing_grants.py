@@ -179,18 +179,27 @@ def _arg_matches_scope(arguments: Mapping[str, Any], arg_scope: Mapping[str, Any
             if any(str(arg_k) not in allowed for arg_k in arguments):
                 return False
             continue
+        if key not in arguments:
+            return False
         actual = arguments.get(key)
         if isinstance(constraint, (list, tuple, set, frozenset)):
             if actual not in constraint:
                 return False
         elif isinstance(constraint, dict):
+            known_ops = {"equals", "prefix", "in", "max"}
+            if not constraint or not (set(constraint.keys()) <= known_ops):
+                if actual != constraint:
+                    return False
+                continue
             if "equals" in constraint and actual != constraint["equals"]:
                 return False
-            if "prefix" in constraint and not str(actual or "").startswith(str(constraint["prefix"])):
+            if "prefix" in constraint and (not isinstance(actual, str) or not actual.startswith(str(constraint["prefix"]))):
                 return False
             if "in" in constraint and actual not in constraint["in"]:
                 return False
             if "max" in constraint:
+                if isinstance(actual, bool):
+                    return False
                 try:
                     if float(actual) > float(constraint["max"]):  # type: ignore[arg-type]
                         return False

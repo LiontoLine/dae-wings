@@ -891,7 +891,6 @@ _FORBIDDEN_MCP_WRITE_VERBS = (
     "send",
     "mutate",
 )
-_XML_DANGEROUS_RE = None
 
 
 @dataclass(frozen=True)
@@ -1185,7 +1184,9 @@ def harvest_mcp_readonly_source(
     clean_tool = str(tool_name or "").strip()
     if not clean_tool:
         raise ValueError("MCP tool_name is required")
-    tokens = [t for t in re.split(r"[^a-zA-Z0-9]+", clean_tool.lower()) if t]
+    split_camel = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", clean_tool)
+    split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", split_camel)
+    tokens = [t for t in re.split(r"[^a-zA-Z0-9]+", split_camel.lower()) if t]
     for tok in tokens:
         if tok in _FORBIDDEN_MCP_WRITE_VERBS:
             raise PermissionError(f"MCP tool {clean_tool!r} rejected: mutating verb {tok!r} forbidden in read-only harvester")

@@ -894,6 +894,16 @@ def test_r3_fix_03_04_05_06_07_08_09_regressions(tmp_path: Path, monkeypatch: py
 
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/secret-tool" if name == "secret-tool" else None)
     monkeypatch.setattr(subprocess, "run", _fake_run)
+    # Headless Linux (no D-Bus) must fail closed even when secret-tool binary exists
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    lin_headless = get_credential_store("dae-wings", profile_id="work", platform_name="linux")
+    assert lin_headless.supported is False
+    with pytest.raises(SecureCredentialError):
+        lin_headless.put("acc1", "top-secret-val")
+
+    # With D-Bus session bus present, secret travels strictly via stdin
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/test-dbus")
     lin = get_credential_store("dae-wings", profile_id="work", platform_name="linux")
     assert lin.supported is True
     lin.put("acc1", "top-secret-val")
@@ -992,5 +1002,117 @@ def test_r3_fix_03_04_05_06_07_08_09_regressions(tmp_path: Path, monkeypatch: py
     )
     assert r_ok.status_code == 200
     assert r_ok.json()["approved_count"] == 1
+
+
+def test_r4_fix_01_to_08_security_and_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from daedalus.config import load_settings
+    from daedalus.domain.identity import Role
+    from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
+    from daedalus.infrastructure.redact import redact
+    from daedalus.service.app import create_app
+
+    # S2: camelCase/PascalCase MCP mutating verbs must be blocked
+    for bad_tool in ("writeFile", "deleteItem", "sendEmail", "execCmd", "mutateRecord", "HTTPPost"):
+        with pytest.raises(PermissionError):
+            harvest_mcp_readonly_source("srv", bad_tool, mcp_caller=lambda *_: [])
+
+    # NB1: JSON-line profile_id isolation in redact_text & redact
+    clear_custom_redaction_rules()
+    try:
+        register_custom_redaction_rule("prof_a_tok", r"ALPHATOK-[0-9]{4}", profile_id="alpha")
+        json_line = '{"msg": "secret ALPHATOK-1234"}'
+        assert "ALPHATOK-1234" not in redact_text(json_line, profile_id="alpha")
+        assert "ALPHATOK-1234" in redact_text(json_line, profile_id="beta")
+        assert "ALPHATOK-1234" in json.dumps(redact({"msg": "secret ALPHATOK-1234"}, profile_id="beta"))
+    finally:
+        clear_custom_redaction_rules()
+
+    # NB2: `a+x?a+x?b` and `(a+){5}` rejected statically in milliseconds (no 13s probe hang)
+    t0 = time.monotonic()
+    for bad_pat in (r"a+x?a+x?b", r"(a+){5}", r"(.*a){5}", r"\w+\s?\w+!"):
+        with pytest.raises(ValueError):
+            validate_custom_redaction_pattern(bad_pat)
+    assert time.monotonic() - t0 < 1.0
+
+    # R4-FIX-04: Split JWT across 1-byte chunks never leaks across dots `.`
+    jwt_sample = "auth eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890abcd done"
+    sr_jwt = StreamingRedactor(window_chars=64)
+    out_jwt = "".join(sr_jwt.feed(ch) for ch in jwt_sample) + sr_jwt.flush()
+    assert "eyJhbGciOiJIUzI1NiJ9" not in out_jwt
+    assert "sig1234567890abcd" not in out_jwt
+    assert is_complete_tool_json('{"x": NaN}') is False
+
+    # R4-FIX-06: export_recipe_capsule must NOT inject schedule_kind/builtin into metadata
+    cap = export_recipe_capsule(
+        {"recipe_id": "clean_r", "name": "Clean", "steps": [{"step_id": "s1", "title": "T", "instruction": "I"}]},
+        metadata={"author": "team"},
+    )
+    assert cap["metadata"] == {"author": "team"}
+    assert "schedule_kind" not in cap["metadata"] and "builtin" not in cap["metadata"]
+
+    # R4-FIX-07: detect_decision_conflicts detects two unverified remember() calls on same key
+    store = _make_store(tmp_path)
+    mem = PersonalMemoryStore(store)
+    mem.remember(layer=MemoryLayer.SEMANTIC, scope="global", memory_key="arch.db", content="Use PostgreSQL", actor="agent")
+    mem.remember(layer=MemoryLayer.SEMANTIC, scope="global", memory_key="arch.db", content="Use SQLite", actor="agent")
+    conflicts = detect_decision_conflicts(mem, store=store)
+    assert any(c["topic_key"] == "arch.db" for c in conflicts)
+
+    # R4-FIX-07 frontend: nebula_panel.js contains zero literal `requestAnimationFrame`
+    nebula_js = (Path(__file__).resolve().parents[1] / "src/daedalus/service/static/js/views/nebula_panel.js").read_text(encoding="utf-8")
+    assert "requestAnimationFrame" not in nebula_js
+
+    # NB3: ToolExecutor fails closed if matched_grant_id is set but grant_store lacks consume
+    class _ReadOnlyMockGrants:
+        def evaluate(self, spec, call, *, mission_id="", session_tainted=False):
+            return type("_G", (), {"grant_id": "sgrant_fake"})()
+
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+    outbox = ToolOutbox(store, blobs)
+    reg = ToolRegistry()
+    called = []
+    reg.register(
+        ToolSpec(name="ext_op", description="e", risk_level=ActionRiskLevel.EXTERNAL_MUTATING),
+        lambda args: called.append(args),  # type: ignore[arg-type, return-value]
+    )
+    ex = ToolExecutor(reg, ActionPolicyEngine(standing_grants=_ReadOnlyMockGrants()), outbox=outbox, blob_store=blobs)
+    res_nb3 = ex.execute(
+        ToolCall(call_id="c_nb3", tool_name="ext_op", arguments={}),
+        constraints=MissionConstraints(auto_approve_external_writes=False),
+        mission_id="m_nb3",
+        session_id="s_nb3",
+        turn=1,
+    )
+    assert res_nb3.ok is False and res_nb3.extra.get("approval_required") is True and len(called) == 0
+
+    # S1: Bare tool_name / outbox_id signatures MUST be rejected under enforced OwnerRegistry
+    ws = tmp_path / "s1_ws"
+    ws.mkdir()
+    monkeypatch.setenv("DAEDALUS_S1_OWNER_SECRET", "s1-owner-secret-abcdef")
+    settings = load_settings(workspace_root=str(ws), host="127.0.0.1", port=18911)
+    app = create_app(settings)
+    rt = app.state.daedalus.dots
+    rt.identity.enroll("bob", role=Role.OWNER, secret_env="DAEDALUS_S1_OWNER_SECRET")
+    client = TestClient(app)
+
+    future = (datetime.now(UTC) + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    bare_tool_sig = rt.identity.sign("bob", "fs_write")
+    r_bare_grant = client.post(
+        "/api/dots/trust/grants",
+        json={"tool_name": "fs_write", "max_uses": 5, "expires_at": future, "issued_by": "bob", "signature": bare_tool_sig},
+    )
+    assert r_bare_grant.status_code == 403
+
+    full_grant_sig = rt.identity.sign("bob", f"standing_grant:issue:fs_write::5:{future}")
+    r_full_grant = client.post(
+        "/api/dots/trust/grants",
+        json={"tool_name": "fs_write", "max_uses": 5, "expires_at": future, "issued_by": "bob", "signature": full_grant_sig},
+    )
+    assert r_full_grant.status_code == 201
+
 
 

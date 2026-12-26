@@ -367,35 +367,53 @@ class ToolExecutor:
                 if decision.matched_grant_id:
                     sg_source = self.policy.standing_grants
                     sg_store = getattr(sg_source, "grant_store", sg_source)
-                    if sg_store is not None and hasattr(sg_store, "consume"):
-                        from daedalus.harness.standing_grants import StandingGrantError
+                    if sg_store is None or not hasattr(sg_store, "consume"):
+                        self.outbox.release_to_awaiting(
+                            active_outbox_id,
+                            reason="standing_grant_store_unavailable",
+                            actor="tool_executor",
+                        )
+                        return ToolResult(
+                            call_id=call.call_id,
+                            tool_name=spec.name,
+                            ok=False,
+                            error="approval_required: standing grant store unavailable (fail-closed)",
+                            extra={
+                                "outbox_id": active_outbox_id,
+                                "idempotency_key": outcome.record.idempotency_key,
+                                "outbox_status": OutboxStatus.AWAITING_APPROVAL.value,
+                                "approval_required": True,
+                                "policy": decision.to_dict(),
+                            },
+                        )
+                    from daedalus.harness.standing_grants import StandingGrantError
 
-                        try:
-                            if mission_id or session_id:
-                                self.outbox.assert_mission_session_executable(
-                                    mission_id=mission_id,
-                                    session_id=session_id,
-                                )
-                            sg_store.consume(decision.matched_grant_id)
-                        except (StandingGrantError, OutboxError) as grant_err:
-                            self.outbox.release_to_awaiting(
-                                active_outbox_id,
-                                reason=f"standing_grant_consume_failed: {grant_err}",
-                                actor="tool_executor",
+                    try:
+                        if mission_id or session_id:
+                            self.outbox.assert_mission_session_executable(
+                                mission_id=mission_id,
+                                session_id=session_id,
                             )
-                            return ToolResult(
-                                call_id=call.call_id,
-                                tool_name=spec.name,
-                                ok=False,
-                                error=f"approval_required: standing grant unavailable: {grant_err}",
-                                extra={
-                                    "outbox_id": active_outbox_id,
-                                    "idempotency_key": outcome.record.idempotency_key,
-                                    "outbox_status": OutboxStatus.AWAITING_APPROVAL.value,
-                                    "approval_required": True,
-                                    "policy": decision.to_dict(),
-                                },
-                            )
+                        sg_store.consume(decision.matched_grant_id)
+                    except (StandingGrantError, OutboxError) as grant_err:
+                        self.outbox.release_to_awaiting(
+                            active_outbox_id,
+                            reason=f"standing_grant_consume_failed: {grant_err}",
+                            actor="tool_executor",
+                        )
+                        return ToolResult(
+                            call_id=call.call_id,
+                            tool_name=spec.name,
+                            ok=False,
+                            error=f"approval_required: standing grant unavailable: {grant_err}",
+                            extra={
+                                "outbox_id": active_outbox_id,
+                                "idempotency_key": outcome.record.idempotency_key,
+                                "outbox_status": OutboxStatus.AWAITING_APPROVAL.value,
+                                "approval_required": True,
+                                "policy": decision.to_dict(),
+                            },
+                        )
 
         if active_outbox_id and self.outbox is not None:
             try:

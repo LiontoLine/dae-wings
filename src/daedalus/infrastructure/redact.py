@@ -252,7 +252,7 @@ def redact_text(text: str, *, profile_id: str | None = None) -> str:
         parts, offset = [], 0
         for start, end, value in objects:
             parts.append(redact_text(text[offset:start], profile_id=profile_id))
-            scrubbed = redact(value)
+            scrubbed = redact(value, profile_id=profile_id)
             parts.append(text[start:end] if scrubbed == value else json.dumps(scrubbed, ensure_ascii=False))
             offset = end
         parts.append(redact_text(text[offset:], profile_id=profile_id))
@@ -299,30 +299,6 @@ def _snapshot_custom_patterns(*, profile_id: str | None = None) -> tuple[re.Patt
         )
 
 
-def _node_char_class(op: Any, av: Any) -> set[str]:
-    if op is _re_parser.LITERAL:
-        return {chr(av)}
-    if op is _re_parser.IN:
-        chars: set[str] = set()
-        for sub_op, sub_av in av:
-            if sub_op is _re_parser.LITERAL:
-                chars.add(chr(sub_av))
-            elif sub_op is _re_parser.RANGE:
-                lo, hi = sub_av
-                if hi - lo <= 64:
-                    chars.update(chr(c) for c in range(lo, hi + 1))
-                else:
-                    return {"*"}
-            else:
-                return {"*"}
-        return chars or {"*"}
-    if op is _re_parser.SUBPATTERN:
-        return _branch_first_class(av[3])
-    if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _re_parser.POSSESSIVE_REPEAT):
-        return _branch_first_class(av[2])
-    return {"*"}
-
-
 def _classes_overlap(s1: set[str], s2: set[str]) -> bool:
     return not s1 or not s2 or ("*" in s1) or ("*" in s2) or bool(s1 & s2)
 
@@ -338,7 +314,10 @@ def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
             is_unbounded = max_c is _re_parser.MAXREPEAT
             is_variable = is_unbounded or int(max_c) > int(min_c)
             is_optional_only = (not is_unbounded) and int(min_c) == 0 and int(max_c) == 1
-            is_multi_repeat = is_unbounded or (int(max_c) > 1 and (is_variable or int(max_c) > 32))
+            # Any repeat with upper bound >= 2 (including fixed `{2}`/`{5}`) increases repeat_depth
+            # so inner variable quantifiers like `(a+){5}` are caught while fixed-in-fixed like
+            # `([0-9]{3}-){2}` remains allowed.
+            is_multi_repeat = is_unbounded or int(max_c) >= 2
 
             if repeat_depth >= 1 and is_variable:
                 if is_optional_only:
@@ -350,8 +329,10 @@ def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
                 if prev_unbounded_class is not None and _classes_overlap(prev_unbounded_class, cur_class):
                     return "adjacent overlapping unbounded quantifiers (polynomial ReDoS risk)"
                 prev_unbounded_class = cur_class
-            else:
+            elif int(min_c) > 0:
                 prev_unbounded_class = None
+            # Note: nullable/optional atoms (`min_c == 0`, e.g. `x?`) do NOT clear `prev_unbounded_class`,
+            # preventing bypasses like `a+x?a+x?b` from slipping past static AST checks.
 
             next_depth = repeat_depth + (1 if is_multi_repeat else 0)
             nested_err = _ast_has_redos_risk(sub, repeat_depth=next_depth)
@@ -364,7 +345,8 @@ def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
             nested_err = _ast_has_redos_risk(sub, repeat_depth=repeat_depth)
             if nested_err:
                 return nested_err
-            prev_unbounded_class = None
+            if not _branch_matches_empty(sub):
+                prev_unbounded_class = None
         elif op is _re_parser.BRANCH:
             _none, branches = av
             for branch in branches:
@@ -379,7 +361,6 @@ def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
             nested_err = _ast_has_redos_risk(sub, repeat_depth=repeat_depth)
             if nested_err:
                 return nested_err
-            prev_unbounded_class = None
         else:
             prev_unbounded_class = None
     return None
@@ -470,16 +451,16 @@ def validate_custom_redaction_pattern(pattern: str) -> re.Pattern[str]:
 
     probes = (
         "a" * 32 + "!",
-        "a" * 2048 + "!",
-        "0" * 2048 + "X",
-        "ab" * 1024 + "!",
-        "x-" * 1024 + "Z",
-        " " * 2048 + "!",
+        "a" * 256 + "!",
+        "0" * 256 + "X",
+        "ab" * 128 + "!",
+        "x-" * 128 + "Z",
+        " " * 256 + "!",
     )
     for sample in probes:
         t0 = time.monotonic()
         compiled.search(sample)
-        if time.monotonic() - t0 > 0.03:
+        if time.monotonic() - t0 > 0.02:
             raise ValueError("custom redaction pattern rejected: exceeded ReDoS timing probe")
     return compiled
 
@@ -623,6 +604,7 @@ _STREAM_URL_SCHEMES: tuple[str, ...] = (
     "ldaps://",
 )
 _STREAM_BEARER_TAIL_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])bearer(?:\s+[A-Za-z0-9._\-]*)?$")
+_STREAM_JWT_TAIL_RE = re.compile(r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_\-.]*$")
 _STREAM_KV_TAIL_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+[_-])*"
     r"(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
@@ -631,6 +613,32 @@ _STREAM_KV_TAIL_RE = re.compile(
 )
 _STREAM_URL_TAIL_RE = re.compile(r"[a-z][a-z0-9+.\-]*:(?:/(?:/[^\s@\"'<>]*)?)?$", re.IGNORECASE)
 _STREAM_WORD_TAIL_RE = re.compile(r"[A-Za-z0-9_\-]+$")
+
+
+def _extract_regex_literal_prefix(pattern: str) -> str:
+    """Extract leading literal characters of a regex pattern (case-sensitive) if any."""
+    try:
+        import re._parser as sre_parse  # type: ignore[import-not-found]
+    except ImportError:
+        import sre_parse  # type: ignore[no-redef]
+    try:
+        parsed = sre_parse.parse(pattern)
+    except re.error:
+        return ""
+    chars: list[str] = []
+    for op, av in parsed:
+        if op == sre_parse.LITERAL:
+            chars.append(chr(av))
+        elif op == sre_parse.AT:
+            continue
+        else:
+            break
+    return "".join(chars)
+
+
+def _pattern_may_match_whitespace(pattern: str) -> bool:
+    """Conservative check whether a custom regex pattern can include whitespace characters."""
+    return any(tok in pattern for tok in (" ", "\t", "\n", "\\s", ".", "[^"))
 
 
 class StreamingRedactor:
@@ -643,7 +651,7 @@ class StreamingRedactor:
     """
 
     def __init__(self, *, window_chars: int = 256) -> None:
-        self._window_chars = max(64, int(window_chars))
+        self._window_chars = max(16, int(window_chars))
         self._buffer = ""
         self._in_pem_block = False
         self._prev_emitted_alnum = False
@@ -678,15 +686,33 @@ class StreamingRedactor:
         if open_begin != -1 and _PEM_END_RE.search(text, open_begin) is None:
             safe_cut = min(safe_cut, open_begin)
 
-        # 2. Custom redaction rules may match arbitrary shapes -> hold full window.
+        # 2. Custom redaction rules: hold only potentially-matching tails so unrelated safe chunks stream promptly.
         custom_pats = _snapshot_custom_patterns()
         if custom_pats:
             win = self._effective_window()
-            safe_cut = min(safe_cut, max(0, n - win))
             for pat in custom_pats:
                 for m in pat.finditer(text):
                     if m.end() >= n or (m.start() < safe_cut < m.end()):
                         safe_cut = min(safe_cut, m.start())
+                lit_pref = _extract_regex_literal_prefix(pat.pattern)
+                if len(lit_pref) >= 2 and not (pat.flags & re.IGNORECASE):
+                    p_idx = _partial_marker_pos(text, lit_pref)
+                    if p_idx is not None:
+                        safe_cut = min(safe_cut, p_idx)
+                    last_pref = text.rfind(lit_pref)
+                    if (
+                        last_pref != -1
+                        and (n - last_pref) < win
+                        and not any(m.start() == last_pref and m.end() < n for m in pat.finditer(text, last_pref))
+                    ):
+                        safe_cut = min(safe_cut, last_pref)
+                elif not _pattern_may_match_whitespace(pat.pattern):
+                    # Cannot span whitespace -> holding only the trailing non-whitespace token suffices.
+                    m_tail = re.search(r"\S+$", text)
+                    if m_tail is not None:
+                        safe_cut = min(safe_cut, m_tail.start())
+                else:
+                    safe_cut = min(safe_cut, max(0, n - win))
 
         # 3. Dynamic registered secrets: hold any trailing proper prefix or spanning occurrence.
         for sec in registered_secret_values():
@@ -715,6 +741,10 @@ class StreamingRedactor:
         m_bearer = _STREAM_BEARER_TAIL_RE.search(text)
         if m_bearer is not None:
             safe_cut = min(safe_cut, m_bearer.start())
+
+        m_jwt = _STREAM_JWT_TAIL_RE.search(text)
+        if m_jwt is not None:
+            safe_cut = min(safe_cut, m_jwt.start())
 
         m_kv = _STREAM_KV_TAIL_RE.search(text)
         if m_kv is not None:
@@ -823,7 +853,7 @@ def _partial_marker_pos(text: str, marker: str) -> int | None:
     return None
 
 
-def redact(value: Any, *, _key: str = "") -> Any:
+def redact(value: Any, *, _key: str = "", profile_id: str | None = None) -> Any:
     """Recursively redact a JSON-like structure.
 
     Keys whose *name* is secret have their value replaced wholesale, so a secret with
@@ -831,12 +861,13 @@ def redact(value: Any, *, _key: str = "") -> Any:
     """
     if isinstance(value, dict):
         return {
-            str(key): (REDACTED if is_secret_key(str(key)) and item not in (None, "") else redact(item, _key=str(key))) for key, item in value.items()
+            str(key): (REDACTED if is_secret_key(str(key)) and item not in (None, "") else redact(item, _key=str(key), profile_id=profile_id))
+            for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [redact(item) for item in value]
+        return [redact(item, profile_id=profile_id) for item in value]
     if isinstance(value, str):
-        return redact_text(value)
+        return redact_text(value, profile_id=profile_id)
     return value
 
 

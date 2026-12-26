@@ -358,16 +358,11 @@ class LinuxSecretServiceStore:
         if not tool_path:
             self.supported = False
             return
-        # On a real Linux host without a live D-Bus session bus, fail closed as unsupported.
-        # On non-Linux hosts or unit tests mocking `shutil.which` + `subprocess.run`, avoid
-        # blocking mocked invocations solely due to `sys.platform`.
-        if sys.platform.startswith("linux") and Path(tool_path).exists():
-            dbus_addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
-            xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-            has_dbus = bool(dbus_addr) or (bool(xdg_runtime) and (Path(xdg_runtime) / "bus").exists())
-            self.supported = has_dbus
-        else:
-            self.supported = True
+        # Headless environments without a live D-Bus session bus must fail closed as unsupported.
+        dbus_addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        has_dbus = bool(dbus_addr) or (bool(xdg_runtime) and (Path(xdg_runtime) / "bus").exists())
+        self.supported = has_dbus
 
     def _require_supported(self) -> str:
         if not self.supported or not self._tool_path:
@@ -434,7 +429,7 @@ def get_credential_store(
 ) -> MacOSKeychain | WindowsCredentialStore | LinuxSecretServiceStore:
     """Factory returning the OS-appropriate zero-SDK credential store isolated by `profile_id`."""
     plat = (platform_name if platform_name is not None else sys.platform).lower()
-    if plat == "darwin":
+    if plat in {"darwin", "macos"}:
         return MacOSKeychain(service, profile_id=profile_id)
     if plat.startswith("win"):
         return WindowsCredentialStore(service, profile_id=profile_id)

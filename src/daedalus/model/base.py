@@ -244,7 +244,10 @@ def is_complete_tool_json(raw: str) -> bool:
             result[k] = v
         return result
 
-    decoder = json.JSONDecoder(object_pairs_hook=_no_duplicate_pairs)
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    decoder = json.JSONDecoder(object_pairs_hook=_no_duplicate_pairs, parse_constant=_reject_constant)
     try:
         obj, end = decoder.raw_decode(text)
     except (ValueError, RecursionError):

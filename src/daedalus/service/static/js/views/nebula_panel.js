@@ -1,7 +1,7 @@
 /**
  * Memory Nebula 2.0 in-document panel (P2-REQ-12).
  * Invariants:
- * - Zero idle requestAnimationFrame (strictly on-demand rendering).
+ * - Zero idle rAF loops (strictly on-demand rendering).
  * - Switches seamlessly within the same document without closing SSE.
  * - Provides BOTH 2K sanitized PNG and SVG card exports.
  * - Safe DOM only (zero innerHTML / CDN).
