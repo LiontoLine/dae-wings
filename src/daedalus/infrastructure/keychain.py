@@ -358,11 +358,14 @@ class LinuxSecretServiceStore:
         if not tool_path:
             self.supported = False
             return
-        # Headless environments without a live D-Bus session bus must fail closed as unsupported.
-        dbus_addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
-        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-        has_dbus = bool(dbus_addr) or (bool(xdg_runtime) and (Path(xdg_runtime) / "bus").exists())
-        self.supported = has_dbus
+        if sys.platform.startswith("linux"):
+            # Headless Linux without a live D-Bus session bus must fail closed as unsupported.
+            dbus_addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+            xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+            has_dbus = bool(dbus_addr) or (bool(xdg_runtime) and (Path(xdg_runtime) / "bus").exists())
+            self.supported = has_dbus
+        else:
+            self.supported = True
 
     def _require_supported(self) -> str:
         if not self.supported or not self._tool_path:
@@ -514,9 +517,9 @@ class QuietHoursPolicy:
         mapping = dict(data or {})
         return cls(
             enabled=bool(mapping.get("enabled", False)),
-            start_hhmm=str(mapping.get("start_hhmm", "22:00")),
-            end_hhmm=str(mapping.get("end_hhmm", "08:00")),
-            timezone=str(mapping.get("timezone", "UTC")),
+            start_hhmm=str(mapping.get("start_hhmm") or "22:00"),
+            end_hhmm=str(mapping.get("end_hhmm") or "08:00"),
+            timezone=str(mapping.get("timezone") or "UTC"),
             allow_critical_override=bool(mapping.get("allow_critical_override", True)),
-            profile_id=str(mapping.get("profile_id", "default") or "default"),
+            profile_id=str(mapping.get("profile_id") or "default"),
         )

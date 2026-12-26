@@ -894,21 +894,30 @@ def test_r3_fix_03_04_05_06_07_08_09_regressions(tmp_path: Path, monkeypatch: py
 
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/secret-tool" if name == "secret-tool" else None)
     monkeypatch.setattr(subprocess, "run", _fake_run)
-    # Headless Linux (no D-Bus) must fail closed even when secret-tool binary exists
+    # On non-Linux hosts with mocked secret-tool (no D-Bus env), controlled mock path succeeds via stdin
     monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    if not sys.platform.startswith("linux"):
+        lin_mock = get_credential_store("dae-wings", profile_id="work", platform_name="linux")
+        assert lin_mock.supported is True
+        lin_mock.put("acc_mock", "top-secret-val")
+        assert calls and calls[-1][1] == b"top-secret-val"
+        assert all("top-secret-val" not in arg for arg in calls[-1][0])
+
+    # Headless Linux (sys.platform='linux', no D-Bus) must fail closed even when secret-tool binary exists
+    monkeypatch.setattr(sys, "platform", "linux")
     lin_headless = get_credential_store("dae-wings", profile_id="work", platform_name="linux")
     assert lin_headless.supported is False
     with pytest.raises(SecureCredentialError):
         lin_headless.put("acc1", "top-secret-val")
 
-    # With D-Bus session bus present, secret travels strictly via stdin
+    # With D-Bus session bus present on Linux, secret travels strictly via stdin
     monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/test-dbus")
     lin = get_credential_store("dae-wings", profile_id="work", platform_name="linux")
     assert lin.supported is True
     lin.put("acc1", "top-secret-val")
-    assert calls and calls[0][1] == b"top-secret-val"
-    assert all("top-secret-val" not in arg for arg in calls[0][0])
+    assert calls and calls[-1][1] == b"top-secret-val"
+    assert all("top-secret-val" not in arg for arg in calls[-1][0])
     assert lin.get("acc1") == "top-secret-val"
 
     # Invalid IANA timezone rejected with ValueError
@@ -1107,12 +1116,93 @@ def test_r4_fix_01_to_08_security_and_edge_cases(tmp_path: Path, monkeypatch: py
     )
     assert r_bare_grant.status_code == 403
 
-    full_grant_sig = rt.identity.sign("bob", f"standing_grant:issue:fs_write::5:{future}")
+    from daedalus.domain.canonical import digest_of
+
+    full_grant_sig = rt.identity.sign("bob", f"standing_grant:issue:fs_write::5:{future}:{digest_of({})}")
     r_full_grant = client.post(
         "/api/dots/trust/grants",
         json={"tool_name": "fs_write", "max_uses": 5, "expires_at": future, "issued_by": "bob", "signature": full_grant_sig},
     )
     assert r_full_grant.status_code == 201
+
+
+def test_r5_fix_01_to_05_final_convergence(tmp_path: Path) -> None:
+    import time
+
+    from daedalus.application.identity import OwnerRegistry
+    from daedalus.harness.runtime import DotsRuntime
+    from daedalus.model.base import Completion
+
+    # R5-FIX-03: 16KB adversarial inputs must finish well under 250ms (was ~947ms due to url_credentials)
+    for sample in ("a" * 16384 + "!", "https://" + "a" * 16384, '{"k":' * 1500 + "1" + "}" * 1500):
+        t0 = time.monotonic()
+        _ = redact_text(sample)
+        assert (time.monotonic() - t0) < 0.25
+
+    # R5-FIX-03: Benign regex with \s* + char class must be accepted, chained optionals rejected
+    assert validate_custom_redaction_pattern(r"X-CUSTOM-KEY:\s*[A-Za-z0-9+/=]{16,}") is not None
+    with pytest.raises(ValueError):
+        validate_custom_redaction_pattern(r"a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaa")
+
+    # R5-FIX-02 + NB-R5-1: StreamingRedactor 0% leak on JSON-quoted KV, Base64 Bearer, and \W custom rule
+    for text, secret_tok in (
+        ('{"api_key": "my_super_secret_12345", "ok": true}', "my_super_secret_12345"),
+        ('{"password": "plain_password_99999"}', "plain_password_99999"),
+        ("Authorization: Bearer abc+def/ghi=1234567890 end", "abc+def/ghi=1234567890"),
+    ):
+        sr = StreamingRedactor()
+        out = "".join(sr.feed(ch) for ch in text) + sr.flush()
+        assert secret_tok not in out
+
+    clear_custom_redaction_rules()
+    try:
+        register_custom_redaction_rule("nb_r5_1", r"[A-Z]{3}\W[0-9]{4}")
+        sr_w = StreamingRedactor()
+        out_w = sr_w.feed("ABC ") + sr_w.feed("1234") + sr_w.flush()
+        assert "ABC 1234" not in out_w
+    finally:
+        clear_custom_redaction_rules()
+
+    # R5-FIX-04: extract_recipe_from_trace scans DotsTimelineEvent tool calls & nested taint
+    ws = tmp_path / "trace_ws"
+    ws.mkdir()
+    store = EventStore(ws / ".service" / "events.sqlite3")
+    identity = OwnerRegistry(store)
+    calls = {"n": 0}
+
+    class _ToolModel:
+        name = "fake"
+        model = "fake-1"
+
+        def complete(self, messages, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return Completion(
+                    text=json.dumps({"action": "tool_calls", "thought": "list", "tool_calls": [{"tool_name": "fs_list", "arguments": {"path": "."}}]}),
+                    model="fake-1",
+                    prompt_tokens=10,
+                    completion_tokens=10,
+                )
+            return Completion(
+                text=json.dumps({"action": "final", "thought": "done", "answer": "all listed"}),
+                model="fake-1",
+                prompt_tokens=10,
+                completion_tokens=10,
+            )
+
+    rt = DotsRuntime(store=store, workspace_root=ws, identity=identity, model_factory=_ToolModel)
+    try:
+        m = rt.create_mission(objective="list workspace")
+        rt.run_chat(m.mission_id, message="list files", wait=True)
+        tr = extract_recipe_from_trace(rt.store, m.mission_id)
+        assert any(s.get("tool_hint") == "fs_list" for s in tr["recipe"]["steps"])
+    finally:
+        rt.close()
+
+    # R5-FIX-05 (NB-R5-3): extended MCP mutating verbs blocked
+    for verb_tool in ("overwriteFile", "upsertRow", "patchConfig", "dropTable"):
+        with pytest.raises(PermissionError):
+            harvest_mcp_readonly_source("srv", verb_tool, mcp_caller=lambda *_: [])
 
 
 

@@ -890,6 +890,10 @@ _FORBIDDEN_MCP_WRITE_VERBS = (
     "post",
     "send",
     "mutate",
+    "overwrite",
+    "upsert",
+    "patch",
+    "drop",
 )
 
 

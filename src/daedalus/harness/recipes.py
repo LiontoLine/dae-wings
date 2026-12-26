@@ -775,6 +775,7 @@ def extract_recipe_from_trace(
 
     if clean_mid:
         _add_events(store.events_for(f"mission:{clean_mid}"))
+        _add_events(store.events_for(f"dots_timeline:{clean_mid}"))
         session_ids: list[str] = []
         with suppress(Exception):
             s_rows = store.connection.execute(
@@ -825,18 +826,35 @@ def extract_recipe_from_trace(
         ev_type = str(getattr(ev, "event_type", "") or "")
         payload = ev.payload if isinstance(getattr(ev, "payload", None), dict) else {}
         kind = str(payload.get("kind") or "")
+        stream_evt = str(payload.get("stream_event_type") or "")
+        nested_data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         if (
             payload.get("tainted")
             or payload.get("tainted_context")
             or payload.get("session_tainted")
+            or nested_data.get("tainted")
+            or nested_data.get("tainted_context")
+            or nested_data.get("session_tainted")
             or "taint" in ev_type.lower()
             or "taint" in kind.lower()
+            or "taint" in stream_evt.lower()
         ):
             tainted_source = True
-        if ev_type in {"ToolActionIntentRecorded", "ToolActionExecuted", "ToolCalled", "tool_called", "tool_call_completed"}:
-            tname = str(payload.get("tool_name") or "").strip()
+        is_tool_event = (
+            ev_type in {"ToolActionIntentRecorded", "ToolActionExecuted", "ToolCalled", "tool_called", "tool_call_completed"}
+            or stream_evt in {"tool_call", "tool_called", "tool_result", "tool_call_completed", "approved_tool_executed", "approval_parked"}
+        )
+        if is_tool_event:
+            tname = str(payload.get("tool_name") or nested_data.get("tool_name") or "").strip()
             if tname and tname not in observed_tools:
                 observed_tools.append(tname)
+            raw_calls = payload.get("tool_calls") or nested_data.get("tool_calls")
+            if isinstance(raw_calls, list):
+                for item in raw_calls:
+                    if isinstance(item, dict):
+                        ct = str(item.get("tool_name") or "").strip()
+                        if ct and ct not in observed_tools:
+                            observed_tools.append(ct)
 
     rid = str(recipe_id or "").strip().lower() or f"trace-{re.sub(r'[^a-z0-9_-]', '', clean_mid.lower())[:24] or new_id('rcp').lower()}"
     rname = redact_text(str(name or f"Trace Recipe ({clean_mid[:16]})"))[:100]
@@ -1001,8 +1019,10 @@ def _strip_capsule_value(raw: Any) -> Any:
         if isinstance(val, str):
             s = redact_text(val)
             # Strip absolute POSIX / Windows user & private paths for capsule portability & privacy.
-            s = re.sub(r"/(?:Users|home|root|private/var|var/folders)/[^\s\"'<>]+", "<HOME>", s)
-            s = re.sub(r"[A-Za-z]:[\\/]Users[\\/][^\s\"'<>]+", "<HOME>", s)
+            s = re.sub(r"/(?:Users|home|root|private/var|var/folders|var|tmp|etc|opt|srv)/[^\s\"'<>]+", "<HOME>", s)
+            s = re.sub(r"~/[^\s\"'<>]+", "<HOME>", s)
+            s = re.sub(r"[A-Za-z]:[\\/](?:Users|Documents and Settings|Windows|ProgramData|Temp)[\\/][^\s\"'<>]+", "<HOME>", s, flags=re.IGNORECASE)
+            s = re.sub(r"[A-Za-z]:\\[^\s\"'<>]+", "<HOME>", s)
             return s
         return val
 

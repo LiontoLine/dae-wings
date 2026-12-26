@@ -2116,12 +2116,15 @@ def dots_router(state: Any) -> APIRouter:
 
     @router.put("/security/quiet-hours")
     @_guarded
-    def put_quiet_hours(body: dict[str, Any]) -> dict[str, Any]:
+    def put_quiet_hours(body: dict[str, Any], profile_id: str = Query(default="")) -> dict[str, Any]:
         from daedalus.infrastructure.keychain import QuietHoursPolicy
 
         rt = _dots()
+        payload = dict(body or {})
+        if not str(payload.get("profile_id") or "").strip() and str(profile_id or "").strip():
+            payload["profile_id"] = str(profile_id).strip()
         try:
-            policy = QuietHoursPolicy.from_dict(body)
+            policy = QuietHoursPolicy.from_dict(payload)
         except ValueError as err:
             raise HTTPException(status_code=422, detail=str(err)) from err
         data = policy.to_dict()
@@ -2229,10 +2232,12 @@ def dots_router(state: Any) -> APIRouter:
         expires_at = str(body.get("expires_at") or "").strip()
         issued_by = str(body.get("issued_by") or "").strip()
         signature = str(body.get("signature") or "").strip()
+        from daedalus.domain.canonical import digest_of
+
         _verify_owner_signature_if_enforced(
             rt,
             actor=issued_by,
-            subject=f"standing_grant:issue:{tool_name}:{mission_id}:{max_uses}:{expires_at}",
+            subject=f"standing_grant:issue:{tool_name}:{mission_id}:{max_uses}:{expires_at}:{digest_of(arg_scope)}",
             signature=signature,
             purpose="issue_standing_grant",
         )

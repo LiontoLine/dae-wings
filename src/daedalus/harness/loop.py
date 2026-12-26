@@ -1066,9 +1066,16 @@ class AgentLoop:
                         stream_fn = getattr(active_model, "complete_stream", None)
                         used_streaming = callable(stream_fn)
                         if used_streaming:
-                            _cur_turn = turn
+                            from daedalus.infrastructure.redact import StreamingRedactor
 
-                            def _on_stream_delta(delta_piece: str, _t: int = _cur_turn) -> None:
+                            _cur_turn = turn
+                            _delta_redactor = StreamingRedactor()
+
+                            def _on_stream_delta(
+                                delta_piece: str,
+                                _t: int = _cur_turn,
+                                _redactor: StreamingRedactor = _delta_redactor,
+                            ) -> None:
                                 s_flag, _s_stat, _s_reason = _check_external_stop()
                                 if s_flag:
                                     raise _StreamInterrupted("external_stop")
@@ -1076,12 +1083,15 @@ class AgentLoop:
                                     raise _StreamInterrupted("steered")
                                 if not delta_piece:
                                     return
+                                safe_delta = _redactor.feed(delta_piece)
+                                if not safe_delta:
+                                    return
                                 self._emit(
                                     "model_delta",
                                     mission_id=mission_id,
                                     session_id=session.session_id,
                                     turn=_t,
-                                    delta=delta_piece,
+                                    delta=safe_delta,
                                 )
 
                             candidate_completion = stream_fn(
@@ -1091,6 +1101,15 @@ class AgentLoop:
                                 response_format_json=True,
                                 on_delta=_on_stream_delta,
                             )
+                            tail_delta = _delta_redactor.flush()
+                            if tail_delta and not _check_mid_turn_steered() and not _check_external_stop()[0]:
+                                self._emit(
+                                    "model_delta",
+                                    mission_id=mission_id,
+                                    session_id=session.session_id,
+                                    turn=_cur_turn,
+                                    delta=tail_delta,
+                                )
                         else:
                             candidate_completion = active_model.complete(
                                 call_messages,
@@ -1107,7 +1126,7 @@ class AgentLoop:
                             stop_reason = ext_reason_after
                             externally_stopped = True
                             break
-                        if used_streaming and _check_mid_turn_steered():
+                        if _check_mid_turn_steered():
                             _settle_completion_usage(candidate_completion)
                             self._emit(
                                 "stream_steered_aborted",

@@ -148,7 +148,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("slack_token", re.compile(r"(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9\-]{10,}(?![A-Za-z0-9_])")),
     ("google_key", re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_\-]{35}(?![A-Za-z0-9_])")),
     ("jwt", re.compile(r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(?![A-Za-z0-9_])")),
-    ("bearer", re.compile(r"(?i)(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._\-]{12,}")),
+    ("bearer", re.compile(r"(?i)(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._\-+/=]{12,}")),
     (
         "key_value",
         re.compile(
@@ -169,8 +169,16 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "url_credentials",
-        re.compile(r"(?P<scheme>[a-z][a-z0-9+.\-]*)://[^/\s:@]+:[^/\s@]+@"),
+        re.compile(r"(?<![A-Za-z0-9+.\-])(?P<scheme>[a-z][a-z0-9+.\-]{0,15})://[^/\s:@]+:[^/\s@]+@"),
     ),
+)
+
+_QUOTED_KV_RE = re.compile(
+    r"(?i)(?P<kq>[\"']?)"
+    r"(?<![A-Za-z0-9_])(?P<key>(?:[A-Za-z0-9]+[_-])*"
+    r"(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
+    r"signing[ _-]?key|encryption[ _-]?key|secret|token|password|passwd|credential))"
+    r"(?P<kq2>[\"'])\s*:\s*(?P<vq>[\"'])(?P<val>[^\r\n\"']{4,})(?P=vq)"
 )
 
 
@@ -250,16 +258,20 @@ def redact_text(text: str, *, profile_id: str | None = None) -> str:
     objects = list(json_objects(text))
     if objects:
         parts, offset = [], 0
-        for start, end, value in objects:
-            parts.append(redact_text(text[offset:start], profile_id=profile_id))
-            scrubbed = redact(value, profile_id=profile_id)
-            parts.append(text[start:end] if scrubbed == value else json.dumps(scrubbed, ensure_ascii=False))
-            offset = end
-        parts.append(redact_text(text[offset:], profile_id=profile_id))
-        return "".join(parts)
+        try:
+            for start, end, value in objects:
+                parts.append(redact_text(text[offset:start], profile_id=profile_id))
+                scrubbed = redact(value, profile_id=profile_id)
+                parts.append(text[start:end] if scrubbed == value else json.dumps(scrubbed, ensure_ascii=False))
+                offset = end
+            parts.append(redact_text(text[offset:], profile_id=profile_id))
+            return "".join(parts)
+        except RecursionError:
+            pass
     for name, pattern in _PATTERNS:
         if name == "url_credentials":
-            result = pattern.sub(lambda m: f"{m.group('scheme')}://{REDACTED}@", result)
+            if "://" in result:
+                result = pattern.sub(lambda m: f"{m.group('scheme')}://{REDACTED}@", result)
         elif name == "bearer":
             result = pattern.sub(f"Bearer {REDACTED}", result)
         elif name == "key_value":
@@ -273,6 +285,19 @@ def redact_text(text: str, *, profile_id: str | None = None) -> str:
             )
         else:
             result = pattern.sub(REDACTED, result)
+    if ":" in result and ('"' in result or "'" in result):
+        result = _QUOTED_KV_RE.sub(
+            lambda m: (
+                m.group(0)
+                if (
+                    (m.group("kq") and m.group("kq") != m.group("kq2"))
+                    or not is_secret_key(m.group("key"))
+                    or m.group("val") == REDACTED
+                )
+                else f'{m.group("kq")}{m.group("key")}{m.group("kq2")}: {m.group("vq")}{REDACTED}{m.group("vq")}'
+            ),
+            result,
+        )
     dynamic_secrets = registered_secret_values()
     if dynamic_secrets:
         for secret in sorted(dynamic_secrets, key=len, reverse=True):
@@ -306,6 +331,8 @@ def _classes_overlap(s1: set[str], s2: set[str]) -> bool:
 def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
     """Inspect parsed regex AST for exponential and polynomial ReDoS backtracking."""
     prev_unbounded_class: set[str] | None = None
+    optional_chain_class: set[str] | None = None
+    optional_chain_len = 0
     for op, av in parsed:
         if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _re_parser.POSSESSIVE_REPEAT):
             min_c, max_c, sub = av
@@ -323,6 +350,19 @@ def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
                 if is_optional_only:
                     return "nested optional quantifier inside repetition (ReDoS risk)"
                 return "nested quantifier detected (ReDoS risk)"
+
+            if is_optional_only:
+                cur_opt_class = _branch_first_class(sub)
+                if optional_chain_class is not None and _classes_overlap(optional_chain_class, cur_opt_class):
+                    optional_chain_len += 1
+                    if optional_chain_len >= 8:
+                        return "excessive chained optional quantifiers (ReDoS risk)"
+                else:
+                    optional_chain_class = cur_opt_class
+                    optional_chain_len = 1
+            else:
+                optional_chain_class = None
+                optional_chain_len = 0
 
             if is_unbounded or (is_variable and (int(max_c) - int(min_c)) >= 16):
                 cur_class = _branch_first_class(sub)
@@ -342,6 +382,8 @@ def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
                 return "overlapping alternation inside repetition (ReDoS risk)"
         elif op is _re_parser.SUBPATTERN:
             _gid, _add_flags, _del_flags, sub = av
+            optional_chain_class = None
+            optional_chain_len = 0
             nested_err = _ast_has_redos_risk(sub, repeat_depth=repeat_depth)
             if nested_err:
                 return nested_err
@@ -349,6 +391,8 @@ def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
                 prev_unbounded_class = None
         elif op is _re_parser.BRANCH:
             _none, branches = av
+            optional_chain_class = None
+            optional_chain_len = 0
             for branch in branches:
                 nested_err = _ast_has_redos_risk(branch, repeat_depth=repeat_depth)
                 if nested_err:
@@ -363,6 +407,8 @@ def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
                 return nested_err
         else:
             prev_unbounded_class = None
+            optional_chain_class = None
+            optional_chain_len = 0
     return None
 
 
@@ -401,12 +447,29 @@ def _branch_matches_empty(branch: Any) -> bool:
     return True
 
 
+_CAT_SPACE_CHARS: frozenset[str] = frozenset(" \t\r\n\f\v")
+_CAT_DIGIT_CHARS: frozenset[str] = frozenset("0123456789")
+_CAT_WORD_CHARS: frozenset[str] = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+
+
+def _category_chars(cat: Any) -> set[str]:
+    if cat is _re_parser.CATEGORY_SPACE:
+        return set(_CAT_SPACE_CHARS)
+    if cat is _re_parser.CATEGORY_DIGIT:
+        return set(_CAT_DIGIT_CHARS)
+    if cat is _re_parser.CATEGORY_WORD:
+        return set(_CAT_WORD_CHARS)
+    return {"*"}
+
+
 def _branch_first_class(branch: Any) -> set[str]:
     if not branch:
         return {"*"}
     op, av = branch[0]
     if op is _re_parser.LITERAL:
         return {chr(av)}
+    if op is _re_parser.CATEGORY:
+        return _category_chars(av)
     if op is _re_parser.IN:
         chars: set[str] = set()
         for sub_op, sub_av in av:
@@ -418,6 +481,11 @@ def _branch_first_class(branch: Any) -> set[str]:
                     chars.update(chr(c) for c in range(lo, hi + 1))
                 else:
                     return {"*"}
+            elif sub_op is _re_parser.CATEGORY:
+                sub_chars = _category_chars(sub_av)
+                if "*" in sub_chars:
+                    return {"*"}
+                chars.update(sub_chars)
             else:
                 return {"*"}
         return chars or {"*"}
@@ -603,13 +671,13 @@ _STREAM_URL_SCHEMES: tuple[str, ...] = (
     "ldap://",
     "ldaps://",
 )
-_STREAM_BEARER_TAIL_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])bearer(?:\s+[A-Za-z0-9._\-]*)?$")
+_STREAM_BEARER_TAIL_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])bearer(?:\s+[A-Za-z0-9._\-+/=]*)?$")
 _STREAM_JWT_TAIL_RE = re.compile(r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_\-.]*$")
 _STREAM_KV_TAIL_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+[_-])*"
+    r"(?i)[\"']?(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+[_-])*"
     r"(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
     r"signing[ _-]?key|encryption[ _-]?key|secret|token|password|passwd|credential)"
-    r"(?:\s*[:=：]\s*(?:[\"'][^\r\n\"']*|[^\s\"',;()\[\]{}]*)?)?$"
+    r"[\"']?(?:\s*[:=：]\s*(?:[\"'][^\r\n\"']*|[^\s\"',;()\[\]{}]*)?)?$"
 )
 _STREAM_URL_TAIL_RE = re.compile(r"[a-z][a-z0-9+.\-]*:(?:/(?:/[^\s@\"'<>]*)?)?$", re.IGNORECASE)
 _STREAM_WORD_TAIL_RE = re.compile(r"[A-Za-z0-9_\-]+$")
@@ -618,27 +686,69 @@ _STREAM_WORD_TAIL_RE = re.compile(r"[A-Za-z0-9_\-]+$")
 def _extract_regex_literal_prefix(pattern: str) -> str:
     """Extract leading literal characters of a regex pattern (case-sensitive) if any."""
     try:
-        import re._parser as sre_parse  # type: ignore[import-not-found]
-    except ImportError:
-        import sre_parse  # type: ignore[no-redef]
-    try:
-        parsed = sre_parse.parse(pattern)
+        parsed = _re_parser.parse(pattern)
     except re.error:
         return ""
     chars: list[str] = []
     for op, av in parsed:
-        if op == sre_parse.LITERAL:
+        if op == _re_parser.LITERAL:
             chars.append(chr(av))
-        elif op == sre_parse.AT:
+        elif op == _re_parser.AT:
             continue
         else:
             break
     return "".join(chars)
 
 
+def _ast_may_match_whitespace(parsed: Any) -> bool:
+    """Conservative AST walk: True unless every atom is provably non-whitespace."""
+    for op, av in parsed:
+        if op is _re_parser.LITERAL:
+            if chr(av).isspace():
+                return True
+        elif op is _re_parser.AT:
+            continue
+        elif op is _re_parser.CATEGORY:
+            if av not in (_re_parser.CATEGORY_WORD, _re_parser.CATEGORY_DIGIT, _re_parser.CATEGORY_NOT_SPACE):
+                return True
+        elif op is _re_parser.IN:
+            if av and av[0][0] is _re_parser.NEGATE:
+                return True
+            for sub_op, sub_av in av:
+                if sub_op is _re_parser.LITERAL:
+                    if chr(sub_av).isspace():
+                        return True
+                elif sub_op is _re_parser.RANGE:
+                    lo, hi = sub_av
+                    if any(chr(c).isspace() for c in range(max(0, lo), min(hi + 1, 0x21))) or (lo <= 0xA0 <= hi):
+                        return True
+                elif sub_op is _re_parser.CATEGORY:
+                    if sub_av not in (_re_parser.CATEGORY_WORD, _re_parser.CATEGORY_DIGIT, _re_parser.CATEGORY_NOT_SPACE):
+                        return True
+                else:
+                    return True
+        elif op is _re_parser.SUBPATTERN:
+            if _ast_may_match_whitespace(av[3]):
+                return True
+        elif op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _re_parser.POSSESSIVE_REPEAT):
+            if _ast_may_match_whitespace(av[2]):
+                return True
+        elif op is _re_parser.BRANCH:
+            if any(_ast_may_match_whitespace(br) for br in av[1]):
+                return True
+        else:
+            # ANY (`.`), NOT_LITERAL, GROUPREF, ASSERT, unknown -> conservative True
+            return True
+    return False
+
+
 def _pattern_may_match_whitespace(pattern: str) -> bool:
-    """Conservative check whether a custom regex pattern can include whitespace characters."""
-    return any(tok in pattern for tok in (" ", "\t", "\n", "\\s", ".", "[^"))
+    """Conservative check whether a custom regex pattern can match any whitespace character."""
+    try:
+        parsed = _re_parser.parse(pattern)
+    except re.error:
+        return True
+    return _ast_may_match_whitespace(parsed)
 
 
 class StreamingRedactor:
@@ -733,7 +843,13 @@ class StreamingRedactor:
 
         # 4. Built-in regex patterns: never cut inside or emit a still-growing tail match.
         for _name, pat in _PATTERNS:
+            if _name == "url_credentials" and "://" not in text:
+                continue
             for m in pat.finditer(text):
+                if m.end() >= n or (m.start() < safe_cut < m.end()):
+                    safe_cut = min(safe_cut, m.start())
+        if ":" in text and ('"' in text or "'" in text):
+            for m in _QUOTED_KV_RE.finditer(text):
                 if m.end() >= n or (m.start() < safe_cut < m.end()):
                     safe_cut = min(safe_cut, m.start())
 
