@@ -984,11 +984,11 @@ def _memory_temp_band(temp: float) -> str:
 
 
 def build_living_dossiers(memory_store: Any, *, include_tainted: bool = False) -> list[dict[str, Any]]:
-    """Aggregate memories by `memory_key` into living topic dossiers."""
+    """Aggregate memories by `memory_key` into living topic dossiers across all scopes."""
     from daedalus.infrastructure.redact import redact_text
 
     records = memory_store.list_memories(
-        scopes=("global",),
+        scopes=(),
         include_unverified=True,
         include_tainted=include_tainted,
         include_superseded=True,
@@ -1032,7 +1032,7 @@ def detect_decision_conflicts(memory_store: Any, *, store: Any = None) -> list[d
     from daedalus.infrastructure.redact import redact_text
 
     records = memory_store.list_memories(
-        scopes=("global",),
+        scopes=(),
         include_unverified=True,
         include_tainted=False,
         include_superseded=False,
@@ -1111,7 +1111,7 @@ def build_nebula_timeline(memory_store: Any, *, days: int = 30, as_of: str = "")
         anchor = datetime.now(UTC)
 
     records = memory_store.list_memories(
-        scopes=("global",),
+        scopes=(),
         include_unverified=True,
         include_tainted=False,
         include_superseded=True,
@@ -1146,6 +1146,19 @@ def _xml_escape(text: str) -> str:
     )
 
 
+def _scrub_privacy_text(text: str, *, max_len: int = 0) -> str:
+    """Redact secrets and strip local absolute privacy paths (POSIX & Windows)."""
+    import re
+
+    from daedalus.infrastructure.redact import redact_text
+
+    s = redact_text(str(text or ""))
+    s = re.sub(r"/(?:Users|home|root|private/var|var/folders|tmp|etc)/[^\s\"'<>]+", "[PATH_REDACTED]", s)
+    s = re.sub(r"[A-Za-z]:[\\/](?:Users|Documents and Settings|Windows|ProgramData|Temp)[\\/][^\s\"'<>]+", "[PATH_REDACTED]", s, flags=re.IGNORECASE)
+    s = re.sub(r"[A-Za-z]:\\[^\s\"'<>]+", "[PATH_REDACTED]", s)
+    return s[:max_len] if max_len > 0 else s
+
+
 def build_sanitized_card_data(
     memory_store: Any,
     *,
@@ -1154,31 +1167,48 @@ def build_sanitized_card_data(
     title: str = "Dae-Wings Memory Nebula",
 ) -> dict[str, Any]:
     """Build 2K (`width >= 2048`) sanitized nebula share card data with native SVG output."""
-    import re
-
-    from daedalus.infrastructure.redact import redact_text
-
     eff_width = max(2048, int(width))
     eff_height = max(1024, int(height))
-    safe_title = redact_text(str(title or "Dae-Wings Memory Nebula"))[:100]
+    safe_title = _scrub_privacy_text(str(title or "Dae-Wings Memory Nebula"), max_len=100)
 
-    def _scrub_label(text: str) -> str:
-        s = redact_text(str(text or ""))
-        s = re.sub(r"/(?:Users|home)/[^/\s\"']+", "<HOME>", s)
-        s = re.sub(r"[A-Za-z]:\\Users\\[^\\\s\"']+", "<HOME>", s)
-        return s[:80]
+    raw_dossiers = build_living_dossiers(memory_store, include_tainted=False)
+    sanitized_dossiers: list[dict[str, Any]] = []
+    for dos in raw_dossiers:
+        active_mem = dict(dos.get("active_memory") or {})
+        if active_mem.get("tainted"):
+            continue
+        sanitized_dossiers.append(
+            {
+                "topic_key": _scrub_privacy_text(str(dos.get("topic_key") or ""), max_len=120),
+                "active_memory": {
+                    "memory_id": str(active_mem.get("memory_id") or ""),
+                    "content": _scrub_privacy_text(str(active_mem.get("content") or ""), max_len=300),
+                    "layer": str(active_mem.get("layer") or ""),
+                    "temperature": float(active_mem.get("temperature") or 0.0),
+                    "verified": bool(active_mem.get("verified", False)),
+                    "tainted": False,
+                },
+                "history_count": int(dos.get("history_count") or 0),
+                "source_missions": [
+                    _scrub_privacy_text(str(m), max_len=120)
+                    for m in (dos.get("source_missions") or [])[:20]
+                ],
+                "band": str(dos.get("band") or "warm"),
+                "updated_at": str(dos.get("updated_at") or ""),
+            }
+        )
 
-    dossiers = build_living_dossiers(memory_store, include_tainted=False)
     nodes: list[dict[str, Any]] = []
-    for idx, dos in enumerate(dossiers[:24]):
+    visible_dossiers = sanitized_dossiers[:24]
+    for idx, dos in enumerate(visible_dossiers):
         cx = int(eff_width * (0.14 + 0.72 * ((idx % 6) / 5.0)))
-        cy = int(eff_height * (0.28 + 0.52 * ((idx // 6) / max(1, (min(len(dossiers), 24) - 1) // 6))))
+        cy = int(eff_height * (0.28 + 0.52 * ((idx // 6) / max(1, (len(visible_dossiers) - 1) // 6))))
         temp = float(dos["active_memory"]["temperature"])
         nodes.append(
             {
                 "id": f"node_{idx}",
-                "topic_key": _scrub_label(dos["topic_key"]),
-                "label": _scrub_label(dos["active_memory"]["content"]),
+                "topic_key": _scrub_privacy_text(dos["topic_key"], max_len=80),
+                "label": _scrub_privacy_text(dos["active_memory"]["content"], max_len=80),
                 "band": dos["band"],
                 "temperature": temp,
                 "x": cx,
@@ -1200,23 +1230,23 @@ def build_sanitized_card_data(
         f'<rect width="100%" height="100%" fill="#0b1020"/>'
         f'<text x="80" y="96" fill="#f8fafc" font-size="48" font-family="sans-serif">{_xml_escape(safe_title)}</text>'
         f'<text x="80" y="142" fill="#94a3b8" font-size="24" font-family="sans-serif">'
-        f"Sanitized · {len(dossiers)} living dossiers · zero tainted nodes</text>"
+        f"Sanitized · {len(sanitized_dossiers)} living dossiers · zero tainted nodes</text>"
         + "".join(svg_circles)
         + "</svg>"
     )
     stats = {
-        "dossier_count": len(dossiers),
+        "dossier_count": len(sanitized_dossiers),
         "node_count": len(nodes),
-        "hot_count": sum(1 for d in dossiers if d["band"] == "hot"),
-        "warm_count": sum(1 for d in dossiers if d["band"] == "warm"),
-        "cold_count": sum(1 for d in dossiers if d["band"] == "cold"),
+        "hot_count": sum(1 for d in sanitized_dossiers if d["band"] == "hot"),
+        "warm_count": sum(1 for d in sanitized_dossiers if d["band"] == "warm"),
+        "cold_count": sum(1 for d in sanitized_dossiers if d["band"] == "cold"),
     }
     return {
         "width": eff_width,
         "height": eff_height,
         "title": safe_title,
         "nodes": nodes,
-        "dossiers": dossiers[:24],
+        "dossiers": visible_dossiers,
         "stats": stats,
         "svg": svg,
     }

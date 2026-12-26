@@ -84,6 +84,14 @@ class LoopProtocolError(DaedalusError):
     code = "loop_protocol_error"
 
 
+class _StreamInterrupted(Exception):
+    """Internal signal to abort an in-flight streaming response immediately on cancel or steer."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
 @dataclass(frozen=True, slots=True)
 class LoopConfig:
     """Hard resource, context, and stagnation guardrails for one agent session."""
@@ -781,6 +789,10 @@ class AgentLoop:
                 return True, live_m.status, "session_superseded"
             return False, None, ""
 
+        def _check_mid_turn_steered() -> bool:
+            live_m = self.missions.get_mission(mission_id)
+            return bool(live_m is not None and live_m.constraints_version > seen_steering_version)
+
         externally_stopped = False
         external_target_status: RunState | None = None
         external_stop_reason = ""
@@ -1034,6 +1046,7 @@ class AgentLoop:
                 call_messages = list(bounded_messages)
                 completion: Completion | None = None
                 budget_exhausted_in_retry = False
+                steered_mid_turn = False
                 for expand_attempt in range(3):
                     stopped, ext_status, ext_reason = _check_external_stop()
                     if stopped:
@@ -1043,20 +1056,18 @@ class AgentLoop:
                         break
                     try:
                         stream_fn = getattr(active_model, "complete_stream", None)
-                        if callable(stream_fn):
-                            _cur_model_name = getattr(active_model, "model", "")
+                        used_streaming = callable(stream_fn)
+                        if used_streaming:
                             _cur_turn = turn
 
-                            def _on_stream_delta(delta_piece: str, _m: str = _cur_model_name, _t: int = _cur_turn) -> None:
-                                if not delta_piece:
-                                    return
+                            def _on_stream_delta(delta_piece: str, _t: int = _cur_turn) -> None:
                                 s_flag, _s_stat, _s_reason = _check_external_stop()
                                 if s_flag:
-                                    raise ModelResponseIncomplete(
-                                        "stream stopped by external cancel/steer",
-                                        finish_reason="cancelled",
-                                        model=_m,
-                                    )
+                                    raise _StreamInterrupted("external_stop")
+                                if _check_mid_turn_steered():
+                                    raise _StreamInterrupted("steered")
+                                if not delta_piece:
+                                    return
                                 self._emit(
                                     "model_delta",
                                     mission_id=mission_id,
@@ -1088,6 +1099,16 @@ class AgentLoop:
                             stop_reason = ext_reason_after
                             externally_stopped = True
                             break
+                        if used_streaming and _check_mid_turn_steered():
+                            _settle_completion_usage(candidate_completion)
+                            self._emit(
+                                "stream_steered_aborted",
+                                mission_id=mission_id,
+                                session_id=session.session_id,
+                                turn=turn,
+                            )
+                            steered_mid_turn = True
+                            break
                         if not candidate_completion.text.strip() or candidate_completion.stopped_reason in {
                             "length",
                             "max_tokens",
@@ -1103,6 +1124,21 @@ class AgentLoop:
                                 },
                             )
                         completion = candidate_completion
+                        break
+                    except _StreamInterrupted as interrupted:
+                        if interrupted.kind == "steered":
+                            self._emit(
+                                "stream_steered_aborted",
+                                mission_id=mission_id,
+                                session_id=session.session_id,
+                                turn=turn,
+                            )
+                            steered_mid_turn = True
+                            break
+                        _, ext_st_i, ext_rs_i = _check_external_stop()
+                        target_status = ext_st_i or RunState.CANCELLED
+                        stop_reason = ext_rs_i or "externally_cancelled"
+                        externally_stopped = True
                         break
                     except ModelResponseIncomplete as inc_error:
                         usage_ctx = inc_error.context.get("usage")
@@ -1153,6 +1189,8 @@ class AgentLoop:
                             ]
                 if externally_stopped:
                     break
+                if steered_mid_turn:
+                    continue
                 if budget_exhausted_in_retry:
                     target_status = RunState.PAUSED
                     stop_reason = "token_budget_exceeded"

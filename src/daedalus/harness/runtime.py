@@ -1386,13 +1386,30 @@ class DotsRuntime:
         import secrets as _secrets
 
         key_path = self.workspace_root / ".service" / "standing_grant.key"
+        if key_path.parent.is_symlink() or key_path.is_symlink():
+            raise DotsRuntimeError("standing_grant.key path must not be a symlink")
         key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if key_path.is_file() and not key_path.is_symlink():
-            existing = key_path.read_text(encoding="utf-8").strip()
+        if key_path.is_file():
+            fd_read = os.open(key_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                with os.fdopen(fd_read, "r", encoding="utf-8") as fh:
+                    fd_read = -1
+                    existing = fh.read().strip()
+            finally:
+                if fd_read >= 0:
+                    os.close(fd_read)
             if len(existing) >= 32:
                 return existing
         generated = _secrets.token_hex(32)
-        key_path.write_text(generated, encoding="utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd_write = os.open(key_path, flags, 0o600)
+        try:
+            with os.fdopen(fd_write, "w", encoding="utf-8") as fh:
+                fd_write = -1
+                fh.write(generated)
+        finally:
+            if fd_write >= 0:
+                os.close(fd_write)
         with suppress(OSError):
             os.chmod(key_path, 0o600)
         return generated

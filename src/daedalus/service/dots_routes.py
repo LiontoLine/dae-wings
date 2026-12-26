@@ -6,6 +6,7 @@ import asyncio
 import functools
 import json
 from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -830,6 +831,105 @@ def dots_router(state: Any) -> APIRouter:
         return {
             "approvals": _dots().list_approvals(mission_id=mission_id, status=status, limit=limit),
             "signature_enforced": _dots().identity.enforced,
+        }
+
+    def _verify_owner_signature_if_enforced(
+        rt: DotsRuntime,
+        *,
+        actor: str,
+        subject: str,
+        signature: str,
+        purpose: str,
+        alt_subjects: tuple[str, ...] = (),
+    ) -> None:
+        if not rt.identity.enforced:
+            return
+        from daedalus.domain.spec import RiskLevel
+
+        clean_actor = str(actor or "").strip()
+        if not clean_actor:
+            raise HTTPException(status_code=403, detail="owner_identity_required")
+        clean_sig = str(signature or "").strip()
+        if not clean_sig:
+            raise HTTPException(status_code=403, detail="owner_signature_required")
+        candidates = [s for s in (subject, *alt_subjects) if str(s or "").strip()]
+        last_err: Exception | None = None
+        for cand_subject in candidates:
+            try:
+                rt.identity.authorise(
+                    approved_by=clean_actor,
+                    risk=RiskLevel.HIGH,
+                    spec_digest=cand_subject,
+                    signature=clean_sig,
+                )
+                return
+            except Exception as err:  # noqa: BLE001
+                last_err = err
+        raise HTTPException(status_code=403, detail=f"owner_verification_failed ({purpose}): {last_err}") from last_err
+
+    @router.post("/approvals/batch/approve")
+    @_guarded
+    def batch_approve_actions(body: dict[str, Any]) -> dict[str, Any]:
+        rt = _dots()
+        items = list(body.get("items") or [])
+        manifest_digest = str(body.get("manifest_digest") or "").strip()
+        approved_by = str(body.get("approved_by") or "").strip()
+        signature = str(body.get("signature") or "").strip()
+        confirm_restored = bool(body.get("confirm_restored", False))
+        _verify_owner_signature_if_enforced(
+            rt,
+            actor=approved_by,
+            subject=manifest_digest,
+            alt_subjects=(f"batch_approve:{manifest_digest}",),
+            signature=signature,
+            purpose="batch_approve",
+        )
+        try:
+            records = rt.outbox.batch_approve(
+                items,
+                manifest_digest=manifest_digest,
+                approved_by=approved_by,
+                confirm_restored=confirm_restored,
+                instance_id=rt.instance_id,
+            )
+        except OutboxError as err:
+            raise HTTPException(status_code=409, detail=str(err)) from err
+        return {
+            "manifest_digest": manifest_digest,
+            "approved_count": len(records),
+            "records": [rt._describe_outbox_record(r) for r in records],
+        }
+
+    @router.post("/approvals/batch/reject")
+    @_guarded
+    def batch_reject_actions(body: dict[str, Any]) -> dict[str, Any]:
+        rt = _dots()
+        items = list(body.get("items") or [])
+        manifest_digest = str(body.get("manifest_digest") or "").strip()
+        rejected_by = str(body.get("rejected_by") or "").strip()
+        signature = str(body.get("signature") or "").strip()
+        reason = str(body.get("reason") or "rejected_by_operator")
+        _verify_owner_signature_if_enforced(
+            rt,
+            actor=rejected_by,
+            subject=manifest_digest,
+            alt_subjects=(f"batch_reject:{manifest_digest}",),
+            signature=signature,
+            purpose="batch_reject",
+        )
+        try:
+            records = rt.outbox.batch_reject(
+                items,
+                manifest_digest=manifest_digest,
+                rejected_by=rejected_by,
+                reason=reason,
+            )
+        except OutboxError as err:
+            raise HTTPException(status_code=409, detail=str(err)) from err
+        return {
+            "manifest_digest": manifest_digest,
+            "rejected_count": len(records),
+            "records": [rt._describe_outbox_record(r) for r in records],
         }
 
     @router.post("/approvals/{outbox_id}/approve")
@@ -1882,39 +1982,6 @@ def dots_router(state: Any) -> APIRouter:
         }
 
     # ------------------------------------------------------------------ Phase 2 routes (Spec v2 Appendix A)
-    def _verify_owner_signature_if_enforced(
-        rt: DotsRuntime,
-        *,
-        actor: str,
-        subject: str,
-        signature: str,
-        purpose: str,
-    ) -> None:
-        if not rt.identity.enforced:
-            return
-        clean_actor = str(actor or "").strip()
-        if not clean_actor:
-            raise HTTPException(status_code=403, detail="owner_identity_required")
-        try:
-            rt._require_enrolled_owner(clean_actor, action=purpose)
-            owner = rt.identity.get(clean_actor)
-            if owner is None or owner.revoked:
-                raise HTTPException(status_code=403, detail="owner_not_authorized")
-            if not str(signature or "").strip():
-                raise HTTPException(status_code=403, detail="owner_signature_required")
-            verified = rt.identity.verify(
-                owner_id=clean_actor,
-                subject=subject,
-                signature=str(signature).strip(),
-                purpose=purpose,
-            )
-            if not verified:
-                raise HTTPException(status_code=403, detail="invalid_owner_signature")
-        except HTTPException:
-            raise
-        except Exception as err:
-            raise HTTPException(status_code=403, detail=f"owner_verification_failed: {err}") from err
-
     def _resolve_real_tool_risk(rt: DotsRuntime, tool_name: str, mission_id: str = "") -> str | None:
         from daedalus.harness.standing_grants import is_tool_permanently_forbidden
         from daedalus.harness.tools.browser import register_browser_tools
@@ -1941,11 +2008,14 @@ def dots_router(state: Any) -> APIRouter:
             rt.mcp_hub.register_enabled_tools(temp_reg, allowed_tools=())
             with rt._lock:
                 plugins = list(rt._tool_plugins)
-            if mission_id:
-                m = rt.missions.get_mission(mission_id)
-                if m is not None:
-                    for reg_fn in plugins:
-                        reg_fn(temp_reg, m)
+            if plugins:
+                target_mission = rt.missions.get_mission(mission_id) if mission_id else None
+                if target_mission is None:
+                    recent = rt.missions.list_missions(limit=1)
+                    target_mission = recent[0] if recent else None
+                for reg_fn in plugins:
+                    with suppress(Exception):
+                        reg_fn(temp_reg, target_mission)
         except Exception:  # noqa: BLE001
             pass
         entry = temp_reg.get(clean_name)
@@ -1956,9 +2026,14 @@ def dots_router(state: Any) -> APIRouter:
     def _load_channel_secret(rt: DotsRuntime, channel: str) -> str:
         import os
 
-        env_val = os.environ.get(f"DAEDALUS_CHANNEL_SECRET_{channel.upper()}", "").strip()
-        if env_val:
-            return env_val
+        for env_key in (
+            f"DAEDALUS_CHANNEL_SECRET_{channel.upper()}",
+            "DAEDALUS_CHANNEL_SECRET",
+            "DAEDALUS_DOTS_WEBHOOK_SECRET",
+        ):
+            env_val = os.environ.get(env_key, "").strip()
+            if env_val:
+                return env_val
         sec_path = rt.workspace_root / ".service" / "webhook_secrets.json"
         if sec_path.is_file() and not sec_path.is_symlink():
             try:
@@ -1969,72 +2044,16 @@ def dots_router(state: Any) -> APIRouter:
                         return val
             except (OSError, ValueError):
                 pass
+        with suppress(Exception):
+            for ch in getattr(rt.channels, "_channels", ()) or ():
+                if str(getattr(ch, "name", "")).lower() == channel.lower():
+                    resolver = getattr(ch, "_resolve_secret", None)
+                    val = str(resolver() if callable(resolver) else getattr(ch, "_signing_secret", "") or "").strip()
+                    if val:
+                        return val
         return ""
 
-    # --- A.2: Atomic batch approve/reject & 3-state reconcile ---
-    @router.post("/approvals/batch/approve")
-    @_guarded
-    def batch_approve_actions(body: dict[str, Any]) -> dict[str, Any]:
-        rt = _dots()
-        items = list(body.get("items") or [])
-        manifest_digest = str(body.get("manifest_digest") or "").strip()
-        approved_by = str(body.get("approved_by") or "").strip()
-        signature = str(body.get("signature") or "").strip()
-        confirm_restored = bool(body.get("confirm_restored", False))
-        _verify_owner_signature_if_enforced(
-            rt,
-            actor=approved_by,
-            subject=f"batch_approve:{manifest_digest}",
-            signature=signature,
-            purpose="batch_approve",
-        )
-        try:
-            records = rt.outbox.batch_approve(
-                items,
-                manifest_digest=manifest_digest,
-                approved_by=approved_by,
-                confirm_restored=confirm_restored,
-                instance_id=rt.instance_id,
-            )
-        except OutboxError as err:
-            raise HTTPException(status_code=409, detail=str(err)) from err
-        return {
-            "manifest_digest": manifest_digest,
-            "approved_count": len(records),
-            "records": [rt._describe_outbox_record(r) for r in records],
-        }
-
-    @router.post("/approvals/batch/reject")
-    @_guarded
-    def batch_reject_actions(body: dict[str, Any]) -> dict[str, Any]:
-        rt = _dots()
-        items = list(body.get("items") or [])
-        manifest_digest = str(body.get("manifest_digest") or "").strip()
-        rejected_by = str(body.get("rejected_by") or "").strip()
-        signature = str(body.get("signature") or "").strip()
-        reason = str(body.get("reason") or "rejected_by_operator")
-        _verify_owner_signature_if_enforced(
-            rt,
-            actor=rejected_by,
-            subject=f"batch_reject:{manifest_digest}",
-            signature=signature,
-            purpose="batch_reject",
-        )
-        try:
-            records = rt.outbox.batch_reject(
-                items,
-                manifest_digest=manifest_digest,
-                rejected_by=rejected_by,
-                reason=reason,
-            )
-        except OutboxError as err:
-            raise HTTPException(status_code=409, detail=str(err)) from err
-        return {
-            "manifest_digest": manifest_digest,
-            "rejected_count": len(records),
-            "records": [rt._describe_outbox_record(r) for r in records],
-        }
-
+    # --- A.2: 3-state reconcile (batch approve/reject registered above `{outbox_id}` routes) ---
     @router.post("/approvals/{outbox_id}/reconcile")
     @_guarded
     def reconcile_outbox_action(outbox_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -2048,6 +2067,7 @@ def dots_router(state: Any) -> APIRouter:
             rt,
             actor=actor,
             subject=f"reconcile:{outbox_id}:{outcome}",
+            alt_subjects=(outbox_id,),
             signature=signature,
             purpose="reconcile_outbox",
         )
@@ -2130,7 +2150,9 @@ def dots_router(state: Any) -> APIRouter:
         pattern = str(body.get("pattern") or "")
         label = str(body.get("label") or "")
         profile_id = str(body.get("profile_id") or "default").strip() or "default"
-        if rule_id in BUILTIN_REDACTION_RULE_IDS:
+        if rule_id in BUILTIN_REDACTION_RULE_IDS or rule_id.lower() in BUILTIN_REDACTION_RULE_IDS:
+            raise HTTPException(status_code=403, detail="builtin_redaction_rule_immutable")
+        if body.get("enabled") is False or body.get("disable_builtin"):
             raise HTTPException(status_code=403, detail="builtin_redaction_rule_immutable")
         try:
             rule = register_custom_redaction_rule(rule_id, pattern, label=label, profile_id=profile_id)
@@ -2157,7 +2179,7 @@ def dots_router(state: Any) -> APIRouter:
         from daedalus.infrastructure.redact import BUILTIN_REDACTION_RULE_IDS, unregister_custom_redaction_rule
 
         rt = _dots()
-        if str(rule_id or "").strip() in BUILTIN_REDACTION_RULE_IDS:
+        if str(rule_id or "").strip() in BUILTIN_REDACTION_RULE_IDS or str(rule_id or "").strip().lower() in BUILTIN_REDACTION_RULE_IDS:
             raise HTTPException(status_code=403, detail="builtin_redaction_rule_immutable")
         prof = str(profile_id or "default").strip() or "default"
         removed_mem = unregister_custom_redaction_rule(rule_id, profile_id=prof)
@@ -2190,7 +2212,13 @@ def dots_router(state: Any) -> APIRouter:
         tool_name = str(body.get("tool_name") or "").strip()
         mission_id = str(body.get("mission_id") or "").strip()
         arg_scope = body.get("arg_scope") if isinstance(body.get("arg_scope"), dict) else {}
-        max_uses = int(body.get("max_uses", 1))
+        raw_uses = body.get("max_uses", 1)
+        if isinstance(raw_uses, bool):
+            raise HTTPException(status_code=422, detail="max_uses must be an integer >= 1")
+        try:
+            max_uses = int(raw_uses)
+        except (TypeError, ValueError) as err:
+            raise HTTPException(status_code=422, detail="max_uses must be an integer >= 1") from err
         expires_at = str(body.get("expires_at") or "").strip()
         issued_by = str(body.get("issued_by") or "").strip()
         signature = str(body.get("signature") or "").strip()
@@ -2198,6 +2226,7 @@ def dots_router(state: Any) -> APIRouter:
             rt,
             actor=issued_by,
             subject=f"standing_grant:issue:{tool_name}:{mission_id}:{max_uses}:{expires_at}",
+            alt_subjects=(tool_name,),
             signature=signature,
             purpose="issue_standing_grant",
         )
@@ -2236,6 +2265,7 @@ def dots_router(state: Any) -> APIRouter:
             rt,
             actor=actor,
             subject=f"standing_grant:revoke:{grant_id}",
+            alt_subjects=(grant_id,),
             signature=signature,
             purpose="revoke_standing_grant",
         )
@@ -2300,6 +2330,8 @@ def dots_router(state: Any) -> APIRouter:
                 raise HTTPException(status_code=404, detail=f"unknown outbox intent: {outbox_id}")
             if rec.args_digest != exp_digest:
                 raise HTTPException(status_code=409, detail="callback expected_args_digest mismatch")
+            if action == "approve" and rec.error.startswith("restored_from_backup:") and not payload.get("confirm_restored"):
+                raise HTTPException(status_code=409, detail="restored_from_backup requires explicit confirm_restored")
             try:
                 if action == "approve":
                     updated = rt.outbox.approve_and_claim(

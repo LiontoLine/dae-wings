@@ -460,6 +460,8 @@ def test_p2_req_11_snapshots_and_edit_diff_tamer(tmp_path: Path) -> None:
         if r.memory_key == "style.tone"
     ]
     assert len(active) == 1
+    audit_events = store.events_for("memory:topic:style.tone")
+    assert any(ev.event_type == "AuditNote" and ev.payload.get("kind") == "edit_diff_supersede_priors" for ev in audit_events)
 
 
 def test_p2_req_12_nebula2_and_2k_card(tmp_path: Path) -> None:
@@ -639,4 +641,356 @@ def test_http_routes_b1_b2_b4_and_appendix_a(tmp_path: Path, monkeypatch: pytest
     # Cleanup
     assert client.delete("/api/dots/security/redaction-rules/ticket_id").status_code == 200
     clear_custom_redaction_rules()
+
+
+def test_r3_fix_01_standing_grant_real_executor_consume_and_symlink_guard(tmp_path: Path) -> None:
+    from daedalus.harness.runtime import DotsRuntime, DotsRuntimeError
+    from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
+
+    store = _make_store(tmp_path)
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+    outbox = ToolOutbox(store, blobs)
+    gs = StandingGrantStore(store, signing_secret="s" * 64)
+    ev = StandingGrantEvaluator(gs)
+    policy = ActionPolicyEngine(standing_grants=ev)
+    reg = ToolRegistry()
+    invoked: list[dict] = []
+
+    def _handler(args: dict):
+        from daedalus.harness.contracts import ToolResult
+
+        invoked.append(dict(args))
+        return ToolResult(call_id="", tool_name="send_card", ok=True, output="sent")
+
+    spec = ToolSpec(name="send_card", description="send", risk_level=ActionRiskLevel.EXTERNAL_MUTATING)
+    reg.register(spec, _handler)
+    executor = ToolExecutor(reg, policy, outbox=outbox, blob_store=blobs)
+
+    future = (datetime.now(UTC) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    # StandingGrantError must also be catchable as ValueError
+    with pytest.raises(ValueError):
+        gs.issue(tool_name="safe_shell", risk_level=ActionRiskLevel.EXTERNAL_MUTATING, issued_by="owner", max_uses=1, expires_at=future)
+
+    grant = gs.issue(
+        tool_name="send_card",
+        risk_level=ActionRiskLevel.EXTERNAL_MUTATING,
+        issued_by="owner",
+        max_uses=1,
+        expires_at=future,
+        mission_id="m_sg",
+        arg_scope={"channel": ["team"]},
+    )
+    constraints = MissionConstraints(auto_approve_external_writes=False)
+
+    # Wrong mission does not match mission-scoped grant -> parks for approval
+    r_wrong = executor.execute(
+        ToolCall(call_id="c0", tool_name="send_card", arguments={"channel": "team"}),
+        constraints=constraints,
+        mission_id="m_other",
+        session_id="s0",
+        turn=1,
+    )
+    assert r_wrong.ok is False and r_wrong.extra.get("approval_required") is True
+    assert gs.get(grant.grant_id).used_count == 0  # type: ignore[union-attr]
+
+    # First matching execution consumes quota (0 -> 1, EXHAUSTED)
+    r1 = executor.execute(
+        ToolCall(call_id="c1", tool_name="send_card", arguments={"channel": "team"}),
+        constraints=constraints,
+        mission_id="m_sg",
+        session_id="s1",
+        turn=1,
+    )
+    assert r1.ok is True and len(invoked) == 1
+    after1 = gs.get(grant.grant_id)
+    assert after1 is not None and after1.used_count == 1 and after1.status is StandingGrantStatus.EXHAUSTED
+
+    # Second call sees exhausted grant -> requires approval, handler NOT invoked again
+    r2 = executor.execute(
+        ToolCall(call_id="c2", tool_name="send_card", arguments={"channel": "team"}),
+        constraints=constraints,
+        mission_id="m_sg",
+        session_id="s1",
+        turn=2,
+    )
+    assert r2.ok is False and r2.extra.get("approval_required") is True
+    assert len(invoked) == 1
+
+    # O1: Symlink standing_grant.key must fail closed on runtime init
+    sym_ws = tmp_path / "sym_ws"
+    (sym_ws / ".service").mkdir(parents=True)
+    target = tmp_path / "outside.key"
+    target.write_text("x" * 64, encoding="utf-8")
+    (sym_ws / ".service" / "standing_grant.key").symlink_to(target)
+    sym_store = EventStore(sym_ws / "daedalus.db")
+    with pytest.raises(DotsRuntimeError, match="symlink"):
+        DotsRuntime(store=sym_store, workspace_root=sym_ws, identity=OwnerRegistry.for_store(sym_store), model_factory=lambda: None)
+    sym_store.close()
+
+
+def test_r3_fix_02_streaming_redactor_ttft_and_midstream_steer(tmp_path: Path) -> None:
+    import http.server
+    import threading
+    import time
+
+    from daedalus.domain.fsm import RunState
+    from daedalus.harness.handoff import MissionManager
+    from daedalus.harness.loop import AgentLoop, LoopConfig
+    from daedalus.harness.tools.registry import ToolExecutor, ToolRegistry
+    from daedalus.model.base import Completion, Message
+    from daedalus.model.openai_compatible import OpenAICompatibleClient
+
+    # 1. Unclosed PEM with secret prefix must redact prefix AND PEM body
+    r_pem = StreamingRedactor(window_chars=64)
+    unclosed = "leak sk-abc1234567890xyz -----BEGIN RSA PRIVATE KEY-----\nMIIEsecretbody"
+    out_pem = r_pem.feed(unclosed) + r_pem.flush()
+    assert "sk-abc1234567890xyz" not in out_pem
+    assert "MIIEsecretbody" not in out_pem
+
+    # 2. Split secrets across 1..5 byte chunks with long prefix must never leak suffix
+    samples = [
+        "X" * 120 + " sk-abcdefghijklMNOPQRSTUVWXYZ end",
+        "X" * 120 + " dwdev_abcdefghijklMNOPQRSTUVWXYZ end",
+        "X" * 120 + " Bearer myLongBearerTokenValue987654 end",
+        "X" * 120 + " https://alice:s3cr3tp4ss@db.example.com/ok end",
+        "X" * 120 + " my_api_key=superSecretVal12345678\nnext",
+    ]
+    for sample in samples:
+        for step in (1, 2, 3, 5):
+            sr = StreamingRedactor(window_chars=64)
+            emitted = "".join(sr.feed(sample[i : i + step]) for i in range(0, len(sample), step)) + sr.flush()
+            for leaked in ("MNOPQRSTUVWXYZ", "TokenValue987654", "s3cr3tp4ss", "superSecretVal12345678"):
+                assert leaked not in emitted
+
+    # 3. Normal short chunk emits immediately (low TTFT)
+    sr_fast = StreamingRedactor(window_chars=256)
+    first = sr_fast.feed("Hello world! ")
+    assert first == "Hello world! "
+
+    # 4. Real local SSE server verifies TTFT < total duration & JSON fallback
+    class _SSEHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path.endswith("/json/chat/completions"):
+                payload = json.dumps({"choices": [{"message": {"content": "fallback text"}, "finish_reason": "stop"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for part in ("First chunk. ", "Second chunk. ", "Third chunk."):
+                frame = f'data: {json.dumps({"choices": [{"delta": {"content": part}}]})}\n\n'.encode()
+                self.wfile.write(frame)
+                self.wfile.flush()
+                time.sleep(0.06)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SSEHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        client = OpenAICompatibleClient(
+            base_url=f"http://127.0.0.1:{port}",
+            model="test-model",
+            api_key_resolver=lambda: "sk-livekey1234567890",
+        )
+        t0 = time.monotonic()
+        delta_times: list[float] = []
+        comp = client.complete_stream(
+            [Message(role="user", content="hi")],
+            on_delta=lambda _d: delta_times.append(time.monotonic() - t0),
+        )
+        total = time.monotonic() - t0
+        assert comp.text == "First chunk. Second chunk. Third chunk."
+        assert len(delta_times) >= 2 and delta_times[0] < total
+
+        fb_client = OpenAICompatibleClient(
+            base_url=f"http://127.0.0.1:{port}/json",
+            model="test-model",
+            api_key_resolver=lambda: "sk-livekey1234567890",
+        )
+        fb_deltas: list[str] = []
+        fb_comp = fb_client.complete_stream([Message(role="user", content="hi")], on_delta=fb_deltas.append)
+        assert fb_comp.text == "fallback text" and fb_deltas == ["fallback text"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 5. Mid-stream steer aborts stale turn with zero tool side effects
+    store = _make_store(tmp_path)
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+    missions = MissionManager(store, blobs)
+    m = missions.create_mission(objective="Stream steer test", constraints=MissionConstraints(allowed_tools=("side_tool",)))
+    reg = ToolRegistry()
+    side_calls: list[dict] = []
+
+    def _side_tool(args: dict):
+        from daedalus.harness.contracts import ToolResult
+
+        side_calls.append(dict(args))
+        return ToolResult(call_id="", tool_name="side_tool", ok=True, output="ran")
+
+    reg.register(ToolSpec(name="side_tool", description="s", risk_level=ActionRiskLevel.REVERSIBLE_LOCAL), _side_tool)
+    executor = ToolExecutor(reg, ActionPolicyEngine(), outbox=ToolOutbox(store, blobs), blob_store=blobs)
+
+    class _SteerableStreamModel:
+        name = "fake"
+        model = "fake-stream"
+        calls = 0
+
+        def complete(self, messages, **kwargs):
+            return self.complete_stream(messages, **kwargs)
+
+        def complete_stream(self, messages, *, on_delta=None, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                if on_delta:
+                    on_delta('{"action":"tool_calls",')
+                missions.steer_mission(m.mission_id, actor="owner", instruction="Stop calling tools and answer directly.")
+                if on_delta:
+                    on_delta('"tool_calls":[{"tool_name":"side_tool","arguments":{}}]}')
+                return Completion(text='{"action":"tool_calls","tool_calls":[{"tool_name":"side_tool","arguments":{}}]}')
+            ans = '{"action":"final","thought":"steered","answer":"stopped cleanly"}'
+            if on_delta:
+                on_delta(ans)
+            return Completion(text=ans)
+
+    res = AgentLoop(model=_SteerableStreamModel(), executor=executor, missions=missions, config=LoopConfig(max_turns=4)).run_mission_session(m.mission_id)
+    assert res.status is RunState.COMPLETED
+    assert res.answer == "stopped cleanly"
+    assert len(side_calls) == 0
+    assert store.verify_sequences() == []
+
+
+def test_r3_fix_03_04_05_06_07_08_09_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    import subprocess
+
+    from fastapi.testclient import TestClient
+
+    from daedalus.config import load_settings
+    from daedalus.domain.identity import Role
+    from daedalus.harness.handoff import MissionManager
+    from daedalus.service.app import create_app
+
+    # R3-FIX-04: LinuxSecretServiceStore mocked on non-Linux host passes secret strictly over stdin
+    calls: list[tuple[list[str], bytes | None]] = []
+
+    def _fake_run(cmd, *, input=None, **kwargs):
+        calls.append((list(cmd), input))
+        if "lookup" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"top-secret-val\n", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/secret-tool" if name == "secret-tool" else None)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    lin = get_credential_store("dae-wings", profile_id="work", platform_name="linux")
+    assert lin.supported is True
+    lin.put("acc1", "top-secret-val")
+    assert calls and calls[0][1] == b"top-secret-val"
+    assert all("top-secret-val" not in arg for arg in calls[0][0])
+    assert lin.get("acc1") == "top-secret-val"
+
+    # Invalid IANA timezone rejected with ValueError
+    with pytest.raises(ValueError, match="timezone"):
+        QuietHoursPolicy(enabled=True, timezone="Invalid/Not_A_Zone")
+
+    # R3-FIX-05: Polynomial ReDoS rejected, benign fixed/optional patterns accepted, 16KB < 250ms
+    for bad in (r"a+a+a+b", r"\w+\w+!", r".*.*x", r"([a-zA-Z]+)*$"):
+        with pytest.raises(ValueError):
+            validate_custom_redaction_pattern(bad)
+    for good in (r"(?:[A-Z]{2,4}-)?[0-9]{6}", r"([0-9]{3}-){2}[0-9]{4}"):
+        assert validate_custom_redaction_pattern(good) is not None
+
+    # R3-FIX-06: NaN timestamp rejected with CallbackAuthError
+    store = _make_store(tmp_path)
+    with pytest.raises(CallbackAuthError):
+        verify_callback_request(secret="sec", timestamp="nan", nonce="n1", signature="sha256=00", raw_body=b"{}", store=store)
+
+    # R3-FIX-07: extract_recipe_from_trace detects session taint & outbox tools
+    blobs = ContentAddressedBlobStore(tmp_path / "blobs")
+    missions = MissionManager(store, blobs)
+    m_taint = missions.create_mission(objective="tainted trace")
+    sess, _bundle = missions.start_session(m_taint.mission_id)
+    missions.latch_session_taint(sess.session_id)
+    outbox = ToolOutbox(store, blobs)
+    outbox.prepare(
+        ToolCall(call_id="c1", tool_name="mail_send", arguments={"to": "x@y.com"}),
+        ToolSpec(name="mail_send", description="m", risk_level=ActionRiskLevel.EXTERNAL_MUTATING),
+        mission_id=m_taint.mission_id,
+        session_id=sess.session_id,
+        turn=1,
+        tainted_context=True,
+        require_approval=True,
+    )
+    tr = extract_recipe_from_trace(store, m_taint.mission_id)
+    assert tr["tainted_source"] is True and tr["taint_warning"]
+    assert any(s["tool_hint"] == "mail_send" for s in tr["recipe"]["steps"])
+
+    # R3-FIX-08: Nebula 2.0 includes non-global clean scopes & strips privacy paths across ALL card fields
+    mem = PersonalMemoryStore(store)
+    mem.remember(
+        layer=MemoryLayer.SEMANTIC,
+        scope="mission:m_custom",
+        memory_key="path.note",
+        content="Saved at /Users/alice/private/secret_plan.md and C:\\Users\\bob\\vault.txt",
+        source_ref="/Users/alice/private/source.md",
+        actor="owner",
+    )
+    dossiers = build_living_dossiers(mem, include_tainted=False)
+    assert any(d["topic_key"] == "path.note" for d in dossiers)
+    card = build_sanitized_card_data(mem, title="Nebula /Users/alice/Desktop/notes.md")
+    card_json = json.dumps(card, ensure_ascii=False)
+    assert "/Users/alice" not in card_json
+    assert "C:\\Users\\bob" not in card_json
+    assert "secret_plan.md" not in card_json
+
+    # R3-FIX-03: Batch approve on PAUSED mission + enforced OwnerRegistry signature via HTTP
+    ws = tmp_path / "http_ws"
+    ws.mkdir()
+    monkeypatch.setenv("DAEDALUS_OWNER_TEST_SECRET", "owner-hmac-secret-123456")
+    settings = load_settings(workspace_root=str(ws), host="127.0.0.1", port=18909)
+    app = create_app(settings)
+    rt = app.state.daedalus.dots
+    rt.identity.enroll("alice", role=Role.OWNER, secret_env="DAEDALUS_OWNER_TEST_SECRET")
+    m_http = rt.create_mission(objective="paused batch test")
+    s_http, _b_http = rt.missions.start_session(m_http.mission_id)
+    rt.missions.pause_mission(m_http.mission_id, actor="owner", reason="awaiting_approval")
+    po = rt.outbox.prepare(
+        ToolCall(call_id="cb1", tool_name="mail_send", arguments={"to": "u@example.com"}),
+        ToolSpec(name="mail_send", description="mail", risk_level=ActionRiskLevel.EXTERNAL_MUTATING),
+        mission_id=m_http.mission_id,
+        session_id=s_http.session_id,
+        turn=1,
+        tainted_context=False,
+        require_approval=True,
+    )
+    batch_items = [{"outbox_id": po.record.outbox_id, "expected_args_digest": po.record.args_digest}]
+    manifest = compute_batch_manifest_digest(batch_items)
+    sig = rt.identity.sign("alice", manifest)
+    client = TestClient(app)
+
+    r_nosig = client.post(
+        "/api/dots/approvals/batch/approve",
+        json={"items": batch_items, "manifest_digest": manifest, "approved_by": "alice"},
+    )
+    assert r_nosig.status_code == 403
+
+    r_ok = client.post(
+        "/api/dots/approvals/batch/approve",
+        json={"items": batch_items, "manifest_digest": manifest, "approved_by": "alice", "signature": sig},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["approved_count"] == 1
+
 

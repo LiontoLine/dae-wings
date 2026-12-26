@@ -36,6 +36,8 @@ def compute_batch_manifest_digest(items: Sequence[Mapping[str, Any]]) -> str:
     seen: set[str] = set()
     normalized_raw: list[tuple[str, str]] = []
     for item in items:
+        if not isinstance(item, Mapping):
+            raise OutboxError("batch item must be a mapping")
         oid = str(item.get("outbox_id") or "").strip()
         exp_digest = str(item.get("expected_args_digest") or "").strip()
         if not oid:
@@ -439,8 +441,8 @@ class ToolOutbox:
                 continue
             payload = ev.payload
             kind = str(payload.get("kind") or "")
-            if kind == "outbox_approval_released":
-                # Only care about starts AFTER the most recent release
+            if kind in {"outbox_approval_released", "outbox_reconciled"}:
+                # Only care about starts AFTER the most recent release or REAPPROVE reconciliation
                 return False
             if kind == "outbox_execution_started":
                 started_appr = str(payload.get("approval_id") or "")
@@ -624,12 +626,13 @@ class ToolOutbox:
                     raise OutboxError(f"outbox intent {oid} args_digest mismatch")
                 if rec.error.startswith("restored_from_backup:") and not confirm_restored:
                     raise OutboxError(f"outbox intent {oid} was restored from backup; confirm_restored=True required")
-                self._assert_mission_session_executable_in_conn(
-                    connection,
-                    mission_id=rec.mission_id,
-                    session_id="",
-                    require_running_mission=False,
-                )
+                if rec.mission_id:
+                    m_row = connection.execute(
+                        "SELECT status FROM missions WHERE mission_id = ?",
+                        (rec.mission_id,),
+                    ).fetchone()
+                    if m_row is not None and str(m_row["status"] or "") in {"CANCELLED", "COMPLETED", "FAILED"}:
+                        raise OutboxError(f"mission {rec.mission_id} is {m_row['status']}, refusing batch approval")
                 validated.append((rec, exp_digest))
             for rec, _exp_digest in validated:
                 approval_id = new_id("appr")
@@ -733,16 +736,17 @@ class ToolOutbox:
                 raise OutboxError(f"unknown outbox intent: {outbox_id}")
             rec = OutboxRecord.from_row(row)
             is_unknown_failed = rec.status is OutboxStatus.FAILED and str(rec.error or "").startswith("outcome_unknown:")
+            is_restored_failed = rec.status is OutboxStatus.FAILED and str(rec.error or "").startswith("restored_from_backup:")
             is_pending = rec.status is OutboxStatus.PENDING
-            if not (is_unknown_failed or is_pending):
+            if not (is_unknown_failed or is_restored_failed or is_pending):
                 raise OutboxError(f"outbox intent {outbox_id} is {rec.status.value} (error={rec.error[:40]!r}); cannot reconcile")
             if rec.error.startswith("restored_from_backup:") and norm_outcome in {"EXECUTED", "REAPPROVE"} and not confirm_restored:
                 raise OutboxError("confirm_restored=True required to reconcile restored backup action")
 
             if norm_outcome == "EXECUTED":
                 connection.execute(
-                    "UPDATE tool_outbox SET status = ?, error = ?, executed_at = ?, updated_at = ? WHERE outbox_id = ?",
-                    (OutboxStatus.EXECUTED.value, safe_note, now, now, outbox_id),
+                    "UPDATE tool_outbox SET status = ?, error = '', executed_at = ?, updated_at = ? WHERE outbox_id = ?",
+                    (OutboxStatus.EXECUTED.value, now, now, outbox_id),
                 )
             elif norm_outcome == "FAILED":
                 err_msg = f"reconciled_failed: {safe_note}" if safe_note else "reconciled_failed"

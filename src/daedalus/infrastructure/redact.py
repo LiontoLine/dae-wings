@@ -244,18 +244,18 @@ def is_symbolic_secret_reference(text: str, match: re.Match[str]) -> bool:
     return False
 
 
-def redact_text(text: str) -> str:
+def redact_text(text: str, *, profile_id: str | None = None) -> str:
     """Scrub value-shaped secrets from arbitrary text."""
     result = text
     objects = list(json_objects(text))
     if objects:
         parts, offset = [], 0
         for start, end, value in objects:
-            parts.append(redact_text(text[offset:start]))
+            parts.append(redact_text(text[offset:start], profile_id=profile_id))
             scrubbed = redact(value)
             parts.append(text[start:end] if scrubbed == value else json.dumps(scrubbed, ensure_ascii=False))
             offset = end
-        parts.append(redact_text(text[offset:]))
+        parts.append(redact_text(text[offset:], profile_id=profile_id))
         return "".join(parts)
     for name, pattern in _PATTERNS:
         if name == "url_credentials":
@@ -278,7 +278,7 @@ def redact_text(text: str) -> str:
         for secret in sorted(dynamic_secrets, key=len, reverse=True):
             if secret in result:
                 result = result.replace(secret, REDACTED)
-    custom_compiled = _snapshot_custom_patterns()
+    custom_compiled = _snapshot_custom_patterns(profile_id=profile_id)
     for compiled in custom_compiled:
         result = compiled.sub(REDACTED, result)
     return result
@@ -287,38 +287,73 @@ def redact_text(text: str) -> str:
 BUILTIN_REDACTION_RULE_IDS: frozenset[str] = frozenset(name for name, _ in _PATTERNS)
 
 
-def _snapshot_custom_patterns() -> tuple[re.Pattern[str], ...]:
+def _snapshot_custom_patterns(*, profile_id: str | None = None) -> tuple[re.Pattern[str], ...]:
     with _CUSTOM_RULES_LOCK:
-        return tuple(entry["compiled"] for entry in _CUSTOM_RULES.values())
+        if profile_id is None:
+            return tuple(entry["compiled"] for entry in _CUSTOM_RULES.values())
+        clean_prof = str(profile_id or "default").strip() or "default"
+        return tuple(
+            entry["compiled"]
+            for (prof, _rid), entry in _CUSTOM_RULES.items()
+            if prof == clean_prof or prof == "default"
+        )
 
 
-def _is_unbounded_or_variable_repeat(op: Any, av: Any) -> bool:
+def _node_char_class(op: Any, av: Any) -> set[str]:
+    if op is _re_parser.LITERAL:
+        return {chr(av)}
+    if op is _re_parser.IN:
+        chars: set[str] = set()
+        for sub_op, sub_av in av:
+            if sub_op is _re_parser.LITERAL:
+                chars.add(chr(sub_av))
+            elif sub_op is _re_parser.RANGE:
+                lo, hi = sub_av
+                if hi - lo <= 64:
+                    chars.update(chr(c) for c in range(lo, hi + 1))
+                else:
+                    return {"*"}
+            else:
+                return {"*"}
+        return chars or {"*"}
+    if op is _re_parser.SUBPATTERN:
+        return _branch_first_class(av[3])
     if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _re_parser.POSSESSIVE_REPEAT):
-        min_c, max_c, _ = av
-        if max_c is _re_parser.MAXREPEAT:
-            return True
-        if int(max_c) > 256:
-            return True
-        return int(max_c) > int(min_c) and int(max_c) >= 2
-    return False
+        return _branch_first_class(av[2])
+    return {"*"}
+
+
+def _classes_overlap(s1: set[str], s2: set[str]) -> bool:
+    return not s1 or not s2 or ("*" in s1) or ("*" in s2) or bool(s1 & s2)
 
 
 def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
-    """Inspect parsed regex AST for catastrophic backtracking (including `?` optional quantifiers)."""
+    """Inspect parsed regex AST for exponential and polynomial ReDoS backtracking."""
+    prev_unbounded_class: set[str] | None = None
     for op, av in parsed:
         if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _re_parser.POSSESSIVE_REPEAT):
             min_c, max_c, sub = av
             if max_c is not _re_parser.MAXREPEAT and int(max_c) > 1000:
                 return f"quantifier upper bound {max_c} exceeds safe limit"
-            is_variable = max_c is _re_parser.MAXREPEAT or int(max_c) > int(min_c)
-            # Treat `?` (min=0, max=1) inside a repeat loop as contributing quantifier nesting risk.
-            is_optional_or_multi = is_variable or (int(max_c) > 1)
-            next_depth = repeat_depth + (1 if is_optional_or_multi else 0)
-            if repeat_depth >= 1 and is_variable and int(min_c) == 0 and max_c == 1:
-                # e.g. `(a?)+` or `(x+a?)+` — optional inside outer repeat
-                return "nested optional quantifier inside repetition"
-            if repeat_depth >= 1 and is_optional_or_multi:
+            is_unbounded = max_c is _re_parser.MAXREPEAT
+            is_variable = is_unbounded or int(max_c) > int(min_c)
+            is_optional_only = (not is_unbounded) and int(min_c) == 0 and int(max_c) == 1
+            is_multi_repeat = is_unbounded or (int(max_c) > 1 and (is_variable or int(max_c) > 32))
+
+            if repeat_depth >= 1 and is_variable:
+                if is_optional_only:
+                    return "nested optional quantifier inside repetition (ReDoS risk)"
                 return "nested quantifier detected (ReDoS risk)"
+
+            if is_unbounded or (is_variable and (int(max_c) - int(min_c)) >= 16):
+                cur_class = _branch_first_class(sub)
+                if prev_unbounded_class is not None and _classes_overlap(prev_unbounded_class, cur_class):
+                    return "adjacent overlapping unbounded quantifiers (polynomial ReDoS risk)"
+                prev_unbounded_class = cur_class
+            else:
+                prev_unbounded_class = None
+
+            next_depth = repeat_depth + (1 if is_multi_repeat else 0)
             nested_err = _ast_has_redos_risk(sub, repeat_depth=next_depth)
             if nested_err:
                 return nested_err
@@ -329,12 +364,14 @@ def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
             nested_err = _ast_has_redos_risk(sub, repeat_depth=repeat_depth)
             if nested_err:
                 return nested_err
+            prev_unbounded_class = None
         elif op is _re_parser.BRANCH:
             _none, branches = av
             for branch in branches:
                 nested_err = _ast_has_redos_risk(branch, repeat_depth=repeat_depth)
                 if nested_err:
                     return nested_err
+            prev_unbounded_class = None
         elif op is _re_parser.GROUPREF and repeat_depth >= 1:
             return "backreference inside repetition (ReDoS risk)"
         elif op in (_re_parser.ASSERT, _re_parser.ASSERT_NOT):
@@ -342,6 +379,9 @@ def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
             nested_err = _ast_has_redos_risk(sub, repeat_depth=repeat_depth)
             if nested_err:
                 return nested_err
+            prev_unbounded_class = None
+        else:
+            prev_unbounded_class = None
     return None
 
 
@@ -414,12 +454,6 @@ def validate_custom_redaction_pattern(pattern: str) -> re.Pattern[str]:
         raise ValueError("custom redaction pattern must be non-empty")
     if len(raw) > MAX_CUSTOM_PATTERN_LEN:
         raise ValueError(f"custom redaction pattern exceeds {MAX_CUSTOM_PATTERN_LEN} characters")
-    if re.search(r"(\([^()]*[+*?][^()]*\)|\[[^\]]+\])[+*{?]", raw):
-        # Catch common nested constructs quickly before full AST inspection
-        if re.search(r"\([^()]*([+*]|\{\d+,?\d*\})[^()]*\)\s*([+*?]|\{\d+,?\d*\})", raw):
-            raise ValueError("custom redaction pattern rejected: nested quantifier (ReDoS risk)")
-        if re.search(r"\([^()]*\?[^()]*\)\s*([+*]|\{\d+,?\d*\})", raw):
-            raise ValueError("custom redaction pattern rejected: optional quantifier inside repetition (ReDoS risk)")
     try:
         parsed = _re_parser.parse(raw)
     except re.error as err:
@@ -435,17 +469,17 @@ def validate_custom_redaction_pattern(pattern: str) -> re.Pattern[str]:
         raise ValueError("custom redaction pattern must not match the empty string")
 
     probes = (
-        "a" * 28 + "!",
-        "a" * 28 + "b",
-        "0" * 28 + "X",
-        "ab" * 16 + "!",
-        "x-" * 16 + "Z",
-        " " * 28 + "!",
+        "a" * 32 + "!",
+        "a" * 2048 + "!",
+        "0" * 2048 + "X",
+        "ab" * 1024 + "!",
+        "x-" * 1024 + "Z",
+        " " * 2048 + "!",
     )
     for sample in probes:
         t0 = time.monotonic()
         compiled.search(sample)
-        if time.monotonic() - t0 > _REDOS_PROBE_MAX_SEC:
+        if time.monotonic() - t0 > 0.03:
             raise ValueError("custom redaction pattern rejected: exceeded ReDoS timing probe")
     return compiled
 
@@ -462,7 +496,7 @@ def register_custom_redaction_rule(
     clean_profile = str(profile_id or "default").strip() or "default"
     if not clean_id:
         raise ValueError("rule_id is required")
-    if clean_id in BUILTIN_REDACTION_RULE_IDS:
+    if clean_id in BUILTIN_REDACTION_RULE_IDS or clean_id.lower() in BUILTIN_REDACTION_RULE_IDS:
         raise ValueError("builtin_redaction_rule_immutable")
     compiled = validate_custom_redaction_pattern(pattern)
     entry = {
@@ -488,7 +522,7 @@ def unregister_custom_redaction_rule(rule_id: str, *, profile_id: str = "default
     """Remove a custom redaction rule. Built-in rules are strictly immutable and rejected."""
     clean_id = str(rule_id or "").strip()
     clean_profile = str(profile_id or "default").strip() or "default"
-    if clean_id in BUILTIN_REDACTION_RULE_IDS:
+    if clean_id in BUILTIN_REDACTION_RULE_IDS or clean_id.lower() in BUILTIN_REDACTION_RULE_IDS:
         raise ValueError("builtin_redaction_rule_immutable")
     with _CUSTOM_RULES_LOCK:
         return _CUSTOM_RULES.pop((clean_profile, clean_id), None) is not None
@@ -533,76 +567,231 @@ _PEM_END_MARKER = "PRIVATE KEY-----"
 _PEM_BLOCK_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 
+_STREAM_FIXED_PREFIXES: tuple[str, ...] = (
+    "dwdev_",
+    "sk-",
+    "sk-ant-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "ASIA",
+    "xoxb-",
+    "xoxa-",
+    "xoxp-",
+    "xoxr-",
+    "xoxs-",
+    "AIza",
+    "eyJ",
+)
+_STREAM_LOWER_KEYWORDS: tuple[str, ...] = (
+    "bearer",
+    "api",
+    "access",
+    "secret",
+    "private",
+    "signing",
+    "encryption",
+    "token",
+    "password",
+    "passwd",
+    "credential",
+)
+_STREAM_URL_SCHEMES: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "ftp://",
+    "ftps://",
+    "smtp://",
+    "smtps://",
+    "imap://",
+    "imaps://",
+    "postgres://",
+    "postgresql://",
+    "mysql://",
+    "redis://",
+    "mongodb://",
+    "amqp://",
+    "ws://",
+    "wss://",
+    "ssh://",
+    "sftp://",
+    "ldap://",
+    "ldaps://",
+)
+_STREAM_BEARER_TAIL_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])bearer(?:\s+[A-Za-z0-9._\-]*)?$")
+_STREAM_KV_TAIL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+[_-])*"
+    r"(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
+    r"signing[ _-]?key|encryption[ _-]?key|secret|token|password|passwd|credential)"
+    r"(?:\s*[:=：]\s*(?:[\"'][^\r\n\"']*|[^\s\"',;()\[\]{}]*)?)?$"
+)
+_STREAM_URL_TAIL_RE = re.compile(r"[a-z][a-z0-9+.\-]*:(?:/(?:/[^\s@\"'<>]*)?)?$", re.IGNORECASE)
+_STREAM_WORD_TAIL_RE = re.compile(r"[A-Za-z0-9_\-]+$")
+
 
 class StreamingRedactor:
-    """Chunk-safe sliding-window secret redactor for SSE/streaming model output.
+    """Chunk-safe prefix-aware secret redactor for SSE/streaming model output.
 
-    Holds back potential cross-chunk secret prefixes (and latches open PEM private-key
-    blocks until their closing marker or flush) so split secrets never emit in plaintext.
+    - Never mutates the trailing buffer with prematurely redacted placeholders while a
+      secret may still be growing across chunks (prevents split-token suffix leaks).
+    - Emits provably safe normal text immediately so streaming TTFT stays low, while
+      holding back potential secret prefixes, open PEM blocks, and dynamic/custom matches.
     """
 
     def __init__(self, *, window_chars: int = 256) -> None:
         self._window_chars = max(64, int(window_chars))
         self._buffer = ""
         self._in_pem_block = False
+        self._prev_emitted_alnum = False
 
     def _effective_window(self) -> int:
         dyn = registered_secret_values()
         longest_dyn = max((len(s) for s in dyn), default=0)
         return max(self._window_chars, longest_dyn + 16)
 
+    def _redact_segment(self, segment: str) -> str:
+        if not segment:
+            return ""
+        if self._prev_emitted_alnum and segment[0] in {"_", "-"}:
+            redacted = redact_text("x" + segment)
+            out = redacted[1:] if redacted.startswith("x") else redacted
+        else:
+            out = redact_text(segment)
+        if out:
+            self._prev_emitted_alnum = out[-1].isalnum() or out[-1] == "_"
+        return out
+
+    def _tail_safe_cut(self, text: str) -> int:
+        """Compute the largest prefix length of `text` that cannot split or prematurely emit a secret."""
+        n = len(text)
+        safe_cut = n
+
+        # 1. Partial or unclosed `-----BEGIN` PEM header.
+        partial_pem = _partial_marker_pos(text, _PEM_OPEN_PREFIX)
+        if partial_pem is not None:
+            safe_cut = min(safe_cut, partial_pem)
+        open_begin = text.rfind(_PEM_OPEN_PREFIX)
+        if open_begin != -1 and _PEM_END_RE.search(text, open_begin) is None:
+            safe_cut = min(safe_cut, open_begin)
+
+        # 2. Custom redaction rules may match arbitrary shapes -> hold full window.
+        custom_pats = _snapshot_custom_patterns()
+        if custom_pats:
+            win = self._effective_window()
+            safe_cut = min(safe_cut, max(0, n - win))
+            for pat in custom_pats:
+                for m in pat.finditer(text):
+                    if m.end() >= n or (m.start() < safe_cut < m.end()):
+                        safe_cut = min(safe_cut, m.start())
+
+        # 3. Dynamic registered secrets: hold any trailing proper prefix or spanning occurrence.
+        for sec in registered_secret_values():
+            if not sec:
+                continue
+            p_idx = _partial_marker_pos(text, sec)
+            if p_idx is not None:
+                safe_cut = min(safe_cut, p_idx)
+            start_pos = 0
+            while True:
+                found = text.find(sec, start_pos)
+                if found == -1:
+                    break
+                end_pos = found + len(sec)
+                if end_pos >= n or (found < safe_cut < end_pos):
+                    safe_cut = min(safe_cut, found)
+                start_pos = found + 1
+
+        # 4. Built-in regex patterns: never cut inside or emit a still-growing tail match.
+        for _name, pat in _PATTERNS:
+            for m in pat.finditer(text):
+                if m.end() >= n or (m.start() < safe_cut < m.end()):
+                    safe_cut = min(safe_cut, m.start())
+
+        # 5. Unfinished secret prefixes at the tail (before minimum regex length is reached).
+        m_bearer = _STREAM_BEARER_TAIL_RE.search(text)
+        if m_bearer is not None:
+            safe_cut = min(safe_cut, m_bearer.start())
+
+        m_kv = _STREAM_KV_TAIL_RE.search(text)
+        if m_kv is not None:
+            safe_cut = min(safe_cut, m_kv.start())
+
+        m_url = _STREAM_URL_TAIL_RE.search(text)
+        if m_url is not None:
+            safe_cut = min(safe_cut, m_url.start())
+
+        m_word = _STREAM_WORD_TAIL_RE.search(text)
+        if m_word is not None:
+            word = m_word.group(0)
+            word_lower = word.lower()
+            hold_word = False
+            for pref in _STREAM_FIXED_PREFIXES:
+                if pref.startswith(word) or word.startswith(pref):
+                    hold_word = True
+                    break
+            if not hold_word:
+                for kw in _STREAM_LOWER_KEYWORDS:
+                    if kw.startswith(word_lower) or kw in word_lower:
+                        hold_word = True
+                        break
+            if not hold_word:
+                for scheme in _STREAM_URL_SCHEMES:
+                    if scheme.startswith(word_lower):
+                        hold_word = True
+                        break
+            if not hold_word and (word.endswith(("_", "-")) or "_" in word or "-" in word):
+                # Could be compound key_value prefix like `my_api`, `my_key`, or `sk-`
+                tail_seg = word_lower.rsplit("_", 1)[-1].rsplit("-", 1)[-1]
+                if not tail_seg or any(kw.startswith(tail_seg) for kw in (*_STREAM_LOWER_KEYWORDS, "key")):
+                    hold_word = True
+            if hold_word:
+                safe_cut = min(safe_cut, m_word.start())
+
+        return max(0, safe_cut)
+
     def feed(self, chunk: str) -> str:
         """Accept a streaming text chunk and return only the safely-redacted prefix."""
         if not chunk:
             return ""
         self._buffer += str(chunk)
+        emitted_parts: list[str] = []
 
         if self._in_pem_block:
             end_match = _PEM_END_RE.search(self._buffer)
             if end_match is None:
                 return ""
             self._in_pem_block = False
-            # Redact the complete PEM block now that its closing line arrived.
-            self._buffer = redact_text(self._buffer)
+            emitted_parts.append(self._redact_segment(self._buffer[: end_match.end()]))
+            self._buffer = self._buffer[end_match.end() :]
 
-        pem_start = _PEM_BLOCK_RE.search(self._buffer)
-        if pem_start is not None:
+        # Flush any complete PEM blocks first, and latch on any open PEM block.
+        while True:
+            pem_start = _PEM_BLOCK_RE.search(self._buffer)
+            if pem_start is None:
+                break
             end_match = _PEM_END_RE.search(self._buffer, pem_start.end())
             if end_match is None:
                 safe_prefix = self._buffer[: pem_start.start()]
                 self._buffer = self._buffer[pem_start.start() :]
                 self._in_pem_block = True
-                return redact_text(safe_prefix) if safe_prefix else ""
+                if safe_prefix:
+                    emitted_parts.append(self._redact_segment(safe_prefix))
+                return "".join(emitted_parts)
+            emitted_parts.append(self._redact_segment(self._buffer[: end_match.end()]))
+            self._buffer = self._buffer[end_match.end() :]
 
-        # Check for partial `-----BEGIN` marker at the tail of the buffer.
-        partial_pem_idx = self._partial_marker_index(self._buffer, _PEM_OPEN_PREFIX)
-        win = self._effective_window()
-        safe_cut = min(partial_pem_idx, max(0, len(self._buffer) - win)) if partial_pem_idx is not None else max(0, len(self._buffer) - win)
+        if not self._buffer:
+            return "".join(emitted_parts)
 
-        if safe_cut <= 0:
-            return ""
-
-        # Scrub the full buffer first so secrets straddling the cut boundary are already masked.
-        scrubbed = redact_text(self._buffer)
-        if len(scrubbed) <= win:
-            self._buffer = scrubbed
-            return ""
-        emit_len = max(0, len(scrubbed) - win)
-        if partial_pem_idx is not None:
-            recheck = _partial_marker_pos(scrubbed, _PEM_OPEN_PREFIX)
-            if recheck is not None:
-                emit_len = min(emit_len, recheck)
-        # Avoid splitting an inserted REDACTED marker or open PEM block across emit boundary.
-        pem_after = _PEM_BLOCK_RE.search(scrubbed)
-        if pem_after is not None and _PEM_END_RE.search(scrubbed, pem_after.end()) is None:
-            emit_len = min(emit_len, pem_after.start())
-            self._in_pem_block = True
-        if emit_len <= 0:
-            self._buffer = scrubbed
-            return ""
-        out = scrubbed[:emit_len]
-        self._buffer = scrubbed[emit_len:]
-        return out
+        safe_cut = self._tail_safe_cut(self._buffer)
+        if safe_cut > 0:
+            emitted_parts.append(self._redact_segment(self._buffer[:safe_cut]))
+            self._buffer = self._buffer[safe_cut:]
+        return "".join(emitted_parts)
 
     def flush(self) -> str:
         """Flush and fully redact any remaining buffered text at end of stream."""
@@ -610,10 +799,16 @@ class StreamingRedactor:
         self._buffer = ""
         self._in_pem_block = False
         if not remaining:
+            self._prev_emitted_alnum = False
             return ""
-        if _PEM_BLOCK_RE.search(remaining) is not None and _PEM_END_RE.search(remaining) is None:
-            return _PEM_BLOCK_RE.sub(REDACTED, remaining[: remaining.find("-----BEGIN")] + REDACTED)
-        return redact_text(remaining)
+        pem_match = _PEM_BLOCK_RE.search(remaining)
+        if pem_match is not None and _PEM_END_RE.search(remaining, pem_match.end()) is None:
+            prefix_redacted = self._redact_segment(remaining[: pem_match.start()])
+            self._prev_emitted_alnum = False
+            return prefix_redacted + REDACTED
+        out = self._redact_segment(remaining)
+        self._prev_emitted_alnum = False
+        return out
 
     @staticmethod
     def _partial_marker_index(text: str, marker: str) -> int | None:

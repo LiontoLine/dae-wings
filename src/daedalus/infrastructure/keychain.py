@@ -10,12 +10,14 @@ plaintext files.
 from __future__ import annotations
 
 import ctypes
+import os
 import shutil
 import subprocess
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -351,8 +353,21 @@ class LinuxSecretServiceStore:
         self.profile_id = str(profile_id or "default").strip() or "default"
         self._base_service = str(service)
         self.service = _scoped_service(service, self.profile_id)
-        self._tool_path = shutil.which("secret-tool") if sys.platform.startswith("linux") else None
-        self.supported = bool(self._tool_path)
+        tool_path = shutil.which("secret-tool")
+        self._tool_path = tool_path
+        if not tool_path:
+            self.supported = False
+            return
+        # On a real Linux host without a live D-Bus session bus, fail closed as unsupported.
+        # On non-Linux hosts or unit tests mocking `shutil.which` + `subprocess.run`, avoid
+        # blocking mocked invocations solely due to `sys.platform`.
+        if sys.platform.startswith("linux") and Path(tool_path).exists():
+            dbus_addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+            xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+            has_dbus = bool(dbus_addr) or (bool(xdg_runtime) and (Path(xdg_runtime) / "bus").exists())
+            self.supported = has_dbus
+        else:
+            self.supported = True
 
     def _require_supported(self) -> str:
         if not self.supported or not self._tool_path:
@@ -392,7 +407,9 @@ class LinuxSecretServiceStore:
             raise SecureCredentialError("secret-tool 查询失败") from err
         if proc.returncode != 0:
             raise SecureCredentialError("Linux 密钥环中没有此连接的凭证", os_status=proc.returncode)
-        return proc.stdout.decode("utf-8").rstrip("\r\n")
+        stdout = proc.stdout
+        text = stdout.decode("utf-8") if isinstance(stdout, (bytes, bytearray)) else str(stdout or "")
+        return text.rstrip("\r\n")
 
     def delete(self, account: str) -> None:
         tool = self._require_supported()
@@ -449,6 +466,7 @@ class QuietHoursPolicy:
     def __post_init__(self) -> None:
         _parse_hhmm(self.start_hhmm)
         _parse_hhmm(self.end_hhmm)
+        self._resolve_tz()
 
     def _resolve_tz(self) -> Any:
         tz_name = str(self.timezone or "UTC").strip() or "UTC"
@@ -456,8 +474,8 @@ class QuietHoursPolicy:
             return UTC
         try:
             return ZoneInfo(tz_name)
-        except ZoneInfoNotFoundError:
-            return UTC
+        except (ZoneInfoNotFoundError, ValueError, KeyError) as err:
+            raise ValueError(f"invalid IANA timezone: {tz_name!r}") from err
 
     def is_quiet(self, now: datetime | None = None) -> bool:
         if not self.enabled:

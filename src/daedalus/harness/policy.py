@@ -35,6 +35,7 @@ class PolicyDecision:
     risk_level: ActionRiskLevel
     tainted_context: bool
     requires_outbox: bool
+    matched_grant_id: str = ""
 
     @property
     def allowed(self) -> bool:
@@ -45,13 +46,16 @@ class PolicyDecision:
         return self.verdict is PolicyVerdict.REQUIRE_APPROVAL
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "verdict": self.verdict.value,
             "reason": self.reason,
             "risk_level": self.risk_level.value,
             "tainted_context": self.tainted_context,
             "requires_outbox": self.requires_outbox,
         }
+        if self.matched_grant_id:
+            out["matched_grant_id"] = self.matched_grant_id
+        return out
 
 
 def wrap_tainted_output(source: str, content: str) -> str:
@@ -216,6 +220,7 @@ class ActionPolicyEngine:
                         risk_level=risk,
                         tainted_context=False,
                         requires_outbox=True,
+                        matched_grant_id=matched_grant.grant_id,
                     )
             return PolicyDecision(
                 verdict=PolicyVerdict.REQUIRE_APPROVAL,

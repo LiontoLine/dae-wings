@@ -39,7 +39,7 @@ _VALID_EFFORTS = frozenset({"low", "medium", "high"})
 _VALID_CAPS = frozenset({"files_read", "files_write", "files_delete", "memory", "web", "shell", "code", "mcp"})
 
 
-class RecipeError(DaedalusError):
+class RecipeError(DaedalusError, ValueError):
     code = "recipe_error"
 
 
@@ -502,23 +502,36 @@ def run_workflow_recipe(
         wait=wait,
         actor=f"recipe:{recipe.recipe_id}",
     )
-    if (
-        wait
-        and isinstance(chat_res, dict)
-        and str(chat_res.get("status") or "").upper() in {"COMPLETED", "VERIFIED", "OK", ""}
-        and not chat_res.get("error")
-    ):
-        from daedalus.domain.canonical import digest_of
+    if wait and isinstance(chat_res, dict) and not chat_res.get("error"):
+        res_obj = chat_res.get("result") if isinstance(chat_res.get("result"), dict) else chat_res
+        delivery_obj = chat_res.get("delivery") if isinstance(chat_res.get("delivery"), dict) else {}
+        run_status = str(res_obj.get("status") or "").upper()
+        delivery_grade = str(delivery_obj.get("grade") or "").upper()
+        is_verified_run = run_status in {"COMPLETED", "VERIFIED", "OK"} and delivery_grade not in {
+            "FAILED",
+            "UNVERIFIED",
+            "BLOCKED",
+        }
+        if is_verified_run:
+            from daedalus.domain.canonical import digest_of
 
-        summary_text = str(chat_res.get("final_answer") or chat_res.get("summary") or recipe.name)[:500]
-        with suppress(Exception):
-            RecipeBaselineLedger(runtime.store).record_verified(
-                recipe.recipe_id,
-                mission_id=target_mid,
-                output_digest=digest_of({"recipe_id": recipe.recipe_id, "summary": summary_text}),
-                summary=summary_text,
-                period_key=local_date,
-            )
+            summary_text = str(
+                res_obj.get("answer")
+                or chat_res.get("final_answer")
+                or chat_res.get("summary")
+                or recipe.name
+            )[:600]
+            artifacts = list(res_obj.get("artifacts_written") or [])
+            with suppress(Exception):
+                RecipeBaselineLedger(runtime.store).record_verified(
+                    recipe.recipe_id,
+                    mission_id=target_mid,
+                    output_digest=digest_of(
+                        {"recipe_id": recipe.recipe_id, "summary": summary_text, "artifacts": artifacts}
+                    ),
+                    summary=summary_text,
+                    period_key=local_date,
+                )
     return {
         "recipe": recipe.to_dict(),
         "mission_id": target_mid,
@@ -741,21 +754,86 @@ def extract_recipe_from_trace(
     name: str = "",
     recipe_id: str = "",
 ) -> dict[str, Any]:
-    """Distill a draft WorkflowRecipe from recorded mission events, flagging tainted traces."""
+    """Distill a draft WorkflowRecipe from recorded mission/session/outbox events, flagging tainted traces."""
     import re
 
     from daedalus.domain.ids import new_id
     from daedalus.infrastructure.redact import redact_text
 
     clean_mid = str(mission_id or "").strip()
-    events = store.events_for(f"mission:{clean_mid}") if clean_mid else []
+    seen_event_ids: set[str] = set()
+    events: list[Any] = []
     tainted_source = False
     observed_tools: list[str] = []
+
+    def _add_events(evs: Any) -> None:
+        for ev in evs:
+            eid = str(getattr(ev, "event_id", "") or id(ev))
+            if eid not in seen_event_ids:
+                seen_event_ids.add(eid)
+                events.append(ev)
+
+    if clean_mid:
+        _add_events(store.events_for(f"mission:{clean_mid}"))
+        session_ids: list[str] = []
+        with suppress(Exception):
+            s_rows = store.connection.execute(
+                "SELECT session_id, tainted FROM sessions WHERE mission_id = ? ORDER BY created_at ASC",
+                (clean_mid,),
+            ).fetchall()
+            for s_row in s_rows:
+                sid = str(s_row[0] or "").strip()
+                if s_row[1]:
+                    tainted_source = True
+                if sid:
+                    session_ids.append(sid)
+                    _add_events(store.events_for(f"session:{sid}"))
+        with suppress(Exception):
+            o_rows = store.connection.execute(
+                "SELECT outbox_id, tool_name, tainted_context FROM tool_outbox WHERE mission_id = ? ORDER BY created_at ASC",
+                (clean_mid,),
+            ).fetchall()
+            for o_row in o_rows:
+                oid = str(o_row[0] or "").strip()
+                otool = str(o_row[1] or "").strip()
+                if o_row[2]:
+                    tainted_source = True
+                if otool and otool not in observed_tools:
+                    observed_tools.append(otool)
+                if oid:
+                    _add_events(store.events_for(f"outbox:{oid}"))
+        # Also scan events tied via execution_id (mission_id or session_ids)
+        exec_ids = [clean_mid, *session_ids]
+        with suppress(Exception):
+            placeholders = ",".join("?" for _ in exec_ids)
+            e_rows = store.connection.execute(
+                f"SELECT event_id, event_type, payload FROM events WHERE execution_id IN ({placeholders}) ORDER BY rowid ASC",
+                exec_ids,
+            ).fetchall()
+            for e_row in e_rows:
+                eid = str(e_row[0] or "")
+                if eid in seen_event_ids:
+                    continue
+                seen_event_ids.add(eid)
+                try:
+                    pl = json.loads(str(e_row[2] or "{}"))
+                except ValueError:
+                    pl = {}
+                events.append(type("_Ev", (), {"event_id": eid, "event_type": str(e_row[1] or ""), "payload": pl})())
+
     for ev in events:
-        payload = ev.payload if isinstance(ev.payload, dict) else {}
-        if payload.get("tainted") or payload.get("tainted_context") or payload.get("session_tainted"):
+        ev_type = str(getattr(ev, "event_type", "") or "")
+        payload = ev.payload if isinstance(getattr(ev, "payload", None), dict) else {}
+        kind = str(payload.get("kind") or "")
+        if (
+            payload.get("tainted")
+            or payload.get("tainted_context")
+            or payload.get("session_tainted")
+            or "taint" in ev_type.lower()
+            or "taint" in kind.lower()
+        ):
             tainted_source = True
-        if str(ev.event_type) in {"ToolActionIntentRecorded", "ToolActionExecuted", "ToolCalled"}:
+        if ev_type in {"ToolActionIntentRecorded", "ToolActionExecuted", "ToolCalled", "tool_called", "tool_call_completed"}:
             tname = str(payload.get("tool_name") or "").strip()
             if tname and tname not in observed_tools:
                 observed_tools.append(tname)
@@ -914,11 +992,11 @@ def _strip_capsule_recipe_dict(raw: dict[str, Any]) -> dict[str, Any]:
             return [_clean(x) for x in val]
         if isinstance(val, str):
             s = redact_text(val)
-            # Strip absolute POSIX / Windows user home paths for capsule portability & privacy.
+            # Strip absolute POSIX / Windows user & private paths for capsule portability & privacy.
             import re
 
-            s = re.sub(r"/(?:Users|home)/[^/\s\"']+", "<HOME>", s)
-            s = re.sub(r"[A-Za-z]:\\Users\\[^\\\s\"']+", "<HOME>", s)
+            s = re.sub(r"/(?:Users|home|root|private/var|var/folders)/[^\s\"'<>]+", "<HOME>", s)
+            s = re.sub(r"[A-Za-z]:[\\/]Users[\\/][^\s\"'<>]+", "<HOME>", s)
             return s
         return val
 
@@ -951,18 +1029,19 @@ def export_recipe_capsule(
     """Export a zero-secret, digest-bound recipe capsule (`schema_version == '1.0'`)."""
     from daedalus.domain.canonical import digest_of
     from daedalus.domain.ids import new_id, utc_now
-    from daedalus.security.outbound import assert_outbound_clean
+    from daedalus.security.outbound import SecretInPayload, assert_outbound_clean
 
     raw_dict = recipe.to_dict() if hasattr(recipe, "to_dict") else dict(recipe)
+    raw_meta = dict(metadata or {})
     secret_values = [str(s) for s in (extra_secrets or ()) if s and len(str(s).strip()) >= 6]
-    # Fail-closed check: refuse exporting if any explicit secret value appears inside recipe fields.
-    serialized_raw = json.dumps(raw_dict, ensure_ascii=False)
+    # Fail-closed check: refuse exporting if any explicit secret value appears inside recipe or metadata fields.
+    serialized_raw = json.dumps({"recipe": raw_dict, "metadata": raw_meta}, ensure_ascii=False)
     for sec in secret_values:
         if sec in serialized_raw:
             raise RecipeError("capsule export refused: secret value detected in recipe")
 
     clean_recipe = _strip_capsule_recipe_dict(raw_dict)
-    clean_meta = _strip_capsule_recipe_dict(dict(metadata or {}))
+    clean_meta = _strip_capsule_recipe_dict(raw_meta)
     bad_key = _scan_forbidden_capsule_keys(clean_recipe) or _scan_forbidden_capsule_keys(clean_meta)
     if bad_key:
         raise RecipeError(f"capsule export refused: forbidden key {bad_key!r}")
@@ -974,7 +1053,10 @@ def export_recipe_capsule(
         "recipe": clean_recipe,
         "metadata": clean_meta,
     }
-    assert_outbound_clean(json.dumps(capsule_base, ensure_ascii=False), where="recipe_capsule_export")
+    try:
+        assert_outbound_clean(json.dumps(capsule_base, ensure_ascii=False), where="recipe_capsule_export")
+    except SecretInPayload as err:
+        raise RecipeError(f"capsule export refused: {err}") from err
     capsule_base["sha256_digest"] = digest_of(_capsule_digest_payload(capsule_base))
     return capsule_base
 
@@ -982,7 +1064,7 @@ def export_recipe_capsule(
 def import_recipe_capsule(capsule: Any, *, catalog: RecipeCatalog | None = None) -> WorkflowRecipe:
     """Validate and import a zero-secret recipe capsule; always imported unscheduled."""
     from daedalus.domain.canonical import digest_of
-    from daedalus.security.outbound import assert_outbound_clean
+    from daedalus.security.outbound import SecretInPayload, assert_outbound_clean
 
     if not isinstance(capsule, dict):
         raise RecipeError("capsule must be a JSON object")
@@ -1000,7 +1082,10 @@ def import_recipe_capsule(capsule: Any, *, catalog: RecipeCatalog | None = None)
     expected_digest = digest_of(_capsule_digest_payload(capsule))
     if str(capsule.get("sha256_digest") or "") != expected_digest:
         raise RecipeError("capsule sha256_digest mismatch")
-    assert_outbound_clean(json.dumps(capsule, ensure_ascii=False), where="recipe_capsule_import")
+    try:
+        assert_outbound_clean(json.dumps(capsule, ensure_ascii=False), where="recipe_capsule_import")
+    except SecretInPayload as err:
+        raise RecipeError(f"capsule rejected: {err}") from err
 
     raw_recipe = dict(capsule["recipe"]) if isinstance(capsule.get("recipe"), dict) else {}
     raw_recipe["schedule_kind"] = ""

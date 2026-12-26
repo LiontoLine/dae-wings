@@ -649,6 +649,19 @@ class EditDiffTamer:
                             "UPDATE memories SET superseded_by = ?, updated_at = ? WHERE memory_id = ?",
                             (new_rec.memory_id, now, extra_id),
                         )
+                    self.store.append_in_transaction(
+                        aggregate_id=f"memory:topic:{topic_key}",
+                        execution_id=candidate_id,
+                        event_type="AuditNote",
+                        actor=clean_actor,
+                        payload={
+                            "kind": "edit_diff_supersede_priors",
+                            "candidate_id": candidate_id,
+                            "topic_key": topic_key,
+                            "new_memory_id": new_rec.memory_id,
+                            "superseded_memory_ids": extra_ids,
+                        },
+                    )
         else:
             outcome = self.memory_store.propose_preference(
                 memory_key=topic_key,
@@ -664,6 +677,18 @@ class EditDiffTamer:
                 connection.execute(
                     "UPDATE memories SET verified = 1, updated_at = ? WHERE memory_id = ?",
                     (now, outcome.record.memory_id),
+                )
+                self.store.append_in_transaction(
+                    aggregate_id=f"memory:topic:{topic_key}",
+                    execution_id=candidate_id,
+                    event_type="AuditNote",
+                    actor=clean_actor,
+                    payload={
+                        "kind": "edit_diff_confirmed_preference",
+                        "candidate_id": candidate_id,
+                        "topic_key": topic_key,
+                        "memory_id": outcome.record.memory_id,
+                    },
                 )
             refreshed = self.memory_store.get_memory(outcome.record.memory_id)
             new_rec = refreshed or outcome.record

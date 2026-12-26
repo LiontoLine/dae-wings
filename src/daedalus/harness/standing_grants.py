@@ -46,7 +46,7 @@ FORBIDDEN_GRANT_TOOLS: frozenset[str] = frozenset(
 )
 
 
-class StandingGrantError(DaedalusError):
+class StandingGrantError(DaedalusError, ValueError):
     code = "standing_grant_error"
 
 
@@ -247,7 +247,12 @@ class StandingGrantStore:
         clean_issuer = str(issued_by or "").strip()
         if not clean_issuer:
             raise StandingGrantError("issued_by is required")
-        uses = int(max_uses)
+        if isinstance(max_uses, bool):
+            raise StandingGrantError("max_uses must be an integer >= 1")
+        try:
+            uses = int(max_uses)
+        except (TypeError, ValueError) as err:
+            raise StandingGrantError("max_uses must be an integer >= 1") from err
         if uses < 1:
             raise StandingGrantError("max_uses must be >= 1")
         exp_dt = _parse_iso_utc(expires_at)

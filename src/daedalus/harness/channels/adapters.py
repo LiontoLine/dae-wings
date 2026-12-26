@@ -14,6 +14,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import smtplib
 import sqlite3
 import ssl
@@ -32,7 +33,7 @@ from daedalus.harness.channels.base import DeliveryReceipt, NotificationMessage
 from daedalus.harness.channels.macos_notify import MacOSNotifyChannel
 from daedalus.harness.channels.webhook import _open_no_redirect
 from daedalus.infrastructure.keychain import QuietHoursPolicy
-from daedalus.infrastructure.redact import redact, redact_text
+from daedalus.infrastructure.redact import REDACTED, redact, redact_text
 from daedalus.infrastructure.store.event_store import EventStore
 from daedalus.security.egress import check_egress
 
@@ -79,6 +80,8 @@ def verify_callback_request(
         ts_val = float(clean_ts)
     except ValueError as err:
         raise CallbackAuthError("invalid callback timestamp") from err
+    if not math.isfinite(ts_val):
+        raise CallbackAuthError("invalid callback timestamp")
     current_ts = float(now_ts) if now_ts is not None else time.time()
     effective_skew = min(max(1, int(max_skew_sec)), 300)
     if abs(current_ts - ts_val) > effective_skew:
@@ -220,6 +223,19 @@ class _HttpCardChannelBase:
     def _post_url(self) -> str:
         return self.webhook_url
 
+    def _scrub_detail(self, text: str) -> str:
+        out = str(text or "")
+        sec = getattr(self, "_signing_secret", "")
+        if sec:
+            out = out.replace(sec, REDACTED)
+        if "?" in self.webhook_url:
+            base, query = self.webhook_url.split("?", 1)
+            if query:
+                out = out.replace(query, REDACTED)
+            if self.webhook_url in out:
+                out = out.replace(self.webhook_url, f"{base}?{REDACTED}")
+        return redact_text(out)
+
     def send(self, message: NotificationMessage) -> DeliveryReceipt:
         safe = message.sanitized()
         if not self.enabled or not self.webhook_url:
@@ -252,7 +268,7 @@ class _HttpCardChannelBase:
             return DeliveryReceipt(
                 channel_name=self.name,
                 ok=False,
-                detail=f"{self.name} blocked by egress policy: {egress.reason}",
+                detail=self._scrub_detail(f"{self.name} blocked by egress policy: {egress.reason}"),
                 notification_id=safe.notification_id,
             )
         body = json.dumps(self._build_payload(safe), ensure_ascii=False).encode("utf-8")
@@ -271,7 +287,7 @@ class _HttpCardChannelBase:
             return DeliveryReceipt(
                 channel_name=self.name,
                 ok=False,
-                detail=f"{self.name} delivery failed: {redact_text(str(err))}",
+                detail=self._scrub_detail(f"{self.name} delivery failed: {err}"),
                 latency_ms=int((time.monotonic() - started) * 1000),
                 notification_id=safe.notification_id,
             )
@@ -443,8 +459,9 @@ class SmtpEmailChannel:
                 notification_id=safe.notification_id,
             )
         # Validate target host via egress guard before opening socket.
+        host_for_url = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
         egress = check_egress(
-            f"https://{self.host}:{self.port}/",
+            f"https://{host_for_url}:{self.port}/",
             method="GET",
             allowed_domains=self.allowed_domains,
             allow_loopback=self.allow_loopback,
@@ -478,10 +495,13 @@ class SmtpEmailChannel:
                         smtp.login(self.username, self._password)
                     smtp.send_message(msg)
         except (OSError, smtplib.SMTPException, ssl.SSLError) as err:
+            detail_raw = str(err)
+            if self._password:
+                detail_raw = detail_raw.replace(self._password, REDACTED)
             return DeliveryReceipt(
                 channel_name=self.name,
                 ok=False,
-                detail=f"smtp delivery failed: {redact_text(str(err))}",
+                detail=f"smtp delivery failed: {redact_text(detail_raw)}",
                 latency_ms=int((time.monotonic() - started) * 1000),
                 notification_id=safe.notification_id,
             )
