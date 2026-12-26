@@ -384,6 +384,7 @@ class LinuxSecretServiceStore:
                 [tool, "store", f"--label={label}", "service", self.service, "account", account],
                 input=payload,
                 text=True,
+                encoding="utf-8",
                 capture_output=True,
                 timeout=10.0,
                 check=False,
@@ -399,6 +400,7 @@ class LinuxSecretServiceStore:
             proc = subprocess.run(
                 [tool, "lookup", "service", self.service, "account", account],
                 text=True,
+                encoding="utf-8",
                 capture_output=True,
                 timeout=10.0,
                 check=False,
@@ -417,6 +419,7 @@ class LinuxSecretServiceStore:
             proc = subprocess.run(
                 [tool, "clear", "service", self.service, "account", account],
                 text=True,
+                encoding="utf-8",
                 capture_output=True,
                 timeout=10.0,
                 check=False,

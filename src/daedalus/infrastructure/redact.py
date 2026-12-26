@@ -162,9 +162,9 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             # hard-coded credential. Requiring a complete bare value prevents
             # matching just `self._peek` in `token = self._peek()`.
             r"(?:[\"'][^\r\n\"']{8,}[\"']|"
-            r"[^\s\"',;()\[\]{}]{8,}(?=$|[\s\"',;]))"
+            r"[^\s\"',;()\[\]{}]{8,}(?=$|[\s\"',;)\]}]))"
             r"(?:[ \t]+(?:or|and)[ \t]+(?:[\"'][^\r\n\"']{8,}[\"']|"
-            r"[^\s\"',;()\[\]{}]{8,}(?=$|[\s\"',;])))*"
+            r"[^\s\"',;()\[\]{}]{8,}(?=$|[\s\"',;)\]}])))*"
         ),
     ),
     (
@@ -737,6 +737,9 @@ def _extract_ast_literal_prefixes(parsed: Any) -> list[str]:
         elif op == _re_parser.AT:
             continue
         elif op == _re_parser.SUBPATTERN and not chars:
+            if av[1] or av[2]:
+                # Scoped inline flags like `(?i:...)` or `(?-i:...)` cannot rely on top-level `pat.flags`.
+                return []
             return _extract_ast_literal_prefixes(av[3])
         elif op == _re_parser.BRANCH and not chars:
             prefixes: list[str] = []
@@ -940,14 +943,21 @@ class StreamingRedactor:
         if m_word is not None:
             word = m_word.group(0)
             word_lower = word.lower()
+            hyphen_tail = word.rsplit("-", 1)[-1] if "-" in word else word
             hold_word = False
             for pref in _STREAM_FIXED_PREFIXES:
-                if pref.startswith(word) or word.startswith(pref):
+                if (
+                    pref.startswith(word)
+                    or word.startswith(pref)
+                    or pref.startswith(hyphen_tail)
+                    or hyphen_tail.startswith(pref)
+                    or pref in word
+                ):
                     hold_word = True
                     break
             if not hold_word:
                 for kw in _STREAM_LOWER_KEYWORDS:
-                    if kw.startswith(word_lower) or kw in word_lower:
+                    if kw.startswith(word_lower) or word_lower.endswith(kw):
                         hold_word = True
                         break
             if not hold_word:
@@ -958,7 +968,7 @@ class StreamingRedactor:
             if not hold_word and (word.endswith(("_", "-")) or "_" in word or "-" in word):
                 # Could be compound key_value prefix like `my_api`, `my_key`, or `sk-`
                 tail_seg = word_lower.rsplit("_", 1)[-1].rsplit("-", 1)[-1]
-                if not tail_seg or any(kw.startswith(tail_seg) for kw in (*_STREAM_LOWER_KEYWORDS, "key")):
+                if not tail_seg or any(kw.startswith(tail_seg) or tail_seg.endswith(kw) for kw in (*_STREAM_LOWER_KEYWORDS, "key")):
                     hold_word = True
             if hold_word:
                 safe_cut = min(safe_cut, m_word.start())

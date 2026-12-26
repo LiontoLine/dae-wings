@@ -1257,6 +1257,37 @@ def test_r6_fix_01_to_03_b1_and_nb_r6_1(tmp_path: Path) -> None:
     finally:
         clear_custom_redaction_rules()
 
+    # R7-FIX-01 (B-R7-1): scoped inline flag `(?i:...)` custom rules never leak in 1-byte streaming
+    clear_custom_redaction_rules()
+    try:
+        for idx, (pat, sample, needle) in enumerate(
+            [
+                (r"(?i:PROJ)-[0-9]{4}", "pre proj-4321 post", "proj-4321"),
+                (r"(?i:PROJ|DEPT)-[0-9]{4}", "pre dept-8765 post", "dept-8765"),
+                (r"(?i:KEY)\s+[0-9]{4}", "pre key 3333 post", "key 3333"),
+            ]
+        ):
+            register_custom_redaction_rule(f"scoped_ci_{idx}", pat)
+            sr_ci = StreamingRedactor()
+            out_ci = "".join(sr_ci.feed(ch) for ch in sample) + sr_ci.flush()
+            assert needle not in out_ci.lower()
+            clear_custom_redaction_rules()
+    finally:
+        clear_custom_redaction_rules()
+
+    # R7-FIX-02: StreamingRedactor emits safe `token1`/`token-1` immediately & redacts hyphen-prefixed + parenthesized secrets
+    sr_ttft = StreamingRedactor()
+    assert sr_ttft.feed("token1") == "token1"
+    assert sr_ttft.feed("-next ") == "-next "
+    sr_hyp = StreamingRedactor()
+    out_hyp = sr_hyp.feed("foo-sk-1234") + sr_hyp.feed("567890abcdef end") + sr_hyp.flush()
+    assert "567890abcdef" not in out_hyp
+    for paren_sample in ("(api_key=my_super_secret_12345)", "{password=my_super_secret_12345}", "[token=my_super_secret_12345]"):
+        sr_p = StreamingRedactor()
+        out_p = "".join(sr_p.feed(ch) for ch in paren_sample) + sr_p.flush()
+        assert "my_super_secret_12345" not in out_p
+
+
 
 
 
