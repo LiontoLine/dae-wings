@@ -71,7 +71,7 @@ from daedalus.harness.workspace import LocalDirWorkspace, SnapshotRecord, worksp
 from daedalus.infrastructure.blob_store import ContentAddressedBlobStore, validate_storage_path
 from daedalus.infrastructure.fs_atomic import atomic_bytes
 from daedalus.infrastructure.redact import redact_text
-from daedalus.model.base import Completion, Message, ModelClient, TokenBudget, model_deadline, model_dispatch_guard
+from daedalus.model.base import Completion, Message, ModelClient, TokenBudget, is_complete_tool_json, model_deadline, model_dispatch_guard
 from daedalus.security.boundary import ALWAYS_DENIED_PATHS
 from daedalus.security.outbound import SecretInPayload, assert_outbound_clean, scan_text
 
@@ -318,6 +318,8 @@ def _extract_progress_patch(raw: Any) -> dict[str, tuple[str, ...]] | None:
 def parse_model_turn(raw_text: str, *, turn: int) -> ParsedTurn:
     """Parse and validate one structured JSON turn from the untrusted model plane."""
     cleaned = _strip_json_fences(raw_text)
+    if not is_complete_tool_json(cleaned):
+        raise LoopProtocolError("model output is not a single complete JSON object without duplicate keys")
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError as error:
@@ -1040,12 +1042,43 @@ class AgentLoop:
                         externally_stopped = True
                         break
                     try:
-                        candidate_completion = active_model.complete(
-                            call_messages,
-                            temperature=self.config.temperature,
-                            max_tokens=active_max_tokens,
-                            response_format_json=True,
-                        )
+                        stream_fn = getattr(active_model, "complete_stream", None)
+                        if callable(stream_fn):
+                            _cur_model_name = getattr(active_model, "model", "")
+                            _cur_turn = turn
+
+                            def _on_stream_delta(delta_piece: str, _m: str = _cur_model_name, _t: int = _cur_turn) -> None:
+                                if not delta_piece:
+                                    return
+                                s_flag, _s_stat, _s_reason = _check_external_stop()
+                                if s_flag:
+                                    raise ModelResponseIncomplete(
+                                        "stream stopped by external cancel/steer",
+                                        finish_reason="cancelled",
+                                        model=_m,
+                                    )
+                                self._emit(
+                                    "model_delta",
+                                    mission_id=mission_id,
+                                    session_id=session.session_id,
+                                    turn=_t,
+                                    delta=delta_piece,
+                                )
+
+                            candidate_completion = stream_fn(
+                                call_messages,
+                                temperature=self.config.temperature,
+                                max_tokens=active_max_tokens,
+                                response_format_json=True,
+                                on_delta=_on_stream_delta,
+                            )
+                        else:
+                            candidate_completion = active_model.complete(
+                                call_messages,
+                                temperature=self.config.temperature,
+                                max_tokens=active_max_tokens,
+                                response_format_json=True,
+                            )
                         stopped_after, ext_status_after, ext_reason_after = _check_external_stop()
                         if stopped_after:
                             # Always account for real model tokens already spent before stopping!
@@ -1369,6 +1402,7 @@ class AgentLoop:
                                 call,
                                 active_constraints,
                                 session_tainted=session_tainted,
+                                mission_id=mission_id,
                             )
                             sub_needs_approval = sub_dec.verdict is PolicyVerdict.REQUIRE_APPROVAL and sub_dec.requires_approval
                         if not sub_needs_approval:

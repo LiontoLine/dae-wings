@@ -35,7 +35,7 @@ def test_v7_database_migrates_losslessly_to_v8_with_all_dots_tables(tmp_path: Pa
         raw.close()
     with EventStore(db_path) as migrated:
         version = int(migrated.connection.execute("PRAGMA user_version").fetchone()[0])
-        assert version == SCHEMA_VERSION == 9
+        assert version == SCHEMA_VERSION == 10
         assert migrated.verify_sequences() == []
         events = migrated.events_for("run_legacy_1")
         assert len(events) == 1 and events[0].event_type == "RunCreated"

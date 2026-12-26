@@ -145,6 +145,89 @@ export function createApiClient(fetchImpl = null) {
         body: JSON.stringify(payload),
       }),
     getModelStatus: () => call("/api/model"),
+
+    // Phase 2: 8 previously hidden backend endpoints (P2-REQ-02)
+    cancelMission: (missionId) =>
+      call(`/api/dots/missions/${encodeURIComponent(missionId)}/cancel`, {
+        method: "POST",
+        body: JSON.stringify({ actor: "operator", reason: "cancelled_from_console" }),
+      }),
+    recoverMission: (missionId) =>
+      call(`/api/dots/missions/${encodeURIComponent(missionId)}/recover`, {
+        method: "POST",
+        body: JSON.stringify({ actor: "operator" }),
+      }),
+    resumeMission: (missionId) =>
+      call(`/api/dots/missions/${encodeURIComponent(missionId)}/resume`, {
+        method: "POST",
+        body: JSON.stringify({ actor: "operator" }),
+      }),
+    getTriggerRuns: () => call("/api/dots/triggers/runs"),
+    rotateMobileDevice: (deviceId) =>
+      call(`/api/dots/mobile/devices/${encodeURIComponent(deviceId)}/rotate`, {
+        method: "POST",
+      }),
+    recallMemories: (query = "") =>
+      call(`/api/dots/memories/recall?query=${encodeURIComponent(query)}`),
+    getDigest: () => call("/api/dots/digest"),
+    getWorkBrief: () => call("/api/dots/work-brief"),
+
+    // Phase 2: Batch approvals & 3-state reconcile (P2-REQ-03)
+    batchApprove: (payload) =>
+      call("/api/dots/approvals/batch/approve", { method: "POST", body: JSON.stringify(payload) }),
+    batchReject: (payload) =>
+      call("/api/dots/approvals/batch/reject", { method: "POST", body: JSON.stringify(payload) }),
+    reconcileOutbox: (outboxId, payload) =>
+      call(`/api/dots/approvals/${encodeURIComponent(outboxId)}/reconcile`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    // Phase 2: Quiet Hours & Custom Redaction Rules (P2-REQ-04 / P2-REQ-05)
+    getQuietHours: (profileId = "default") =>
+      call(`/api/dots/security/quiet-hours?profile_id=${encodeURIComponent(profileId)}`),
+    putQuietHours: (payload) =>
+      call("/api/dots/security/quiet-hours", { method: "PUT", body: JSON.stringify(payload) }),
+    listRedactionRules: (profileId = "default") =>
+      call(`/api/dots/security/redaction-rules?profile_id=${encodeURIComponent(profileId)}`),
+    createRedactionRule: (payload) =>
+      call("/api/dots/security/redaction-rules", { method: "POST", body: JSON.stringify(payload) }),
+    deleteRedactionRule: (ruleId, profileId = "default") =>
+      call(
+        `/api/dots/security/redaction-rules/${encodeURIComponent(ruleId)}?profile_id=${encodeURIComponent(profileId)}`,
+        { method: "DELETE" }
+      ),
+
+    // Phase 2: Standing Grants (P2-REQ-06)
+    listStandingGrants: () => call("/api/dots/trust/grants"),
+    issueStandingGrant: (payload) =>
+      call("/api/dots/trust/grants", { method: "POST", body: JSON.stringify(payload) }),
+    revokeStandingGrant: (grantId, payload) =>
+      call(`/api/dots/trust/grants/${encodeURIComponent(grantId)}/revoke`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    // Phase 2: Channels & Recipes Studio (P2-REQ-08 / P2-REQ-10 / P2-REQ-13)
+    getChannelLogs: (channel = "", limit = 50) =>
+      call(`/api/dots/channels/logs?channel=${encodeURIComponent(channel)}&limit=${encodeURIComponent(limit)}`),
+    createRecipeFromTrace: (payload) =>
+      call("/api/dots/recipes/from-trace", { method: "POST", body: JSON.stringify(payload) }),
+    getRecipeBaseline: (recipeId) =>
+      call(`/api/dots/recipes/${encodeURIComponent(recipeId)}/baseline`),
+    exportRecipeCapsule: (recipeId) =>
+      call(`/api/dots/recipes/${encodeURIComponent(recipeId)}/capsule`),
+    importRecipeCapsule: (payload) =>
+      call("/api/dots/recipes/capsules/import", { method: "POST", body: JSON.stringify(payload) }),
+
+    // Phase 2: Edit-Diff Tamer & Nebula 2.0 (P2-REQ-11 / P2-REQ-12)
+    listEditDiffs: () => call("/api/dots/memory/edit-diffs"),
+    getNebulaDossiers: () => call("/api/dots/memories/nebula/dossiers"),
+    getNebulaConflicts: () => call("/api/dots/memories/nebula/conflicts"),
+    getNebulaTimeline: (days = 30) =>
+      call(`/api/dots/memories/nebula/timeline?days=${encodeURIComponent(days)}`),
+    getNebulaCardData: (width = 2048, height = 1152) =>
+      call(`/api/dots/memories/nebula/card-data?width=${encodeURIComponent(width)}&height=${encodeURIComponent(height)}`),
   };
 }
 

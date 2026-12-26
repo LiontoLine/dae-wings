@@ -511,6 +511,14 @@ class DotsRuntime:
         )
         self.outbox = ToolOutbox(store, self.blob_store)
         self._reconciled_on_ownership = False
+        from daedalus.harness.standing_grants import StandingGrantEvaluator, StandingGrantStore
+        from daedalus.infrastructure.store.schema import ensure_v10_schema_complete
+
+        ensure_v10_schema_complete(store.connection)
+        self._standing_grant_secret = self._load_or_create_standing_grant_secret()
+        self.standing_grants = StandingGrantStore(store, signing_secret=lambda: self._standing_grant_secret)
+        self.standing_grant_evaluator = StandingGrantEvaluator(self.standing_grants)
+        self._reload_custom_redaction_rules()
         self.missions = MissionManager(store, self.blob_store, outbox=self.outbox)
         if vector_index is not None or memory_encoder is not None:
             vec_enabled = True
@@ -1373,6 +1381,46 @@ class DotsRuntime:
         latest = sessions[-1]
         return bool(latest.tainted and mission.taint_cleared_at_session != latest.session_id)
 
+    def _load_or_create_standing_grant_secret(self) -> str:
+        """Persist a 256-bit local signing key under `.service/standing_grant.key` (0o600)."""
+        import secrets as _secrets
+
+        key_path = self.workspace_root / ".service" / "standing_grant.key"
+        key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if key_path.is_file() and not key_path.is_symlink():
+            existing = key_path.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                return existing
+        generated = _secrets.token_hex(32)
+        key_path.write_text(generated, encoding="utf-8")
+        with suppress(OSError):
+            os.chmod(key_path, 0o600)
+        return generated
+
+    def _reload_custom_redaction_rules(self) -> int:
+        """Idempotently reload persisted custom redaction rules from SQLite into memory (B2)."""
+        from daedalus.infrastructure.redact import register_custom_redaction_rule
+
+        rows = self.store.connection.execute(
+            "SELECT rule_id, profile_id, pattern, label FROM custom_redaction_rules WHERE enabled = 1 ORDER BY profile_id, rule_id",
+        ).fetchall()
+        loaded = 0
+        for row in rows:
+            rule_id, profile_id, pattern, label = str(row[0]), str(row[1]), str(row[2]), str(row[3])
+            try:
+                register_custom_redaction_rule(rule_id, pattern, label=label, profile_id=profile_id)
+                loaded += 1
+            except ValueError as err:
+                # Fail-closed: log invalid persisted rule without silently accepting ReDoS patterns.
+                self.store.append(
+                    aggregate_id="security:redaction_rules",
+                    execution_id="startup",
+                    event_type="AuditNote",
+                    actor="runtime.startup",
+                    payload={"kind": "custom_redaction_rule_rejected", "rule_id": rule_id, "profile_id": profile_id, "error": str(err)[:200]},
+                )
+        return loaded
+
     def _require_enrolled_owner(self, actor: str, *, action: str) -> None:
         if not self.identity.enforced:
             return
@@ -1709,7 +1757,11 @@ class DotsRuntime:
         )
 
         registry = ToolRegistry()
-        snap_ledger = SnapshotLedger(persist_path=self._mission_snapshots_path(mission.mission_id))
+        snap_ledger = SnapshotLedger(
+            persist_path=self._mission_snapshots_path(mission.mission_id),
+            store=self.store,
+            mission_id=mission.mission_id,
+        )
 
         def _on_source_read(rel_path: str, text: str) -> None:
             _ws_io.archive_workspace_source(self, mission.mission_id, rel_path, text)
@@ -1778,6 +1830,7 @@ class DotsRuntime:
         policy = ActionPolicyEngine(
             allow_loopback_egress=self.allow_loopback_egress,
             dns_resolver=self._dns_resolver,
+            standing_grants=self.standing_grant_evaluator,
         )
         executor = ToolExecutor(
             registry,
@@ -1789,6 +1842,14 @@ class DotsRuntime:
         def _on_loop_event(evt: dict[str, Any]) -> None:
             etype = str(evt.get("type") or "loop_event")
             cleaned = {k: v for k, v in evt.items() if k != "type"}
+            if etype in {"session_tainted", "taint_detected", "tool_call_completed"} and (
+                etype == "session_tainted" or cleaned.get("tainted") is True
+            ):
+                with suppress(Exception):
+                    self.standing_grants.tripwire_on_taint(
+                        mission_id=mission.mission_id,
+                        reason=f"taint_event:{etype}",
+                    )
             if etype == "session_started":
                 if isinstance(auth_snapshot, dict):
                     cleaned["auth_snapshot"] = {

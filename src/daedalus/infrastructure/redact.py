@@ -9,7 +9,9 @@ from __future__ import annotations
 import ast
 import json
 import re
+import re._parser as _re_parser
 import threading
+import time
 from contextlib import suppress
 from typing import Any
 
@@ -18,6 +20,12 @@ REDACTED = "***REDACTED***"
 _DYNAMIC_SECRETS_LOCK = threading.RLock()
 _DYNAMIC_SECRETS: set[str] = set()
 _MIN_DYNAMIC_SECRET_LEN = 8
+
+_CUSTOM_RULES_LOCK = threading.RLock()
+_CUSTOM_RULES: dict[tuple[str, str], dict[str, Any]] = {}
+MAX_CUSTOM_PATTERN_LEN = 256
+MAX_CUSTOM_RULES_PER_PROFILE = 100
+_REDOS_PROBE_MAX_SEC = 0.05
 
 
 def register_secret_value(value: str) -> None:
@@ -270,7 +278,354 @@ def redact_text(text: str) -> str:
         for secret in sorted(dynamic_secrets, key=len, reverse=True):
             if secret in result:
                 result = result.replace(secret, REDACTED)
+    custom_compiled = _snapshot_custom_patterns()
+    for compiled in custom_compiled:
+        result = compiled.sub(REDACTED, result)
     return result
+
+
+BUILTIN_REDACTION_RULE_IDS: frozenset[str] = frozenset(name for name, _ in _PATTERNS)
+
+
+def _snapshot_custom_patterns() -> tuple[re.Pattern[str], ...]:
+    with _CUSTOM_RULES_LOCK:
+        return tuple(entry["compiled"] for entry in _CUSTOM_RULES.values())
+
+
+def _is_unbounded_or_variable_repeat(op: Any, av: Any) -> bool:
+    if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _re_parser.POSSESSIVE_REPEAT):
+        min_c, max_c, _ = av
+        if max_c is _re_parser.MAXREPEAT:
+            return True
+        if int(max_c) > 256:
+            return True
+        return int(max_c) > int(min_c) and int(max_c) >= 2
+    return False
+
+
+def _ast_has_redos_risk(parsed: Any, *, repeat_depth: int = 0) -> str | None:
+    """Inspect parsed regex AST for catastrophic backtracking (including `?` optional quantifiers)."""
+    for op, av in parsed:
+        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _re_parser.POSSESSIVE_REPEAT):
+            min_c, max_c, sub = av
+            if max_c is not _re_parser.MAXREPEAT and int(max_c) > 1000:
+                return f"quantifier upper bound {max_c} exceeds safe limit"
+            is_variable = max_c is _re_parser.MAXREPEAT or int(max_c) > int(min_c)
+            # Treat `?` (min=0, max=1) inside a repeat loop as contributing quantifier nesting risk.
+            is_optional_or_multi = is_variable or (int(max_c) > 1)
+            next_depth = repeat_depth + (1 if is_optional_or_multi else 0)
+            if repeat_depth >= 1 and is_variable and int(min_c) == 0 and max_c == 1:
+                # e.g. `(a?)+` or `(x+a?)+` — optional inside outer repeat
+                return "nested optional quantifier inside repetition"
+            if repeat_depth >= 1 and is_optional_or_multi:
+                return "nested quantifier detected (ReDoS risk)"
+            nested_err = _ast_has_redos_risk(sub, repeat_depth=next_depth)
+            if nested_err:
+                return nested_err
+            if next_depth >= 1 and _repeat_contains_branch_overlap(sub):
+                return "overlapping alternation inside repetition (ReDoS risk)"
+        elif op is _re_parser.SUBPATTERN:
+            _gid, _add_flags, _del_flags, sub = av
+            nested_err = _ast_has_redos_risk(sub, repeat_depth=repeat_depth)
+            if nested_err:
+                return nested_err
+        elif op is _re_parser.BRANCH:
+            _none, branches = av
+            for branch in branches:
+                nested_err = _ast_has_redos_risk(branch, repeat_depth=repeat_depth)
+                if nested_err:
+                    return nested_err
+        elif op is _re_parser.GROUPREF and repeat_depth >= 1:
+            return "backreference inside repetition (ReDoS risk)"
+        elif op in (_re_parser.ASSERT, _re_parser.ASSERT_NOT):
+            _dir, sub = av
+            nested_err = _ast_has_redos_risk(sub, repeat_depth=repeat_depth)
+            if nested_err:
+                return nested_err
+    return None
+
+
+def _repeat_contains_branch_overlap(sub: Any) -> bool:
+    for op, av in sub:
+        if op is _re_parser.BRANCH:
+            _none, branches = av
+            if len(branches) >= 2:
+                signatures: list[tuple[bool, set[str]]] = []
+                for br in branches:
+                    can_empty = _branch_matches_empty(br)
+                    first_chars = _branch_first_class(br)
+                    if can_empty:
+                        return True
+                    signatures.append((can_empty, first_chars))
+                for i in range(len(signatures)):
+                    for j in range(i + 1, len(signatures)):
+                        s1, s2 = signatures[i][1], signatures[j][1]
+                        if not s1 or not s2 or (s1 & s2) or ("*" in s1) or ("*" in s2):
+                            return True
+        elif op is _re_parser.SUBPATTERN and _repeat_contains_branch_overlap(av[3]):
+            return True
+    return False
+
+
+def _branch_matches_empty(branch: Any) -> bool:
+    for op, av in branch:
+        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _re_parser.POSSESSIVE_REPEAT):
+            if int(av[0]) > 0 and not _branch_matches_empty(av[2]):
+                return False
+        elif op is _re_parser.SUBPATTERN:
+            if not _branch_matches_empty(av[3]):
+                return False
+        else:
+            return False
+    return True
+
+
+def _branch_first_class(branch: Any) -> set[str]:
+    if not branch:
+        return {"*"}
+    op, av = branch[0]
+    if op is _re_parser.LITERAL:
+        return {chr(av)}
+    if op is _re_parser.IN:
+        chars: set[str] = set()
+        for sub_op, sub_av in av:
+            if sub_op is _re_parser.LITERAL:
+                chars.add(chr(sub_av))
+            elif sub_op is _re_parser.RANGE:
+                lo, hi = sub_av
+                if hi - lo <= 64:
+                    chars.update(chr(c) for c in range(lo, hi + 1))
+                else:
+                    return {"*"}
+            else:
+                return {"*"}
+        return chars or {"*"}
+    if op is _re_parser.SUBPATTERN:
+        return _branch_first_class(av[3])
+    if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT, _re_parser.POSSESSIVE_REPEAT):
+        return _branch_first_class(av[2])
+    return {"*"}
+
+
+def validate_custom_redaction_pattern(pattern: str) -> re.Pattern[str]:
+    """Validate and compile a custom redaction regex with static + dynamic ReDoS guards."""
+    raw = str(pattern or "")
+    if not raw.strip():
+        raise ValueError("custom redaction pattern must be non-empty")
+    if len(raw) > MAX_CUSTOM_PATTERN_LEN:
+        raise ValueError(f"custom redaction pattern exceeds {MAX_CUSTOM_PATTERN_LEN} characters")
+    if re.search(r"(\([^()]*[+*?][^()]*\)|\[[^\]]+\])[+*{?]", raw):
+        # Catch common nested constructs quickly before full AST inspection
+        if re.search(r"\([^()]*([+*]|\{\d+,?\d*\})[^()]*\)\s*([+*?]|\{\d+,?\d*\})", raw):
+            raise ValueError("custom redaction pattern rejected: nested quantifier (ReDoS risk)")
+        if re.search(r"\([^()]*\?[^()]*\)\s*([+*]|\{\d+,?\d*\})", raw):
+            raise ValueError("custom redaction pattern rejected: optional quantifier inside repetition (ReDoS risk)")
+    try:
+        parsed = _re_parser.parse(raw)
+    except re.error as err:
+        raise ValueError(f"invalid custom redaction regex: {err}") from err
+    risk = _ast_has_redos_risk(parsed)
+    if risk:
+        raise ValueError(f"custom redaction pattern rejected: {risk}")
+    try:
+        compiled = re.compile(raw)
+    except re.error as err:
+        raise ValueError(f"invalid custom redaction regex: {err}") from err
+    if compiled.search("") is not None:
+        raise ValueError("custom redaction pattern must not match the empty string")
+
+    probes = (
+        "a" * 28 + "!",
+        "a" * 28 + "b",
+        "0" * 28 + "X",
+        "ab" * 16 + "!",
+        "x-" * 16 + "Z",
+        " " * 28 + "!",
+    )
+    for sample in probes:
+        t0 = time.monotonic()
+        compiled.search(sample)
+        if time.monotonic() - t0 > _REDOS_PROBE_MAX_SEC:
+            raise ValueError("custom redaction pattern rejected: exceeded ReDoS timing probe")
+    return compiled
+
+
+def register_custom_redaction_rule(
+    rule_id: str,
+    pattern: str,
+    *,
+    label: str = "",
+    profile_id: str = "default",
+) -> dict[str, Any]:
+    """Add an additive custom redaction rule; built-in rules can never be overridden or disabled."""
+    clean_id = str(rule_id or "").strip()
+    clean_profile = str(profile_id or "default").strip() or "default"
+    if not clean_id:
+        raise ValueError("rule_id is required")
+    if clean_id in BUILTIN_REDACTION_RULE_IDS:
+        raise ValueError("builtin_redaction_rule_immutable")
+    compiled = validate_custom_redaction_pattern(pattern)
+    entry = {
+        "rule_id": clean_id,
+        "pattern": str(pattern),
+        "label": str(label or clean_id).strip()[:120],
+        "profile_id": clean_profile,
+        "builtin": False,
+        "enabled": True,
+        "compiled": compiled,
+    }
+    with _CUSTOM_RULES_LOCK:
+        key = (clean_profile, clean_id)
+        if key not in _CUSTOM_RULES:
+            count_in_profile = sum(1 for (p, _) in _CUSTOM_RULES if p == clean_profile)
+            if count_in_profile >= MAX_CUSTOM_RULES_PER_PROFILE:
+                raise ValueError(f"maximum custom redaction rules ({MAX_CUSTOM_RULES_PER_PROFILE}) reached for profile {clean_profile!r}")
+        _CUSTOM_RULES[key] = entry
+    return {k: v for k, v in entry.items() if k != "compiled"}
+
+
+def unregister_custom_redaction_rule(rule_id: str, *, profile_id: str = "default") -> bool:
+    """Remove a custom redaction rule. Built-in rules are strictly immutable and rejected."""
+    clean_id = str(rule_id or "").strip()
+    clean_profile = str(profile_id or "default").strip() or "default"
+    if clean_id in BUILTIN_REDACTION_RULE_IDS:
+        raise ValueError("builtin_redaction_rule_immutable")
+    with _CUSTOM_RULES_LOCK:
+        return _CUSTOM_RULES.pop((clean_profile, clean_id), None) is not None
+
+
+def list_redaction_rules(*, profile_id: str = "default", include_builtin: bool = True) -> list[dict[str, Any]]:
+    """List immutable built-in rules plus registered custom rules for `profile_id`."""
+    clean_profile = str(profile_id or "default").strip() or "default"
+    items: list[dict[str, Any]] = []
+    if include_builtin:
+        for name, pat in _PATTERNS:
+            items.append(
+                {
+                    "rule_id": name,
+                    "pattern": pat.pattern,
+                    "label": name,
+                    "profile_id": "builtin",
+                    "builtin": True,
+                    "enabled": True,
+                }
+            )
+    with _CUSTOM_RULES_LOCK:
+        for (prof, _rid), entry in sorted(_CUSTOM_RULES.items()):
+            if prof == clean_profile or (clean_profile == "default" and prof == "default"):
+                items.append({k: v for k, v in entry.items() if k != "compiled"})
+    return items
+
+
+def clear_custom_redaction_rules(*, profile_id: str | None = None) -> None:
+    """Reset custom rules (used by test isolation / runtime reload)."""
+    with _CUSTOM_RULES_LOCK:
+        if profile_id is None:
+            _CUSTOM_RULES.clear()
+        else:
+            clean_profile = str(profile_id).strip() or "default"
+            for key in [k for k in _CUSTOM_RULES if k[0] == clean_profile]:
+                del _CUSTOM_RULES[key]
+
+
+_PEM_OPEN_PREFIX = "-----BEGIN"
+_PEM_END_MARKER = "PRIVATE KEY-----"
+_PEM_BLOCK_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+
+
+class StreamingRedactor:
+    """Chunk-safe sliding-window secret redactor for SSE/streaming model output.
+
+    Holds back potential cross-chunk secret prefixes (and latches open PEM private-key
+    blocks until their closing marker or flush) so split secrets never emit in plaintext.
+    """
+
+    def __init__(self, *, window_chars: int = 256) -> None:
+        self._window_chars = max(64, int(window_chars))
+        self._buffer = ""
+        self._in_pem_block = False
+
+    def _effective_window(self) -> int:
+        dyn = registered_secret_values()
+        longest_dyn = max((len(s) for s in dyn), default=0)
+        return max(self._window_chars, longest_dyn + 16)
+
+    def feed(self, chunk: str) -> str:
+        """Accept a streaming text chunk and return only the safely-redacted prefix."""
+        if not chunk:
+            return ""
+        self._buffer += str(chunk)
+
+        if self._in_pem_block:
+            end_match = _PEM_END_RE.search(self._buffer)
+            if end_match is None:
+                return ""
+            self._in_pem_block = False
+            # Redact the complete PEM block now that its closing line arrived.
+            self._buffer = redact_text(self._buffer)
+
+        pem_start = _PEM_BLOCK_RE.search(self._buffer)
+        if pem_start is not None:
+            end_match = _PEM_END_RE.search(self._buffer, pem_start.end())
+            if end_match is None:
+                safe_prefix = self._buffer[: pem_start.start()]
+                self._buffer = self._buffer[pem_start.start() :]
+                self._in_pem_block = True
+                return redact_text(safe_prefix) if safe_prefix else ""
+
+        # Check for partial `-----BEGIN` marker at the tail of the buffer.
+        partial_pem_idx = self._partial_marker_index(self._buffer, _PEM_OPEN_PREFIX)
+        win = self._effective_window()
+        safe_cut = min(partial_pem_idx, max(0, len(self._buffer) - win)) if partial_pem_idx is not None else max(0, len(self._buffer) - win)
+
+        if safe_cut <= 0:
+            return ""
+
+        # Scrub the full buffer first so secrets straddling the cut boundary are already masked.
+        scrubbed = redact_text(self._buffer)
+        if len(scrubbed) <= win:
+            self._buffer = scrubbed
+            return ""
+        emit_len = max(0, len(scrubbed) - win)
+        if partial_pem_idx is not None:
+            recheck = _partial_marker_pos(scrubbed, _PEM_OPEN_PREFIX)
+            if recheck is not None:
+                emit_len = min(emit_len, recheck)
+        # Avoid splitting an inserted REDACTED marker or open PEM block across emit boundary.
+        pem_after = _PEM_BLOCK_RE.search(scrubbed)
+        if pem_after is not None and _PEM_END_RE.search(scrubbed, pem_after.end()) is None:
+            emit_len = min(emit_len, pem_after.start())
+            self._in_pem_block = True
+        if emit_len <= 0:
+            self._buffer = scrubbed
+            return ""
+        out = scrubbed[:emit_len]
+        self._buffer = scrubbed[emit_len:]
+        return out
+
+    def flush(self) -> str:
+        """Flush and fully redact any remaining buffered text at end of stream."""
+        remaining = self._buffer
+        self._buffer = ""
+        self._in_pem_block = False
+        if not remaining:
+            return ""
+        if _PEM_BLOCK_RE.search(remaining) is not None and _PEM_END_RE.search(remaining) is None:
+            return _PEM_BLOCK_RE.sub(REDACTED, remaining[: remaining.find("-----BEGIN")] + REDACTED)
+        return redact_text(remaining)
+
+    @staticmethod
+    def _partial_marker_index(text: str, marker: str) -> int | None:
+        return _partial_marker_pos(text, marker)
+
+
+def _partial_marker_pos(text: str, marker: str) -> int | None:
+    max_k = min(len(marker) - 1, len(text))
+    for k in range(max_k, 0, -1):
+        if text.endswith(marker[:k]):
+            return len(text) - k
+    return None
 
 
 def redact(value: Any, *, _key: str = "") -> Any:

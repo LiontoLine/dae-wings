@@ -1881,4 +1881,623 @@ def dots_router(state: Any) -> APIRouter:
             )
         }
 
+    # ------------------------------------------------------------------ Phase 2 routes (Spec v2 Appendix A)
+    def _verify_owner_signature_if_enforced(
+        rt: DotsRuntime,
+        *,
+        actor: str,
+        subject: str,
+        signature: str,
+        purpose: str,
+    ) -> None:
+        if not rt.identity.enforced:
+            return
+        clean_actor = str(actor or "").strip()
+        if not clean_actor:
+            raise HTTPException(status_code=403, detail="owner_identity_required")
+        try:
+            rt._require_enrolled_owner(clean_actor, action=purpose)
+            owner = rt.identity.get(clean_actor)
+            if owner is None or owner.revoked:
+                raise HTTPException(status_code=403, detail="owner_not_authorized")
+            if not str(signature or "").strip():
+                raise HTTPException(status_code=403, detail="owner_signature_required")
+            verified = rt.identity.verify(
+                owner_id=clean_actor,
+                subject=subject,
+                signature=str(signature).strip(),
+                purpose=purpose,
+            )
+            if not verified:
+                raise HTTPException(status_code=403, detail="invalid_owner_signature")
+        except HTTPException:
+            raise
+        except Exception as err:
+            raise HTTPException(status_code=403, detail=f"owner_verification_failed: {err}") from err
+
+    def _resolve_real_tool_risk(rt: DotsRuntime, tool_name: str, mission_id: str = "") -> str | None:
+        from daedalus.harness.standing_grants import is_tool_permanently_forbidden
+        from daedalus.harness.tools.browser import register_browser_tools
+        from daedalus.harness.tools.filesystem import register_filesystem_tools
+        from daedalus.harness.tools.registry import ToolRegistry
+        from daedalus.harness.tools.shell import register_shell_tool
+        from daedalus.harness.tools.sources import register_source_tools
+        from daedalus.harness.tools.web import register_web_fetch_tool
+        from daedalus.harness.workspace import LocalDirWorkspace
+
+        clean_name = str(tool_name or "").strip()
+        if not clean_name:
+            return None
+        if is_tool_permanently_forbidden(clean_name, ""):
+            return "privileged_irreversible"
+        temp_reg = ToolRegistry()
+        try:
+            ws = LocalDirWorkspace(rt.workspace_root)
+            register_filesystem_tools(temp_reg, ws)
+            register_source_tools(temp_reg, ws)
+            register_shell_tool(temp_reg, ws)
+            register_web_fetch_tool(temp_reg)
+            register_browser_tools(temp_reg, connectors=rt.connectors)
+            rt.mcp_hub.register_enabled_tools(temp_reg, allowed_tools=())
+            with rt._lock:
+                plugins = list(rt._tool_plugins)
+            if mission_id:
+                m = rt.missions.get_mission(mission_id)
+                if m is not None:
+                    for reg_fn in plugins:
+                        reg_fn(temp_reg, m)
+        except Exception:  # noqa: BLE001
+            pass
+        entry = temp_reg.get(clean_name)
+        if entry is None:
+            return None
+        return entry.spec.risk_level.value
+
+    def _load_channel_secret(rt: DotsRuntime, channel: str) -> str:
+        import os
+
+        env_val = os.environ.get(f"DAEDALUS_CHANNEL_SECRET_{channel.upper()}", "").strip()
+        if env_val:
+            return env_val
+        sec_path = rt.workspace_root / ".service" / "webhook_secrets.json"
+        if sec_path.is_file() and not sec_path.is_symlink():
+            try:
+                data = json.loads(sec_path.read_text(encoding="utf-8") or "{}")
+                if isinstance(data, dict):
+                    val = str(data.get(channel) or data.get("default") or "").strip()
+                    if val:
+                        return val
+            except (OSError, ValueError):
+                pass
+        return ""
+
+    # --- A.2: Atomic batch approve/reject & 3-state reconcile ---
+    @router.post("/approvals/batch/approve")
+    @_guarded
+    def batch_approve_actions(body: dict[str, Any]) -> dict[str, Any]:
+        rt = _dots()
+        items = list(body.get("items") or [])
+        manifest_digest = str(body.get("manifest_digest") or "").strip()
+        approved_by = str(body.get("approved_by") or "").strip()
+        signature = str(body.get("signature") or "").strip()
+        confirm_restored = bool(body.get("confirm_restored", False))
+        _verify_owner_signature_if_enforced(
+            rt,
+            actor=approved_by,
+            subject=f"batch_approve:{manifest_digest}",
+            signature=signature,
+            purpose="batch_approve",
+        )
+        try:
+            records = rt.outbox.batch_approve(
+                items,
+                manifest_digest=manifest_digest,
+                approved_by=approved_by,
+                confirm_restored=confirm_restored,
+                instance_id=rt.instance_id,
+            )
+        except OutboxError as err:
+            raise HTTPException(status_code=409, detail=str(err)) from err
+        return {
+            "manifest_digest": manifest_digest,
+            "approved_count": len(records),
+            "records": [rt._describe_outbox_record(r) for r in records],
+        }
+
+    @router.post("/approvals/batch/reject")
+    @_guarded
+    def batch_reject_actions(body: dict[str, Any]) -> dict[str, Any]:
+        rt = _dots()
+        items = list(body.get("items") or [])
+        manifest_digest = str(body.get("manifest_digest") or "").strip()
+        rejected_by = str(body.get("rejected_by") or "").strip()
+        signature = str(body.get("signature") or "").strip()
+        reason = str(body.get("reason") or "rejected_by_operator")
+        _verify_owner_signature_if_enforced(
+            rt,
+            actor=rejected_by,
+            subject=f"batch_reject:{manifest_digest}",
+            signature=signature,
+            purpose="batch_reject",
+        )
+        try:
+            records = rt.outbox.batch_reject(
+                items,
+                manifest_digest=manifest_digest,
+                rejected_by=rejected_by,
+                reason=reason,
+            )
+        except OutboxError as err:
+            raise HTTPException(status_code=409, detail=str(err)) from err
+        return {
+            "manifest_digest": manifest_digest,
+            "rejected_count": len(records),
+            "records": [rt._describe_outbox_record(r) for r in records],
+        }
+
+    @router.post("/approvals/{outbox_id}/reconcile")
+    @_guarded
+    def reconcile_outbox_action(outbox_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        rt = _dots()
+        outcome = str(body.get("outcome") or "").strip().upper()
+        actor = str(body.get("actor") or "").strip()
+        note = str(body.get("note") or "")
+        signature = str(body.get("signature") or "").strip()
+        confirm_restored = bool(body.get("confirm_restored", False))
+        _verify_owner_signature_if_enforced(
+            rt,
+            actor=actor,
+            subject=f"reconcile:{outbox_id}:{outcome}",
+            signature=signature,
+            purpose="reconcile_outbox",
+        )
+        try:
+            rec = rt.outbox.reconcile_outcome(
+                outbox_id,
+                outcome=outcome,
+                actor=actor,
+                note=note,
+                confirm_restored=confirm_restored,
+            )
+        except OutboxError as err:
+            code = 422 if "invalid reconcile outcome" in str(err) else 409
+            raise HTTPException(status_code=code, detail=str(err)) from err
+        return {
+            "record": rt._describe_outbox_record(rec),
+            "reconciled_outcome": outcome,
+        }
+
+    # --- A.3: Quiet Hours ---
+    @router.get("/security/quiet-hours")
+    @_guarded
+    def get_quiet_hours(profile_id: str = Query(default="default")) -> dict[str, Any]:
+        from daedalus.infrastructure.keychain import QuietHoursPolicy
+
+        rt = _dots()
+        prof = str(profile_id or "default").strip() or "default"
+        row = rt.store.connection.execute(
+            "SELECT value FROM harness_meta WHERE key = ?",
+            (f"quiet_hours:{prof}",),
+        ).fetchone()
+        if row is None:
+            return {"quiet_hours": QuietHoursPolicy(profile_id=prof).to_dict()}
+        try:
+            data = json.loads(str(row[0] or "{}"))
+            return {"quiet_hours": QuietHoursPolicy.from_dict({**data, "profile_id": prof}).to_dict()}
+        except ValueError:
+            return {"quiet_hours": QuietHoursPolicy(profile_id=prof).to_dict()}
+
+    @router.put("/security/quiet-hours")
+    @_guarded
+    def put_quiet_hours(body: dict[str, Any]) -> dict[str, Any]:
+        from daedalus.infrastructure.keychain import QuietHoursPolicy
+
+        rt = _dots()
+        try:
+            policy = QuietHoursPolicy.from_dict(body)
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        data = policy.to_dict()
+        with rt.store.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO harness_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (f"quiet_hours:{policy.profile_id}", json.dumps(data, ensure_ascii=False, sort_keys=True)),
+            )
+        return {"quiet_hours": data}
+
+    # --- A.4: Custom Redaction Rules (additive only, ReDoS guarded, persisted) ---
+    @router.get("/security/redaction-rules")
+    @_guarded
+    def get_redaction_rules(profile_id: str = Query(default="default")) -> dict[str, Any]:
+        from daedalus.infrastructure.redact import list_redaction_rules
+
+        rules = list_redaction_rules(profile_id=profile_id, include_builtin=True)
+        builtin_count = sum(1 for r in rules if r.get("builtin"))
+        custom_count = len(rules) - builtin_count
+        return {"rules": rules, "builtin_count": builtin_count, "custom_count": custom_count}
+
+    @router.post("/security/redaction-rules", status_code=201)
+    @_guarded
+    def create_redaction_rule(body: dict[str, Any]) -> dict[str, Any]:
+        from daedalus.domain.ids import utc_now
+        from daedalus.infrastructure.redact import BUILTIN_REDACTION_RULE_IDS, register_custom_redaction_rule
+
+        rt = _dots()
+        rule_id = str(body.get("rule_id") or "").strip()
+        pattern = str(body.get("pattern") or "")
+        label = str(body.get("label") or "")
+        profile_id = str(body.get("profile_id") or "default").strip() or "default"
+        if rule_id in BUILTIN_REDACTION_RULE_IDS:
+            raise HTTPException(status_code=403, detail="builtin_redaction_rule_immutable")
+        try:
+            rule = register_custom_redaction_rule(rule_id, pattern, label=label, profile_id=profile_id)
+        except ValueError as err:
+            if "builtin_redaction_rule_immutable" in str(err):
+                raise HTTPException(status_code=403, detail=str(err)) from err
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        now = utc_now()
+        with rt.store.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO custom_redaction_rules (rule_id, profile_id, pattern, label, enabled, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(profile_id, rule_id) DO UPDATE SET
+                    pattern = excluded.pattern, label = excluded.label, enabled = 1, updated_at = excluded.updated_at
+                """,
+                (rule["rule_id"], rule["profile_id"], rule["pattern"], rule["label"], now, now),
+            )
+        return {"rule": rule}
+
+    @router.delete("/security/redaction-rules/{rule_id}")
+    @_guarded
+    def delete_redaction_rule(rule_id: str, profile_id: str = Query(default="default")) -> dict[str, Any]:
+        from daedalus.infrastructure.redact import BUILTIN_REDACTION_RULE_IDS, unregister_custom_redaction_rule
+
+        rt = _dots()
+        if str(rule_id or "").strip() in BUILTIN_REDACTION_RULE_IDS:
+            raise HTTPException(status_code=403, detail="builtin_redaction_rule_immutable")
+        prof = str(profile_id or "default").strip() or "default"
+        removed_mem = unregister_custom_redaction_rule(rule_id, profile_id=prof)
+        with rt.store.transaction() as connection:
+            cur = connection.execute(
+                "DELETE FROM custom_redaction_rules WHERE profile_id = ? AND rule_id = ?",
+                (prof, str(rule_id).strip()),
+            )
+            removed_db = cur.rowcount > 0
+        if not (removed_mem or removed_db):
+            raise HTTPException(status_code=404, detail=f"unknown custom redaction rule: {rule_id}")
+        return {"deleted": True, "rule_id": str(rule_id).strip()}
+
+    # --- A.5: StandingGrant Trust Contract ---
+    @router.get("/trust/grants")
+    @_guarded
+    def list_standing_grants(
+        mission_id: str = Query(default=""),
+        status: str = Query(default=""),
+    ) -> dict[str, Any]:
+        grants = _dots().standing_grants.list_grants(mission_id=mission_id, status=status)
+        return {"grants": [g.to_dict() for g in grants]}
+
+    @router.post("/trust/grants", status_code=201)
+    @_guarded
+    def issue_standing_grant(body: dict[str, Any]) -> dict[str, Any]:
+        from daedalus.harness.standing_grants import StandingGrantError, is_tool_permanently_forbidden
+
+        rt = _dots()
+        tool_name = str(body.get("tool_name") or "").strip()
+        mission_id = str(body.get("mission_id") or "").strip()
+        arg_scope = body.get("arg_scope") if isinstance(body.get("arg_scope"), dict) else {}
+        max_uses = int(body.get("max_uses", 1))
+        expires_at = str(body.get("expires_at") or "").strip()
+        issued_by = str(body.get("issued_by") or "").strip()
+        signature = str(body.get("signature") or "").strip()
+        _verify_owner_signature_if_enforced(
+            rt,
+            actor=issued_by,
+            subject=f"standing_grant:issue:{tool_name}:{mission_id}:{max_uses}:{expires_at}",
+            signature=signature,
+            purpose="issue_standing_grant",
+        )
+        # Authoritative risk lookup from ToolRegistry — NEVER trust client payload["risk_level"]!
+        real_risk = _resolve_real_tool_risk(rt, tool_name, mission_id=mission_id)
+        if real_risk is None:
+            raise HTTPException(status_code=422, detail=f"unknown or unregistered tool {tool_name!r}")
+        if is_tool_permanently_forbidden(tool_name, real_risk):
+            raise HTTPException(status_code=403, detail=f"tool {tool_name!r} (risk={real_risk}) is permanently forbidden from StandingGrant")
+        try:
+            grant = rt.standing_grants.issue(
+                tool_name=tool_name,
+                risk_level=real_risk,
+                issued_by=issued_by,
+                max_uses=max_uses,
+                expires_at=expires_at,
+                mission_id=mission_id,
+                arg_scope=arg_scope,
+            )
+        except StandingGrantError as err:
+            msg = str(err)
+            code = 403 if "forbidden" in msg else 422
+            raise HTTPException(status_code=code, detail=msg) from err
+        return {"grant": grant.to_dict()}
+
+    @router.post("/trust/grants/{grant_id}/revoke")
+    @_guarded
+    def revoke_standing_grant(grant_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        from daedalus.harness.standing_grants import StandingGrantError
+
+        rt = _dots()
+        actor = str(body.get("actor") or "").strip()
+        reason = str(body.get("reason") or "operator_revoked")
+        signature = str(body.get("signature") or "").strip()
+        _verify_owner_signature_if_enforced(
+            rt,
+            actor=actor,
+            subject=f"standing_grant:revoke:{grant_id}",
+            signature=signature,
+            purpose="revoke_standing_grant",
+        )
+        try:
+            grant = rt.standing_grants.revoke(grant_id, actor=actor or "owner", reason=reason)
+        except StandingGrantError as err:
+            raise HTTPException(status_code=404, detail=str(err)) from err
+        return {"grant": grant.to_dict()}
+
+    # --- A.7: Channel HMAC Replay-Protected Callback & Logs ---
+    @router.post("/channels/{channel}/callback")
+    async def channel_callback(channel: str, request: Request) -> dict[str, Any]:
+        from daedalus.harness.channels.adapters import (
+            CallbackAuthError,
+            CallbackReplayError,
+            record_channel_delivery_log,
+            verify_callback_request,
+        )
+        from daedalus.harness.policy import wrap_tainted_output
+
+        rt = _dots()
+        raw_body = await request.body()
+        ts = str(request.headers.get("X-Dots-Timestamp") or "").strip()
+        nonce = str(request.headers.get("X-Dots-Nonce") or "").strip()
+        sig = str(request.headers.get("X-Dots-Signature") or "").strip()
+        secret = _load_channel_secret(rt, channel)
+        try:
+            verify_callback_request(
+                secret=secret,
+                timestamp=ts,
+                nonce=nonce,
+                signature=sig,
+                raw_body=raw_body,
+                store=rt.store,
+                channel=channel,
+            )
+        except CallbackAuthError as err:
+            raise HTTPException(status_code=401, detail=str(err)) from err
+        except CallbackReplayError as err:
+            raise HTTPException(status_code=409, detail=str(err)) from err
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8") or "{}")
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail="invalid callback JSON") from err
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="callback JSON must be an object")
+
+        action = str(payload.get("action") or "comment").strip().lower()
+        outbox_id = str(payload.get("outbox_id") or "").strip()
+        exp_digest = str(payload.get("expected_args_digest") or "").strip()
+        actor = str(payload.get("actor") or f"channel:{channel}").strip()
+        free_text = str(payload.get("note") or payload.get("text") or "")
+        wrapped_note = wrap_tainted_output(f"channel:{channel}", free_text)
+
+        approval_result: dict[str, Any] | None = None
+        if action in {"approve", "reject"} and outbox_id:
+            if not exp_digest:
+                raise HTTPException(status_code=422, detail="expected_args_digest required for callback approval action")
+            rec = rt.outbox.get(outbox_id)
+            if rec is None:
+                raise HTTPException(status_code=404, detail=f"unknown outbox intent: {outbox_id}")
+            if rec.args_digest != exp_digest:
+                raise HTTPException(status_code=409, detail="callback expected_args_digest mismatch")
+            try:
+                if action == "approve":
+                    updated = rt.outbox.approve_and_claim(
+                        outbox_id,
+                        approval_id=f"cb_{nonce[:20]}",
+                        expected_args_digest=exp_digest,
+                        actor=actor,
+                        instance_id=rt.instance_id,
+                    )
+                else:
+                    updated = rt.outbox.reject(outbox_id, reason=free_text or "rejected_via_channel", actor=actor)
+                approval_result = rt._describe_outbox_record(updated)
+            except OutboxError as err:
+                raise HTTPException(status_code=409, detail=str(err)) from err
+
+        record_channel_delivery_log(
+            rt.store,
+            channel=channel,
+            direction="inbound",
+            status="ok",
+            summary=f"{action} {outbox_id}".strip(),
+            tainted=True,
+            metadata={"nonce": nonce, "action": action, "outbox_id": outbox_id},
+        )
+        return {
+            "ok": True,
+            "channel": channel,
+            "nonce": nonce,
+            "tainted": True,
+            "wrapped_note": wrapped_note,
+            "approval_result": approval_result,
+        }
+
+    @router.get("/channels/logs")
+    @_guarded
+    def get_channel_logs(
+        channel: str = Query(default=""),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        from daedalus.harness.channels.adapters import list_channel_delivery_logs
+
+        return {"logs": list_channel_delivery_logs(_dots().store, channel=channel, limit=limit)}
+
+    # --- A.9: Recipes trace alchemy, baseline ledger & zero-secret capsules ---
+    @router.post("/recipes/from-trace", status_code=201)
+    @_guarded
+    def create_recipe_from_trace(body: dict[str, Any]) -> dict[str, Any]:
+        from daedalus.harness.recipes import extract_recipe_from_trace
+
+        mission_id = str(body.get("mission_id") or "").strip()
+        if not mission_id:
+            raise HTTPException(status_code=422, detail="mission_id is required")
+        return extract_recipe_from_trace(
+            _dots().store,
+            mission_id,
+            name=str(body.get("name") or ""),
+            recipe_id=str(body.get("recipe_id") or ""),
+        )
+
+    @router.get("/recipes/{recipe_id}/baseline")
+    @_guarded
+    def get_recipe_baseline(recipe_id: str) -> dict[str, Any]:
+        from daedalus.harness.recipes import RecipeBaselineLedger
+
+        return {
+            "recipe_id": recipe_id,
+            "baseline": RecipeBaselineLedger(_dots().store).get_last_verified(recipe_id),
+        }
+
+    @router.get("/recipes/{recipe_id}/capsule")
+    @_guarded
+    def export_recipe_capsule_route(recipe_id: str) -> dict[str, Any]:
+        from daedalus.harness.recipes import export_recipe_capsule
+        from daedalus.infrastructure.redact import registered_secret_values
+
+        rt = _dots()
+        recipe = rt.recipes.get_recipe(recipe_id)
+        if recipe is None:
+            raise HTTPException(status_code=404, detail=f"unknown recipe {recipe_id!r}")
+        extra_secrets: list[str] = list(registered_secret_values())
+        try:
+            for conn_meta in rt.connectors.list_connectors():
+                cid = str(conn_meta.get("connector_id") or conn_meta.get("id") or "")
+                if cid:
+                    secret_val = rt.connectors.resolve_secret(cid) if hasattr(rt.connectors, "resolve_secret") else ""
+                    if secret_val:
+                        extra_secrets.append(str(secret_val))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            capsule = export_recipe_capsule(recipe, extra_secrets=extra_secrets)
+        except (RecipeError, SecretInPayload, ValueError) as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        return {"capsule": capsule}
+
+    @router.post("/recipes/capsules/import", status_code=201)
+    @_guarded
+    def import_recipe_capsule_route(body: dict[str, Any]) -> dict[str, Any]:
+        from daedalus.harness.recipes import import_recipe_capsule
+
+        raw_capsule = body.get("capsule")
+        try:
+            wf = import_recipe_capsule(raw_capsule, catalog=_dots().recipes)
+        except (RecipeError, SecretInPayload, ValueError) as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        return {"recipe": wf.to_dict(), "imported": True}
+
+    # --- A.10: Edit-Diff Tamer ---
+    @router.get("/memory/edit-diffs")
+    @_guarded
+    def list_edit_diffs(status: str = Query(default="")) -> dict[str, Any]:
+        from daedalus.harness.memory_auto import EditDiffTamer
+
+        rt = _dots()
+        return {"candidates": EditDiffTamer(rt.store, rt.memory).list_candidates(status=status)}
+
+    @router.post("/memory/edit-diffs", status_code=201)
+    @_guarded
+    def create_edit_diff(body: dict[str, Any]) -> dict[str, Any]:
+        from daedalus.harness.memory_auto import EditDiffTamer
+
+        rt = _dots()
+        try:
+            cand = EditDiffTamer(rt.store, rt.memory).record_edit_diff(
+                mission_id=str(body.get("mission_id") or ""),
+                topic_key=str(body.get("topic_key") or ""),
+                before_text=str(body.get("before_text") or ""),
+                after_text=str(body.get("after_text") or ""),
+                extracted_rule=str(body.get("extracted_rule") or ""),
+                tainted=bool(body.get("tainted", False)),
+                draft_path=str(body.get("draft_path") or ""),
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        return {"candidate": cand}
+
+    @router.post("/memory/edit-diffs/{candidate_id}/confirm")
+    @_guarded
+    def confirm_edit_diff(candidate_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        from daedalus.harness.memory_auto import EditDiffTamer
+
+        rt = _dots()
+        try:
+            return EditDiffTamer(rt.store, rt.memory).confirm_candidate(
+                candidate_id,
+                confirmed_by=str(body.get("confirmed_by") or ""),
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+
+    @router.post("/memory/edit-diffs/{candidate_id}/reject")
+    @_guarded
+    def reject_edit_diff(candidate_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        from daedalus.harness.memory_auto import EditDiffTamer
+
+        rt = _dots()
+        try:
+            cand = EditDiffTamer(rt.store, rt.memory).reject_candidate(
+                candidate_id,
+                actor=str(body.get("actor") or "owner"),
+                reason=str(body.get("reason") or ""),
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        return {"candidate": cand}
+
+    # --- A.11: Memory Nebula 2.0 ---
+    @router.get("/memories/nebula/dossiers")
+    @_guarded
+    def get_nebula_dossiers() -> dict[str, Any]:
+        from daedalus.harness.memory_nebula import build_living_dossiers
+
+        return {"dossiers": build_living_dossiers(_dots().memory, include_tainted=False)}
+
+    @router.get("/memories/nebula/conflicts")
+    @_guarded
+    def get_nebula_conflicts() -> dict[str, Any]:
+        from daedalus.harness.memory_nebula import detect_decision_conflicts
+
+        rt = _dots()
+        return {"conflicts": detect_decision_conflicts(rt.memory, store=rt.store)}
+
+    @router.get("/memories/nebula/timeline")
+    @_guarded
+    def get_nebula_timeline(days: int = Query(default=30, ge=1, le=365)) -> dict[str, Any]:
+        from daedalus.harness.memory_nebula import build_nebula_timeline
+
+        return build_nebula_timeline(_dots().memory, days=days)
+
+    @router.get("/memories/nebula/card-data")
+    @_guarded
+    def get_nebula_card_data(
+        width: int = Query(default=2048, ge=1),
+        height: int = Query(default=1152, ge=1),
+        title: str = Query(default="Dae-Wings Memory Nebula"),
+    ) -> dict[str, Any]:
+        from daedalus.harness.memory_nebula import build_sanitized_card_data
+
+        return build_sanitized_card_data(_dots().memory, width=width, height=height, title=title)
+
     return router

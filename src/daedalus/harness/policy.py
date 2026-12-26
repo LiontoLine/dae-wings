@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 from daedalus.harness.contracts import ActionRiskLevel, MissionConstraints, ToolCall, ToolSpec
 from daedalus.security.egress import check_egress
@@ -91,10 +92,12 @@ class ActionPolicyEngine:
         allow_loopback_egress: bool = False,
         resolve_dns: bool = True,
         dns_resolver: Callable[[str], list[str]] | None = None,
+        standing_grants: Any = None,
     ) -> None:
         self.allow_loopback_egress = allow_loopback_egress
         self.resolve_dns = resolve_dns
         self.dns_resolver = dns_resolver
+        self.standing_grants = standing_grants
 
     def evaluate(
         self,
@@ -103,6 +106,7 @@ class ActionPolicyEngine:
         constraints: MissionConstraints,
         *,
         session_tainted: bool = False,
+        mission_id: str = "",
     ) -> PolicyDecision:
         """Evaluate a tool call *before* executing it."""
         # 1. Explicit tool allowlist when declared on the mission.
@@ -198,6 +202,21 @@ class ActionPolicyEngine:
                     tainted_context=False,
                     requires_outbox=True,
                 )
+            if self.standing_grants is not None:
+                matched_grant = self.standing_grants.evaluate(
+                    spec,
+                    call,
+                    mission_id=mission_id,
+                    session_tainted=False,
+                )
+                if matched_grant is not None:
+                    return PolicyDecision(
+                        verdict=PolicyVerdict.ALLOW,
+                        reason=f"L2 external_mutating tool admitted by standing_grant:{matched_grant.grant_id}",
+                        risk_level=risk,
+                        tainted_context=False,
+                        requires_outbox=True,
+                    )
             return PolicyDecision(
                 verdict=PolicyVerdict.REQUIRE_APPROVAL,
                 reason=(f"L2 external_mutating tool {spec.name!r} requires human approval by default"),

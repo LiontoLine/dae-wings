@@ -21,7 +21,7 @@ from datetime import UTC
 from typing import Any
 
 from daedalus.errors import ModelBudgetExceeded, ModelResponseIncomplete
-from daedalus.infrastructure.redact import redact_text, register_secret_value
+from daedalus.infrastructure.redact import StreamingRedactor, redact_text, register_secret_value
 from daedalus.model import tls as _model_tls
 from daedalus.model.base import (
     Completion,
@@ -30,6 +30,7 @@ from daedalus.model.base import (
     ModelTimeout,
     ModelUnavailable,
     check_model_dispatch,
+    parse_sse_events,
     remaining_deadline_sec,
     token_usage_details,
 )
@@ -535,6 +536,213 @@ class MultiProviderClient(OpenAICompatibleClient):
                         raise
                     last_error = fb_error
             raise last_error from None
+
+    def complete_stream(
+        self,
+        messages: list[Message],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = 4096,
+        response_format_json: bool = False,
+        on_delta: Callable[[str], None] | None = None,
+    ) -> Completion:
+        """Stream completion via stdlib SSE with sliding-window redaction and JSON fallback."""
+        key = self._api_key()
+        if key:
+            register_secret_value(key)
+
+        if self.api_format != "openai_chat":
+            comp = self.complete(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format_json=response_format_json,
+            )
+            if on_delta is not None and comp.text:
+                on_delta(comp.text)
+            raw_meta = dict(comp.raw)
+            raw_meta.setdefault("streamed", False)
+            return replace(comp, raw=raw_meta)
+
+        options = validate_options(self.api_format, self.request_options)
+        extra = options.get("extra_body", {})
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": [m.to_payload() for m in messages],
+            options.get("token_limit_field", "max_tokens"): max_tokens,
+            "stream": True,
+            **extra,
+        }
+        if options.get("send_temperature", True):
+            body["temperature"] = temperature
+        if response_format_json and options.get("send_json_mode", True):
+            body["response_format"] = {"type": "json_object"}
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json",
+        }
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        auth_mode = self.request_options.get("auth_mode")
+        if auth_mode:
+            headers.pop("Authorization", None)
+            header = {
+                "bearer": "Authorization",
+                "api-key": "api-key",
+                "x-api-key": "x-api-key",
+                "google-api-key": "x-goog-api-key",
+            }[auth_mode]
+            if key:
+                headers[header] = f"Bearer {key}" if auth_mode == "bearer" else key
+
+        target_url = normalize_base_url(self.base_url, self.api_format) + "/chat/completions"
+        req_timeout = self._effective_timeout_sec()
+        check_model_dispatch()
+        started = time.monotonic()
+        request = urllib.request.Request(
+            target_url,
+            data=json.dumps(body, allow_nan=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        redactor = StreamingRedactor()
+        emitted: list[str] = []
+        model_name = self.model
+        response_id = ""
+        finish_reason = ""
+        usage: dict[str, Any] = {}
+
+        def _emit(piece: str) -> None:
+            if not piece:
+                return
+            emitted.append(piece)
+            if on_delta is not None:
+                on_delta(piece)
+
+        try:
+            opener_resp = (
+                self.transport_opener(request, req_timeout)
+                if self.transport_opener is not None
+                else self._open(request, timeout=req_timeout)
+            )
+            with opener_resp as response:
+                content_type = str(response.headers.get("Content-Type", "") or "").lower()
+                if "text/event-stream" not in content_type:
+                    payload, recovered = read_json_response(response)
+                    if recovered and reported_usage(payload, self.api_format) is None:
+                        raise ModelError("incomplete HTTP framing without complete provider usage", transport_incomplete=True)
+                    self.requests_made += 1
+                    comp = self._parse_openai_chat_json(payload, latency_ms=int((time.monotonic() - started) * 1000))
+                    if on_delta is not None and comp.text:
+                        on_delta(comp.text)
+                    raw_meta = dict(comp.raw)
+                    raw_meta["http_framing_recovered"] = recovered
+                    raw_meta["streamed"] = False
+                    return replace(comp, raw=raw_meta)
+
+                for frame in parse_sse_events(response):
+                    check_model_dispatch()
+                    rem = remaining_deadline_sec()
+                    if rem is not None and rem <= 0.0:
+                        raise ModelTimeout("模型流式调用已达到剩余墙钟期限")
+                    raw_data = str(frame.get("data") or "").strip()
+                    if not raw_data:
+                        continue
+                    try:
+                        chunk = json.loads(raw_data)
+                    except ValueError:
+                        raise ModelError("模型流式 SSE 帧包含非法 JSON") from None
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("model"):
+                        model_name = str(chunk["model"])
+                    if chunk.get("id"):
+                        response_id = str(chunk["id"])
+                    if isinstance(chunk.get("usage"), dict):
+                        usage = dict(chunk["usage"])
+                    choices = chunk.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        c0 = choices[0]
+                        if c0.get("finish_reason"):
+                            finish_reason = str(c0["finish_reason"])
+                        delta = c0.get("delta") or {}
+                        piece = delta.get("content") if isinstance(delta, dict) else ""
+                        if isinstance(piece, str) and piece:
+                            _emit(redactor.feed(piece))
+        except urllib.error.HTTPError as error:
+            with error:
+                code = int(error.code)
+            raise (ModelUnavailable if self._is_retryable_status(code) else ModelError)(f"模型接口 HTTP {code}", status=code) from None
+        except (TimeoutError, ModelTimeout):
+            raise ModelTimeout(f"模型流式调用超过 {self.timeout_sec} 秒") from None
+        except urllib.error.URLError as error:
+            if _is_tls_verification_error(error):
+                err = verification_failure()
+                err.context["tls_verification_failed"] = True
+                raise err from None
+            raise ModelUnavailable("模型接口不可达") from None
+
+        _emit(redactor.flush())
+        self.requests_made += 1
+        final_text = redact_text("".join(emitted))
+        if key:
+            final_text = final_text.replace(key, "[REDACTED]")
+        known_usage = reported_usage({"usage": usage}, self.api_format) if usage else None
+        if not final_text.strip() or finish_reason == "length":
+            raise ModelResponseIncomplete(
+                "模型输出未完成或没有可见文本",
+                finish_reason="length" if finish_reason == "length" else "empty_text",
+                usage=known_usage,
+                model=model_name,
+            )
+        return Completion(
+            text=final_text,
+            model=model_name,
+            prompt_tokens=known_usage["prompt_tokens"] if known_usage is not None else 0,
+            completion_tokens=known_usage["completion_tokens"] if known_usage is not None else 0,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            stopped_reason=finish_reason,
+            raw={
+                "id": response_id,
+                "finish_reason": finish_reason or None,
+                "usage_reported": known_usage is not None,
+                "usage": token_usage_details(usage),
+                "streamed": True,
+            },
+        )
+
+    def _parse_openai_chat_json(self, payload: dict[str, Any], *, latency_ms: int) -> Completion:
+        known_usage = reported_usage(payload, self.api_format)
+        if payload.get("usage") and known_usage is None:
+            raise ModelError("model provider returned malformed token usage")
+        try:
+            choice = payload["choices"][0]
+            text = choice["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError):
+            raise ModelError("unexpected model response shape", usage=known_usage) from None
+        usage = payload.get("usage") or {}
+        if not text.strip() or choice.get("finish_reason") == "length":
+            raise ModelResponseIncomplete(
+                "model response has no complete visible answer",
+                finish_reason="length" if choice.get("finish_reason") == "length" else "empty_text",
+                usage=known_usage,
+                model=self.model,
+            )
+        return Completion(
+            text=redact_text(text),
+            model=str(payload.get("model", self.model)),
+            prompt_tokens=known_usage["prompt_tokens"] if known_usage is not None else 0,
+            completion_tokens=known_usage["completion_tokens"] if known_usage is not None else 0,
+            latency_ms=latency_ms,
+            stopped_reason=str(choice.get("finish_reason", "")),
+            raw={
+                "id": payload.get("id", ""),
+                "finish_reason": choice.get("finish_reason"),
+                "usage_reported": known_usage is not None,
+                "usage": token_usage_details(usage),
+            },
+        )
 
     def _complete_once(
         self,

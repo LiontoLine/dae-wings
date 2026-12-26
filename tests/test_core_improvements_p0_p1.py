@@ -967,7 +967,7 @@ def test_imp10_schema_v9_migration_and_backup_fingerprint(tmp_path: Path) -> Non
         raw.close()
 
     with EventStore(db_path) as migrated:
-        assert int(migrated.connection.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 9
+        assert int(migrated.connection.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 10
         assert migrated.connection.execute("SELECT value FROM harness_meta WHERE key = 'k1'").fetchone()[0] == "v1"
         assert migrated.connection.execute("SELECT COUNT(*) FROM action_executions").fetchone()[0] == 1
 
@@ -1480,7 +1480,7 @@ def test_remediation_imp10_schema_v4_to_v8_migrations_and_full_backup_fingerprin
         # First open migrates to v9; second open verifies idempotency.
         for _ in range(2):
             with EventStore(db) as store:
-                assert int(store.connection.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 9
+                assert int(store.connection.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 10
                 tables = {str(r[0]) for r in store.connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
                 assert v9_tables <= tables
                 assert store.connection.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
@@ -1551,7 +1551,7 @@ def test_remediation_imp10_schema_v4_to_v8_migrations_and_full_backup_fingerprin
     finally:
         raw_min.close()
     with EventStore(min_v8) as store:
-        assert int(store.connection.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 9
+        assert int(store.connection.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 10
         tables = {str(r[0]) for r in store.connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert v9_tables <= tables
         assert {"memories", "tool_outbox", "intakes"} <= tables

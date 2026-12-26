@@ -484,7 +484,106 @@ _V9_MIGRATION_STATEMENTS: tuple[str, ...] = (
     _V9_OUTBOX_STATUS_CREATED_IDX,
 )
 
-SCHEMA_VERSION = 9
+# ---------------------------------------------------------------------------
+# Schema v10 (Phase 2 — Spec v2 Appendix A.12): exact 6 managed tables
+# ---------------------------------------------------------------------------
+
+_V10_DRAFT_SNAPSHOTS_TABLE = """
+    CREATE TABLE IF NOT EXISTS draft_snapshots (
+        snapshot_id TEXT PRIMARY KEY,
+        mission_id TEXT NOT NULL DEFAULT '',
+        relative_path TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+"""
+_V10_DRAFT_SNAPSHOTS_IDX = "CREATE INDEX IF NOT EXISTS draft_snapshots_mission_idx ON draft_snapshots (mission_id, created_at)"
+
+_V10_STANDING_GRANTS_TABLE = """
+    CREATE TABLE IF NOT EXISTS standing_grants (
+        grant_id TEXT PRIMARY KEY,
+        mission_id TEXT NOT NULL DEFAULT '',
+        tool_name TEXT NOT NULL,
+        arg_scope TEXT NOT NULL DEFAULT '{}',
+        max_uses INTEGER NOT NULL DEFAULT 1,
+        used_count INTEGER NOT NULL DEFAULT 0,
+        expires_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ACTIVE'
+            CHECK (status IN ('ACTIVE', 'EXHAUSTED', 'EXPIRED', 'REVOKED', 'FENCED_RESTORE')),
+        issued_by TEXT NOT NULL DEFAULT '',
+        signature TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+"""
+_V10_STANDING_GRANTS_IDX = "CREATE INDEX IF NOT EXISTS standing_grants_status_idx ON standing_grants (status, mission_id, tool_name)"
+
+_V10_DECISION_CONFLICTS_TABLE = """
+    CREATE TABLE IF NOT EXISTS decision_conflicts (
+        conflict_id TEXT PRIMARY KEY,
+        topic_key TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'OPEN'
+            CHECK (status IN ('OPEN', 'RESOLVED', 'DISMISSED')),
+        detail_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+"""
+_V10_DECISION_CONFLICTS_IDX = "CREATE INDEX IF NOT EXISTS decision_conflicts_topic_idx ON decision_conflicts (status, topic_key)"
+
+_V10_CUSTOM_REDACTION_RULES_TABLE = """
+    CREATE TABLE IF NOT EXISTS custom_redaction_rules (
+        rule_id TEXT NOT NULL,
+        profile_id TEXT NOT NULL DEFAULT 'default',
+        pattern TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (profile_id, rule_id)
+    )
+"""
+
+_V10_CALLBACK_NONCES_TABLE = """
+    CREATE TABLE IF NOT EXISTS callback_nonces (
+        nonce TEXT PRIMARY KEY,
+        channel TEXT NOT NULL DEFAULT '',
+        timestamp_sec INTEGER NOT NULL DEFAULT 0,
+        body_sha256 TEXT NOT NULL DEFAULT '',
+        received_at TEXT NOT NULL
+    )
+"""
+_V10_CALLBACK_NONCES_IDX = "CREATE INDEX IF NOT EXISTS callback_nonces_ts_idx ON callback_nonces (timestamp_sec)"
+
+_V10_CHANNEL_DELIVERY_LOGS_TABLE = """
+    CREATE TABLE IF NOT EXISTS channel_delivery_logs (
+        log_id TEXT PRIMARY KEY,
+        channel TEXT NOT NULL DEFAULT '',
+        direction TEXT NOT NULL DEFAULT 'outbound',
+        status TEXT NOT NULL DEFAULT '',
+        tainted INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+    )
+"""
+_V10_CHANNEL_DELIVERY_LOGS_IDX = "CREATE INDEX IF NOT EXISTS channel_delivery_logs_ch_idx ON channel_delivery_logs (channel, created_at)"
+
+_V10_MIGRATION_STATEMENTS: tuple[str, ...] = (
+    _V10_DRAFT_SNAPSHOTS_TABLE,
+    _V10_DRAFT_SNAPSHOTS_IDX,
+    _V10_STANDING_GRANTS_TABLE,
+    _V10_STANDING_GRANTS_IDX,
+    _V10_DECISION_CONFLICTS_TABLE,
+    _V10_DECISION_CONFLICTS_IDX,
+    _V10_CUSTOM_REDACTION_RULES_TABLE,
+    _V10_CALLBACK_NONCES_TABLE,
+    _V10_CALLBACK_NONCES_IDX,
+    _V10_CHANNEL_DELIVERY_LOGS_TABLE,
+    _V10_CHANNEL_DELIVERY_LOGS_IDX,
+)
+
+SCHEMA_VERSION = 10
 
 _OWNERS_TABLE = """
     CREATE TABLE IF NOT EXISTS owners (
@@ -805,6 +904,7 @@ _INITIAL_SCHEMA: tuple[str, ...] = (
     """
     CREATE INDEX metrics_name_idx ON metrics (name, recorded_at)
 """,
+    *_V10_MIGRATION_STATEMENTS,
 )
 
 MIGRATIONS: dict[int, tuple[str, ...]] = {
@@ -832,6 +932,7 @@ MIGRATIONS: dict[int, tuple[str, ...]] = {
     ),
     7: _V8_STATEMENTS,
     8: _V9_MIGRATION_STATEMENTS,
+    9: _V10_MIGRATION_STATEMENTS,
 }
 
 MIGRATION_REQUIRES: dict[int, tuple[str, ...]] = {
@@ -839,12 +940,39 @@ MIGRATION_REQUIRES: dict[int, tuple[str, ...]] = {
     3: ("specs", "workers"),
     4: ("approvals",),
     5: ("executions",),
+    9: ("tool_outbox", "memories", "triggers", "harness_meta"),
 }
 
 
 def _missing_tables(connection: sqlite3.Connection, names: tuple[str, ...]) -> list[str]:
     present = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     return [name for name in names if name not in present]
+
+
+def ensure_v10_schema_complete(connection: sqlite3.Connection) -> None:
+    """Idempotently reconcile Schema v10 tables and indexes."""
+    use_savepoint = bool(getattr(connection, "in_transaction", False))
+    if use_savepoint:
+        connection.execute("SAVEPOINT _daedalus_schema_v10_heal")
+    else:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        for statement in _V10_MIGRATION_STATEMENTS:
+            if _column_already_present(connection, statement):
+                continue
+            connection.execute(statement)
+    except Exception:
+        if use_savepoint:
+            connection.execute("ROLLBACK TO SAVEPOINT _daedalus_schema_v10_heal")
+            connection.execute("RELEASE SAVEPOINT _daedalus_schema_v10_heal")
+        else:
+            connection.execute("ROLLBACK")
+        raise
+    else:
+        if use_savepoint:
+            connection.execute("RELEASE SAVEPOINT _daedalus_schema_v10_heal")
+        else:
+            connection.execute("COMMIT")
 
 
 def ensure_v9_schema_complete(connection: sqlite3.Connection) -> None:

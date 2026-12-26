@@ -1221,4 +1221,15 @@ html, body { max-width: 100%; overflow-x: hidden; }
 @media (max-width: 820px) {
 .wings-sandbox-acts { grid-template-columns: 1fr; }
 .wings-seal-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.p2-panel-grid { padding: 12px; gap: 10px; }
+.p2-row { flex-direction: column; align-items: stretch; }
 }
+.p2-panel-grid { display: flex; flex-direction: column; gap: 12px; padding: 18px; overflow-y: auto; max-width: 1120px; width: 100%; margin: 0 auto; box-sizing: border-box; }
+.p2-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.p2-card { border: 1px solid var(--w-border); border-radius: 12px; padding: 12px 14px; background: var(--w-surface); display: flex; flex-direction: column; gap: 8px; }
+.p2-card h3 { margin: 0; font-size: 0.96rem; }
+.p2-card-body { display: flex; flex-direction: column; gap: 6px; font-size: 0.85rem; }
+.p2-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.p2-status-output { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--w-surface-soft); font-size: 0.78rem; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+.p2-pipeline-svg { max-width: 100%; height: auto; display: block; }
+.p2-card-canvas { max-width: 100%; height: auto; border-radius: 8px; border: 1px solid var(--w-border); display: block; }

@@ -13,8 +13,10 @@ Automatically:
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from daedalus.domain.canonical import sha256_hex
@@ -437,3 +439,273 @@ def run_auto_memory_maintenance(
             for rec in promo[:5]
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# P2-REQ-11 / Spec v2 Appendix A.10: Edit-Diff Tamer ("改稿即驯化")
+# ---------------------------------------------------------------------------
+
+class EditDiffStatus(StrEnum):
+    COLLECTING = "COLLECTING"
+    AWAITING_CONFIRM = "AWAITING_CONFIRM"
+    CONFIRMED = "CONFIRMED"
+    REJECTED = "REJECTED"
+    BLOCKED_TAINTED = "BLOCKED_TAINTED"
+
+
+_EDIT_DIFF_META_PREFIX = "edit_diff:"
+
+
+class EditDiffTamer:
+    """Distills repeated clean human draft edits into confirmable procedural preferences.
+
+    Invariants:
+    1. Any edit derived from a tainted draft/session is permanently `BLOCKED_TAINTED`.
+    2. Requires >= 2 DISTINCT clean `mission_id`s before entering `AWAITING_CONFIRM`.
+    3. Requires explicit human `confirm_candidate(...)` before writing global memory.
+    4. Strictly single-active `topic_key` evolution: ALL prior active records sharing
+       the same `topic_key` are marked `superseded` so only 1 active record remains.
+    """
+
+    MIN_DISTINCT_MISSIONS = 2
+
+    def __init__(self, store: Any, memory_store: PersonalMemoryStore) -> None:
+        self.store = store
+        self.memory_store = memory_store
+
+    def _meta_key(self, candidate_id: str) -> str:
+        return f"{_EDIT_DIFF_META_PREFIX}{candidate_id}"
+
+    def _load_all(self) -> list[dict[str, Any]]:
+        rows = self.store.connection.execute(
+            "SELECT key, value FROM harness_meta WHERE key LIKE ?",
+            (f"{_EDIT_DIFF_META_PREFIX}%",),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                data = json.loads(str(row[1] or "{}"))
+            except ValueError:
+                continue
+            if isinstance(data, dict) and data.get("candidate_id"):
+                out.append(data)
+        out.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+        return out
+
+    def _save(self, candidate: dict[str, Any]) -> dict[str, Any]:
+        from daedalus.domain.ids import utc_now
+
+        now = utc_now()
+        candidate["updated_at"] = now
+        encoded = json.dumps(candidate, ensure_ascii=False, sort_keys=True)
+        with self.store.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO harness_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (self._meta_key(str(candidate["candidate_id"])), encoded),
+            )
+        return candidate
+
+    def _get(self, candidate_id: str) -> dict[str, Any] | None:
+        row = self.store.connection.execute(
+            "SELECT value FROM harness_meta WHERE key = ?",
+            (self._meta_key(str(candidate_id).strip()),),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(str(row[0] or "{}"))
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+
+    def record_edit_diff(
+        self,
+        *,
+        mission_id: str,
+        topic_key: str,
+        before_text: str,
+        after_text: str,
+        extracted_rule: str = "",
+        tainted: bool = False,
+        draft_path: str = "",
+    ) -> dict[str, Any]:
+        from daedalus.domain.ids import new_id, utc_now
+        from daedalus.infrastructure.redact import redact_text
+
+        clean_mid = str(mission_id or "").strip()
+        clean_topic = str(topic_key or "").strip()
+        if not clean_mid or not clean_topic:
+            raise ValueError("mission_id and topic_key are required")
+        safe_before = redact_text(str(before_text or ""))[:2000]
+        safe_after = redact_text(str(after_text or ""))[:2000]
+        rule_text = redact_text(str(extracted_rule or "").strip())[:500] or f"偏好将「{safe_before[:60]}」修订为「{safe_after[:60]}」"
+        now = utc_now()
+
+        if tainted:
+            blocked: dict[str, Any] = {
+                "candidate_id": new_id("ediff"),
+                "topic_key": clean_topic,
+                "extracted_rule": rule_text,
+                "status": EditDiffStatus.BLOCKED_TAINTED.value,
+                "tainted": True,
+                "mission_ids": [clean_mid],
+                "distinct_mission_count": 0,
+                "samples": [{"mission_id": clean_mid, "before": safe_before[:300], "after": safe_after[:300], "draft_path": str(draft_path)[:200]}],
+                "created_at": now,
+                "updated_at": now,
+            }
+            return self._save(blocked)
+
+        # Find active collecting/awaiting candidate for this topic_key.
+        existing: dict[str, Any] | None = None
+        for cand in self._load_all():
+            if cand.get("topic_key") == clean_topic and cand.get("status") in {
+                EditDiffStatus.COLLECTING.value,
+                EditDiffStatus.AWAITING_CONFIRM.value,
+            }:
+                existing = cand
+                break
+
+        if existing is None:
+            candidate = {
+                "candidate_id": new_id("ediff"),
+                "topic_key": clean_topic,
+                "extracted_rule": rule_text,
+                "status": EditDiffStatus.COLLECTING.value,
+                "tainted": False,
+                "mission_ids": [clean_mid],
+                "distinct_mission_count": 1,
+                "samples": [{"mission_id": clean_mid, "before": safe_before[:300], "after": safe_after[:300], "draft_path": str(draft_path)[:200]}],
+                "created_at": now,
+                "updated_at": now,
+            }
+            return self._save(candidate)
+
+        mids = list(dict.fromkeys([*(existing.get("mission_ids") or []), clean_mid]))
+        samples = list(existing.get("samples") or [])
+        samples.append({"mission_id": clean_mid, "before": safe_before[:300], "after": safe_after[:300], "draft_path": str(draft_path)[:200]})
+        existing["mission_ids"] = mids
+        existing["distinct_mission_count"] = len(mids)
+        existing["samples"] = samples[-10:]
+        if extracted_rule.strip():
+            existing["extracted_rule"] = rule_text
+        if len(mids) >= self.MIN_DISTINCT_MISSIONS:
+            existing["status"] = EditDiffStatus.AWAITING_CONFIRM.value
+        return self._save(existing)
+
+    def list_candidates(self, *, status: str = "") -> list[dict[str, Any]]:
+        clean_status = str(status or "").strip().upper()
+        items = self._load_all()
+        if clean_status:
+            items = [c for c in items if str(c.get("status") or "").upper() == clean_status]
+        return items
+
+    def confirm_candidate(self, candidate_id: str, *, confirmed_by: str) -> dict[str, Any]:
+        from daedalus.domain.ids import utc_now
+
+        clean_actor = str(confirmed_by or "").strip()
+        if not clean_actor:
+            raise ValueError("confirmed_by is required")
+        cand = self._get(candidate_id)
+        if cand is None:
+            raise ValueError(f"unknown edit-diff candidate: {candidate_id}")
+        if cand.get("tainted") or cand.get("status") == EditDiffStatus.BLOCKED_TAINTED.value:
+            raise ValueError("cannot confirm tainted edit-diff candidate")
+        if cand.get("status") != EditDiffStatus.AWAITING_CONFIRM.value:
+            raise ValueError(f"candidate {candidate_id} is {cand.get('status')}, requires >=2 distinct clean missions (AWAITING_CONFIRM)")
+
+        topic_key = str(cand["topic_key"])
+        rule_text = str(cand["extracted_rule"])
+        prior_same_topic = self.memory_store.list_memories(
+            scopes=("global",),
+            layers=(MemoryLayer.PROCEDURAL, MemoryLayer.SEMANTIC),
+            include_unverified=True,
+            include_tainted=False,
+            include_superseded=False,
+            limit=500,
+        )
+        matched_priors = [r for r in prior_same_topic if r.memory_key == topic_key]
+
+        if matched_priors:
+            # Evolve strictly ONCE against the first active record, then supersede ALL remaining
+            # active records sharing this topic_key (fixes NB5 — never spawns duplicate active rows).
+            _old_rec, new_rec = self.memory_store.evolve_memory(
+                matched_priors[0].memory_id,
+                new_content=rule_text,
+                actor=clean_actor,
+                confirmed_by=clean_actor,
+                tainted=False,
+                source_ref=f"edit_diff:{candidate_id}",
+            )
+            extra_ids = [r.memory_id for r in matched_priors[1:] if r.memory_id != new_rec.memory_id]
+            if extra_ids:
+                now = utc_now()
+                with self.store.transaction() as connection:
+                    for extra_id in extra_ids:
+                        connection.execute(
+                            "UPDATE memories SET superseded_by = ?, updated_at = ? WHERE memory_id = ?",
+                            (new_rec.memory_id, now, extra_id),
+                        )
+        else:
+            outcome = self.memory_store.propose_preference(
+                memory_key=topic_key,
+                content=rule_text,
+                scope="global",
+                source_ref=f"edit_diff:{candidate_id}",
+                tainted=False,
+                actor=clean_actor,
+            )
+            # Mark verified since explicit human confirm_candidate was invoked.
+            now = utc_now()
+            with self.store.transaction() as connection:
+                connection.execute(
+                    "UPDATE memories SET verified = 1, updated_at = ? WHERE memory_id = ?",
+                    (now, outcome.record.memory_id),
+                )
+            refreshed = self.memory_store.get_memory(outcome.record.memory_id)
+            new_rec = refreshed or outcome.record
+
+        cand["status"] = EditDiffStatus.CONFIRMED.value
+        cand["confirmed_by"] = clean_actor
+        cand["confirmed_memory_id"] = new_rec.memory_id
+        self._save(cand)
+        return {"candidate": cand, "memory": new_rec.to_dict()}
+
+    def reject_candidate(self, candidate_id: str, *, actor: str, reason: str = "") -> dict[str, Any]:
+        from daedalus.infrastructure.redact import redact_text
+
+        cand = self._get(candidate_id)
+        if cand is None:
+            raise ValueError(f"unknown edit-diff candidate: {candidate_id}")
+        cand["status"] = EditDiffStatus.REJECTED.value
+        cand["rejected_by"] = str(actor or "owner")
+        cand["reject_reason"] = redact_text(str(reason or ""))[:300]
+        return self._save(cand)
+
+
+def record_edit_diff(
+    store: Any,
+    memory_store: PersonalMemoryStore,
+    *,
+    mission_id: str,
+    topic_key: str,
+    before_text: str,
+    after_text: str,
+    extracted_rule: str = "",
+    tainted: bool = False,
+    draft_path: str = "",
+) -> dict[str, Any]:
+    """Top-level convenience entrypoint matching Spec v2 Appendix A.10."""
+    tamer = EditDiffTamer(store, memory_store)
+    return tamer.record_edit_diff(
+        mission_id=mission_id,
+        topic_key=topic_key,
+        before_text=before_text,
+        after_text=after_text,
+        extracted_rule=extracted_rule,
+        tainted=tainted,
+        draft_path=draft_path,
+    )

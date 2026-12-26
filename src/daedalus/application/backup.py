@@ -941,7 +941,19 @@ def _fence_restored_external_actions(*, primary_db: Path, workspace_root: Path) 
                     """,
                     (now_iso,),
                 )
-                pconn.commit()
+            if "standing_grants" in tables:
+                # P2-REQ-06 / P2-REQ-14: Fence all restored ACTIVE StandingGrants so no
+                # historical backup restore can resurrect autonomous external write authority.
+                pconn.execute(
+                    """
+                    UPDATE standing_grants
+                    SET status = 'FENCED_RESTORE',
+                        updated_at = ?
+                    WHERE status = 'ACTIVE'
+                    """,
+                    (now_iso,),
+                )
+            pconn.commit()
         finally:
             pconn.close()
 

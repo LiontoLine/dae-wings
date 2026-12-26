@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import socket
 import sys
@@ -12,7 +13,9 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 
 def _ensure_import_path() -> None:
@@ -71,6 +74,74 @@ def _open_browser_when_ready(url: str, health_url: str, timeout_sec: float = 15.
         webbrowser.open(url)
     except (OSError, RuntimeError, webbrowser.Error):
         pass
+
+
+def _default_http_post(url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req_headers = {"Content-Type": "application/json", **headers}
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+        return json.loads(raw) if raw.strip() else {"status": int(getattr(resp, "status", 200))}
+
+
+class ActiveTrayController:
+    """User-triggered-only desktop tray quick capture controller (zero background clipboard polling)."""
+
+    def __init__(
+        self,
+        api_base_url: str,
+        *,
+        clipboard_reader: Callable[[], str] | None = None,
+        http_post: Callable[[str, dict[str, Any], dict[str, str]], dict[str, Any]] | None = None,
+        auth_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.api_base_url = str(api_base_url or "").rstrip("/")
+        self._clipboard_reader = clipboard_reader
+        self._http_post = http_post or _default_http_post
+        if auth_headers is not None:
+            self._auth_headers = dict(auth_headers)
+        else:
+            env_token = os.environ.get("DAEWINGS_OPERATOR_TOKEN", "").strip()
+            self._auth_headers = {"Authorization": f"Bearer {env_token}"} if env_token else {}
+
+    def trigger_quick_capture(
+        self,
+        *,
+        title: str = "Quick Capture",
+        mission_id: str = "",
+        tags: Sequence[str] = ("tray",),
+        actor: str = "tray_active_capture",
+    ) -> dict[str, Any]:
+        """Read clipboard ONCE upon explicit user action and POST to `/api/dots/capture/clip`."""
+        captured_text = self._clipboard_reader() if self._clipboard_reader is not None else ""
+        payload: dict[str, Any] = {
+            "url": "",
+            "title": str(title or "Quick Capture"),
+            "content": str(captured_text or ""),
+            "mission_id": str(mission_id or ""),
+            "tags": list(tags),
+            "actor": str(actor or "tray_active_capture"),
+        }
+        target_url = f"{self.api_base_url}/api/dots/capture/clip"
+        return self._http_post(target_url, payload, dict(self._auth_headers))
+
+
+def _start_optional_tray(controller: ActiveTrayController, console_url: str) -> Any:
+    """Soft-import pystray/PIL for optional tray icon; gracefully degrades when absent."""
+    try:
+        import pystray  # type: ignore[import-not-found]
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    icon_img = Image.new("RGB", (16, 16), color=(36, 98, 235))
+    menu = pystray.Menu(
+        pystray.MenuItem("打开工作台", lambda _icon, _item: webbrowser.open(console_url)),
+        pystray.MenuItem("主动快捕剪贴板", lambda _icon, _item: controller.trigger_quick_capture()),
+    )
+    icon = pystray.Icon("dae-wings", icon_img, "Dae-Wings", menu)
+    threading.Thread(target=icon.run, daemon=True).start()
+    return icon
 
 
 def _run_smoke_test(*, check_webview: bool = False) -> int:
@@ -154,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--strict-port", action="store_true", help="Fail if the requested port is busy")
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--check-webview", action="store_true")
+    parser.add_argument("--tray", action="store_true", help="Enable optional desktop tray (active capture only)")
     args = parser.parse_args(argv)
 
     if args.smoke_test:
@@ -185,6 +257,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  workspace: {settings.workspace.root_path}")
     if settings.service.host == "0.0.0.0":
         print("  LAN/Tailscale bridge mode enabled (bind 0.0.0.0)")
+
+    if args.tray:
+        tray_base = f"http://{browse_host}:{settings.service.port}"
+        tray_ctrl = ActiveTrayController(tray_base)
+        if _start_optional_tray(tray_ctrl, console_url) is None:
+            print("optional tray dependencies (pystray/Pillow) unavailable; continuing without tray")
 
     # Explicit headless or browser mode
     if args.server or args.browser or args.no_browser:

@@ -16,15 +16,40 @@ system. On replay, crash recovery, or lease retry:
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from daedalus.domain.canonical import digest_of
 from daedalus.domain.ids import new_id, utc_now
 from daedalus.errors import DaedalusError
 from daedalus.harness.contracts import OutboxStatus, ToolCall, ToolResult, ToolSpec
 from daedalus.infrastructure.blob_store import BlobRef, ContentAddressedBlobStore
 from daedalus.infrastructure.redact import redact_text
 from daedalus.infrastructure.store.event_store import EventStore
+
+
+def compute_batch_manifest_digest(items: Sequence[Mapping[str, Any]]) -> str:
+    """Canonical SHA-256 manifest digest for atomic batch approval/rejection."""
+    if not items:
+        raise OutboxError("batch items must be non-empty")
+    seen: set[str] = set()
+    normalized_raw: list[tuple[str, str]] = []
+    for item in items:
+        oid = str(item.get("outbox_id") or "").strip()
+        exp_digest = str(item.get("expected_args_digest") or "").strip()
+        if not oid:
+            raise OutboxError("batch item missing outbox_id")
+        if oid in seen:
+            raise OutboxError(f"duplicate outbox_id in batch: {oid}")
+        seen.add(oid)
+        normalized_raw.append((oid, exp_digest))
+    normalized_raw.sort(key=lambda pair: pair[0])
+    normalized_list = [
+        {"outbox_id": oid, "expected_args_digest": exp_digest}
+        for oid, exp_digest in normalized_raw
+    ]
+    return digest_of(normalized_list)
 
 
 class OutboxError(DaedalusError):
@@ -563,6 +588,190 @@ class ToolOutbox:
                         "reason": reason[:400],
                     },
                 )
+            updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
+            return OutboxRecord.from_row(updated)
+
+    def batch_approve(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        manifest_digest: str,
+        approved_by: str,
+        confirm_restored: bool = False,
+        instance_id: str = "",
+    ) -> list[OutboxRecord]:
+        """Atomically approve all items in one transaction; any failure rolls back 100%."""
+        actual_digest = compute_batch_manifest_digest(items)
+        if not manifest_digest or actual_digest != str(manifest_digest).strip():
+            raise OutboxError("batch manifest_digest mismatch; refusing entire batch")
+        actor = redact_text(str(approved_by or "").strip())
+        if not actor:
+            raise OutboxError("approved_by is required")
+        now = utc_now()
+        results: list[OutboxRecord] = []
+        with self.store.transaction() as connection:
+            validated: list[tuple[OutboxRecord, str]] = []
+            for item in items:
+                oid = str(item.get("outbox_id") or "").strip()
+                exp_digest = str(item.get("expected_args_digest") or "").strip()
+                row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (oid,)).fetchone()
+                if row is None:
+                    raise OutboxError(f"unknown outbox intent in batch: {oid}")
+                rec = OutboxRecord.from_row(row)
+                if rec.status is not OutboxStatus.AWAITING_APPROVAL:
+                    raise OutboxError(f"outbox intent {oid} is {rec.status.value}, not AWAITING_APPROVAL")
+                if not exp_digest or rec.args_digest != exp_digest:
+                    raise OutboxError(f"outbox intent {oid} args_digest mismatch")
+                if rec.error.startswith("restored_from_backup:") and not confirm_restored:
+                    raise OutboxError(f"outbox intent {oid} was restored from backup; confirm_restored=True required")
+                self._assert_mission_session_executable_in_conn(
+                    connection,
+                    mission_id=rec.mission_id,
+                    session_id="",
+                    require_running_mission=False,
+                )
+                validated.append((rec, exp_digest))
+            for rec, _exp_digest in validated:
+                approval_id = new_id("appr")
+                connection.execute(
+                    "UPDATE tool_outbox SET status = ?, approval_id = ?, updated_at = ? WHERE outbox_id = ?",
+                    (OutboxStatus.PENDING.value, approval_id, now, rec.outbox_id),
+                )
+                self._append_outbox_event(
+                    connection,
+                    outbox_id=rec.outbox_id,
+                    session_id=rec.session_id,
+                    event_type="ToolActionApproved",
+                    actor=actor,
+                    payload={
+                        "outbox_id": rec.outbox_id,
+                        "approval_id": approval_id,
+                        "args_digest": rec.args_digest,
+                        "manifest_digest": actual_digest,
+                        "batch": True,
+                        "tracks_execution_start": True,
+                        "instance_id": str(instance_id or "")[:64],
+                    },
+                )
+                updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (rec.outbox_id,)).fetchone()
+                results.append(OutboxRecord.from_row(updated))
+        return results
+
+    def batch_reject(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        manifest_digest: str,
+        rejected_by: str,
+        reason: str = "rejected_by_operator",
+    ) -> list[OutboxRecord]:
+        """Atomically reject all items in one transaction; any failure rolls back 100%."""
+        actual_digest = compute_batch_manifest_digest(items)
+        if not manifest_digest or actual_digest != str(manifest_digest).strip():
+            raise OutboxError("batch manifest_digest mismatch; refusing entire batch")
+        actor = redact_text(str(rejected_by or "").strip())
+        if not actor:
+            raise OutboxError("rejected_by is required")
+        safe_reason = redact_text(str(reason or "rejected_by_operator"))[:500]
+        now = utc_now()
+        results: list[OutboxRecord] = []
+        with self.store.transaction() as connection:
+            validated: list[OutboxRecord] = []
+            for item in items:
+                oid = str(item.get("outbox_id") or "").strip()
+                exp_digest = str(item.get("expected_args_digest") or "").strip()
+                row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (oid,)).fetchone()
+                if row is None:
+                    raise OutboxError(f"unknown outbox intent in batch: {oid}")
+                rec = OutboxRecord.from_row(row)
+                if rec.status is not OutboxStatus.AWAITING_APPROVAL:
+                    raise OutboxError(f"outbox intent {oid} is {rec.status.value}, not AWAITING_APPROVAL")
+                if not exp_digest or rec.args_digest != exp_digest:
+                    raise OutboxError(f"outbox intent {oid} args_digest mismatch")
+                validated.append(rec)
+            for rec in validated:
+                connection.execute(
+                    "UPDATE tool_outbox SET status = ?, error = ?, updated_at = ? WHERE outbox_id = ?",
+                    (OutboxStatus.REJECTED.value, safe_reason, now, rec.outbox_id),
+                )
+                self._append_outbox_event(
+                    connection,
+                    outbox_id=rec.outbox_id,
+                    session_id=rec.session_id,
+                    event_type="ToolActionRejected",
+                    actor=actor,
+                    payload={
+                        "outbox_id": rec.outbox_id,
+                        "manifest_digest": actual_digest,
+                        "batch": True,
+                        "reason": safe_reason,
+                    },
+                )
+                updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (rec.outbox_id,)).fetchone()
+                results.append(OutboxRecord.from_row(updated))
+        return results
+
+    def reconcile_outcome(
+        self,
+        outbox_id: str,
+        *,
+        outcome: str,
+        actor: str,
+        note: str = "",
+        confirm_restored: bool = False,
+    ) -> OutboxRecord:
+        """Human three-state reconciliation (`EXECUTED` | `FAILED` | `REAPPROVE`) without auto-replay."""
+        norm_outcome = str(outcome or "").strip().upper()
+        if norm_outcome not in {"EXECUTED", "FAILED", "REAPPROVE"}:
+            raise OutboxError(f"invalid reconcile outcome {outcome!r}; expected EXECUTED, FAILED, or REAPPROVE")
+        safe_actor = redact_text(str(actor or "").strip()) or "owner"
+        safe_note = redact_text(str(note or ""))[:400]
+        now = utc_now()
+        with self.store.transaction() as connection:
+            row = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
+            if row is None:
+                raise OutboxError(f"unknown outbox intent: {outbox_id}")
+            rec = OutboxRecord.from_row(row)
+            is_unknown_failed = rec.status is OutboxStatus.FAILED and str(rec.error or "").startswith("outcome_unknown:")
+            is_pending = rec.status is OutboxStatus.PENDING
+            if not (is_unknown_failed or is_pending):
+                raise OutboxError(f"outbox intent {outbox_id} is {rec.status.value} (error={rec.error[:40]!r}); cannot reconcile")
+            if rec.error.startswith("restored_from_backup:") and norm_outcome in {"EXECUTED", "REAPPROVE"} and not confirm_restored:
+                raise OutboxError("confirm_restored=True required to reconcile restored backup action")
+
+            if norm_outcome == "EXECUTED":
+                connection.execute(
+                    "UPDATE tool_outbox SET status = ?, error = ?, executed_at = ?, updated_at = ? WHERE outbox_id = ?",
+                    (OutboxStatus.EXECUTED.value, safe_note, now, now, outbox_id),
+                )
+            elif norm_outcome == "FAILED":
+                err_msg = f"reconciled_failed: {safe_note}" if safe_note else "reconciled_failed"
+                connection.execute(
+                    "UPDATE tool_outbox SET status = ?, error = ?, updated_at = ? WHERE outbox_id = ?",
+                    (OutboxStatus.FAILED.value, err_msg[:500], now, outbox_id),
+                )
+            else:  # REAPPROVE
+                err_msg = f"reapprove_requested: {safe_note}" if safe_note else "reapprove_requested"
+                connection.execute(
+                    "UPDATE tool_outbox SET status = ?, approval_id = '', error = ?, updated_at = ? WHERE outbox_id = ?",
+                    (OutboxStatus.AWAITING_APPROVAL.value, err_msg[:500], now, outbox_id),
+                )
+
+            self._append_outbox_event(
+                connection,
+                outbox_id=outbox_id,
+                session_id=rec.session_id,
+                event_type="AuditNote",
+                actor=safe_actor,
+                payload={
+                    "kind": "outbox_reconciled",
+                    "outbox_id": outbox_id,
+                    "reconciled_outcome": norm_outcome,
+                    "previous_status": rec.status.value,
+                    "note": safe_note,
+                    "auto_replayed": False,
+                },
+            )
             updated = connection.execute("SELECT * FROM tool_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
             return OutboxRecord.from_row(updated)
 

@@ -502,6 +502,23 @@ def run_workflow_recipe(
         wait=wait,
         actor=f"recipe:{recipe.recipe_id}",
     )
+    if (
+        wait
+        and isinstance(chat_res, dict)
+        and str(chat_res.get("status") or "").upper() in {"COMPLETED", "VERIFIED", "OK", ""}
+        and not chat_res.get("error")
+    ):
+        from daedalus.domain.canonical import digest_of
+
+        summary_text = str(chat_res.get("final_answer") or chat_res.get("summary") or recipe.name)[:500]
+        with suppress(Exception):
+            RecipeBaselineLedger(runtime.store).record_verified(
+                recipe.recipe_id,
+                mission_id=target_mid,
+                output_digest=digest_of({"recipe_id": recipe.recipe_id, "summary": summary_text}),
+                summary=summary_text,
+                period_key=local_date,
+            )
     return {
         "recipe": recipe.to_dict(),
         "mission_id": target_mid,
@@ -693,3 +710,305 @@ def execute_stale_citation_sync(
         **{k: v for k, v in plan.items() if k != "prompt"},
         "chat": chat_res,
     }
+
+
+# ---------------------------------------------------------------------------
+# P2-REQ-10 / Spec v2 Appendix A.9: Trace alchemy, baseline ledger & zero-secret capsule
+# ---------------------------------------------------------------------------
+
+CAPSULE_SCHEMA_VERSION = "1.0"
+CAPSULE_ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
+    {"schema_version", "capsule_id", "exported_at", "recipe", "metadata", "sha256_digest"}
+)
+CAPSULE_FORBIDDEN_KEYS: frozenset[str] = frozenset(
+    {
+        "standing_grants",
+        "implicit_grants",
+        "secrets",
+        "credentials",
+        "tokens",
+        "api_key",
+        "auto_approve_external_writes",
+        "device_tokens",
+    }
+)
+
+
+def extract_recipe_from_trace(
+    store: Any,
+    mission_id: str,
+    *,
+    name: str = "",
+    recipe_id: str = "",
+) -> dict[str, Any]:
+    """Distill a draft WorkflowRecipe from recorded mission events, flagging tainted traces."""
+    import re
+
+    from daedalus.domain.ids import new_id
+    from daedalus.infrastructure.redact import redact_text
+
+    clean_mid = str(mission_id or "").strip()
+    events = store.events_for(f"mission:{clean_mid}") if clean_mid else []
+    tainted_source = False
+    observed_tools: list[str] = []
+    for ev in events:
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        if payload.get("tainted") or payload.get("tainted_context") or payload.get("session_tainted"):
+            tainted_source = True
+        if str(ev.event_type) in {"ToolActionIntentRecorded", "ToolActionExecuted", "ToolCalled"}:
+            tname = str(payload.get("tool_name") or "").strip()
+            if tname and tname not in observed_tools:
+                observed_tools.append(tname)
+
+    rid = str(recipe_id or "").strip().lower() or f"trace-{re.sub(r'[^a-z0-9_-]', '', clean_mid.lower())[:24] or new_id('rcp').lower()}"
+    rname = redact_text(str(name or f"Trace Recipe ({clean_mid[:16]})"))[:100]
+    steps = [
+        {
+            "step_id": f"step_{idx + 1}",
+            "title": redact_text(f"调用 {tool}"),
+            "instruction": redact_text(f"执行已观测工具 {tool} 并核验结果"),
+            "tool_hint": tool,
+        }
+        for idx, tool in enumerate(observed_tools[:12])
+    ] or [
+        {
+            "step_id": "step_1",
+            "title": "复盘并整理结果",
+            "instruction": "依据任务轨迹整理可复用步骤草案",
+            "tool_hint": "",
+        }
+    ]
+    recipe_dict: dict[str, Any] = {
+        "recipe_id": rid,
+        "name": rname,
+        "description": redact_text(f"从任务 {clean_mid} 轨迹炼金生成的草案配方"),
+        "category": "custom",
+        "enabled_capabilities": ["files_read", "memory"],
+        "thinking_effort": "medium",
+        "role_preset": "general",
+        "schedule_kind": "",
+        "schedule_spec": "",
+        "data_sources": [],
+        "steps": steps,
+        "completion_criteria": "人工复核后执行并验证",
+        "output_path": "drafts/trace-recipe-output.md",
+        "token_budget": 8000,
+        "builtin": False,
+        "draft": True,
+        "tainted_source": tainted_source,
+    }
+    return {
+        "recipe": recipe_dict,
+        "draft": True,
+        "tainted_source": tainted_source,
+        "taint_warning": "该配方源自包含不可信外部数据的任务轨迹，禁止静默晋升为特权自动配方" if tainted_source else "",
+        "source_mission_id": clean_mid,
+        "event_count": len(events),
+    }
+
+
+class RecipeBaselineLedger:
+    """SQLite `harness_meta` persistence for cross-period `recipe:last_verified` baselines."""
+
+    def __init__(self, store: Any) -> None:
+        self.store = store
+
+    def get_last_verified(self, recipe_id: str) -> dict[str, Any] | None:
+        key = f"recipe:last_verified:{str(recipe_id).strip()}"
+        row = self.store.connection.execute(
+            "SELECT value FROM harness_meta WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(str(row[0] or ""))
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+
+    def compare_with_baseline(self, recipe_id: str, *, output_digest: str, summary: str) -> dict[str, Any]:
+        prev = self.get_last_verified(recipe_id)
+        if prev is None:
+            return {"changed": True, "previous": None, "delta_summary": "首次建立核验基线"}
+        changed = str(prev.get("output_digest") or "") != str(output_digest or "")
+        prev_short = str(prev.get("output_digest") or "")[:10]
+        cur_short = str(output_digest or "")[:10]
+        delta = "产物摘要与上期基线一致" if not changed else f"产物摘要已变化（上期 {prev_short} → 本期 {cur_short}）"
+        return {"changed": changed, "previous": prev, "delta_summary": delta}
+
+    def record_verified(
+        self,
+        recipe_id: str,
+        *,
+        mission_id: str,
+        output_digest: str,
+        summary: str,
+        period_key: str = "",
+    ) -> dict[str, Any]:
+        from daedalus.domain.ids import utc_now
+        from daedalus.infrastructure.redact import redact_text
+
+        clean_rid = str(recipe_id or "").strip()
+        safe_summary = redact_text(str(summary or ""))[:600]
+        comp = self.compare_with_baseline(clean_rid, output_digest=output_digest, summary=safe_summary)
+        now = utc_now()
+        record: dict[str, Any] = {
+            "recipe_id": clean_rid,
+            "mission_id": str(mission_id or ""),
+            "output_digest": str(output_digest or ""),
+            "summary": safe_summary,
+            "period_key": str(period_key or ""),
+            "verified_at": now,
+            "previous": comp["previous"],
+            "changed": bool(comp["changed"]),
+            "delta_summary": comp["delta_summary"],
+        }
+        encoded = json.dumps(record, ensure_ascii=False, sort_keys=True)
+        with self.store.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO harness_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (f"recipe:last_verified:{clean_rid}", encoded),
+            )
+            connection.execute(
+                """
+                INSERT INTO harness_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                ("recipe:last_verified", encoded),
+            )
+        return record
+
+
+def _scan_forbidden_capsule_keys(obj: Any) -> str | None:
+    from daedalus.infrastructure.redact import is_secret_key
+
+    pending = [obj]
+    while pending:
+        cur = pending.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                sk = str(k).strip()
+                if sk.lower() in CAPSULE_FORBIDDEN_KEYS or is_secret_key(sk):
+                    return sk
+                pending.append(v)
+        elif isinstance(cur, (list, tuple)):
+            pending.extend(cur)
+    return None
+
+
+def _strip_capsule_recipe_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    from daedalus.infrastructure.redact import is_secret_key, redact_text
+
+    def _clean(val: Any) -> Any:
+        if isinstance(val, dict):
+            return {
+                str(k): _clean(v)
+                for k, v in val.items()
+                if str(k).strip().lower() not in CAPSULE_FORBIDDEN_KEYS and not is_secret_key(str(k))
+            }
+        if isinstance(val, (list, tuple)):
+            return [_clean(x) for x in val]
+        if isinstance(val, str):
+            s = redact_text(val)
+            # Strip absolute POSIX / Windows user home paths for capsule portability & privacy.
+            import re
+
+            s = re.sub(r"/(?:Users|home)/[^/\s\"']+", "<HOME>", s)
+            s = re.sub(r"[A-Za-z]:\\Users\\[^\\\s\"']+", "<HOME>", s)
+            return s
+        return val
+
+    cleaned = _clean(raw)
+    if isinstance(cleaned, dict):
+        cleaned["schedule_kind"] = ""
+        cleaned["schedule_spec"] = ""
+        cleaned["builtin"] = False
+        cleaned.pop("schedule_default", None)
+        cleaned.pop("built_in", None)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
+def _capsule_digest_payload(capsule: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema_version": capsule["schema_version"],
+        "capsule_id": capsule["capsule_id"],
+        "exported_at": capsule["exported_at"],
+        "recipe": capsule["recipe"],
+        "metadata": capsule["metadata"],
+    }
+
+
+def export_recipe_capsule(
+    recipe: Any,
+    *,
+    extra_secrets: Any = (),
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Export a zero-secret, digest-bound recipe capsule (`schema_version == '1.0'`)."""
+    from daedalus.domain.canonical import digest_of
+    from daedalus.domain.ids import new_id, utc_now
+    from daedalus.security.outbound import assert_outbound_clean
+
+    raw_dict = recipe.to_dict() if hasattr(recipe, "to_dict") else dict(recipe)
+    secret_values = [str(s) for s in (extra_secrets or ()) if s and len(str(s).strip()) >= 6]
+    # Fail-closed check: refuse exporting if any explicit secret value appears inside recipe fields.
+    serialized_raw = json.dumps(raw_dict, ensure_ascii=False)
+    for sec in secret_values:
+        if sec in serialized_raw:
+            raise RecipeError("capsule export refused: secret value detected in recipe")
+
+    clean_recipe = _strip_capsule_recipe_dict(raw_dict)
+    clean_meta = _strip_capsule_recipe_dict(dict(metadata or {}))
+    bad_key = _scan_forbidden_capsule_keys(clean_recipe) or _scan_forbidden_capsule_keys(clean_meta)
+    if bad_key:
+        raise RecipeError(f"capsule export refused: forbidden key {bad_key!r}")
+
+    capsule_base: dict[str, Any] = {
+        "schema_version": CAPSULE_SCHEMA_VERSION,
+        "capsule_id": new_id("cap"),
+        "exported_at": utc_now(),
+        "recipe": clean_recipe,
+        "metadata": clean_meta,
+    }
+    assert_outbound_clean(json.dumps(capsule_base, ensure_ascii=False), where="recipe_capsule_export")
+    capsule_base["sha256_digest"] = digest_of(_capsule_digest_payload(capsule_base))
+    return capsule_base
+
+
+def import_recipe_capsule(capsule: Any, *, catalog: RecipeCatalog | None = None) -> WorkflowRecipe:
+    """Validate and import a zero-secret recipe capsule; always imported unscheduled."""
+    from daedalus.domain.canonical import digest_of
+    from daedalus.security.outbound import assert_outbound_clean
+
+    if not isinstance(capsule, dict):
+        raise RecipeError("capsule must be a JSON object")
+    extra_keys = set(capsule.keys()) - CAPSULE_ALLOWED_TOP_KEYS
+    if extra_keys:
+        raise RecipeError(f"capsule contains disallowed top-level keys: {sorted(extra_keys)}")
+    missing_keys = CAPSULE_ALLOWED_TOP_KEYS - set(capsule.keys())
+    if missing_keys:
+        raise RecipeError(f"capsule missing required keys: {sorted(missing_keys)}")
+    if str(capsule["schema_version"]) != CAPSULE_SCHEMA_VERSION:
+        raise RecipeError(f"unsupported capsule schema_version: {capsule['schema_version']!r}")
+    bad_key = _scan_forbidden_capsule_keys(capsule)
+    if bad_key:
+        raise RecipeError(f"capsule rejected: forbidden key {bad_key!r}")
+    expected_digest = digest_of(_capsule_digest_payload(capsule))
+    if str(capsule.get("sha256_digest") or "") != expected_digest:
+        raise RecipeError("capsule sha256_digest mismatch")
+    assert_outbound_clean(json.dumps(capsule, ensure_ascii=False), where="recipe_capsule_import")
+
+    raw_recipe = dict(capsule["recipe"]) if isinstance(capsule.get("recipe"), dict) else {}
+    raw_recipe["schedule_kind"] = ""
+    raw_recipe["schedule_spec"] = ""
+    raw_recipe["builtin"] = False
+    raw_recipe.pop("schedule_default", None)
+    raw_recipe.pop("built_in", None)
+    wf = WorkflowRecipe.from_dict(raw_recipe, builtin=False)
+    if catalog is not None:
+        catalog.upsert_recipe(wf.to_dict())
+    return wf

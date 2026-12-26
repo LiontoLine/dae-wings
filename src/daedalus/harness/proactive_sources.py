@@ -12,8 +12,10 @@ Deterministically collects real, time-scoped business facts BEFORE invoking the 
 
 from __future__ import annotations
 
+import json
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -871,3 +873,347 @@ def harvest_proactive_evidence(
         snapshot_injected_chars=snapshot_injected_chars,
         rendered_context="\n".join(ctx_parts),
     )
+
+
+# ---------------------------------------------------------------------------
+# P2-REQ-09 / Spec v2 Appendix A.8: Read-only mandatory-taint external harvesters
+# ---------------------------------------------------------------------------
+
+_FORBIDDEN_MCP_WRITE_VERBS = (
+    "write",
+    "delete",
+    "remove",
+    "update",
+    "create",
+    "exec",
+    "shell",
+    "post",
+    "send",
+    "mutate",
+)
+_XML_DANGEROUS_RE = None
+
+
+@dataclass(frozen=True)
+class ExternalSourceItem:
+    """Immutable external harvested item with unoverrideable `tainted=True`."""
+
+    source_kind: str  # "mcp" | "rss" | "imap"
+    source_id: str
+    title: str
+    summary: str
+    wrapped_content: str
+    published_at: str = ""
+    tainted: bool = True
+
+    def __post_init__(self) -> None:
+        from daedalus.harness.policy import wrap_tainted_output
+
+        # Physically lock tainted=True regardless of caller input.
+        object.__setattr__(self, "tainted", True)
+        kind = str(self.source_kind or "external").strip().lower()
+        sid = str(self.source_id or "item").strip()
+        src_tag = f"{kind}:{sid}"
+        raw_wrapped = str(self.wrapped_content or "")
+        if not raw_wrapped.startswith("[UNTRUSTED_EXTERNAL_DATA"):
+            raw_wrapped = wrap_tainted_output(src_tag, raw_wrapped or str(self.summary or self.title))
+        object.__setattr__(self, "wrapped_content", raw_wrapped)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_kind": self.source_kind,
+            "source_id": self.source_id,
+            "title": self.title,
+            "summary": self.summary,
+            "wrapped_content": self.wrapped_content,
+            "published_at": self.published_at,
+            "tainted": True,
+        }
+
+
+def _check_safe_xml(raw_xml: str) -> None:
+    import re
+
+    upper = raw_xml.upper()
+    if "<!DOCTYPE" in upper or "<!ENTITY" in upper or re.search(r"<!\s*(DOCTYPE|ENTITY)", upper):
+        raise ValueError("RSS/Atom XML rejected: DOCTYPE/ENTITY declarations forbidden (XXE guard)")
+
+
+def _fetch_rss_with_hop_egress(
+    url: str,
+    *,
+    allowed_domains: tuple[str, ...],
+    allow_loopback: bool,
+    timeout_sec: float,
+    dns_resolver: Any,
+    max_redirects: int = 5,
+) -> str:
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    from daedalus.security.egress import check_egress
+
+    class _BlockRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+            return None
+
+    opener = urllib.request.build_opener(_BlockRedirect())
+    current_url = url
+    for _ in range(max_redirects + 1):
+        dec = check_egress(
+            current_url,
+            method="GET",
+            allowed_domains=allowed_domains,
+            allowed_methods=("GET",),
+            allow_loopback=allow_loopback,
+            resolve_dns=True,
+            resolver=dns_resolver,
+        )
+        if not dec.allowed:
+            raise ValueError(f"RSS egress refused: {dec.reason}")
+        req = urllib.request.Request(current_url, headers={"User-Agent": "Daedalus-RSS/0.9"}, method="GET")
+        try:
+            with opener.open(req, timeout=timeout_sec) as resp:
+                return resp.read(2 * 1024 * 1024).decode("utf-8", "replace")
+        except urllib.error.HTTPError as err:
+            if err.code in {301, 302, 303, 307, 308}:
+                loc = err.headers.get("Location", "")
+                if not loc:
+                    raise ValueError("RSS redirect missing Location header") from err
+                current_url = urllib.parse.urljoin(current_url, loc)
+                continue
+            raise
+    raise ValueError("RSS exceeded maximum redirects")
+
+
+def harvest_rss_source(
+    url: str,
+    *,
+    allowed_domains: Any = (),
+    allow_loopback: bool = False,
+    max_items: int = 20,
+    timeout_sec: float = 10.0,
+    dns_resolver: Any = None,
+    raw_xml: str | None = None,
+) -> list[ExternalSourceItem]:
+    """Harvest RSS/Atom entries with XXE blocking, hop-by-hop SSRF check, and forced taint."""
+    import xml.etree.ElementTree as ET
+
+    from daedalus.harness.policy import wrap_tainted_output
+
+    xml_text = (
+        str(raw_xml)
+        if raw_xml is not None
+        else _fetch_rss_with_hop_egress(
+            str(url),
+            allowed_domains=tuple(allowed_domains or ()),
+            allow_loopback=bool(allow_loopback),
+            timeout_sec=float(timeout_sec),
+            dns_resolver=dns_resolver,
+        )
+    )
+    _check_safe_xml(xml_text)
+    root = ET.fromstring(xml_text)
+
+    def _local_tag(tag: str) -> str:
+        return tag.split("}", 1)[-1].lower() if "}" in tag else tag.lower()
+
+    items: list[ExternalSourceItem] = []
+    for elem in root.iter():
+        if _local_tag(elem.tag) not in {"item", "entry"}:
+            continue
+        title = ""
+        summary = ""
+        link = ""
+        published = ""
+        guid = ""
+        for child in elem:
+            ct = _local_tag(child.tag)
+            text = (child.text or "").strip()
+            if ct == "title":
+                title = text
+            elif ct in {"description", "summary", "content"} and not summary:
+                summary = text
+            elif ct == "link":
+                link = text or str(child.attrib.get("href") or "").strip()
+            elif ct in {"pubdate", "published", "updated"} and not published:
+                published = text
+            elif ct in {"guid", "id"} and not guid:
+                guid = text
+        sid = guid or link or f"rss_{len(items) + 1}"
+        combined = "\n".join(p for p in (title, summary, link) if p)
+        items.append(
+            ExternalSourceItem(
+                source_kind="rss",
+                source_id=sid[:160],
+                title=title[:300],
+                summary=summary[:1200],
+                wrapped_content=wrap_tainted_output(f"rss:{sid[:80]}", combined),
+                published_at=published[:80],
+                tainted=True,
+            )
+        )
+        if len(items) >= max(1, int(max_items)):
+            break
+    return items
+
+
+class _ReadOnlyImapGuard:
+    """Reject any mutating IMAP method call (`store`, `expunge`, `delete`, `copy`, `append`)."""
+
+    _FORBIDDEN = frozenset({"store", "expunge", "delete", "copy", "append", "create", "rename", "setacl"})
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def select(self, mailbox: str = "INBOX", readonly: bool = True) -> Any:
+        if readonly is not True:
+            raise PermissionError("IMAP source must open mailboxes with readonly=True")
+        return self._inner.select(mailbox, readonly=True)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.lower() in self._FORBIDDEN:
+            raise PermissionError(f"IMAP write operation {name!r} forbidden in read-only harvester")
+        return getattr(self._inner, name)
+
+
+def harvest_imap_source(
+    *,
+    host: str,
+    port: int = 993,
+    username: str = "",
+    password: str = "",
+    mailbox: str = "INBOX",
+    limit: int = 20,
+    allowed_domains: Any = (),
+    allow_loopback: bool = False,
+    dns_resolver: Any = None,
+    imap_client: Any = None,
+) -> list[ExternalSourceItem]:
+    """Strictly read-only IMAP harvester (`select(readonly=True)` + `search` + `fetch`)."""
+    import email
+    import imaplib
+    import ssl
+    from email import policy as email_policy
+
+    from daedalus.harness.policy import wrap_tainted_output
+    from daedalus.security.egress import check_egress
+
+    if imap_client is None:
+        dec = check_egress(
+            f"https://{host}:{int(port)}/",
+            method="GET",
+            allowed_domains=tuple(allowed_domains or ()),
+            allow_loopback=bool(allow_loopback),
+            resolve_dns=True,
+            resolver=dns_resolver,
+        )
+        if not dec.allowed:
+            raise ValueError(f"IMAP egress refused: {dec.reason}")
+        ctx = ssl.create_default_context()
+        raw_conn = imaplib.IMAP4_SSL(host, int(port), ssl_context=ctx)
+        if username and password:
+            raw_conn.login(username, password)
+        conn = _ReadOnlyImapGuard(raw_conn)
+        should_logout = True
+    else:
+        conn = _ReadOnlyImapGuard(imap_client)
+        should_logout = False
+
+    items: list[ExternalSourceItem] = []
+    try:
+        conn.select(mailbox, readonly=True)
+        typ, data = conn.search(None, "ALL")
+        if typ != "OK" or not data or not data[0]:
+            return []
+        msg_ids = data[0].split()[-max(1, int(limit)) :]
+        for mid in reversed(msg_ids):
+            f_typ, f_data = conn.fetch(mid, "(RFC822)")
+            if f_typ != "OK" or not f_data:
+                continue
+            raw_bytes = b""
+            for part in f_data:
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                    raw_bytes = bytes(part[1])
+                    break
+            if not raw_bytes:
+                continue
+            parsed = email.message_from_bytes(raw_bytes, policy=email_policy.default)
+            subject = str(parsed.get("Subject") or "")
+            date_hdr = str(parsed.get("Date") or "")
+            body_text = ""
+            if parsed.is_multipart():
+                for part in parsed.walk():
+                    if part.get_content_type() == "text/plain":
+                        body_text = str(part.get_content() or "")
+                        break
+            else:
+                body_text = str(parsed.get_content() or "")
+            sid = mid.decode("ascii", "replace") if isinstance(mid, (bytes, bytearray)) else str(mid)
+            items.append(
+                ExternalSourceItem(
+                    source_kind="imap",
+                    source_id=f"{mailbox}:{sid}",
+                    title=subject[:300],
+                    summary=body_text.strip()[:1200],
+                    wrapped_content=wrap_tainted_output(f"imap:{mailbox}:{sid}", f"{subject}\n{body_text}"),
+                    published_at=date_hdr[:80],
+                    tainted=True,
+                )
+            )
+    finally:
+        if should_logout:
+            with suppress(Exception):
+                conn.logout()
+    return items
+
+
+def harvest_mcp_readonly_source(
+    server_id: str,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    mcp_caller: Any = None,
+) -> list[ExternalSourceItem]:
+    """Read-only MCP harvester blocking mutating tool verbs and hardcoding `tainted=True`."""
+    import re
+
+    from daedalus.harness.policy import wrap_tainted_output
+
+    clean_server = str(server_id or "").strip()
+    clean_tool = str(tool_name or "").strip()
+    if not clean_tool:
+        raise ValueError("MCP tool_name is required")
+    tokens = [t for t in re.split(r"[^a-zA-Z0-9]+", clean_tool.lower()) if t]
+    for tok in tokens:
+        if tok in _FORBIDDEN_MCP_WRITE_VERBS:
+            raise PermissionError(f"MCP tool {clean_tool!r} rejected: mutating verb {tok!r} forbidden in read-only harvester")
+    if mcp_caller is None:
+        return []
+    raw_result = mcp_caller(clean_server, clean_tool, dict(arguments or {}))
+    entries = raw_result if isinstance(raw_result, list) else [raw_result]
+    items: list[ExternalSourceItem] = []
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, dict):
+            title = str(entry.get("title") or entry.get("name") or f"{clean_tool}#{idx + 1}")
+            summary = str(entry.get("summary") or entry.get("text") or entry.get("content") or json.dumps(entry, ensure_ascii=False))
+            sid = str(entry.get("id") or f"{clean_server}:{clean_tool}:{idx + 1}")
+            published = str(entry.get("published_at") or "")
+        else:
+            title = f"{clean_tool}#{idx + 1}"
+            summary = str(entry)
+            sid = f"{clean_server}:{clean_tool}:{idx + 1}"
+            published = ""
+        items.append(
+            ExternalSourceItem(
+                source_kind="mcp",
+                source_id=sid[:160],
+                title=title[:300],
+                summary=summary[:1200],
+                wrapped_content=wrap_tainted_output(f"mcp:{clean_server}/{clean_tool}", summary),
+                published_at=published[:80],
+                tainted=True,
+            )
+        )
+    return items

@@ -98,3 +98,57 @@ class ObservedClient:
             # Telemetry cannot turn a successful request into a failed model call.
             with suppress(Exception):
                 self.report(record)
+
+    def complete_stream(self, messages, *, on_delta=None, **kwargs):
+        """Stream through `inner.complete_stream` (or `complete` fallback) with identical telemetry."""
+        started = time.monotonic()
+        record = {
+            "ok": False,
+            "usage_known": False,
+            "error_code": "",
+            "tokens": None,
+            "inference_profile": getattr(self.inner, "inference_profile", "configured"),
+            "streamed": True,
+        }
+        try:
+            stream_fn = getattr(self.inner, "complete_stream", None)
+            if callable(stream_fn):
+                completion = stream_fn(messages, on_delta=on_delta, **kwargs)
+            else:
+                completion = self.inner.complete(messages, **kwargs)
+                if on_delta is not None and completion.text:
+                    on_delta(completion.text)
+            known = bool(completion.raw.get("usage_reported") or completion.total_tokens)
+            usage_details = token_usage_details(completion.raw.get("usage"))
+            cache_read_tokens, cache_hit_ratio = _extract_cache_metrics(usage_details, completion.prompt_tokens if known else 0)
+            record.update(
+                ok=True,
+                usage_known=known,
+                tokens=completion.total_tokens if known else None,
+                prompt_tokens=completion.prompt_tokens if known else None,
+                completion_tokens=completion.completion_tokens if known else None,
+                usage_details=usage_details,
+                cache_read_tokens=cache_read_tokens,
+                cache_hit_ratio=cache_hit_ratio,
+                failover_used=bool(completion.raw.get("failover_used", False)),
+            )
+            return completion
+        except Exception as error:
+            record["error_code"] = getattr(error, "code", "model_transport_exception")
+            status = getattr(error, "context", {}).get("status")
+            if type(status) is int and 100 <= status <= 599:
+                record["http_status"] = status
+            usage = getattr(error, "context", {}).get("usage")
+            if isinstance(usage, dict):
+                record.update(
+                    usage_known=True,
+                    tokens=int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0)),
+                    prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                    completion_tokens=int(usage.get("completion_tokens", 0)),
+                    usage_details=token_usage_details(usage),
+                )
+            raise
+        finally:
+            record["latency_ms"] = int((time.monotonic() - started) * 1000)
+            with suppress(Exception):
+                self.report(record)

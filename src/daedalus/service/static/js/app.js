@@ -13,6 +13,9 @@ import { createEvidenceStudioView } from "./views/evidence_studio.js";
 import { createChatView } from "./views/chat.js";
 import { createSettingsOverflowView } from "./views/settings.js";
 import { createRadarView } from "./views/radar.js";
+import { createSecurityConsoleView } from "./views/security_console.js";
+import { createRecipeStudioView } from "./views/recipe_studio.js";
+import { createNebulaPanelView } from "./views/nebula_panel.js";
 
 function bootDaeWingsApp() {
   const shell = document.getElementById("dots-shell");
@@ -37,6 +40,24 @@ function bootDaeWingsApp() {
     toast,
   });
 
+  // 3b. Phase 2 in-document views (SSE stays connected across view switches)
+  const securityConsole = createSecurityConsoleView({
+    rootEl: document.getElementById("wings-security-console"),
+    api: apiClient,
+    store: appStore,
+    toast,
+  });
+  const recipeStudio = createRecipeStudioView({
+    rootEl: document.getElementById("wings-recipe-studio"),
+    api: apiClient,
+    toast,
+  });
+  const nebulaPanel = createNebulaPanelView({
+    rootEl: document.getElementById("wings-nebula2-panel"),
+    api: apiClient,
+    toast,
+  });
+
   function switchToView(viewName) {
     const bridge = getBridge();
     if (bridge && typeof bridge.switchView === "function") {
@@ -51,8 +72,21 @@ function bootDaeWingsApp() {
     if (viewName === "evidence") {
       const bridgeState = bridge && bridge.getState ? bridge.getState() : appStore.getState();
       evidenceStudio.refresh(bridgeState.activeMissionId);
+    } else if (viewName === "security") {
+      securityConsole.refresh();
+    } else if (viewName === "recipes") {
+      recipeStudio.refresh();
+    } else if (viewName === "nebula2") {
+      nebulaPanel.refresh();
     }
   }
+
+  document.querySelectorAll(".wings-nav-btn[data-view]").forEach((btn) => {
+    const v = btn.dataset && btn.dataset.view;
+    if (v === "security" || v === "recipes" || v === "nebula2") {
+      btn.addEventListener("click", () => switchToView(v));
+    }
+  });
 
   // 4. First-run 3-step onboarding strip + 30s Keyless Sandbox & Arena modal (C02 UI)
   const onboarding = createOnboardingView({
@@ -405,6 +439,10 @@ function bootDaeWingsApp() {
     personaBar,
     onboarding,
     evidenceStudio,
+    securityConsole,
+    recipeStudio,
+    nebulaPanel,
+    switchToView,
   };
 }
 

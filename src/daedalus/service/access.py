@@ -45,6 +45,7 @@ ROUNDS = 600_000
 TTL = 8 * 3600
 DEFAULT_DEVICE_TOKEN_TTL_DAYS = 90
 _MOBILE_ACTION_RESULT_PATH_RE = re.compile(r"^/api/dots/mobile/actions/[^/]+/result$")
+_CHANNEL_CALLBACK_PATH_RE = re.compile(r"^/api/dots/channels/[^/]+/callback$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -582,16 +583,23 @@ def install_access(app, settings):
             "/auth/login",
             "/auth/setup",
         } or request.url.path.startswith("/static/")
+        is_channel_callback = (
+            request.method.upper() == "POST"
+            and bool(_CHANNEL_CALLBACK_PATH_RE.match(request.url.path))
+        )
         principal = guard.resolve_principal(request)
         auth_hdr = (request.headers.get("authorization") or "").strip()
         has_device_bearer = auth_hdr.lower().startswith("bearer ") and auth_hdr[7:].strip().lower().startswith("dwdev_")
+        if is_channel_callback and has_device_bearer:
+            # Companion device tokens are strictly forbidden from channel approval callbacks.
+            return JSONResponse({"detail": "device_token_scope_denied"}, status_code=403)
         if not settings.service.auth_required and principal is None and not has_device_bearer:
             principal = AuthPrincipal(kind="operator", subject_id="local_operator")
         request.state.principal = principal
         if settings.service.auth_required:
             if not request.client or not _allowed_peer(request.client.host):
                 return JSONResponse({"detail": "当前仅允许本机和私有局域网访问"}, status_code=403)
-            if not public and principal is None:
+            if not public and not is_channel_callback and principal is None:
                 if has_device_bearer:
                     return JSONResponse({"detail": "invalid_or_revoked_device_token"}, status_code=401)
                 if request.method == "GET" and "text/html" in request.headers.get("accept", ""):
@@ -608,7 +616,7 @@ def install_access(app, settings):
                     {"detail": f"device_capability_denied: missing capability {req_cap!r}"},
                     status_code=403,
                 )
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and not guard.same_origin(request):
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and not is_channel_callback and not guard.same_origin(request):
             return JSONResponse({"detail": "拒绝跨站操作"}, status_code=403)
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")

@@ -39,14 +39,91 @@ def _is_sensitive_path(relative_path: str, *, is_dir: bool = False) -> bool:
 
 
 class SnapshotLedger:
-    """Durable (or in-memory) index of pre-edit workspace snapshots for safe cross-turn rollback."""
+    """Durable (SQLite `draft_snapshots`, JSON file, or in-memory) index of pre-edit snapshots."""
 
-    def __init__(self, *, persist_path: Path | None = None, max_records: int = 200) -> None:
+    def __init__(
+        self,
+        *,
+        persist_path: Path | None = None,
+        store: Any = None,
+        mission_id: str = "",
+        max_records: int = 200,
+    ) -> None:
         self._lock = threading.RLock()
         self._persist_path = Path(persist_path).resolve() if persist_path is not None else None
+        self._store = store
+        self._mission_id = str(mission_id or "").strip()
         self._max_records = max(16, int(max_records))
         self._records: dict[str, SnapshotRecord] = {}
+        self._load_from_store()
         self._load_from_disk()
+
+    def _load_from_store(self) -> None:
+        if self._store is None:
+            return
+        try:
+            if self._mission_id:
+                rows = self._store.connection.execute(
+                    "SELECT payload_json FROM draft_snapshots WHERE mission_id = ? ORDER BY created_at ASC, rowid ASC",
+                    (self._mission_id,),
+                ).fetchall()
+            else:
+                rows = self._store.connection.execute(
+                    "SELECT payload_json FROM draft_snapshots ORDER BY created_at ASC, rowid ASC",
+                ).fetchall()
+        except Exception:  # noqa: BLE001 - tolerate pre-migration store handles during startup
+            return
+        loaded: dict[str, SnapshotRecord] = {}
+        for row in rows[-self._max_records :]:
+            try:
+                item = json.loads(str(row[0] or "{}"))
+            except ValueError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            rec = SnapshotRecord.from_dict(item)
+            if rec.snapshot_id and rec.relative_path:
+                loaded[rec.snapshot_id] = rec
+        if loaded:
+            self._records.update(loaded)
+
+    def _save_to_store_locked(self, snapshot: SnapshotRecord) -> None:
+        if self._store is None:
+            return
+        from daedalus.domain.ids import utc_now
+
+        payload = json.dumps(snapshot.to_dict(), ensure_ascii=False, sort_keys=True)
+        now = snapshot.created_at or utc_now()
+        with self._store.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO draft_snapshots (
+                    snapshot_id, mission_id, relative_path, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(snapshot_id) DO UPDATE SET
+                    mission_id = excluded.mission_id,
+                    relative_path = excluded.relative_path,
+                    payload_json = excluded.payload_json
+                """,
+                (
+                    snapshot.snapshot_id,
+                    self._mission_id,
+                    normalize_path(snapshot.relative_path),
+                    payload,
+                    now,
+                ),
+            )
+            if self._mission_id:
+                connection.execute(
+                    """
+                    DELETE FROM draft_snapshots
+                    WHERE mission_id = ? AND snapshot_id NOT IN (
+                        SELECT snapshot_id FROM draft_snapshots
+                        WHERE mission_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+                    )
+                    """,
+                    (self._mission_id, self._mission_id, self._max_records),
+                )
 
     def _load_from_disk(self) -> None:
         if self._persist_path is None or not self._persist_path.is_file():
@@ -64,7 +141,7 @@ class SnapshotLedger:
             rec = SnapshotRecord.from_dict(item)
             if rec.snapshot_id and rec.relative_path:
                 loaded[rec.snapshot_id] = rec
-        self._records = loaded
+        self._records.update(loaded)
 
     def _save_to_disk_locked(self) -> None:
         if self._persist_path is None:
@@ -75,24 +152,29 @@ class SnapshotLedger:
 
     def record(self, snapshot: SnapshotRecord) -> None:
         with workspace_edit_lock, self._lock:
+            self._load_from_store()
             self._load_from_disk()
             self._records[snapshot.snapshot_id] = snapshot
             if len(self._records) > self._max_records:
                 excess = len(self._records) - self._max_records
                 for old_key in list(self._records.keys())[:excess]:
                     self._records.pop(old_key, None)
+            self._save_to_store_locked(snapshot)
             self._save_to_disk_locked()
 
     def get(self, snapshot_id: str) -> SnapshotRecord | None:
         with self._lock:
             rec = self._records.get(snapshot_id)
-            if rec is None and self._persist_path is not None:
+            if rec is None and (self._store is not None or self._persist_path is not None):
+                self._load_from_store()
                 self._load_from_disk()
                 rec = self._records.get(snapshot_id)
             return rec
 
     def list_ids(self) -> list[str]:
         with self._lock:
+            if self._store is not None:
+                self._load_from_store()
             if self._persist_path is not None:
                 self._load_from_disk()
             return list(self._records)
@@ -101,6 +183,8 @@ class SnapshotLedger:
         """Return newest-first undo snapshots, optionally filtered to one workspace-relative path."""
         norm_filter = normalize_path(rel_path) if rel_path.strip() else ""
         with self._lock:
+            if self._store is not None:
+                self._load_from_store()
             if self._persist_path is not None:
                 self._load_from_disk()
             items = list(reversed(self._records.values()))
@@ -111,6 +195,8 @@ class SnapshotLedger:
     def all_blob_digests(self) -> set[str]:
         """Return all SHA-256 blob digests currently pinned by live undo snapshots."""
         with self._lock:
+            if self._store is not None:
+                self._load_from_store()
             if self._persist_path is not None:
                 self._load_from_disk()
             records = list(self._records.values())

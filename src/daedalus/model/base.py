@@ -7,9 +7,10 @@ bill.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -150,6 +151,109 @@ class ModelClient(Protocol):
         max_tokens: int = 4096,
         response_format_json: bool = False,
     ) -> Completion: ...
+
+    def complete_stream(
+        self,
+        messages: list[Message],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = 4096,
+        response_format_json: bool = False,
+        on_delta: Callable[[str], None] | None = None,
+    ) -> Completion:
+        comp = self.complete(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format_json=response_format_json,
+        )
+        if on_delta is not None and comp.text:
+            on_delta(comp.text)
+        return comp
+
+
+def parse_sse_events(lines: Iterable[str | bytes]) -> Iterator[dict[str, Any]]:
+    """Parse `text/event-stream` lines into SSE event dicts (`event`, `data`, `id`).
+
+    Terminates cleanly on `data: [DONE]` without yielding the sentinel frame.
+    """
+    event_name = ""
+    event_id = ""
+    data_lines: list[str] = []
+
+    def _build_frame() -> dict[str, Any] | None:
+        if not data_lines and not event_name and not event_id:
+            return None
+        return {
+            "event": event_name or "message",
+            "data": "\n".join(data_lines),
+            "id": event_id,
+        }
+
+    for raw_line in lines:
+        line = raw_line.decode("utf-8", "replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)
+        stripped = line.rstrip("\r\n")
+        if stripped == "":
+            frame = _build_frame()
+            event_name = ""
+            event_id = ""
+            data_lines = []
+            if frame is not None:
+                if frame["data"].strip() == "[DONE]":
+                    return
+                yield frame
+            continue
+        if stripped.startswith(":"):
+            continue
+        field_name, sep, value = stripped.partition(":")
+        if not sep:
+            field_name = stripped
+            value = ""
+        elif value.startswith(" "):
+            value = value[1:]
+        if field_name == "event":
+            event_name = value
+        elif field_name == "id":
+            event_id = value
+        elif field_name == "data":
+            data_lines.append(value)
+
+    frame = _build_frame()
+    if frame is not None and frame["data"].strip() != "[DONE]":
+        yield frame
+
+
+def is_complete_tool_json(raw: str) -> bool:
+    """True only when `raw` is a single, complete JSON object with no trailing data or duplicate keys."""
+    if not isinstance(raw, str):
+        return False
+    text = raw.strip()
+    if not text or not text.startswith("{") or not text.endswith("}"):
+        return False
+
+    duplicate_found = False
+
+    def _no_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicate_found
+        seen: set[str] = set()
+        result: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in seen:
+                duplicate_found = True
+            seen.add(k)
+            result[k] = v
+        return result
+
+    decoder = json.JSONDecoder(object_pairs_hook=_no_duplicate_pairs)
+    try:
+        obj, end = decoder.raw_decode(text)
+    except (ValueError, RecursionError):
+        return False
+    if duplicate_found:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    return text[end:].strip() == ""
 
 
 class TokenBudget:

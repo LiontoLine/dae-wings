@@ -16,6 +16,7 @@ Projects Dae-Wings' 4-layer thermodynamic memory store into a relational starfie
 from __future__ import annotations
 
 import copy
+import json
 import math
 import re
 from collections import Counter
@@ -965,4 +966,257 @@ def seed_demo_nebula(
         "already_present": False,
         "created_count": created,
         "demo_count": created,
+    }
+
+
+# ---------------------------------------------------------------------------
+# P2-REQ-12 / Spec v2 Appendix A.11: Nebula 2.0 living dossiers, conflicts,
+# 30-day read-only timeline & 2K sanitized PNG/SVG card data
+# ---------------------------------------------------------------------------
+
+
+def _memory_temp_band(temp: float) -> str:
+    if temp >= 0.72:
+        return "hot"
+    if temp >= 0.35:
+        return "warm"
+    return "cold"
+
+
+def build_living_dossiers(memory_store: Any, *, include_tainted: bool = False) -> list[dict[str, Any]]:
+    """Aggregate memories by `memory_key` into living topic dossiers."""
+    from daedalus.infrastructure.redact import redact_text
+
+    records = memory_store.list_memories(
+        scopes=("global",),
+        include_unverified=True,
+        include_tainted=include_tainted,
+        include_superseded=True,
+        limit=500,
+    )
+    groups: dict[str, list[Any]] = {}
+    for rec in records:
+        key = str(rec.memory_key or "").strip() or f"anon:{rec.memory_id[:10]}"
+        groups.setdefault(key, []).append(rec)
+
+    dossiers: list[dict[str, Any]] = []
+    for topic_key, recs in sorted(groups.items()):
+        active = [r for r in recs if not getattr(r, "superseded_by", "")]
+        active.sort(key=lambda r: (getattr(r, "updated_at", ""), r.live_temperature()), reverse=True)
+        chosen = active[0] if active else sorted(recs, key=lambda r: getattr(r, "updated_at", ""), reverse=True)[0]
+        missions = sorted({str(r.source_ref) for r in recs if getattr(r, "source_ref", "")})
+        temp = float(chosen.live_temperature())
+        dossiers.append(
+            {
+                "topic_key": topic_key,
+                "active_memory": {
+                    "memory_id": chosen.memory_id,
+                    "content": redact_text(chosen.content),
+                    "layer": chosen.layer.value,
+                    "temperature": round(temp, 3),
+                    "verified": bool(chosen.verified),
+                    "tainted": bool(chosen.tainted),
+                },
+                "history_count": len(recs),
+                "source_missions": missions[:20],
+                "band": _memory_temp_band(temp),
+                "updated_at": str(getattr(chosen, "updated_at", "") or ""),
+            }
+        )
+    dossiers.sort(key=lambda d: d["active_memory"]["temperature"], reverse=True)
+    return dossiers
+
+
+def detect_decision_conflicts(memory_store: Any, *, store: Any = None) -> list[dict[str, Any]]:
+    """Detect unresolved same-`topic_key` active memory conflicts (pure read + optional ledger merge)."""
+    from daedalus.infrastructure.redact import redact_text
+
+    records = memory_store.list_memories(
+        scopes=("global",),
+        include_unverified=True,
+        include_tainted=False,
+        include_superseded=False,
+        limit=500,
+    )
+    by_key: dict[str, list[Any]] = {}
+    for rec in records:
+        key = str(rec.memory_key or "").strip()
+        if not key:
+            continue
+        by_key.setdefault(key, []).append(rec)
+
+    conflicts: list[dict[str, Any]] = []
+    for key, recs in sorted(by_key.items()):
+        unique_contents = {r.content.strip() for r in recs}
+        if len(recs) >= 2 and len(unique_contents) >= 2:
+            conflicts.append(
+                {
+                    "conflict_id": f"cmp:{key}",
+                    "topic_key": key,
+                    "status": "OPEN",
+                    "count": len(recs),
+                    "entries": [
+                        {
+                            "memory_id": r.memory_id,
+                            "content": redact_text(r.content)[:300],
+                            "updated_at": str(getattr(r, "updated_at", "") or ""),
+                        }
+                        for r in recs[:10]
+                    ],
+                }
+            )
+    if store is not None:
+        try:
+            rows = store.connection.execute(
+                "SELECT conflict_id, topic_key, status, detail_json, created_at "
+                "FROM decision_conflicts WHERE status = 'OPEN' ORDER BY created_at DESC",
+            ).fetchall()
+            seen = {c["conflict_id"] for c in conflicts}
+            for row in rows:
+                cid = str(row[0])
+                if cid in seen:
+                    continue
+                try:
+                    detail = json.loads(str(row[3] or "{}"))
+                except ValueError:
+                    detail = {}
+                conflicts.append(
+                    {
+                        "conflict_id": cid,
+                        "topic_key": str(row[1]),
+                        "status": str(row[2]),
+                        "count": int(detail.get("count", 2)) if isinstance(detail, dict) else 2,
+                        "entries": detail.get("entries", []) if isinstance(detail, dict) else [],
+                        "created_at": str(row[4] or ""),
+                    }
+                )
+        except Exception:  # noqa: BLE001
+            pass
+    return conflicts
+
+
+def build_nebula_timeline(memory_store: Any, *, days: int = 30, as_of: str = "") -> dict[str, Any]:
+    """Read-only 30-day memory evolution timeline (never mutates store state)."""
+    from datetime import UTC, datetime, timedelta
+
+    safe_days = max(1, min(int(days), 365))
+    if as_of.strip():
+        try:
+            anchor = datetime.fromisoformat(as_of.strip().replace("Z", "+00:00"))
+            if anchor.tzinfo is None:
+                anchor = anchor.replace(tzinfo=UTC)
+        except ValueError:
+            anchor = datetime.now(UTC)
+    else:
+        anchor = datetime.now(UTC)
+
+    records = memory_store.list_memories(
+        scopes=("global",),
+        include_unverified=True,
+        include_tainted=False,
+        include_superseded=True,
+        limit=500,
+    )
+    snapshots: list[dict[str, Any]] = []
+    for offset in range(safe_days - 1, -1, -1):
+        day_dt = anchor - timedelta(days=offset)
+        day_str = day_dt.strftime("%Y-%m-%d")
+        day_cutoff = day_dt.replace(hour=23, minute=59, second=59, tzinfo=UTC).isoformat().replace("+00:00", "Z")
+        count = 0
+        for rec in records:
+            ts = str(getattr(rec, "created_at", "") or getattr(rec, "updated_at", "") or "")
+            if (ts and ts[:10] <= day_str) or (ts and ts <= day_cutoff):
+                count += 1
+        snapshots.append({"date": day_str, "memory_count": count})
+    return {
+        "days": safe_days,
+        "snapshots": snapshots,
+        "read_only": True,
+    }
+
+
+def _xml_escape(text: str) -> str:
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
+    )
+
+
+def build_sanitized_card_data(
+    memory_store: Any,
+    *,
+    width: int = 2048,
+    height: int = 1152,
+    title: str = "Dae-Wings Memory Nebula",
+) -> dict[str, Any]:
+    """Build 2K (`width >= 2048`) sanitized nebula share card data with native SVG output."""
+    import re
+
+    from daedalus.infrastructure.redact import redact_text
+
+    eff_width = max(2048, int(width))
+    eff_height = max(1024, int(height))
+    safe_title = redact_text(str(title or "Dae-Wings Memory Nebula"))[:100]
+
+    def _scrub_label(text: str) -> str:
+        s = redact_text(str(text or ""))
+        s = re.sub(r"/(?:Users|home)/[^/\s\"']+", "<HOME>", s)
+        s = re.sub(r"[A-Za-z]:\\Users\\[^\\\s\"']+", "<HOME>", s)
+        return s[:80]
+
+    dossiers = build_living_dossiers(memory_store, include_tainted=False)
+    nodes: list[dict[str, Any]] = []
+    for idx, dos in enumerate(dossiers[:24]):
+        cx = int(eff_width * (0.14 + 0.72 * ((idx % 6) / 5.0)))
+        cy = int(eff_height * (0.28 + 0.52 * ((idx // 6) / max(1, (min(len(dossiers), 24) - 1) // 6))))
+        temp = float(dos["active_memory"]["temperature"])
+        nodes.append(
+            {
+                "id": f"node_{idx}",
+                "topic_key": _scrub_label(dos["topic_key"]),
+                "label": _scrub_label(dos["active_memory"]["content"]),
+                "band": dos["band"],
+                "temperature": temp,
+                "x": cx,
+                "y": cy,
+                "r": int(26 + temp * 30),
+            }
+        )
+
+    svg_circles: list[str] = []
+    for node in nodes:
+        color = "#f97316" if node["band"] == "hot" else ("#38bdf8" if node["band"] == "cold" else "#a855f7")
+        svg_circles.append(
+            f'<circle cx="{node["x"]}" cy="{node["y"]}" r="{node["r"]}" fill="{color}" fill-opacity="0.72" />'
+            f'<text x="{node["x"]}" y="{node["y"] + node["r"] + 26}" fill="#e2e8f0" font-size="20" text-anchor="middle">'
+            f'{_xml_escape(node["topic_key"])}</text>'
+        )
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{eff_width}" height="{eff_height}" viewBox="0 0 {eff_width} {eff_height}">'
+        f'<rect width="100%" height="100%" fill="#0b1020"/>'
+        f'<text x="80" y="96" fill="#f8fafc" font-size="48" font-family="sans-serif">{_xml_escape(safe_title)}</text>'
+        f'<text x="80" y="142" fill="#94a3b8" font-size="24" font-family="sans-serif">'
+        f"Sanitized · {len(dossiers)} living dossiers · zero tainted nodes</text>"
+        + "".join(svg_circles)
+        + "</svg>"
+    )
+    stats = {
+        "dossier_count": len(dossiers),
+        "node_count": len(nodes),
+        "hot_count": sum(1 for d in dossiers if d["band"] == "hot"),
+        "warm_count": sum(1 for d in dossiers if d["band"] == "warm"),
+        "cold_count": sum(1 for d in dossiers if d["band"] == "cold"),
+    }
+    return {
+        "width": eff_width,
+        "height": eff_height,
+        "title": safe_title,
+        "nodes": nodes,
+        "dossiers": dossiers[:24],
+        "stats": stats,
+        "svg": svg,
     }
