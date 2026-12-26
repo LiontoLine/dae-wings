@@ -5,7 +5,7 @@
 This repository contains **Dae-Wings** (powered by **Daedalus**), a local-sovereign
 personal agent harness and deterministic control plane that confines uncertain model
 capability inside a verifiable, recoverable and auditable system. The Python package is
-`daedalus` (`v0.8.1`).
+`daedalus` (`v0.8.2`).
 
 Read `docs/architecture.md` before changing anything in `domain/`, `security/`,
 `harness/policy.py`, `harness/outbox.py` or `infrastructure/store/`. Those modules are

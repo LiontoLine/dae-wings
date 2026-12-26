@@ -1,5 +1,22 @@
 # 更新记录
 
+## v0.8.2 · Phase 2 信任协作与复利成长：C09–C16、桌面托盘与 Schema v10 (2026-12-26)
+
+> 基于 Phase 2 独立验收裁决单（v10）放行候选 `4250c6f`（基线 `main@eb7c32e`）以严格 fast-forward 合入 `main`，完整落地 Phase 2（`C09`–`C16` + 桌面托盘）与 **Schema v10**，Android `versionCode` 同步递增为 `802`。
+>
+> **诚实放行与历史留档说明**：候选 `4250c6f` 经审阅者人工特批豁免放行（非「五门自动全绿」）：普通回归 `pytest --ignore=tests/blind` `582 passed, 6 skipped, 0 failed`、`ruff check .` 零错误、`benchmark_equivalence.py` `VERIFIED`、`test_policy_adversarial.py` `20/20`、03A 独立代码/架构/安全红线复审（Round 9）**PASS（0 阻塞）**；冻结盲测套件 v2（`b1ee58c0`）实测 `14/15` 需求全绿（`28/29` 用例通过），仅保留 `P2-REQ-01` 唯一 1 处 `assertion`（`3/4`）原始 `FAIL` 记录与关联的 `P2-REQ-15` 特批豁免口径。
+
+### 核心能力升级（C09–C16 + 桌面托盘 + Schema v10）
+- **流式响应、中途止损与脱敏加固（C09 · C11）**：零 SDK stdlib SSE 流式适配（`model/base.py`、`openai_compatible.py`、`multi_provider.py`、`observed.py`），挂载帧级 `model_dispatch_guard` 与工具前 `steer_mission` 拦截；`StreamingRedactor` 与 `redact.py` 强化复合键、转义引号、Unicode 空白、Base64/URL 凭据流式脱敏与 ReDoS 防护，补强 Windows/Linux 系统凭据（`keychain.py`）。
+- **渐进信任、安全控制台与桌面快捕（C10 · C16 · 桌面托盘）**：新增 `standing_grants.py`（`StandingGrant` 渐进信任契约，L3/`shell`/`files_delete` 永久物理禁授、染毒瞬时熔断）；`service/static/js/views/security_console.js` 完整曝光 8 个原隐藏后端接口并支持原子批量签批与死信三态对账；`scripts/wings_launcher.py` 支持桌面托盘主动单次读剪贴板快捕。
+- **多渠道卡片、只读采集、轨迹炼金与星云 2.0（C12 · C13 · C14 · C15）**：新增 `channels/adapters.py`（多渠道卡片与 HMAC 防重放回执）；`proactive_sources.py` 支持只读 MCP/RSS/IMAP 强制标毒（`tainted=True`）采集；升级 `recipes.py`（轨迹炼金、跨期基线、零密钥胶囊）与 `recipe_studio.js`；升级 `memory_auto.py` / `memory_nebula.py` 与 `nebula_panel.js`（持久化快照栈、改稿即驯化、星云 2.0 与 2K PNG+SVG 脱敏名片）。
+- **Schema v10 封板同步**：升级 `SCHEMA_VERSION = 10`（`MIGRATIONS[9]` 与 `MIGRATION_REQUIRES[9]`），纳入 6 张 v10 受管表；`backup.py` 恢复围栏将 `ACTIVE` `standing_grants` 强制置为 `FENCED_RESTORE`；`startup_manifest.py` 校验 `131/131` 零缺失。
+
+### 后续非阻塞治理待办
+- `P2-REQ-01` 单项盲测独立校准（由全新独立盲测编者依据《规格书 v2 附录 A.1》归档核验剩余 1 项断言，不改动历史记录）。
+- 03A 低危纵深观察（`NB-R9-1..3`）：罕见含数字 URL scheme（如 `pop3://`、`oauth2://`）边界识别、复合键前缀 `{0,8}` 防御性性能边界说明、双空格/制表符键名与转义引号续值链既有限制记录。
+- 若未来归档冻结盲测套件 `tests/blind/phase2`，一并修正其内部 1 条 `I001` 导入排序提示。
+
 ## v0.8.1 · Phase 1 筑底与破冰：原生 ES Modules/CSP、引擎提速、免 Key 沙盒、多格式 FTS5 与只读红队 (2026-12-25)
 
 > 基于 Phase 1 独立隔离工作流放行候选 `b0bce9f`（父提交 `64108fd`，基线 `main@ba1dae7`）发布，完整落地 `C01`–`C08` 筑底与破冰能力，Android `versionCode` 同步递增为 `801`。本次按审阅者人工特批豁免放行（主回归 `561/561`、`ruff`、确定性等价基准与安全对抗 `20/20` 全绿，旧冻结盲测套件 `28/33` 保留原始记录并以 `norecursedirs` 归档于 `tests/blind/phase1/`）。

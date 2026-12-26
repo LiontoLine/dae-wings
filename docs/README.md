@@ -19,7 +19,7 @@
 | --- | --- |
 | [更新记录](../CHANGELOG.md) | 最新修复、原题开发回归结果及适用边界 |
 | [架构](architecture.md) | 单向分层、状态机、Schema v9、Harness 策略与双轨安全边界 |
-| [设计差异](design-decisions.md) | 当前 v0.8.1 实现的架构取舍和已知限制 |
+| [设计差异](design-decisions.md) | 当前 v0.8.2 实现的架构取舍和已知限制 |
 | [个人记忆与离线混合检索](agentic-rag.md) | 只读素材、四层热力学记忆、离线向量召回及信任边界 |
 | [按需检索策略](retrieval-strategy.md) | 直接搜索、词法/向量召回、混合排序与有界调查 |
 | [路线图](roadmap.md) | 当前实现范围及尚未闭合的工程缺口 |
