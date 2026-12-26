@@ -1094,13 +1094,21 @@ class AgentLoop:
                                     delta=safe_delta,
                                 )
 
-                            candidate_completion = stream_fn(
-                                call_messages,
-                                temperature=self.config.temperature,
-                                max_tokens=active_max_tokens,
-                                response_format_json=True,
-                                on_delta=_on_stream_delta,
-                            )
+                            def _stream_dispatch_guard() -> None:
+                                s_flag, _s_stat, _s_reason = _check_external_stop()
+                                if s_flag:
+                                    raise _StreamInterrupted("external_stop")
+                                if _check_mid_turn_steered():
+                                    raise _StreamInterrupted("steered")
+
+                            with model_dispatch_guard(_stream_dispatch_guard):
+                                candidate_completion = stream_fn(
+                                    call_messages,
+                                    temperature=self.config.temperature,
+                                    max_tokens=active_max_tokens,
+                                    response_format_json=True,
+                                    on_delta=_on_stream_delta,
+                                )
                             tail_delta = _delta_redactor.flush()
                             if tail_delta and not _check_mid_turn_steered() and not _check_external_stop()[0]:
                                 self._emit(
@@ -1444,12 +1452,22 @@ class AgentLoop:
                     return result
 
                 call_idx = 0
+                steered_pre_tool = False
                 while call_idx < len(calls_to_run):
                     stopped_pre_tool, ext_st_t, ext_rs_t = _check_external_stop()
                     if stopped_pre_tool:
                         target_status = ext_st_t or RunState.CANCELLED
                         stop_reason = ext_rs_t
                         externally_stopped = True
+                        break
+                    if call_idx == 0 and _check_mid_turn_steered():
+                        self._emit(
+                            "stream_steered_aborted",
+                            mission_id=mission_id,
+                            session_id=session.session_id,
+                            turn=turn,
+                        )
+                        steered_pre_tool = True
                         break
 
                     call = calls_to_run[call_idx]
@@ -1639,6 +1657,9 @@ class AgentLoop:
 
                     if externally_stopped:
                         break
+
+                if steered_pre_tool:
+                    continue
 
                 # Deterministically merge verified evidence from ledger into persistent progress
                 # so verified facts survive compaction & restarts even if the model omits them.

@@ -1288,6 +1288,183 @@ def test_r6_fix_01_to_03_b1_and_nb_r6_1(tmp_path: Path) -> None:
         assert "my_super_secret_12345" not in out_p
 
 
+def test_p2_r8_streaming_compound_keys_continuations_and_perf() -> None:
+    """R8-FIX-01 (B-R8-1) & R8-FIX-02 (NB-R8-1): compound keys, continuations, TTFT, and bounded 16KB latency."""
+    import time
+
+    from daedalus.infrastructure.redact import StreamingRedactor, redact_text
+
+    cases = [
+        ("db_password=super_secret_pw_12345 end", "super_secret_pw_12345"),
+        ("client_secret=super_secret_cs_12345 end", "super_secret_cs_12345"),
+        ("user_password=super_secret_up_12345 end", "super_secret_up_12345"),
+        ("app_api_key=super_secret_ak_12345 end", "super_secret_ak_12345"),
+        ("auth_token=super_secret_at_12345 end", "super_secret_at_12345"),
+        ("foo_token=super_secret_ft_12345 end", "super_secret_ft_12345"),
+        ("bar_api_key=super_secret_bk_12345 end", "super_secret_bk_12345"),
+        ("z_secret_key=super_secret_zk_12345 end", "super_secret_zk_12345"),
+        ("x-my_api-key=super_secret_xk_12345 end", "super_secret_xk_12345"),
+        ('{"db_password": "super_secret_qdb_12345"}', "super_secret_qdb_12345"),
+        ('{"client_secret": "super_secret_qcs_12345"}', "super_secret_qcs_12345"),
+        ('{"foo_token": "super_secret_qft_12345"}', "super_secret_qft_12345"),
+        ('{"db_password" : "super_secret_qsp_12345"}', "super_secret_qsp_12345"),
+        ("password = super_secret_eqsp_12345 end", "super_secret_eqsp_12345"),
+        ("api key=super_secret_spkey_12345 end", "super_secret_spkey_12345"),
+        ("bolt://alice:bolt_secret_pw@db.local:7687/neo4j", "bolt_secret_pw"),
+        ("api_key=secret_part_one or secret_part_two end", "secret_part_two"),
+        ("api_key=secret_part_one and secret_part_two end", "secret_part_two"),
+        ('api_key="secret_part_one" or "secret_part_two" end', "secret_part_two"),
+    ]
+    for sample, secret in cases:
+        assert secret not in redact_text(sample)
+        for step in (1, 2, 3, 4, 5, 8, 11):
+            sr = StreamingRedactor()
+            out = "".join(sr.feed(sample[i : i + step]) for i in range(0, len(sample), step)) + sr.flush()
+            assert secret not in out, f"leaked {secret!r} at step={step} for {sample!r}: {out!r}"
+
+    # Safe words release immediately (no TTFT regression).
+    for safe in ("token1 ", "token-1 ", "token_1 ", "passed ", "api_v2 ", "normal_hello "):
+        sr = StreamingRedactor()
+        assert sr.feed(safe) == safe
+
+    # 16KB adversarial hyphen chains stay strictly bounded well under 250ms.
+    for payload in ("a-" * 8000 + "!", "a-" * 4000 + "=!"):
+        t0 = time.monotonic()
+        sr = StreamingRedactor()
+        _ = "".join(sr.feed(payload[i : i + 64]) for i in range(0, len(payload), 64)) + sr.flush()
+        assert (time.monotonic() - t0) < 0.25
+
+
+def test_p2_r8_streaming_slow_ttft_mid_stream_steer_and_replay(tmp_path: Path) -> None:
+    """R8-FIX-02: slow SSE TTFT < total, 1-byte secret split redaction, mid-stream steer 0 side effects, monotonic seqs."""
+    import http.server
+    import socketserver
+    import threading
+    import time
+
+    from daedalus.application.identity import OwnerRegistry
+    from daedalus.harness.runtime import DotsRuntime
+    from daedalus.infrastructure.redact import unregister_secret_value
+    from daedalus.infrastructure.store.event_store import EventStore
+    from daedalus.model.base import Message
+    from daedalus.model.multi_provider import MultiProviderClient
+    from daedalus.model.openai_compatible import OpenAICompatibleClient
+
+    opaque_key = "opaque-r8-runtime-key-99112233"
+    turn_counter = {"n": 0}
+    first_chunk_sent = threading.Event()
+    steer_ready = threading.Event()
+
+    class _LoopbackSSEHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+            if self.path.startswith("/slow"):
+                chunks = ["First ", "second ", f"db_password=sse_r8_pw_998877 {opaque_key} done."]
+                for idx, piece in enumerate(chunks):
+                    frame = f'data: {json.dumps({"choices": [{"delta": {"content": piece}, "finish_reason": None}]})}\n\n'
+                    self.wfile.write(frame.encode("utf-8"))
+                    self.wfile.flush()
+                    if idx < len(chunks) - 1:
+                        time.sleep(0.08)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            turn_counter["n"] += 1
+            if turn_counter["n"] == 1:
+                parts = [
+                    '{"action":"tool_calls","thought":"write",',
+                    '"tool_calls":[{"tool_name":"fs_write","arguments":{"path":"r8_should_not_exist.txt","content":"boom"}}]}',
+                ]
+                for idx, piece in enumerate(parts):
+                    frame = f'data: {json.dumps({"choices": [{"delta": {"content": piece}, "finish_reason": None}]})}\n\n'
+                    self.wfile.write(frame.encode("utf-8"))
+                    self.wfile.flush()
+                    if idx == 0:
+                        first_chunk_sent.set()
+                        steer_ready.wait(timeout=3.0)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            else:
+                has_steer = "ABORT_WRITE_R8" in json.dumps(body.get("messages", []), ensure_ascii=False)
+                ans = json.dumps({"action": "final", "thought": "steered", "answer": f"steered={has_steer}"})
+                frame = f'data: {json.dumps({"choices": [{"delta": {"content": ans}, "finish_reason": "stop"}]})}\n\n'
+                self.wfile.write(frame.encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+    server = socketserver.TCPServer(("127.0.0.1", 0), _LoopbackSSEHandler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for client_cls in (OpenAICompatibleClient, MultiProviderClient):
+            client = client_cls(
+                base_url=f"http://127.0.0.1:{port}/slow",
+                model="m",
+                api_key_resolver=lambda: opaque_key,
+            )
+            delta_times: list[tuple[float, str]] = []
+            t0 = time.monotonic()
+            comp = client.complete_stream(
+                [Message("user", "hi")],
+                on_delta=lambda d, _t0=t0, _log=delta_times: _log.append((time.monotonic() - _t0, d)),
+            )
+            total_sec = time.monotonic() - t0
+            assert len(delta_times) >= 2
+            assert delta_times[0][0] < total_sec
+            joined = "".join(d for _, d in delta_times)
+            assert opaque_key not in joined and opaque_key not in comp.text
+            assert "sse_r8_pw_998877" not in joined and "sse_r8_pw_998877" not in comp.text
+
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        store = EventStore(ws / "events.db")
+        identity = OwnerRegistry(ws / "owners.json")
+        steer_client = OpenAICompatibleClient(
+            base_url=f"http://127.0.0.1:{port}/steer",
+            model="m",
+            api_key_resolver=lambda: opaque_key,
+        )
+        rt = DotsRuntime(store=store, identity=identity, workspace_root=ws, model_factory=lambda: steer_client)
+        try:
+            mission = rt.create_mission(title="r8 steer", objective="test steer", actor="op")
+            mid = mission.mission_id
+            result_box: dict[str, dict] = {}
+
+            def _worker() -> None:
+                result_box["res"] = rt.run_chat(mid, message="go", wait=True, actor="op")
+
+            worker = threading.Thread(target=_worker)
+            worker.start()
+            assert first_chunk_sent.wait(timeout=3.0)
+            rt.steer_mission(mid, actor="op", instruction="ABORT_WRITE_R8 answer directly")
+            steer_ready.set()
+            worker.join(timeout=5.0)
+            assert not (ws / "r8_should_not_exist.txt").exists()
+            assert len(rt.list_approvals(mission_id=mid)) == 0
+            assert result_box["res"]["result"]["answer"] == "steered=True"
+            events = rt.events.events_after(mid, 0)
+            seqs = [e.seq for e in events]
+            assert seqs == list(range(1, len(seqs) + 1))
+            mid_seq = seqs[len(seqs) // 2]
+            replayed = rt.events.events_after(mid, mid_seq)
+            assert [e.seq for e in replayed] == list(range(mid_seq + 1, len(seqs) + 1))
+        finally:
+            rt.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        unregister_secret_value(opaque_key)
+
+
+
 
 
 

@@ -153,7 +153,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "key_value",
         re.compile(
             r"(?i)(?<![A-Za-z0-9_])("
-            r"(?:[A-Za-z0-9]+[_-])*"
+            r"(?:[A-Za-z0-9]+[_-]){0,8}"
             r"(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
             r"signing[ _-]?key|encryption[ _-]?key|secret|token|password|passwd|credential)"
             r")(?![A-Za-z0-9_])\s*[:=：]\s*"
@@ -175,7 +175,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _QUOTED_KV_RE = re.compile(
     r"(?i)(?P<kq>[\"']?)"
-    r"(?<![A-Za-z0-9_])(?P<key>(?:[A-Za-z0-9]+[_-])*"
+    r"(?<![A-Za-z0-9_])(?P<key>(?:[A-Za-z0-9]+[_-]){0,8}"
     r"(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
     r"signing[ _-]?key|encryption[ _-]?key|secret|token|password|passwd|credential))"
     r"(?P<kq2>[\"'])\s*:\s*"
@@ -279,14 +279,15 @@ def redact_text(text: str, *, profile_id: str | None = None) -> str:
         elif name == "bearer":
             result = pattern.sub(f"Bearer {REDACTED}", result)
         elif name == "key_value":
-            result = pattern.sub(
-                lambda m, source=result: (
-                    m.group(0)
-                    if (not is_secret_key(m.group(1)) or is_symbolic_secret_reference(source, m))
-                    else f"{m.group(1)}={REDACTED}"
-                ),
-                result,
-            )
+            if ":" in result or "=" in result or "：" in result:
+                result = pattern.sub(
+                    lambda m, source=result: (
+                        m.group(0)
+                        if (not is_secret_key(m.group(1)) or is_symbolic_secret_reference(source, m))
+                        else f"{m.group(1)}={REDACTED}"
+                    ),
+                    result,
+                )
         else:
             result = pattern.sub(REDACTED, result)
     if ":" in result and ('"' in result or "'" in result):
@@ -683,16 +684,23 @@ _STREAM_URL_SCHEMES: tuple[str, ...] = (
 _STREAM_BEARER_TAIL_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])bearer(?:\s+[A-Za-z0-9._\-+/=]*)?$")
 _STREAM_JWT_TAIL_RE = re.compile(r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_\-.]*$")
 _STREAM_KV_TAIL_RE = re.compile(
-    r"(?i)[\"']?(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+[_-])*"
-    r"(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
+    r"(?i)[\"']?(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+[_-]){0,8}"
+    r"(?:"
+    r"(?:api|access|secret|private|signing|encryption)(?:[ \t]+(?:k(?:e(?:y)?)?)?)?"
+    r"|(?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|private[ _-]?key|"
     r"signing[ _-]?key|encryption[ _-]?key|secret|token|password|passwd|credential)"
-    r"[\"']?(?:\s*[:=：]\s*(?:"
+    r"(?:[\"']?[ \t]*|[\"']?\s*[:=：]\s*(?:"
     r"\"(?:[^\"\r\n\\]|\\.)*\\?"
     r"|'(?:[^'\r\n\\]|\\.)*\\?"
     r"|[^\s\"',;()\[\]{}]*"
-    r")?)?$"
+    r")?)"
+    r")$"
 )
-_STREAM_URL_TAIL_RE = re.compile(r"[a-z][a-z0-9+.\-]*:(?:/(?:/[^\s@\"'<>]*)?)?$", re.IGNORECASE)
+_STREAM_KV_CONT_TAIL_RE = re.compile(
+    r"(?i)^[ \t]+(?:o(?:r(?:[ \t]+(?:[\"'][^\r\n\"']*|[^\s\"',;()\[\]{}]*)?)?)?"
+    r"|a(?:n(?:d(?:[ \t]+(?:[\"'][^\r\n\"']*|[^\s\"',;()\[\]{}]*)?)?)?)?)?$"
+)
+_STREAM_URL_TAIL_RE = re.compile(r"[a-z][a-z0-9+.\-]{0,15}:(?:/(?:/[^\s@\"'<>]*)?)?$", re.IGNORECASE)
 _STREAM_WORD_TAIL_RE = re.compile(r"[A-Za-z0-9_\-]+$")
 
 _UNICODE_WHITESPACE_CODEPOINTS: tuple[int, ...] = (
@@ -838,7 +846,7 @@ class StreamingRedactor:
     def _redact_segment(self, segment: str) -> str:
         if not segment:
             return ""
-        if self._prev_emitted_alnum and segment[0] in {"_", "-"}:
+        if self._prev_emitted_alnum and (segment[0] in {"_", "-"} or segment.startswith("://")):
             redacted = redact_text("x" + segment)
             out = redacted[1:] if redacted.startswith("x") else redacted
         else:
@@ -911,16 +919,49 @@ class StreamingRedactor:
                 start_pos = found + 1
 
         # 4. Built-in regex patterns: never cut inside or emit a still-growing tail match.
+        # Mirror `_redact_segment` leading-alnum context so compound keys split after their prefix
+        # (e.g. `db` emitted, buffer starts with `_password=` or `_password": "..."` or `-api-key=`)
+        # and arbitrary URL schemes (`bolt` emitted, buffer starts with `://user:pass@`) stay held.
+        use_alnum_ctx = bool(self._prev_emitted_alnum and text and (text[0] in {"_", "-"} or text.startswith("://")))
+        ctx_text = ("x" + text) if use_alnum_ctx else text
+        ctx_offset = 1 if use_alnum_ctx else 0
+
         for _name, pat in _PATTERNS:
-            if _name == "url_credentials" and "://" not in text:
+            if _name == "pem_private_key" and "-----BEGIN " not in ctx_text:
                 continue
-            for m in pat.finditer(text):
-                if m.end() >= n or (m.start() < safe_cut < m.end()):
-                    safe_cut = min(safe_cut, m.start())
-        if ":" in text and ('"' in text or "'" in text):
-            for m in _QUOTED_KV_RE.finditer(text):
-                if m.end() >= n or (m.start() < safe_cut < m.end()):
-                    safe_cut = min(safe_cut, m.start())
+            if _name == "device_token" and "dwdev_" not in ctx_text:
+                continue
+            if _name in {"openai_key", "anthropic_key"} and "sk-" not in ctx_text:
+                continue
+            if _name == "github_token" and "_" not in ctx_text:
+                continue
+            if _name == "aws_key" and "AKIA" not in ctx_text and "ASIA" not in ctx_text:
+                continue
+            if _name == "slack_token" and "xox" not in ctx_text:
+                continue
+            if _name == "google_key" and "AIza" not in ctx_text:
+                continue
+            if _name == "jwt" and "eyJ" not in ctx_text:
+                continue
+            if _name == "url_credentials" and "://" not in ctx_text:
+                continue
+            if _name == "key_value" and ":" not in ctx_text and "=" not in ctx_text and "：" not in ctx_text:
+                continue
+            for m in pat.finditer(ctx_text):
+                m_start = max(0, m.start() - ctx_offset)
+                m_end = m.end() - ctx_offset
+                if (
+                    m_end >= n
+                    or (m_start < safe_cut < m_end)
+                    or (_name == "key_value" and _STREAM_KV_CONT_TAIL_RE.match(ctx_text[m.end() :]))
+                ):
+                    safe_cut = min(safe_cut, m_start)
+        if ":" in ctx_text and ('"' in ctx_text or "'" in ctx_text):
+            for m in _QUOTED_KV_RE.finditer(ctx_text):
+                m_start = max(0, m.start() - ctx_offset)
+                m_end = m.end() - ctx_offset
+                if m_end >= n or (m_start < safe_cut < m_end):
+                    safe_cut = min(safe_cut, m_start)
 
         # 5. Unfinished secret prefixes at the tail (before minimum regex length is reached).
         m_bearer = _STREAM_BEARER_TAIL_RE.search(text)
@@ -931,13 +972,21 @@ class StreamingRedactor:
         if m_jwt is not None:
             safe_cut = min(safe_cut, m_jwt.start())
 
-        m_kv = _STREAM_KV_TAIL_RE.search(text)
-        if m_kv is not None:
-            safe_cut = min(safe_cut, m_kv.start())
+        ctx_lower = ctx_text.lower()
+        if any(kw in ctx_lower for kw in _STREAM_LOWER_KEYWORDS):
+            m_kv = _STREAM_KV_TAIL_RE.search(ctx_text)
+            if m_kv is not None:
+                safe_cut = min(safe_cut, max(0, m_kv.start() - ctx_offset))
 
-        m_url = _STREAM_URL_TAIL_RE.search(text)
-        if m_url is not None:
-            safe_cut = min(safe_cut, m_url.start())
+        use_url_ctx = bool(
+            self._prev_emitted_alnum and text and (text in {":", ":/"} or text.startswith("://"))
+        )
+        url_ctx_text = ("x" + text) if use_url_ctx else text
+        url_ctx_offset = 1 if use_url_ctx else 0
+        if ":" in url_ctx_text:
+            m_url = _STREAM_URL_TAIL_RE.search(url_ctx_text)
+            if m_url is not None:
+                safe_cut = min(safe_cut, max(0, m_url.start() - url_ctx_offset))
 
         m_word = _STREAM_WORD_TAIL_RE.search(text)
         if m_word is not None:
@@ -945,12 +994,12 @@ class StreamingRedactor:
             word_lower = word.lower()
             hyphen_tail = word.rsplit("-", 1)[-1] if "-" in word else word
             hold_word = False
+            compound_only = False
             for pref in _STREAM_FIXED_PREFIXES:
                 if (
                     pref.startswith(word)
                     or word.startswith(pref)
-                    or pref.startswith(hyphen_tail)
-                    or hyphen_tail.startswith(pref)
+                    or (hyphen_tail and (pref.startswith(hyphen_tail) or hyphen_tail.startswith(pref)))
                     or pref in word
                 ):
                     hold_word = True
@@ -970,8 +1019,16 @@ class StreamingRedactor:
                 tail_seg = word_lower.rsplit("_", 1)[-1].rsplit("-", 1)[-1]
                 if not tail_seg or any(kw.startswith(tail_seg) or tail_seg.endswith(kw) for kw in (*_STREAM_LOWER_KEYWORDS, "key")):
                     hold_word = True
+                    compound_only = True
             if hold_word:
-                safe_cut = min(safe_cut, m_word.start())
+                hold_start = m_word.start()
+                if compound_only and len(word) > 32:
+                    # Keep at most the last two separator-delimited segments (e.g. `_api_key`)
+                    # so long non-secret hyphen chains (`a-a-a-...`) stay O(1) bounded.
+                    sep_positions = [i for i, ch in enumerate(word) if ch in {"_", "-"}]
+                    if len(sep_positions) >= 2:
+                        hold_start = m_word.start() + sep_positions[-2]
+                safe_cut = min(safe_cut, hold_start)
 
         return max(0, safe_cut)
 
